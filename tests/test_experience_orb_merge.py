@@ -16,7 +16,11 @@ impl Vec3 {
 }
 mod join_seq { pub type JoinSeq = u32; }
 mod orb_limits { pub const MAX_COUNT: u32 = i32::MAX as u32; }
-mod mod_api { pub mod __private {
+mod mod_api {
+    pub enum HookId { ExperienceOrbCanMerge, ExperienceOrbMerge }
+    pub mod __private {
+    // The fixture installs both callbacks and records their arguments.
+    pub fn listened(_: super::HookId) -> bool { true }
     pub struct ExperienceOrbMergeCall<'a> {
         pub dimension: &'a str, pub into: u32, pub from: u32, pub into_value: i32,
         pub into_count: u32, pub from_value: i32, pub from_count: u32, pub canceled: &'a mut bool,
@@ -41,18 +45,28 @@ impl ExperienceOrb {
     }
     fn points(&self) -> u32 { self.value.max(0) as u32 }
 }
-trait Locate { fn locate(&self, join: u32) -> Option<usize>; }
+trait Locate {
+    fn locate(&self, join: u32) -> Option<usize>;
+    fn locate_hinted(&self, join: u32, hint: usize) -> Option<usize>;
+}
 impl Locate for Vec<ExperienceOrb> {
     fn locate(&self, join: u32) -> Option<usize> { self.iter().position(|o| o.join == join) }
+    fn locate_hinted(&self, join: u32, hint: usize) -> Option<usize> {
+        match self.get(hint) {
+            Some(orb) if orb.join == join => Some(hint),
+            _ => self.locate(join),
+        }
+    }
 }
 struct OrbGrid;
 impl OrbGrid {
     fn ensure(&mut self, _: u64, _: &[ExperienceOrb]) {}
-    fn collect_near_ordered(&self, area: Aabb, orbs: &[ExperienceOrb], out: &mut Vec<(usize, u32)>) {
+    fn collect_near_ordered(&self, area: Aabb, orbs: &[ExperienceOrb],
+                            keep: impl Fn(&ExperienceOrb) -> bool, out: &mut Vec<(usize, u32)>) {
         out.extend(
             orbs.iter()
                 .enumerate()
-                .filter(|(_, o)| o.bounds().intersects(area))
+                .filter(|(_, o)| o.bounds().intersects(area) && keep(o))
                 .map(|(i, o)| (i, o.join)),
         );
     }

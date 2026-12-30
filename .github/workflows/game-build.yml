@@ -1,7 +1,7 @@
 name: game build
-# Builds the game for every platform from `ref`: the Java exporters, then Linux and the Linux server on Blacksmith's
-# Ubuntu 22.04 runners, Windows x64 and ARM64, and macOS: Apple Silicon, and Intel cross-built there for
-# x86_64-apple-darwin and checked under Rosetta 2 (#1161), both signed ad hoc. The rest runs on GitHub's runners. Then
+# Builds the game for every platform from `ref`. Blacksmith builds Linux (including the server), Windows x64 and
+# macOS (Apple Silicon and Intel, cross-built and checked under Rosetta 2, both signed ad hoc). GitHub's runners
+# build Windows ARM64 and handle the Java exporters and the private data. Then
 # the Linux build draws a new world offscreen for 1500 frames (smoke-test.json). Called by nightly-build.yml (the
 # Nightly, which release.yml starts), always from main's copy of this file: the caller's commit, never the one being
 # built.
@@ -320,7 +320,7 @@ jobs:
     # Callers wait for it as for `build`: a failed job fails this whole workflow, so `needs: build` holds sign and
     # publish. No cache: a cold build of its own.
     name: polytone windows
-    runs-on: windows-latest
+    runs-on: blacksmith-16vcpu-windows-2025
     timeout-minutes: 90
     env:
       RUSTFLAGS: -C target-feature=+crt-static
@@ -359,20 +359,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: linux
-            os: blacksmith-16vcpu-ubuntu-2204
-            dir: horizon-linux-x86_64
-            asset: horizon-linux-x86_64.tar.gz
-            # The server build too: packaging/server/install.sh installs it on Linux.
-            server_dir: horizon-server-linux-x86_64
-            server_asset: horizon-server-linux-x86_64.tar.gz
           - name: linux-musl
-            os: blacksmith-16vcpu-ubuntu-2204
+            os: blacksmith-8vcpu-ubuntu-2204
             musl: true
+            # Keep the optional server fields in the shared steps' matrix schema.
+            server_dir: ''
+            server_asset: ''
             dir: horizon-linux-musl-x86_64
             asset: horizon-linux-musl-x86_64.tar.gz
           - name: windows
-            os: windows-latest
+            os: blacksmith-16vcpu-windows-2025
             dir: horizon-windows-x64
             asset: horizon-windows-x64.zip
             exe: .exe
@@ -389,14 +385,14 @@ jobs:
             # The ARM64 runner builds and runs native ARM64 executables; keep the C runtime in the archive.
             rustflags: -C target-feature=+crt-static
           - name: macos
-            os: macos-15
+            os: blacksmith-12vcpu-macos-15
             mac: true
             dir: horizon-macos-arm64
             asset: horizon-macos-arm64.zip
           # Intel Macs: built on the same Apple Silicon runner for another target, as launcher.yml builds the
           # launcher; its checks run the x86_64 programs under Rosetta 2.
           - name: macos-x64
-            os: macos-15
+            os: blacksmith-12vcpu-macos-15
             mac: true
             target: x86_64-apple-darwin
             dir: horizon-macos-x64
@@ -404,10 +400,11 @@ jobs:
     runs-on: ${{ matrix.os }}
     # Notarizing the zip can take a few minutes. The hosted Windows and Linux release builds alone took 35–40 min
     # on 2026-11-18 (run 44227464218), past the old 40. Windows x64 took 76-77 min on 2026-11-19/20 with the Polytone
-    # tests in it (runs 44424401791, 44515830051); they run in `polytone-windows` beside it now. The Mac legs build
-    # cold on GitHub's 3-core Macs: the SDK's macOS leg, a bigger build, took 66 min there (run 45061110667).
-    timeout-minutes: ${{ matrix.mac && 120 || startsWith(matrix.name, 'windows') && 90 || 75 }}
-    env:
+    # tests in it (runs 44424401791, 44515830051); they run in `polytone-windows` beside it now.
+    # The Intel Mac leg took 113 min on 2026-12-24 (run 51635567615), 84-90 on the two Nightlies before.
+    # Windows x64 has 45 min more than ARM64: what its recording and tuned build may take before a normal build starts.
+    timeout-minutes: ${{ matrix.name == 'macos-x64' && 180 || matrix.mac && 120 || matrix.name == 'windows' && 135 || startsWith(matrix.name, 'windows') && 90 || 75 }}
+    env: &game-env
       RUSTFLAGS: ${{ matrix.rustflags }}
       # The release's version, built in (horizon_core::release): --version, user agents, crash reports and
       # telemetry say it. No version-bump commits.
@@ -416,10 +413,10 @@ jobs:
       HORIZON_NIGHTLY: ${{ inputs.nightly }}
       # Where cargo puts the programs: target/release, or target/<target>/release for another target.
       BIN: ${{ matrix.target && format('target/{0}/release', matrix.target) || 'target/release' }}
-    defaults:
+    defaults: &game-defaults
       run:
         shell: bash
-    steps:
+    steps: &game-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref }}
@@ -437,12 +434,74 @@ jobs:
           # A release restores only what a release saved: an untrusted build has its own key and saves nothing.
           shared-key: ${{ inputs.trusted && 'release' || 'nightly' }}-${{ matrix.name }}
           save-if: ${{ inputs.trusted }}
-      - name: ALSA and udev headers
+      - name: Linux audio, input and SDL3 build dependencies
         if: runner.os == 'Linux' && !matrix.musl
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev cmake \
+            libxcursor-dev libxi-dev libxrandr-dev libxss-dev libxtst-dev
+      # Linux and Windows x64: how an earlier commit's game ran, for a tuned build (docs/tuned-build.md, "In the
+      # Nightlies"). Without a usable one the build is a normal one.
+      - name: The stored recording
+        id: recording
+        if: matrix.name == 'linux' || matrix.name == 'windows'
+        # Nothing about a recording may stop a Nightly, or take the time that a normal build needs.
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          # An older commit, which a Nightly may build, doesn't have it.
+          if [[ -f tools/ci/recording.py ]]; then
+            ${{ runner.os == 'Windows' && 'python' || 'python3' }} tools/ci/recording.py fetch "${{ matrix.name }}" "$RUNNER_TEMP/stored.profdata"
+          else
+            echo "::warning::a normal build, not a tuned one: this commit has no tools/ci/recording.py"
+          fi
+      - name: The tuned build
+        id: tuned
+        if: steps.recording.outputs.usable == 'true'
+        continue-on-error: true
+        timeout-minutes: ${{ runner.os == 'Windows' && 40 || 25 }}
+        run: |
+          set -euo pipefail
+          rustup component add llvm-tools
+          ${{ runner.os == 'Windows' && 'python' || 'python3' }} tools/tuned_build.py --recording "$RUNNER_TEMP/stored.profdata"
+          # All the checks that the programs get below, already here: one that a tuned program fails means a normal build,
+          # not the end of the Nightly.
+          programs=()
+          for binary in horizon-official horizon-ctl horizon-prepare horizon-server; do
+            programs+=(target/tuned/*/release/"$binary${{ matrix.exe }}")
+          done
+          for program in "${programs[@]}"; do
+            ${{ runner.os == 'Windows' && 'python' || 'python3' }} tools/check_imports.py "$program"
+          done
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            python tools/check_pe_arch.py "${{ matrix.pe_arch }}" "${programs[@]}"
+          fi
+          ${{ runner.os == 'Windows' && 'python' || 'python3' }} tools/check_cpu_baseline.py "${programs[@]}"
+          "${programs[0]}" --help | grep -q -- '--resources'
+          "${programs[1]}" --help > /dev/null
+          "${programs[2]}" --help | grep -q -- '--minecraft-dir'
+          # Assigned first: a comparison would hide that the program failed.
+          out=$("${programs[2]}" --version | tr -d '\r')
+          [[ "$out" == "horizon-prepare $HORIZON_VERSION" ]]
+          out=$("${programs[3]}" --version | tr -d '\r')
+          [[ "$out" == "horizon-server $HORIZON_VERSION" ]]
+          mkdir -p "$BIN"
+          # New files, not written into the old ones: those can be cargo's own copies of an earlier build too.
+          cp --remove-destination "${programs[@]}" "$BIN/"
       - name: Build the official game, horizon-ctl, horizon-prepare and horizon-server
-        if: ${{ !matrix.musl }}
-        run: cargo build --release --locked ${{ matrix.target && format('--target {0}', matrix.target) || '' }} -p horizon-official --bin horizon-official -p horizon-ctl --bin horizon-ctl -p horizon-prepare --bin horizon-prepare -p horizon-server --bin horizon-server
+        if: ${{ !matrix.musl && steps.tuned.outcome != 'success' }}
+        env:
+          TUNED: ${{ steps.tuned.outcome }}
+        run: |
+          set -euo pipefail
+          if [[ "$TUNED" != skipped ]]; then
+            echo "::warning::the tuned build failed, so this is a normal one"
+            # Cargo leaves a program that it once built as it is: a tuned copy would stay.
+            for binary in horizon-official horizon-ctl horizon-prepare horizon-server; do
+              rm -f "$BIN/$binary${{ matrix.exe }}"
+            done
+          fi
+          cargo build --release --locked ${{ matrix.target && format('--target {0}', matrix.target) || '' }} -p horizon-official --bin horizon-official -p horizon-ctl --bin horizon-ctl -p horizon-prepare --bin horizon-prepare -p horizon-server --bin horizon-server
       - name: The official game is the game players get, under its name
         # horizon-official: horizon-client's game with Horizon's own parts plugged in (docs/layers.md, "How a
         # Horizon crate plugs in"). Everything below, the launcher and players know it as horizon-client.
@@ -596,8 +655,16 @@ jobs:
           retention-days: 3
       - name: The server build (the game without sound or controllers, as horizon-engine)
         if: matrix.server_asset
+        env:
+          TUNED: ${{ steps.tuned.outcome }}
         run: |
           set -euo pipefail
+          # The archive takes horizon-prepare and horizon-server from beside the game. The recording is of the players'
+          # game, so the server's programs stay normal builds.
+          if [[ "$TUNED" == success ]]; then
+            rm -f target/release/horizon-prepare target/release/horizon-server
+            cargo build --release --locked -p horizon-prepare --bin horizon-prepare -p horizon-server --bin horizon-server
+          fi
           # The dedicated executable belongs to horizon-game, not the gameplay library.
           cargo build --release --locked -p horizon-game --no-default-features --bin horizon-client
           cargo run --locked -p xtask -- package-server target/release/horizon-client "dist/${{ matrix.server_dir }}"
@@ -629,14 +696,42 @@ jobs:
         if: always() && runner.os == 'macOS' && vars.MACOS_SIGN_IDENTITY != '' && inputs.developer_id
         run: packaging/macos/keychain.sh lock
 
+  # Smoke needs the glibc archive only. Keep the same steps and artifact names as the other builds.
+  # The caller still waits for this whole workflow, including every platform and the smoke report.
+  linux:
+    needs: [exporters, wasm-std]
+    name: build ${{ matrix.name }}
+    strategy:
+      matrix:
+        include:
+          - name: linux
+            os: blacksmith-16vcpu-ubuntu-2204
+            # Shared step inputs used by the other platforms.
+            target: ''
+            rustflags: ''
+            exe: ''
+            pe_arch: ''
+            musl: false
+            dir: horizon-linux-x86_64
+            asset: horizon-linux-x86_64.tar.gz
+            # The server build too: packaging/server/install.sh installs it on Linux.
+            server_dir: horizon-server-linux-x86_64
+            server_asset: horizon-server-linux-x86_64.tar.gz
+    runs-on: ${{ matrix.os }}
+    # 30 min of it: what the recording and the tuned build may take before a normal build starts.
+    timeout-minutes: 105
+    env: *game-env
+    defaults: *game-defaults
+    steps: *game-steps
+
   # The release smoke test (smoke-test.json, which the callers' publish job checks before it publishes anything): the
   # Linux build draws a new world offscreen for 1500 frames on the CPU (Xvfb and Mesa's software Vulkan), with
   # resources its own preparer makes from the vanilla data, taken as in `exporters`. No Cargo runs here, and only
-  # the smoke report leaves the runner. The Mac builds no longer draw a world: GitHub's runners have no data of
+  # the smoke report leaves the runner. The Mac builds no longer draw a world: the hosted Macs have no data of
   # their own, and the data's secret steps run on Linux only.
   # On 4 cores the world took 105 s to draw 1500 frames (Detroit, 2026-12-10); game_smoke.sh allows 600.
   smoke:
-    needs: [plan, build]
+    needs: [plan, linux]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:

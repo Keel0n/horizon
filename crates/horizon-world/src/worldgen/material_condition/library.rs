@@ -48,7 +48,7 @@ impl MaterialRuleLibrary {
     pub fn from_json(
         definitions: &BTreeMap<String, String>,
         conditions: &MaterialConditionRegistry,
-        blocks: &BlockStateJsonCodec<'_>,
+        blocks: &BlockStateJsonCodec,
         densities: DensityRegistry,
         seed: i64,
         legacy: bool,
@@ -67,7 +67,7 @@ impl MaterialRuleLibrary {
     pub fn from_json_mapped(
         definitions: &BTreeMap<String, String>,
         conditions: &MaterialConditionRegistry,
-        blocks: &BlockStateJsonCodec<'_>,
+        blocks: &BlockStateJsonCodec,
         mut densities: DensityRegistry,
         seed: i64,
         legacy: bool,
@@ -179,11 +179,17 @@ impl MaterialRuleLibrary {
                 density: self.compiler.get_sampler(self.roots[roots[0]])?,
                 richness: self.compiler.get_sampler(self.roots[roots[1]])?,
                 filler_gap: self.compiler.get_sampler(self.roots[roots[2]])?,
-                positive_y: self
-                    .compiler
-                    .graph()
-                    .positive_y_bounds(self.roots[roots[0]])?
-                    .unwrap_or([i32::MIN, i32::MAX]),
+                // Even above the vein, richness can populate a cache read
+                // later by the scalar filler gap. Keep the whole volume when
+                // a scalar read could differ from the cached bulk value.
+                positive_y: if !self.compiler.graph().can_skip_cache_fills() {
+                    [i32::MIN, i32::MAX]
+                } else {
+                    self.compiler
+                        .graph()
+                        .positive_y_bounds(self.roots[roots[0]])?
+                        .unwrap_or([i32::MIN, i32::MAX])
+                },
                 two_d: [
                     self.compiler.graph().domain_axes(self.roots[roots[0]])? & 2 == 0,
                     self.compiler.graph().domain_axes(self.roots[roots[1]])? & 2 == 0,
@@ -195,16 +201,16 @@ impl MaterialRuleLibrary {
         Ok(value)
     }
 }
-struct Loader<'a, 'b> {
+struct Loader<'a> {
     raw: BTreeMap<String, Box<RawValue>>,
     values: BTreeMap<String, Arc<Definition>>,
     active: BTreeSet<String>,
     conditions: &'a MaterialConditionRegistry,
-    blocks: &'a BlockStateJsonCodec<'b>,
+    blocks: &'a BlockStateJsonCodec,
     roots: Vec<String>,
     nodes: usize,
 }
-impl Loader<'_, '_> {
+impl Loader<'_> {
     fn resolve(&mut self, name: &str, depth: usize) -> Result<Arc<Definition>, DecodeError> {
         if depth >= 256 {
             return Err(DecodeError::Field("material rule depth"));

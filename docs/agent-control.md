@@ -6,6 +6,10 @@ covers developers: the surfaces, the full inventory, and the rules every new com
 Players read [Control Horizon with your AI agent](https://playhorizon.dev/docs/agents)
 (playhorizon.dev/docs/agents).
 
+For a private gameplay test that never creates a game window, use
+[windowless agent sessions](agent-sessions.md). The controller and the launcher each offer an
+isolated MCP path.
+
 The command lists are generated, so they can't drift:
 
 - [launcher-commands.md](launcher-commands.md): every `horizon-launcher` command, its arguments
@@ -160,9 +164,9 @@ passes on without checking it).
 ## View-only camera
 
 `camera pose X Y Z YAW PITCH [--roll ROLL] [--fov FOV]` draws the world from that position and rotation without
-moving the player entity, changing its input or sending movement packets for it. Only the rendered
-picture, the sound listener, camera-facing billboards and the optional roll/field of view follow the
-pose; chunk streaming and server movement validation still follow the player. `camera status`
+moving the player entity, changing its input or sending movement packets for it. The rendered
+picture, sound listener and camera-facing billboards follow the pose. Socket panoramas use
+its position and yaw. Chunk streaming and server movement validation still follow the player. `camera status`
 returns the active pose and path state, and `camera off` returns to normal control. The coordinates and angles must
 be finite; pitch clamps to `-90..90` and FOV to `1..179`. `--roll` and `--fov` are independent;
 without one the game keeps its ordinary calculation.
@@ -444,7 +448,7 @@ A recording is one folder, a bundle is that folder plus the logs in one zip:
 
 `horizon-ctl panorama PATH [--size N] [--format cube|equirect]` (and the client host's `panorama`
 for mods, [#18680](https://github.com/horizon-rust/horizon/issues/18680)) looks all the way round
-from the player's eye without anyone seeing it happen. The renderer draws the six 90-degree cube
+from the capture position without interrupting play. The renderer draws the six 90-degree cube
 faces (vanilla's panoramic camera is 90 degrees, `Camera.calculateFov`) as **world views**
 (`gfx/world_views.rs`), one face on each of six frames, so no frame takes six times as long. A
 face is its own camera with its own section list and frustum, so sections behind the player are
@@ -458,10 +462,14 @@ waits for the GPU); a worker thread writes the PNGs.
   so the player's window shows exactly what it showed. (Like every world view it has no sun, moon,
   stars, clouds, particles or weather yet.)
 - `cube` writes `PATH_south.png`, `_west`, `_north`, `_east`, `_up`, `_down`; `equirect` (the
-  default) writes `PATH`: four faces wide, two tall (at most 8192x4096), the player's heading in the
+  default) writes `PATH`: four faces wide, two tall (at most 8192x4096), the capture heading in the
   middle column, straight up on the top row. `--size` is a face's side, 16 to 4096 (default 1024).
 - One capture at a time; the six faces share the eye position of the first one. Needs an 8-bit
   frame (not HDR output) and a world on screen; `--headless` answers as `screenshot` does.
+- With a control camera active, the socket command uses its position and yaw at the instant
+  of the request. The horizon stays level regardless of pitch, roll or FOV. The server still
+  streams chunks around the player. `camera off` restores the player's eye and heading.
+  Mod requests always use the player's eye and heading.
 - It exists only because Agent Control is on: the socket is its only entrance, and the mod host
   method `panorama` answers `PanoramaRefusal::AgentControlOff` while it is off.
 ### Fixed-clock offscreen export

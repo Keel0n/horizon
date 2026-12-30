@@ -177,6 +177,17 @@ impl EntityTable {
         forget(&mut self.extracted, id, location);
         EntityLookup::Missing
     }
+    /// Gives back the room the queues and tables kept from a crowd ([`horizon_core::room`]).
+    pub fn trim(&mut self) {
+        self.drain();
+        self.journal.trim();
+        horizon_core::room::vec(&mut self.pending, 0);
+        horizon_core::room::vec(&mut self.saved_uuid_updates, 0);
+        self.uuids.trim();
+        horizon_core::room::map(&mut self.rows);
+        horizon_core::room::map(&mut self.extracted);
+        horizon_core::room::map(&mut self.lifted);
+    }
     /// Apply pending operations in mutation order, reusing the event buffer.
     pub fn drain(&mut self) {
         self.journal

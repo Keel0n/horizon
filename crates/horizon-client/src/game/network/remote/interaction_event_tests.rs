@@ -1,4 +1,6 @@
 //! Behavioural proofs of the broadcast events around scoped interaction Parts.
+#[path = "critical_hit_tests.rs"]
+mod critical_hit_tests;
 #[path = "interaction_event_wasm_tests.rs"]
 mod interaction_event_wasm_tests;
 #[path = "item_fallthrough_tests.rs"]
@@ -359,6 +361,17 @@ fn with_interaction_game_at(
     });
 }
 
+fn place_stone(game: &mut Game<'_>) -> horizon_world::registry::BlockStateId {
+    let stone = game
+        .pack
+        .assets
+        .registry
+        .default_state("minecraft:stone")
+        .unwrap();
+    game.world.set(0, 64, 0, stone).unwrap();
+    stone
+}
+
 fn hit() -> Hit {
     Hit {
         pos: [0, 64, 0],
@@ -450,7 +463,7 @@ fn right_click_block_explicit_allow_overrides_sneak_skip_on_both_sides() {
     mod_platform::testing::with_mods(mods, || {
         for client in [false, true] {
             with_interaction_game(client, |game| {
-                let registry = game.pack.assets.registry;
+                let registry = &game.pack.assets.registry;
                 let stone = registry.default_state("minecraft:stone").unwrap();
                 let lever = game
                     .with_props(
@@ -516,7 +529,7 @@ fn phase_events_replace_the_behaviour_before_its_part_on_both_sides() {
                 } else {
                     LogicalSide::Server
                 };
-                let registry = game.pack.assets.registry;
+                let registry = &game.pack.assets.registry.clone();
                 let stone = registry.default_state("minecraft:stone").unwrap();
                 let lever = game
                     .with_props(
@@ -746,13 +759,7 @@ fn canceled_item_results_keep_the_stack_wrappers_side_effects() {
         for client in [false, true] {
             with_interaction_game(client, |game| {
                 game.set_mode_id(0);
-                let stone = game
-                    .pack
-                    .assets
-                    .registry
-                    .default_state("minecraft:stone")
-                    .unwrap();
-                game.world.set(0, 64, 0, stone).unwrap();
+                place_stone(game);
                 game.forced_hit = Some(hit());
                 for answer in [
                     Answer::Success,
@@ -831,13 +838,7 @@ fn canceled_item_results_keep_the_stack_wrappers_side_effects() {
 #[ignore = "daily"]
 fn remote_bucket_use_starts_a_patched_use_cooldown() {
     with_interaction_game(true, |game| {
-        let stone = game
-            .pack
-            .assets
-            .registry
-            .default_state("minecraft:stone")
-            .unwrap();
-        game.world.set(0, 64, 0, stone).unwrap();
+        place_stone(game);
         let cooling_bucket = || {
             let mut stack = ItemStack::new("minecraft:water_bucket", 1);
             stack.data_mut().set_other(
@@ -879,13 +880,7 @@ fn item_part_use_on_awards_the_used_statistic_once() {
     let (observer, mods) = observer_mod("use_on_stat_observer");
     mod_platform::testing::with_mods(mods, || {
         with_interaction_game(false, |game| {
-            let stone = game
-                .pack
-                .assets
-                .registry
-                .default_state("minecraft:stone")
-                .unwrap();
-            game.world.set(0, 64, 0, stone).unwrap();
+            place_stone(game);
             game.forced_hit = Some(hit());
             for expected in 1..=2 {
                 *observer.0.lock().unwrap() = Controls::default();
@@ -913,13 +908,7 @@ fn a_spectator_fires_right_click_block_on_the_client_and_its_cancel_answers() {
         with_interaction_game(true, |game| {
             game.set_mode_id(3);
             assert!(game.spectator());
-            let stone = game
-                .pack
-                .assets
-                .registry
-                .default_state("minecraft:stone")
-                .unwrap();
-            game.world.set(0, 64, 0, stone).unwrap();
+            place_stone(game);
             game.forced_hit = Some(hit());
             // Nobody answers: the event fired, and the spectator's click ends there, no swing.
             *observer.0.lock().unwrap() = Controls::default();
@@ -956,13 +945,7 @@ fn a_spectators_passing_block_click_skips_item_use_for_both_hands() {
             game.set_mode_id(3);
             assert!(game.spectator());
             game.offhand = Some(ItemStack::new("minecraft:shield", 1));
-            let stone = game
-                .pack
-                .assets
-                .registry
-                .default_state("minecraft:stone")
-                .unwrap();
-            game.world.set(0, 64, 0, stone).unwrap();
+            place_stone(game);
             game.forced_hit = Some(hit());
             *observer.0.lock().unwrap() = Controls {
                 click_answer: Some(Answer::Pass),
@@ -1088,13 +1071,7 @@ fn air_event_skips_the_item_and_consuming_results_end_the_click() {
                     );
                 }
                 *observer.0.lock().unwrap() = Controls::default();
-                let stone = game
-                    .pack
-                    .assets
-                    .registry
-                    .default_state("minecraft:stone")
-                    .unwrap();
-                game.world.set(0, 64, 0, stone).unwrap();
+                place_stone(game);
                 game.forced_hit = Some(hit());
                 // A passing target permits the same hand's Item.use hook.
                 assert!(
@@ -1145,7 +1122,7 @@ fn before_block_cancellation_pass_continues_but_fail_and_consuming_results_stop(
                 } else {
                     LogicalSide::Server
                 };
-                let registry = game.pack.assets.registry;
+                let registry = &game.pack.assets.registry;
                 let stone = registry.default_state("minecraft:stone").unwrap();
                 let lever = game
                     .with_props(
@@ -1222,7 +1199,7 @@ fn on_item_use_first_runs_before_the_block_and_ends_the_click() {
     let (observer, mods) = observer_mod("first_observer");
     mod_platform::testing::with_mods(mods, || {
         with_interaction_game(false, |game| {
-            let registry = game.pack.assets.registry;
+            let registry = &game.pack.assets.registry;
             let stone = registry.default_state("minecraft:stone").unwrap();
             let lever = game
                 .with_props(
@@ -1333,7 +1310,7 @@ fn an_item_used_from_the_off_hand_reaches_the_use_hooks_on_the_server() {
 
             // A block click: the off hand's `use_item_on_block` phases and its item Part's `use_on`,
             // for the local player and for a guest's use-on-block packet.
-            let registry = game.pack.assets.registry;
+            let registry = &game.pack.assets.registry;
             let stone = registry.default_state("minecraft:stone").unwrap();
             game.world.set(0, 63, 0, stone).unwrap();
             game.world.set(0, 64, 0, stone).unwrap();
@@ -1389,7 +1366,7 @@ fn setup_interaction_guest(
             seed: 0,
             max_players: 2,
             integrated: true,
-            levels: game.level_shapes,
+            levels: game.level_shapes.clone(),
             level_seeds: game.levels.runtime.seeds(),
         },
     )
@@ -1649,6 +1626,8 @@ fn a_creative_hand_replaced_by_a_finish_listener_is_not_sent_as_a_creative_slot(
     });
 }
 
+#[path = "control_input_tests.rs"]
+mod control_input_tests;
 #[path = "interaction_key_tests.rs"]
 mod interaction_key_tests;
 #[path = "mapping_press_tests.rs"]
@@ -1660,13 +1639,7 @@ fn item_use_overlap_matrix_on_the_server() {
     let (observer, mods) = observer_mod("overlap");
     mod_platform::testing::with_mods(mods, || {
         with_interaction_game(false, |game| {
-            let stone = game
-                .pack
-                .assets
-                .registry
-                .default_state("minecraft:stone")
-                .unwrap();
-            game.world.set(0, 64, 0, stone).unwrap();
+            place_stone(game);
             game.forced_hit = Some(hit());
             item_used_on_block_tests::install_criteria(game, &[0], "minecraft:air");
             for hand in [Hand::Main, Hand::Off] {
@@ -1769,13 +1742,7 @@ fn resource_gated_unknown_held_item_forced_use_predicts_pass_without_a_swing() {
     mod_platform::testing::with_mods(mods, || {
         for client in [true, false] {
             with_interaction_game(client, |game| {
-                let stone = game
-                    .pack
-                    .assets
-                    .registry
-                    .default_state("minecraft:stone")
-                    .unwrap();
-                game.world.set(0, 64, 0, stone).unwrap();
+                let stone = place_stone(game);
                 game.forced_hit = Some(hit());
                 // Keep the API key resolvable so RightClickBlock really runs,
                 // but remove its gameplay data to exercise the unknown-item
@@ -2005,6 +1972,241 @@ fn powder_snow_bucket_fill_predicts_the_fill_sound() {
     });
 }
 
+fn cake_health(game: &mut Game<'_>, food: i32, saturation: f32) {
+    use horizon_protocol::packets::play;
+    game.handle_packet(play::Clientbound::SetHealth(play::SetHealth {
+        health: 17.0,
+        food,
+        saturation,
+    }))
+    .unwrap();
+}
+
+fn assert_cake_food(game: &Game<'_>, level: i32, saturation: f32) {
+    let food = &game.player.as_ref().unwrap().health.food;
+    assert_eq!((food.food, food.saturation), (level, saturation));
+    assert_eq!(
+        game.remote.as_ref().unwrap().health,
+        (17.0, level, saturation)
+    );
+}
+
+#[test]
+#[ignore = "daily"]
+fn cake_prediction_stops_at_full_before_server_correction() {
+    use horizon_protocol::packets::play::{self, Clientbound as C};
+    with_interaction_game(true, |game| {
+        game.set_mode_id(0);
+        *game.held_mut() = None;
+        game.forced_hit = Some(hit());
+        let cake = game
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:cake")
+            .unwrap();
+        let bitten = game.with_props(cake, &[("bites", "1")]).unwrap();
+        game.world.set(0, 64, 0, cake).unwrap();
+        cake_health(game, 18, 1.0);
+
+        // Querying the gameplay guide runs the same dry use, not a click.
+        assert!(game.block_takes_click(&hit(), None));
+        assert_cake_food(game, 18, 1.0);
+        assert_eq!(game.world.block(0, 64, 0), cake);
+
+        assert!(game.remote_use_item_on(Hand::Main));
+        assert_cake_food(game, 20, 1.4);
+        assert_eq!(game.world.block(0, 64, 0), bitten);
+        let swings = game.swings_started;
+        assert!(game.remote_use_item_on(Hand::Main));
+        assert_eq!(game.swings_started, swings);
+        assert_cake_food(game, 20, 1.4);
+        assert_eq!(game.world.block(0, 64, 0), bitten);
+
+        // The server refused the bite. Health and block corrections arrive independently.
+        cake_health(game, 18, 0.5);
+        assert_cake_food(game, 18, 0.5);
+        game.handle_packet(C::BlockChangedAck(play::BlockChangedAck { sequence: 2 }))
+            .unwrap();
+        assert_eq!(game.world.block(0, 64, 0), cake);
+        assert_cake_food(game, 18, 0.5);
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn cake_prediction_refusal_without_set_health_allows_a_retry() {
+    use horizon_protocol::packets::play::{self, Clientbound as C};
+    with_interaction_game(true, |game| {
+        game.set_mode_id(0);
+        *game.held_mut() = None;
+        game.forced_hit = Some(hit());
+        let cake = game
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:cake")
+            .unwrap();
+        let bitten = game.with_props(cake, &[("bites", "1")]).unwrap();
+        game.world.set(0, 64, 0, cake).unwrap();
+        cake_health(game, 18, 1.0);
+
+        // A protected click sends the unchanged block and an ack. SetHealth
+        // is omitted because the server's food never changed.
+        assert!(game.remote_use_item_on(Hand::Main));
+        assert_cake_food(game, 20, 1.4);
+        game.handle_packet(C::BlockUpdate(play::BlockUpdate {
+            pos: hit().pos,
+            state: cake.0 as i32,
+        }))
+        .unwrap();
+        game.handle_packet(C::BlockChangedAck(play::BlockChangedAck { sequence: 1 }))
+            .unwrap();
+        assert_eq!(game.world.block(0, 64, 0), cake);
+        assert_cake_food(game, 18, 1.0);
+
+        // A successful retry keeps its meal when the ack precedes SetHealth.
+        assert!(game.remote_use_item_on(Hand::Main));
+        assert_eq!(game.world.block(0, 64, 0), bitten);
+        game.handle_packet(C::BlockUpdate(play::BlockUpdate {
+            pos: hit().pos,
+            state: bitten.0 as i32,
+        }))
+        .unwrap();
+        game.handle_packet(C::BlockChangedAck(play::BlockChangedAck { sequence: 2 }))
+            .unwrap();
+        assert_cake_food(game, 20, 1.4);
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn cake_prediction_settles_only_acknowledged_bites() {
+    use horizon_protocol::packets::play::{self, Clientbound as C};
+    with_interaction_game(true, |game| {
+        game.set_mode_id(0);
+        *game.held_mut() = None;
+        let cake = game
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:cake")
+            .unwrap();
+        let bitten = game.with_props(cake, &[("bites", "1")]).unwrap();
+        game.world.set(0, 64, 0, cake).unwrap();
+        game.world.set(1, 64, 0, cake).unwrap();
+        cake_health(game, 14, 0.0);
+
+        game.forced_hit = Some(hit());
+        assert!(game.remote_use_item_on(Hand::Main));
+        assert!(game.remote_use_item_on(Hand::Main));
+        game.forced_hit = Some(Hit {
+            pos: [1, 64, 0],
+            point: [1.5, 65.0, 0.5],
+            ..hit()
+        });
+        assert!(game.remote_use_item_on(Hand::Main));
+        assert_cake_food(game, 20, 1.2);
+
+        // One bite on the first cake was accepted. The second cake is still pending.
+        game.handle_packet(C::BlockUpdate(play::BlockUpdate {
+            pos: hit().pos,
+            state: bitten.0 as i32,
+        }))
+        .unwrap();
+        game.handle_packet(C::BlockChangedAck(play::BlockChangedAck { sequence: 2 }))
+            .unwrap();
+        assert_eq!(game.world.block(0, 64, 0), bitten);
+        assert_eq!(game.world.block(1, 64, 0), bitten);
+        assert_cake_food(game, 18, 0.8);
+
+        game.handle_packet(C::BlockChangedAck(play::BlockChangedAck { sequence: 3 }))
+            .unwrap();
+        assert_eq!(game.world.block(1, 64, 0), cake);
+        assert_cake_food(game, 16, 0.4);
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn cake_prediction_respects_a_mod_refusing_a_hungry_player() {
+    struct Refuse;
+    #[mod_api::__subscriptions]
+    impl Hooks for Refuse {
+        fn can_eat_v2(
+            &self,
+            _: &dyn mod_api::Host,
+            _: &mut mod_api::CanEatV2Event<'_>,
+        ) -> Option<bool> {
+            Some(false)
+        }
+    }
+
+    let mods: mod_api::Mods = vec![mod_api::ModEntry::new("refuse_cake", Box::new(Refuse))].into();
+    mod_platform::testing::with_mods(mods, || {
+        with_interaction_game(true, |game| {
+            game.set_mode_id(0);
+            game.forced_hit = Some(hit());
+            cake_health(game, 12, 2.0);
+            // A stick in the main hand lets a refused bite pass to item use.
+            for name in ["minecraft:cake", "minecraft:candle_cake"] {
+                let state = game.pack.assets.registry.default_state(name).unwrap();
+                game.world.set(0, 64, 0, state).unwrap();
+                assert!(!game.remote_use_item_on(Hand::Main));
+                assert_eq!(game.world.block(0, 64, 0), state);
+                assert_cake_food(game, 12, 2.0);
+            }
+        });
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn cake_prediction_requires_a_bite_and_handles_candles_and_the_last_slice() {
+    let (observer, mods) = observer_mod("cake_prediction");
+    mod_platform::testing::with_mods(mods, || {
+        with_interaction_game(true, |game| {
+            game.set_mode_id(0);
+            *game.held_mut() = None;
+            game.forced_hit = Some(hit());
+            let registry = &game.pack.assets.registry;
+            let candle = registry.default_state("minecraft:candle_cake").unwrap();
+            let cake = registry.default_state("minecraft:cake").unwrap();
+            let bitten = game.with_props(cake, &[("bites", "1")]).unwrap();
+            let last = game.with_props(cake, &[("bites", "6")]).unwrap();
+            game.world.set(0, 64, 0, candle).unwrap();
+            cake_health(game, 19, 0.0);
+
+            game.set_mode_id(3);
+            assert!(game.remote_use_item_on(Hand::Main));
+            game.set_mode_id(0);
+            for answer in [Answer::Fail, Answer::Pass, Answer::Success] {
+                observer.0.lock().unwrap().click_answer = Some(answer);
+                game.remote_use_item_on(Hand::Main);
+                assert_cake_food(game, 19, 0.0);
+                assert_eq!(game.world.block(0, 64, 0), candle);
+            }
+            observer.0.lock().unwrap().click_answer = None;
+            // Snuffing the candle also consumes the click, without eating.
+            let lit = game.with_props(candle, &[("lit", "true")]).unwrap();
+            game.world.set(0, 64, 0, lit).unwrap();
+            assert!(game.remote_use_item_on(Hand::Main));
+            assert_cake_food(game, 19, 0.0);
+
+            game.world.set(0, 64, 0, candle).unwrap();
+            assert!(game.remote_use_item_on(Hand::Main));
+            assert_cake_food(game, 20, 0.4);
+            assert_eq!(game.world.block(0, 64, 0), bitten);
+
+            game.world.set(0, 64, 0, last).unwrap();
+            cake_health(game, 12, 0.0);
+            assert!(game.remote_use_item_on(Hand::Main));
+            assert_cake_food(game, 14, 0.4);
+            assert_eq!(game.world.block(0, 64, 0), game.res.facts().air);
+        });
+    });
+}
+
 /// `BeehiveBlock.useItemOn`'s bottle branch runs on this client too: the
 /// fill sound and the honey reset are predicted through the real consumer
 /// (`predict_use`, the `startPrediction` applier the click path calls), so
@@ -2014,7 +2216,7 @@ fn powder_snow_bucket_fill_predicts_the_fill_sound() {
 #[ignore = "daily"]
 fn glass_bottle_on_a_full_hive_predicts_fill_sound_and_emptying() {
     with_interaction_game(true, |game| {
-        let registry = &game.pack.assets.registry;
+        let registry = &game.pack.assets.registry.clone();
         let mut hive = registry
             .state(registry.default_state("minecraft:beehive").unwrap())
             .unwrap()
@@ -2101,7 +2303,7 @@ fn pouring_water_on_a_lit_campfire_predicts_the_douse_puffs() {
 fn pouring_water_on_a_lit_waterlogged_campfire_predicts_no_douse_puffs() {
     use horizon_client::particles::ParticleType;
     with_interaction_game(true, |game| {
-        let registry = game.pack.assets.registry;
+        let registry = &game.pack.assets.registry;
         let mut variant = registry
             .state(registry.default_state("minecraft:campfire").unwrap())
             .unwrap()
@@ -2151,13 +2353,7 @@ fn mining_destroy_delay_reads_five_after_a_creative_attack_then_counts_down() {
         let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
         assert_eq!(ClientViewClientHost::mining_destroy_delay(game), 0);
 
-        let stone = game
-            .pack
-            .assets
-            .registry
-            .default_state("minecraft:stone")
-            .unwrap();
-        game.world.set(0, 64, 0, stone).unwrap();
+        let stone = place_stone(game);
         game.forced_hit = Some(hit());
 
         game.remote_start_attack();

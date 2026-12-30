@@ -143,11 +143,20 @@ fn the_newest_release_that_fits_is_offered_and_rows_distinguish_all_three_outcom
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let mut index = native(root, "2.0.0", "changed");
-    let mut old = native(root, "1.2.0", "right")
-        .projects
-        .remove(0)
-        .versions
-        .remove(0);
+    let mut old = package(
+        root,
+        "1.2.0",
+        uses(LocalFit::TEST_GAME_CODE, "right"),
+        "[[native.mixin]]\nid='m'\ntarget='game::tick'\nkind='HEAD'\nhelper='src/m.rs'\n\
+         [dependencies]\nextra={version='^3',optional=true}\n",
+    )
+    .projects
+    .remove(0)
+    .versions
+    .remove(0);
+    old.optional_dependencies = index::inspect(&index::Kind::NativeMod, &root.join("1.2.0.hmod"))
+        .unwrap()
+        .optional_dependencies;
     let mut revoked = old.clone();
     revoked.version = "3.0.0".into();
     revoked.file.sha256 = "f".repeat(64);
@@ -168,6 +177,9 @@ fn the_newest_release_that_fits_is_offered_and_rows_distinguish_all_three_outcom
     let result = page.about(ID, true).unwrap();
     assert_eq!(result.verdict, Verdict::Fits);
     assert_eq!(result.offer.as_ref().unwrap().0.version, "1.2.0");
+    assert_eq!(result.dependencies[0].kind, DependencyKind::Optional);
+    assert_eq!(result.dependencies[0].id, "extra");
+    assert_eq!(result.dependencies[0].version_req.as_deref(), Some("^3"));
     assert_eq!(page.offer(ID), result.offer);
     let said = "Installs 1.2.0, the newest version that fits this game";
     assert!(result.lines.iter().any(|line| line == said));
@@ -505,6 +517,97 @@ fn a_mod_only_its_compile_can_judge_is_offered_until_that_failed() {
 }
 
 #[test]
+fn an_update_never_promises_an_untested_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = api_only(dir.path(), "7.0.0", "gone");
+    let home = dir.path().join("profile");
+    let installed = installed::Installed::load(&home).unwrap();
+    let mut planner = InstallPlanner::new(&index, &home, &installed);
+    let folder = tempfile::tempdir().unwrap();
+    planner.downloads = Some(Downloads {
+        files: &Files::LOCAL,
+        folder: folder.path(),
+        progress: &|_, _| {},
+        paths: HashMap::new(),
+        unanswered: Default::default(),
+    });
+    let p = &index.projects[0];
+    on_build(dir.path(), "here", || {
+        assert!(planner.choose(p, None, false).unwrap().is_some());
+        planner.only_compared = true;
+        assert!(planner.choose(p, None, false).is_err());
+        let installed = &p.versions[0];
+        assert!(planner
+            .choose_native(p, &[installed], Some(installed))
+            .is_err());
+    });
+}
+
+#[test]
+fn an_update_can_keep_an_enabled_trial_dependency_by_version() {
+    keep_trial_dependency(false);
+}
+
+#[test]
+fn an_update_can_keep_an_enabled_trial_dependency_by_checksum() {
+    keep_trial_dependency(true);
+}
+
+fn keep_trial_dependency(pinned: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut index = api_only(dir.path(), "7.0.0", "gone");
+    let home = dir.path().join("profile");
+    fs::create_dir_all(&home).unwrap();
+    let item = project_of(&index, &index.projects[0]).unwrap();
+    let v = &index.projects[0].versions[0];
+    let mut app = index.projects[0].clone();
+    app.id = "app".into();
+    app.versions[0].dependencies = vec![index::Requirement {
+        id: ID.into(),
+        version: if pinned {
+            v.version.clone()
+        } else {
+            "^7".into()
+        },
+        sha256: if pinned {
+            v.file.sha256.clone()
+        } else {
+            String::new()
+        },
+    }];
+    index.projects.push(app);
+    on_build(dir.path(), "here", || {
+        install_from(&index, &Files::LOCAL, &item, &home, &|_, _| {}).unwrap();
+        let installed = installed::Installed::load(&home).unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let update = || {
+            let mut planner = InstallPlanner::new(&index, &home, &installed);
+            planner.only_compared = true;
+            planner.downloads = Some(Downloads {
+                files: &Files::LOCAL,
+                folder: folder.path(),
+                progress: &|_, _| {},
+                paths: HashMap::new(),
+                unanswered: Default::default(),
+            });
+            let app = index.projects.last().unwrap();
+            planner.add(app, &app.versions[0], false, 0)?;
+            Ok::<_, String>(
+                planner
+                    .steps
+                    .into_iter()
+                    .map(|s| s.project.id.clone())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        java::set_enabled(&home, ID, true).unwrap();
+        assert_eq!(update().unwrap(), ["app"]);
+        java::set_enabled(&home, ID, false).unwrap();
+        assert!(update().is_err());
+    });
+}
+
+#[test]
 fn an_untested_mod_installs_and_stays_until_a_newer_or_a_fitting_version_comes() {
     let dir = tempfile::tempdir().unwrap();
     let mut index = api_only(dir.path(), "7.3.0", "gone");
@@ -805,4 +908,66 @@ fn a_build_never_compared_with_fetches_its_sdk_once_asked() {
     fs::remove_dir_all(dir.path().join("server")).unwrap();
     page.prepare();
     assert!(page.about(ID, true).unwrap().offer.is_some());
+}
+
+#[test]
+fn cached_registry_labels_follow_the_launchers_language() {
+    use crate::i18n::{set, Language};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    // The launcher's language belongs to the whole process.
+    const CHILD: &str = "HORIZON_TEST_REGISTRY_LANGUAGE";
+    if std::env::var_os(CHILD).is_none() {
+        assert!(std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--include-ignored",
+                "--exact",
+                "browser::horizon::fit::tests::cached_registry_labels_follow_the_launchers_language",
+            ])
+            .env(CHILD, "1")
+            .env("HORIZON_HOME", root.join("game"))
+            .env("HORIZON_LAUNCHER_HOME", root.join("launcher"))
+            .env("HORIZON_LAUNCHER_LOCATION_FILE", root.join("location.json"))
+            .status()
+            .unwrap()
+            .success());
+        return;
+    }
+
+    let page = browser(
+        releases(root, &[("2.0.0", "changed"), ("1.1.0", "same")]),
+        LocalFit::for_registry_test(root, PLAYED, "same"),
+    );
+    let index = &page.loaded.index;
+    let p = index.project(ID).unwrap();
+    let project = project_of(index, p).unwrap();
+    let version = version_of(index, p, &p.versions[1]);
+    let mut about = page.about(ID, true).unwrap();
+    let original = about.report(&version).unwrap().clone();
+    let offer = about.offer.clone().unwrap();
+    assert_eq!(offer.0.version, "1.1.0");
+    fs::remove_file(root.join("1.1.0.hmod")).unwrap();
+    fs::remove_file(root.join("2.0.0.hmod")).unwrap();
+
+    for language in [Language::Chinese, Language::French, Language::English] {
+        set(language);
+        about.refresh_language();
+        let target = trf("Built for {build}", &[("build", "aaaaaaa")]);
+        if language != Language::English {
+            assert_ne!(target, original.target);
+        }
+        let report = about.report(&version).unwrap();
+        assert_eq!(project.built_for().unwrap(), target);
+        assert_eq!(report.target, target);
+        assert!(report
+            .details()
+            .contains(&trf("{build} (selected)", &[("build", "1111111")])));
+        assert!(about.lines.iter().any(|line| line == tr("Made by Horizon")));
+        assert!(about.lines.contains(&target));
+        assert!(about.lines.contains(&trf(
+            "Installs {version}, the newest version that fits this game",
+            &[("version", "1.1.0")],
+        )));
+        assert_eq!(about.offer.as_ref(), Some(&offer));
+    }
 }

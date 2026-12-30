@@ -45,6 +45,106 @@ fn an_unknown_guest_dimension_cannot_redirect_a_write_to_the_overworld() {
     assert_eq!(guest_dimension("test:removed_guest_level".into()), None);
 }
 
+impl GuestFeedback {
+    fn take(game: &mut Game<'_>) -> Self {
+        Self {
+            packets: std::mem::take(&mut game.guest_packets),
+            entity_events: std::mem::take(&mut game.guest_entity_events),
+            cooldown_events: std::mem::take(&mut game.guest_cooldowns),
+            player_sounds: std::mem::take(&mut game.guest_player_sounds),
+            level_sounds: std::mem::take(&mut game.guest_level_sounds),
+            equipment_breaks: std::mem::take(&mut game.guest_equipment_breaks),
+        }
+    }
+
+    /// Restore the outer queues one at a time. A player sound can itself queue a level
+    /// sound, and both kinds of sound can enqueue packets for the guest still acting.
+    fn restore_and_send(self, game: &mut Game<'_>, i: usize, conn: u32) {
+        // Player.playSound: everyone near but the guest, in the players' source,
+        // through `ServerLevel.playSeededSound` like any level sound.
+        for (name, at, volume, pitch) in
+            std::mem::replace(&mut game.guest_player_sounds, self.player_sounds)
+        {
+            let sound = LevelSound::new(&name, at, volume, pitch).in_source(SoundSource::Players);
+            game.send_level_sound(sound, Some(conn));
+        }
+        // `Level.playSound(player, …)` excludes the acting player too, in the
+        // source its caller named.
+        for (name, at, volume, pitch, source) in
+            std::mem::replace(&mut game.guest_level_sounds, self.level_sounds)
+        {
+            let sound = LevelSound::new(&name, at, volume, pitch).in_source(source);
+            game.send_level_sound(sound, Some(conn));
+        }
+        let outgoing = std::mem::replace(&mut game.guest_packets, self.packets);
+        let Some(host) = game.lan.as_mut() else {
+            unreachable!("LanHost dropped inside a guest turn; closes are deferred");
+        };
+        if host.hub.guests[i].receives_packets() {
+            for packet in outgoing {
+                host.hub.send_to(conn, &packet);
+            }
+        }
+        // ServerPlayer.connection.send: the guest's own entity events.
+        let entity_id = host.hub.guests[i].entity_id;
+        let outgoing_events = std::mem::replace(&mut game.guest_entity_events, self.entity_events);
+        if host.hub.guests[i].receives_packets() {
+            for event in outgoing_events {
+                host.hub.send_to(
+                    conn,
+                    &C::EntityEvent(play::EntityEvent {
+                        id: entity_id,
+                        event,
+                    }),
+                );
+            }
+        }
+        // LivingEntity.onEquippedItemBroken: `broadcastEntityEvent`, the guest too.
+        for event in std::mem::replace(&mut game.guest_equipment_breaks, self.equipment_breaks) {
+            host.hub.entity_event(entity_id, event);
+        }
+        // ServerItemCooldowns.onCooldownStarted: the guest's own cooldown.
+        let outgoing_cooldowns = std::mem::replace(&mut game.guest_cooldowns, self.cooldown_events);
+        if host.hub.guests[i].receives_packets() {
+            for (group, duration) in outgoing_cooldowns {
+                host.hub.send_to(
+                    conn,
+                    &C::Cooldown(play::Cooldown {
+                        group: group.to_string(),
+                        duration,
+                    }),
+                );
+            }
+        }
+    }
+}
+
+impl GuestPlay {
+    /// Exchange the actions that follow a player through a turn in either direction.
+    /// The window's queued clicks and crosshair stay with the local client.
+    fn exchange_actions(&mut self, game: &mut Game<'_>) {
+        use std::mem::swap;
+
+        swap(&mut self.mining, &mut game.mining);
+        swap(&mut self.destroy_delay, &mut game.destroy_delay);
+        swap(&mut self.using, &mut game.using);
+        swap(&mut self.use_duration, &mut game.use_duration);
+        swap(&mut self.use_start, &mut game.use_start);
+        swap(&mut self.use_delay, &mut game.use_delay);
+        swap(&mut self.shield_cooldown, &mut game.shield_cooldown);
+        swap(&mut self.cooldowns, &mut game.cooldowns);
+        swap(&mut self.xp_delay, &mut game.xp_delay);
+        swap(&mut self.attack_ticks, &mut game.attack_ticks);
+        swap(&mut self.hand_strength, &mut game.hand_strength);
+        swap(&mut self.attack_item, &mut game.attack_item);
+        swap(&mut self.attack_item_broken, &mut game.attack_item_broken);
+        swap(&mut self.swing, &mut game.swing);
+        swap(&mut self.mount, &mut game.mount);
+        // `Entity.portalCooldown` and `portalProcess` are the player's own.
+        swap(&mut self.portal, &mut game.portals.player);
+    }
+}
+
 impl Game<'_> {
     /// Put the guest's level in place *before* borrowing their body. The outer player still
     /// belongs to `back`, including their open ender chest, even in a nested guest turn.
@@ -370,6 +470,7 @@ impl Game<'_> {
         motion.yaw = g.yaw;
         motion.pitch = g.pitch;
         motion.sprinting = g.sprinting;
+        motion.spectator = g.spectator();
         let abilities = g.abilities;
         motion.may_fly = abilities.may_fly;
         motion.flying = abilities.flying;
@@ -384,7 +485,11 @@ impl Game<'_> {
         motion
             .collision_exclusions
             .clone_from(&g.collision_exclusions);
-        let _ = motion.set_health(g.health, false);
+        // Only a health the record changed: the same one again would be cut to a maximum that
+        // is lowered for now, which `refreshDirtyAttributes` does at the end of the tick.
+        if motion.health.health().to_bits() != g.health.to_bits() {
+            let _ = motion.set_health(g.health, false);
+        }
         motion.health.food.food = g.food;
         motion.health.food.saturation = g.saturation;
         let mut player = Some(*motion);
@@ -461,38 +566,36 @@ impl Game<'_> {
         let craft_grid =
             std::mem::replace(&mut self.craft_grid, std::mem::take(&mut play.craft_grid));
         let container = self.container.take();
-        let mining = std::mem::replace(&mut self.mining, play.mining.take());
-        let destroy_delay = std::mem::replace(&mut self.destroy_delay, play.destroy_delay);
-        let using = std::mem::replace(&mut self.using, play.using.take());
-        let use_duration = std::mem::replace(&mut self.use_duration, play.use_duration);
-        let use_start = std::mem::replace(&mut self.use_start, std::mem::take(&mut play.use_start));
-        let use_delay = std::mem::replace(&mut self.use_delay, play.use_delay);
-        let shield_cooldown = std::mem::replace(&mut self.shield_cooldown, play.shield_cooldown);
-        let cooldowns = std::mem::replace(&mut self.cooldowns, std::mem::take(&mut play.cooldowns));
-        let xp_delay = std::mem::replace(&mut self.xp_delay, play.xp_delay);
-        let attack_ticks = std::mem::replace(&mut self.attack_ticks, play.attack_ticks);
-        let hand_strength = std::mem::replace(
-            &mut self.hand_strength,
-            std::mem::take(&mut play.hand_strength),
-        );
-        let attack_item = std::mem::replace(&mut self.attack_item, play.attack_item.take());
+        let vehicle = g.vehicle;
+        play.exchange_actions(self);
+        // Keep the suspended turn in the guard's action fields. The guest's
+        // scalar snapshots stay in `play` until the turn is written back.
+        let mining = play.mining.take();
+        let destroy_delay = std::mem::replace(&mut play.destroy_delay, self.destroy_delay);
+        let using = play.using.take();
+        let use_duration = std::mem::replace(&mut play.use_duration, self.use_duration);
+        let use_start = std::mem::take(&mut play.use_start);
+        let use_delay = std::mem::replace(&mut play.use_delay, self.use_delay);
+        let shield_cooldown = std::mem::replace(&mut play.shield_cooldown, self.shield_cooldown);
+        let cooldowns = std::mem::take(&mut play.cooldowns);
+        let xp_delay = std::mem::replace(&mut play.xp_delay, self.xp_delay);
+        let attack_ticks = std::mem::replace(&mut play.attack_ticks, self.attack_ticks);
+        let hand_strength = std::mem::take(&mut play.hand_strength);
+        let attack_item = play.attack_item.take();
         let attack_item_broken =
-            std::mem::replace(&mut self.attack_item_broken, play.attack_item_broken);
-        let swing = std::mem::replace(&mut self.swing, play.swing);
-        std::mem::swap(&mut self.mount, &mut play.mount);
-        // `Entity.portalCooldown` and `portalProcess` are the player's own.
-        std::mem::swap(&mut self.portals.player, &mut play.portal);
+            std::mem::replace(&mut play.attack_item_broken, self.attack_item_broken);
+        let swing = std::mem::replace(&mut play.swing, self.swing);
         let (left, right) = (self.left, self.right);
         self.left = play.digging.is_some();
-        self.right = play.using.is_some() || self.using.is_some();
+        self.right = self.using.is_some();
         // The guest's vehicle (Entity.vehicle) for its turn.
-        let riding = std::mem::replace(&mut self.riding, g.vehicle);
+        let riding = std::mem::replace(&mut self.riding, vehicle);
         self.lan_outer_ridings.push(riding);
         // `Entity.isPassenger()` for that turn, from the same vehicle: the
         // guest's body keeps no swim (`Entity.updateSwimming` needs it false).
         // Taken from `g.vehicle` each turn, so boarding and getting out land.
         if let Some(p) = self.player.as_mut() {
-            p.is_passenger = g.vehicle.is_some();
+            p.is_passenger = vehicle.is_some();
         }
         // Entity.collide: the guest's body collides with the level's world
         // border too, as it is this turn (it moves with /worldborder).
@@ -552,7 +655,8 @@ impl Game<'_> {
         self.hook.begin_loan();
         std::mem::swap(&mut self.hook, &mut play.hook);
         let adv_loaded = std::mem::replace(&mut self.adv.loaded, true);
-        let last_inventory = std::mem::replace(&mut self.adv.last_inventory, play.last_inventory);
+        let last_inventory =
+            std::mem::replace(&mut self.adv.last_inventory, play.last_inventory.take());
         let levitation = std::mem::replace(&mut self.adv.levitation, play.levitation);
         let marks = std::mem::replace(&mut self.adv.marks, std::mem::take(&mut play.marks));
         // `ServerPlayer.readAdditionalSaveData`: the Nether entry and the last blast's
@@ -582,12 +686,7 @@ impl Game<'_> {
         g.residency.put_back();
         self.hook.finish_loan();
         self.bind_current_hook_residency();
-        let packets = std::mem::take(&mut self.guest_packets);
-        let entity_events = std::mem::take(&mut self.guest_entity_events);
-        let cooldown_events = std::mem::take(&mut self.guest_cooldowns);
-        let player_sounds = std::mem::take(&mut self.guest_player_sounds);
-        let level_sounds = std::mem::take(&mut self.guest_level_sounds);
-        let equipment_breaks = std::mem::take(&mut self.guest_equipment_breaks);
+        let feedback = GuestFeedback::take(self);
         let swings = self.swings_started;
         let projectiles = self.creatures.projectiles.len();
         let modifiers = std::mem::replace(
@@ -623,6 +722,7 @@ impl Game<'_> {
                     .all(|(a, b)| same(a.as_ref(), b.as_ref()))
                 && same(eq[self.armor.len()].as_ref(), selected_item)
         });
+        let absorption = self.new_body_absorption();
         if !unchanged && (play.equipped.is_none() || self.held_item_ticked()) {
             let mut equipped: Vec<Option<ItemStack>> = self.armor.to_vec();
             equipped.push(selected_item.cloned());
@@ -634,6 +734,7 @@ impl Game<'_> {
         // entity through a level change, with its attributes and effects.
         if fresh {
             self.apply_effect_status();
+            self.settle_new_body_absorption(absorption);
         }
         self.update_totem_ready();
         let building_boxes = std::mem::replace(&mut self.lan_building_boxes, other_boxes);
@@ -677,7 +778,6 @@ impl Game<'_> {
             mining,
             destroy_delay,
             using,
-
             use_duration,
             use_start,
             use_delay,
@@ -708,16 +808,11 @@ impl Game<'_> {
             acting_fake,
             acting_virtual_operator,
             known_movement,
-            packets,
-            entity_events,
-            equipment_breaks,
+            feedback,
             swings,
             projectiles,
             modifiers,
             equipment_applied,
-            cooldown_events,
-            player_sounds,
-            level_sounds,
             combat: host_combat,
             building_boxes,
         })
@@ -839,7 +934,6 @@ impl Game<'_> {
             mining,
             destroy_delay,
             using,
-
             use_duration,
             use_start,
             use_delay,
@@ -872,16 +966,11 @@ impl Game<'_> {
             acting_fake,
             acting_virtual_operator,
             known_movement,
-            packets,
-            entity_events,
-            equipment_breaks,
+            feedback,
             swings,
             projectiles,
             modifiers,
             equipment_applied,
-            cooldown_events,
-            player_sounds,
-            level_sounds,
         } = swap;
         // A turn left open inside this one (above) left its entry behind this one's.
         self.lan_outer_players.truncate(outer + 1);
@@ -953,62 +1042,10 @@ impl Game<'_> {
         // The guest's swings are theirs: the host's own count stays the host's.
         play.swings += self.swings_started.wrapping_sub(swings);
         self.swings_started = swings;
-        // Player.playSound: everyone near but the guest, in the players' source,
-        // through `ServerLevel.playSeededSound` like any level sound.
-        for (name, at, volume, pitch) in
-            std::mem::replace(&mut self.guest_player_sounds, player_sounds)
-        {
-            let sound = LevelSound::new(&name, at, volume, pitch).in_source(SoundSource::Players);
-            self.send_level_sound(sound, Some(conn));
-        }
-        // `Level.playSound(player, …)` excludes the acting player too, in the
-        // source its caller named.
-        for (name, at, volume, pitch, source) in
-            std::mem::replace(&mut self.guest_level_sounds, level_sounds)
-        {
-            let sound = LevelSound::new(&name, at, volume, pitch).in_source(source);
-            self.send_level_sound(sound, Some(conn));
-        }
-        let outgoing = std::mem::replace(&mut self.guest_packets, packets);
+        feedback.restore_and_send(self, i, conn);
         let Some(host) = self.lan.as_mut() else {
             unreachable!("LanHost dropped inside a guest turn; closes are deferred");
         };
-        if host.hub.guests[i].receives_packets() {
-            for packet in outgoing {
-                host.hub.send_to(conn, &packet);
-            }
-        }
-        // ServerPlayer.connection.send: the guest's own entity events.
-        let entity_id = host.hub.guests[i].entity_id;
-        let outgoing_events = std::mem::replace(&mut self.guest_entity_events, entity_events);
-        if host.hub.guests[i].receives_packets() {
-            for event in outgoing_events {
-                host.hub.send_to(
-                    conn,
-                    &C::EntityEvent(play::EntityEvent {
-                        id: entity_id,
-                        event,
-                    }),
-                );
-            }
-        }
-        // LivingEntity.onEquippedItemBroken: `broadcastEntityEvent`, the guest too.
-        for event in std::mem::replace(&mut self.guest_equipment_breaks, equipment_breaks) {
-            host.hub.entity_event(entity_id, event);
-        }
-        // ServerItemCooldowns.onCooldownStarted: the guest's own cooldown.
-        let outgoing_cooldowns = std::mem::replace(&mut self.guest_cooldowns, cooldown_events);
-        if host.hub.guests[i].receives_packets() {
-            for (group, duration) in outgoing_cooldowns {
-                host.hub.send_to(
-                    conn,
-                    &C::Cooldown(play::Cooldown {
-                        group: group.to_string(),
-                        duration,
-                    }),
-                );
-            }
-        }
         host.hub.guests[i].residency.extract();
         self.hook.begin_loan();
         // The guest's name buffer waits for the next turn (the outer name comes back).
@@ -1051,23 +1088,24 @@ impl Game<'_> {
         let guest_vehicle = std::mem::replace(&mut self.riding, riding);
         self.left = left;
         self.right = right;
-        play.mining = std::mem::replace(&mut self.mining, mining);
-        play.destroy_delay = std::mem::replace(&mut self.destroy_delay, destroy_delay);
-        play.using = std::mem::replace(&mut self.using, using);
-        play.use_duration = std::mem::replace(&mut self.use_duration, use_duration);
-        play.use_start = std::mem::replace(&mut self.use_start, use_start);
-        play.use_delay = std::mem::replace(&mut self.use_delay, use_delay);
-        play.shield_cooldown = std::mem::replace(&mut self.shield_cooldown, shield_cooldown);
-        play.cooldowns = std::mem::replace(&mut self.cooldowns, cooldowns);
-        play.xp_delay = std::mem::replace(&mut self.xp_delay, xp_delay);
-        play.attack_ticks = std::mem::replace(&mut self.attack_ticks, attack_ticks);
-        play.hand_strength = std::mem::replace(&mut self.hand_strength, hand_strength);
-        play.attack_item = std::mem::replace(&mut self.attack_item, attack_item);
-        play.attack_item_broken =
-            std::mem::replace(&mut self.attack_item_broken, attack_item_broken);
-        play.swing = std::mem::replace(&mut self.swing, swing);
-        std::mem::swap(&mut self.mount, &mut play.mount);
-        std::mem::swap(&mut self.portals.player, &mut play.portal);
+        play = GuestPlay {
+            mining,
+            destroy_delay,
+            using,
+            use_duration,
+            use_start,
+            use_delay,
+            shield_cooldown,
+            cooldowns,
+            xp_delay,
+            attack_ticks,
+            hand_strength,
+            attack_item,
+            attack_item_broken,
+            swing,
+            ..play
+        };
+        play.exchange_actions(self);
         self.container = container;
         self.screen = screen;
         // A sign the guest's placement opened (SignBlock.openTextEdit).
@@ -1084,7 +1122,7 @@ impl Game<'_> {
             std::mem::replace(&mut self.command_block_screen, host_command_block).map(|s| s.pos());
         // A mount inventory the guest's action opened (shift + use, or the
         // inventory key while riding).
-        let guest_mount = std::mem::replace(&mut self.mount_menu, host_mount_menu).opened_mob();
+        let mut guest_mount_menu = std::mem::replace(&mut self.mount_menu, host_mount_menu);
         self.keys = host_keys;
         let new_mode = self.mode_id();
         let turn_previous = std::mem::replace(&mut self.previous_mode, outer_previous);
@@ -1108,7 +1146,7 @@ impl Game<'_> {
             g.attachments = std::mem::replace(&mut self.player_state.attachments, attachments);
             let left_vehicle = g.vehicle.filter(|_| guest_vehicle.is_none());
             if guest_vehicle.is_none() {
-                g.vehicle_good = None;
+                (g.vehicle_good, g.vehicle_first_good) = (None, None);
             }
             g.vehicle = guest_vehicle;
             let fell_asleep = bed.is_some() && g.bed.is_none();
@@ -1381,7 +1419,10 @@ impl Game<'_> {
         if let Some(pos) = opened_table {
             self.lan_open_crafting(conn, pos);
         }
-        if let Some(mob) = guest_mount {
+        for (mob, replaced) in guest_mount_menu.take_written() {
+            self.mount_menu_written(mob, replaced);
+        }
+        if let Some(mob) = guest_mount_menu.opened_mob() {
             self.lan_open_mount(conn, mob);
         }
         // The turn's teleports are in the hub now: the mods hear them.

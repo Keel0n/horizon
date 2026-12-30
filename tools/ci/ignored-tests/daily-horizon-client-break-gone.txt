@@ -1,0 +1,2 @@
+horizon-client game::player_destroy_tests::a_break_of_a_block_already_gone_still_uses_the_tool lib daily resources
+horizon-client game::native_player_destroyed_block_tests::a_break_of_a_block_a_listener_removed_still_uses_the_tool lib daily resources

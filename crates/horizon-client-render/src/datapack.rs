@@ -46,6 +46,12 @@ impl DataPack {
     pub fn source(&self) -> &ResourceSource {
         &self.source
     }
+    /// The mod that registered this pack (`add_pack_finders`, id `mod/<mod>:<path>`). A folder's
+    /// or zip's id is `file/<name>`, so a player's pack can't pass for one.
+    pub fn registering_mod(&self) -> Option<&str> {
+        let location = self.id.strip_prefix("mod/")?;
+        location.split(':').next()
+    }
     /// Every file path under `prefix` (relative to the pack root).
     pub fn list(&self, prefix: &str) -> Vec<String> {
         self.source.list(prefix)
@@ -489,26 +495,11 @@ pub fn folder_stamp(dir: &Path) -> Vec<(String, Option<std::time::SystemTime>)> 
     stamp
 }
 /// Create World's packs into the new world before it opens
-/// (`copyTempDataPackDirToNewWorld`): every pack of `dir` goes to
+/// (`CreateWorldScreen.createNewWorldDirectory`): everything in `dir` goes to
 /// `<world>/datapacks`. Which of them are on is the world's level.dat
 /// `DataPacks` (`WorldDataConfiguration.dataPacks`), written with the level.
 pub fn install(dir: &Path, world: &Path) -> Result<(), String> {
-    let err = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
-    let target = world.join("datapacks");
-    std::fs::create_dir_all(&target).map_err(|e| err(&target, e))?;
-    for pack in crate::packs::folder(dir, horizon_core::version::DATA_PACK_FORMAT) {
-        let from = match &pack.source {
-            crate::packs::Source::Dir(from) | crate::packs::Source::Zip(from) => from,
-            crate::packs::Source::Opened(_) => {
-                return Err(format!(
-                    "{}: an open resource layer cannot be installed as a file pack",
-                    pack.id
-                ));
-            }
-        };
-        copy(from, &target.join(pack.id.trim_start_matches("file/")))?;
-    }
-    Ok(())
+    copy(dir, &world.join("datapacks"))
 }
 /// A world's data pack selection, `DataPackConfig`: the enabled pack ids,
 /// lowest priority first, and the disabled ones.
@@ -601,7 +592,8 @@ fn copy(from: &Path, to: &Path) -> Result<(), String> {
         return std::fs::copy(from, to).map(drop).map_err(err);
     }
     std::fs::create_dir_all(to).map_err(err)?;
-    for e in std::fs::read_dir(from).map_err(err)?.flatten() {
+    for e in std::fs::read_dir(from).map_err(err)? {
+        let e = e.map_err(err)?;
         copy(&e.path(), &to.join(e.file_name()))?;
     }
     Ok(())
@@ -1108,19 +1100,7 @@ impl DataStore {
                     && let Some(bytes) = pack.read(&f)
                     && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes)
                 {
-                    let mut entries = tag_entries(&v);
-                    if let Some(removes) = v["remove"].as_array() {
-                        entries.extend(
-                            tag_entries(&serde_json::json!({ "values": removes }))
-                                .into_iter()
-                                .map(|(id, required, _)| (id, required, true)),
-                        );
-                    }
-                    let slot = s.function_tags.entry(id).or_default();
-                    if v["replace"].as_bool() == Some(true) {
-                        slot.clear();
-                    }
-                    slot.extend(entries);
+                    merge_tag(s.function_tags.entry(id).or_default(), &v);
                 } else if let Some(id) = resource_id(&f, "predicate", ".json")
                     && let Some(bytes) = pack.read(&f)
                     && let Ok(v) = serde_json::from_slice(&bytes)
@@ -1135,19 +1115,7 @@ impl DataStore {
                     && let Some(bytes) = pack.read(&f)
                     && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes)
                 {
-                    let mut entries = tag_entries(&v);
-                    if let Some(removes) = v["remove"].as_array() {
-                        entries.extend(
-                            tag_entries(&serde_json::json!({ "values": removes }))
-                                .into_iter()
-                                .map(|(id, required, _)| (id, required, true)),
-                        );
-                    }
-                    let slot = s.slot_source_tags.entry(id).or_default();
-                    if v["replace"].as_bool() == Some(true) {
-                        slot.clear();
-                    }
-                    slot.extend(entries);
+                    merge_tag(s.slot_source_tags.entry(id).or_default(), &v);
                 } else if let Some(id) = resource_id(&f, "slot_source", ".json") {
                     // ResourceManagerRegistryLoadTask.load decodes only the
                     // winning resource, not shadowed definitions or errors:
@@ -1499,23 +1467,28 @@ fn normalize(id: &str) -> String {
 /// required, and whether it removes (`TagLoader.EntryWithSource.remove`).
 type TagEntryOf = (String, bool, bool);
 
-fn tag_entries(v: &serde_json::Value) -> Vec<TagEntryOf> {
-    v["values"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|e| match e {
-            serde_json::Value::String(s) => Some((hash_normalize(s), true, false)),
-            serde_json::Value::Object(o) => Some((
-                hash_normalize(o.get("id")?.as_str()?),
-                o.get("required")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(true),
-                o.get("remove").and_then(serde_json::Value::as_bool) == Some(true),
-            )),
-            _ => None,
-        })
-        .collect()
+fn merge_tag(slot: &mut Vec<TagEntryOf>, tag: &serde_json::Value) {
+    if tag["replace"].as_bool() == Some(true) {
+        slot.clear();
+    }
+    for (key, remove) in [("values", false), ("remove", true)] {
+        let Some(entries) = tag[key].as_array() else {
+            continue;
+        };
+        slot.extend(entries.iter().filter_map(|e| {
+            match e {
+                serde_json::Value::String(s) => Some((hash_normalize(s), true, remove)),
+                serde_json::Value::Object(o) => Some((
+                    hash_normalize(o.get("id")?.as_str()?),
+                    o.get("required")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(true),
+                    remove || o.get("remove").and_then(serde_json::Value::as_bool) == Some(true),
+                )),
+                _ => None,
+            }
+        }));
+    }
 }
 fn hash_normalize(s: &str) -> String {
     match s.strip_prefix('#') {
@@ -1691,12 +1664,27 @@ fn select_packs(
 /// this load selects `vanilla` alone, then the feature packs the world's saved flags force
 /// (`enableForcedFeaturePacks`) and the packs a source requires. Writes the `datapacks.json`
 /// that makes `enabled_ids` give exactly that (every pack of `packs` disabled, the world's
-/// own selection ignored) and returns what the file held before, `None` when there was none,
-/// for the caller to put back if the load fails: vanilla saves nothing then.
-pub fn select_safe_mode(world: &Path, packs: &[DataPack]) -> std::io::Result<Option<Vec<u8>>> {
+/// own selection ignored). First save and sync the original, so a failed load can undo
+/// the change with only a rename, even when the disk has filled up.
+pub fn select_safe_mode(world: &Path, packs: &[DataPack]) -> std::io::Result<Option<PathBuf>> {
+    select_safe_mode_with_mods(world, packs, None)
+}
+
+/// Singleplayer keeps the player's optional native packs in their saved order
+/// around vanilla. Only file packs come back automatically on the next open.
+pub fn select_safe_mode_with_mods(
+    world: &Path,
+    packs: &[DataPack],
+    saved: Option<&Selection>,
+) -> std::io::Result<Option<PathBuf>> {
+    let enabled: Vec<_> = saved
+        .into_iter()
+        .flat_map(|(on, _)| on)
+        .filter(|id| id.as_str() == "vanilla" || id.starts_with("mod/"))
+        .collect();
     let file = world.join("datapacks.json");
     let before = match std::fs::read(&file) {
-        Ok(bytes) => Some(bytes),
+        Ok(bytes) => Some(save_original_selection(world, &bytes)?),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
     };
@@ -1704,11 +1692,52 @@ pub fn select_safe_mode(world: &Path, packs: &[DataPack]) -> std::io::Result<Opt
     std::fs::create_dir_all(world)?;
     replace_file(
         &file,
-        serde_json::json!({"enabled": [], "disabled": disabled})
+        serde_json::json!({"enabled": enabled, "disabled": disabled})
             .to_string()
             .as_bytes(),
-    )?;
+    )
+    .inspect_err(|_| {
+        if let Some(saved) = &before {
+            let _ = std::fs::remove_file(saved);
+        }
+    })?;
     Ok(before)
+}
+
+fn save_original_selection(world: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    use std::io::{ErrorKind, Write};
+    // A later safe-mode start reuses datapacks.json.tmp. Never let it overwrite
+    // the only remaining copy of a selection we couldn't put back.
+    for n in 1..=128 {
+        let saved = world.join(format!("datapacks.json.restore-{n}"));
+        let mut out = match std::fs::File::create_new(&saved) {
+            Ok(out) => out,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        };
+        let written = out.write_all(bytes).and_then(|()| out.sync_all());
+        drop(out);
+        written.inspect_err(|_| {
+            let _ = std::fs::remove_file(&saved);
+        })?;
+        horizon_world::fs_sync::sync_dir(world)?;
+        return Ok(saved);
+    }
+    Err(ErrorKind::AlreadyExists.into())
+}
+
+/// Restore the selection after a failed safe-mode load, still under the world lock.
+pub fn restore_safe_mode_selection(world: &Path, before: Option<&Path>) -> std::io::Result<()> {
+    let file = world.join("datapacks.json");
+    match before {
+        None => std::fs::remove_file(file),
+        Some(saved) => std::fs::rename(saved, file).map_err(|e| {
+            std::io::Error::new(
+                e.kind(),
+                format!("{e}. Original selection saved at {}", saved.display()),
+            )
+        }),
+    }
 }
 
 /// Write `file` through a sibling and rename it over, so a failed write leaves the old
@@ -1903,7 +1932,10 @@ pub fn worldgen_overrides_in(
         layered_worldgen(overrides::mod_dimensions(), &content, packs, biomes);
     let filters: Vec<PackFilter> = packs.iter().filter_map(|pack| pack.filter()).collect();
     if !filters.is_empty() {
-        for bundle in overrides::MOD_TERRAIN {
+        for bundle in overrides::MOD_TERRAIN
+            .into_iter()
+            .chain([overrides::FEATURE_TAGS])
+        {
             // The generator reports a bundle it can't read.
             let entries: BTreeMap<String, String> =
                 std::fs::read(resources.join(format!("worldgen/{bundle}.json")))
@@ -2172,6 +2204,33 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[test]
+    fn singleplayer_safe_mode_keeps_optional_mod_packs_across_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let packs = ["mod/below", "mod/above", "mod/off", "file/broken"].map(|id| {
+            DataPack::from_source(id.into(), ResourceSource::directory(dir.path().join(id)))
+        });
+        let saved = (
+            vec![
+                "mod/below".into(),
+                "vanilla".into(),
+                "file/broken".into(),
+                "mod/above".into(),
+            ],
+            vec!["mod/off".into()],
+        );
+        select_safe_mode_with_mods(dir.path(), &packs[3..], Some(&saved)).unwrap();
+        let (loaded, below) =
+            enabled_ids_with_below(legacy_selection(dir.path()).as_ref(), &packs, &[]);
+        assert_eq!(loaded, ["mod/below", "mod/above"]);
+        assert_eq!(below, 1);
+        save_safe_mode_selection(dir.path(), &loaded).unwrap();
+        assert_eq!(
+            enabled_ids(legacy_selection(dir.path()).as_ref(), &packs, &[]),
+            ["mod/below", "mod/above", "file/broken"]
+        );
+    }
+
     /// `--safeMode` loads `vanilla` alone whatever the world selected, then saves that selection
     /// with nothing disabled, so a normal start loads the world's packs again (vanilla's
     /// `configurePackRepository` with `disableInactive = false` in safe mode).
@@ -2197,7 +2256,7 @@ mod tests {
         );
 
         let before = select_safe_mode(&dir, &packs).unwrap();
-        assert_eq!(before.as_deref(), Some(saved.as_bytes()));
+        assert_eq!(std::fs::read(before.unwrap()).unwrap(), saved.as_bytes());
         let loaded = enabled_ids(legacy_selection(&dir).as_ref(), &packs, &[]);
         assert!(loaded.is_empty(), "{loaded:?}");
 
@@ -2211,6 +2270,23 @@ mod tests {
             ["file/broken", "file/fine"]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn safe_mode_rollback_needs_no_space_for_another_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let world = dir.path();
+        let file = world.join("datapacks.json");
+        let before = br#"{"enabled":["file/fine"]}"#;
+        std::fs::write(&file, before).unwrap();
+        let saved = select_safe_mode(world, &[]).unwrap().unwrap();
+        assert_eq!(std::fs::read(&saved).unwrap(), before);
+        // Block another staged write, as when saving the final selection runs out of space.
+        std::fs::create_dir(world.join("datapacks.json.tmp")).unwrap();
+        save_safe_mode_selection(world, &[]).unwrap_err();
+        restore_safe_mode_selection(world, Some(&saved)).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        assert!(!saved.exists());
     }
 
     #[test]
@@ -3548,8 +3624,8 @@ mod tests {
     /// pack's: a zip whose `pack.mcmeta` does not parse, or parses without
     /// a description, is dropped rather than loaded with the metadata
     /// defaulted away, while a sound zip loads beside a sound folder. The
-    /// same gate keeps a dropped pack out of the data-pack screen and out
-    /// of what `install` copies into a new world.
+    /// same gate keeps a dropped pack out of the data-pack screen. `install`
+    /// copies the whole folder, and the new world drops such a pack again.
     #[test]
     fn a_zip_pack_with_unreadable_metadata_is_dropped() {
         let root =
@@ -3597,10 +3673,7 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&world);
         install(&root, &world).unwrap();
-        assert!(
-            !world.join("datapacks").join("baddescription.zip").exists(),
-            "install must not copy a pack whose description the codec rejects"
-        );
+        assert!(world.join("datapacks").join("baddescription.zip").is_file());
         let installed: Vec<String> = discover(&world).into_iter().map(|p| p.id).collect();
         assert_eq!(installed, ["file/folderpack", "file/sound.zip"]);
         let _ = std::fs::remove_dir_all(&world);

@@ -252,7 +252,7 @@ fn retiring_an_exclusive_unit_key_does_not_retire_other_units_or_the_gate() {
     if isolated_test() {
         return;
     }
-    let root = tempfile::tempdir().unwrap();
+    let root = real_tempdir();
     let registry = Registry::with_release(root.path(), Release::Close).unwrap();
     let first = root.path().join("first");
     let other = root.path().join("other");
@@ -282,7 +282,7 @@ fn publication_snapshot_excludes_new_builds_without_blocking_game_tree_claims() 
     if isolated_test() {
         return;
     }
-    let root = tempfile::tempdir().unwrap();
+    let root = real_tempdir();
     let registry = Registry::with_release(root.path(), Release::Close).unwrap();
     let tree = open_directory(root.path()).unwrap();
     let first_install = registry.publication(LockMode::Shared).unwrap();
@@ -309,7 +309,7 @@ fn unit_removal_excludes_new_installs_and_games_through_atomic_detachment() {
     if isolated_test() {
         return;
     }
-    let root = tempfile::tempdir().unwrap();
+    let root = real_tempdir();
     let registry = Registry::with_release(root.path(), Release::Close).unwrap();
     let unit = root.path().join("unit");
     fs::create_dir(&unit).unwrap();
@@ -414,7 +414,7 @@ fn unit_removal_refuses_a_redirected_final_component() {
     if isolated_test() {
         return;
     }
-    let root = tempfile::tempdir().unwrap();
+    let root = real_tempdir();
     let registry = Registry::with_release(root.path(), Release::Close).unwrap();
     let target = root.path().join("target-unit");
     fs::create_dir(&target).unwrap();

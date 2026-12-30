@@ -235,6 +235,32 @@ class MetricsTests(unittest.TestCase):
         metrics = mca.structural_metrics(symbol.instructions, labels=labels)
         self.assertEqual(metrics["callees"], ["external_a", "external_b"])
 
+    def test_tail_only_callee_is_canonical_and_flagged(self):
+        raw = "_RNvCs5Y3ucM4lYcy_12horizon_simd6helper"
+        name = "horizon_simd::helper"
+        demangler = FakeDemangler({raw: name, ".Llocal": "not a callee", "LBB0_1": "not a callee"})
+        for triple, call, tail, local, nop in (
+            ("x86_64-unknown-linux-gnu", f"callq *{raw}@GOTPCREL(%rip)", f"jmpq *{raw}@GOTPCREL(%rip)",
+             "jmp .Llocal", "nop"),
+            ("aarch64-apple-darwin", f"bl {raw}", f"b {raw}", "b LBB0_1", "nop"),
+        ):
+            with self.subTest(triple=triple):
+                label = local.split()[1]
+                before = mca.analyze_assembly(f"bench:\n  {nop}\n", demangler, target=triple)
+                ordinary = mca.analyze_assembly(f"bench:\n  {call}\n", demangler, target=triple)
+                tail_only = mca.analyze_assembly(
+                    f"bench:\n  {local}\n{label}:\n  {tail}\n", demangler, target=triple)
+                self.assertEqual(tail_only["bench"]["metrics"]["callees"], [name])
+                self.assertEqual(tail_only["bench"]["metrics"]["calls"], 0)
+                self.assertEqual(ordinary["bench"]["metrics"]["calls"], 1)
+                [added] = mca.diff_reports(before, tail_only)
+                self.assertEqual(added["added_callees"], [name])
+                self.assertEqual(added["flags"], {name: ["uninlined_horizon_simd"]})
+                [changed] = mca.diff_reports(ordinary, tail_only)
+                self.assertEqual((changed["added_callees"], changed["removed_callees"], changed["flags"]),
+                                 ([], [], {}))
+                self.assertEqual(changed["delta"]["calls"], -1)
+
     def test_uninlined_horizon_simd_flag_matches_trait_impls_but_not_raw_names(self):
         self.assertEqual(mca.callee_flags("horizon_simd::helper"), ["uninlined_horizon_simd"])
         self.assertEqual(mca.callee_flags("<horizon_simd::Vec as core::ops::arith::Add>::add"),

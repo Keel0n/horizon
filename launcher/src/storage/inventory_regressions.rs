@@ -339,12 +339,21 @@ fn storage_protects_a_held_selection_and_a_native_build_pinned_after_inventory()
             .find(|entry| entry.path == native_dir.canonicalize().unwrap())
             .unwrap()
     };
+    // Take the inventory before the legacy selection changes. A fresh inventory
+    // excludes that selection, and a stale entry must still refuse deletion.
+    let stale = listed();
     let mut settings = backend::Settings {
         selected: Some(native.into()),
         ..backend::Settings::default()
     };
     settings.save().unwrap();
-    assert!(matches!(listed().clear(), Err(Error::InstanceVersion(_))));
+    let path = native_dir.canonicalize().unwrap();
+    assert!(!storage
+        .entries()
+        .unwrap()
+        .iter()
+        .any(|entry| entry.path == path));
+    assert!(matches!(stale.clear(), Err(Error::InstanceVersion(_))));
     assert!(backend::remove_version(native)
         .unwrap_err()
         .contains("Horizon"));

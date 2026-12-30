@@ -274,6 +274,19 @@ fn refuse_xp_repair_ratio(item: &str, ratio: f32) {
     }
 }
 
+/// What a caller knows of a hit's `DamageSource` for the `post_attack` requirements. A motion is
+/// the entity's fall distance and whether it flies; None matches no `movement` or `flags`.
+#[derive(Clone, Copy, Default)]
+pub(in crate::game) struct HitSource<'a> {
+    /// The direct entity's type.
+    pub direct: Option<&'a str>,
+    /// `DamageSource.isDirect`, when the caller knows it from the entities.
+    pub is_direct: Option<bool>,
+    pub victim_motion: Option<(f64, bool)>,
+    pub attacker_motion: Option<(f64, bool)>,
+    pub direct_motion: Option<(f64, bool)>,
+}
+
 impl Game<'_> {
     /// `Attributes.MINING_EFFICIENCY` (efficiency), which `Player.getDestroySpeed`
     /// adds to a tool speed above 1: 0 without a player or attribute.
@@ -337,7 +350,7 @@ impl Game<'_> {
             return amount;
         }
         let ctx = EffectContext {
-            tool: Some(&stack.item),
+            tool: Some(stack),
             items: Some(world_items!(self)),
             ..Default::default()
         };
@@ -812,7 +825,7 @@ impl Game<'_> {
     /// own kind answers only through the `enchant_effect` /
     /// `enchant_effect_v2` hooks, whose acting player is the weapon's owner:
     /// a mob-owned or ownerless hit queues none here.
-    pub(super) fn item_post_attack(
+    pub(in crate::game) fn item_post_attack(
         &mut self,
         stack: &ItemStack,
         victim: Who,
@@ -821,6 +834,29 @@ impl Game<'_> {
         damage_type: &str,
         bursts: bool,
     ) {
+        let source = HitSource {
+            direct: Some(direct),
+            direct_motion: self
+                .player
+                .as_ref()
+                .filter(|_| direct == "minecraft:player")
+                .map(|p| (p.fall_distance, p.fall_flying || p.flying)),
+            ..Default::default()
+        };
+        self.item_post_attack_from(stack, victim, attacker, source, damage_type, bursts);
+    }
+    /// [`Self::item_post_attack`] for a caller that knows the entities themselves and may have no
+    /// direct one. A None `is_direct` compares the types.
+    pub(in crate::game) fn item_post_attack_from(
+        &mut self,
+        stack: &ItemStack,
+        victim: Who,
+        attacker: Option<Who>,
+        source: HitSource<'_>,
+        damage_type: &str,
+        bursts: bool,
+    ) {
+        let direct = source.direct;
         let Who::Mob(victim_id) = victim else {
             return;
         };
@@ -849,23 +885,23 @@ impl Game<'_> {
                 })
                 // An owner that no longer resolves: the direct entity is
                 // the causing one, as for an ownerless trident below.
-                .or_else(|| Some(direct.to_owned())),
+                .or_else(|| direct.map(str::to_owned)),
             // No resolved attacker: vanilla builds the source with the
             // direct entity as its own causing entity, so it is direct.
-            None => Some(direct.to_owned()),
+            None => direct.map(str::to_owned),
         };
-        let direct_motion = self
-            .player
-            .as_ref()
-            .filter(|_| direct == "minecraft:player")
-            .map(|p| (p.fall_distance, p.fall_flying || p.flying));
+        let is_direct = source
+            .is_direct
+            .unwrap_or_else(|| attacker_kind.as_deref() == direct);
         let ctx = EffectContext {
             place: Some(&place),
-            direct_motion,
+            this_motion: source.victim_motion,
+            attacker_motion: source.attacker_motion,
+            direct_motion: source.direct_motion,
             this: Some(&kind),
             attacker: attacker_kind.as_deref(),
-            direct_attacker: Some(direct),
-            is_direct: attacker_kind.as_deref() == Some(direct),
+            direct_attacker: direct,
+            is_direct,
             damage_type: Some(damage_type),
             items: Some(world_items!(self)),
             // `Enchantment.damageContext`: ORIGIN is the victim's position.
@@ -920,7 +956,16 @@ impl Game<'_> {
                 .mobs
                 .get(mob)
                 .map(|m| [m.position.x, m.position.y, m.position.z]);
-            self.post_attack_bursts(stack, &kind, origin, attacker_kind.as_deref(), direct);
+            self.post_attack_bursts_from(
+                stack,
+                &kind,
+                origin,
+                attacker_kind.as_deref(),
+                HitSource {
+                    is_direct: Some(is_direct),
+                    ..source
+                },
+            );
         }
     }
     /// `EnchantmentHelper.doPostAttackEffectsWithItemSource`'s attacker loop
@@ -1116,7 +1161,6 @@ impl Game<'_> {
     /// and timed from the player's own random (`ApplyMobEffect` rolls on the
     /// affected entity), as `apply_mob_effect` does for a mob.
     fn apply_player_mob_effect(&mut self, effect: &Value, level: u32) {
-        use horizon_client::enchant::level_value;
         let ids: Vec<&str> = match &effect["to_apply"] {
             Value::String(id) => vec![id.as_str()],
             Value::Array(list) => list.iter().filter_map(|v| v.as_str()).collect(),
@@ -1268,15 +1312,20 @@ impl Game<'_> {
         }
     }
 
-    fn hit_place(&self, origin: Option<[f64; 3]>) -> horizon_world::loot::LootPlace {
+    pub(in crate::game) fn hit_place(
+        &self,
+        origin: Option<[f64; 3]>,
+    ) -> horizon_world::loot::LootPlace {
         horizon_world::loot::LootPlace {
             origin,
             level: Some(horizon_world::loot::LootLevel {
                 dimension: self.dim.id().to_owned(),
                 game_time: self.world.game_time,
                 day_time: self.world.day_time,
-                raining: self.world.weather.levels(1.0).0 > 0.2,
+                raining: self.weather_levels(1.0).0 > 0.2,
                 thundering: self.thundering_now(),
+                clocks: self.loot_clocks(),
+                int_providers: world_providers!(self).shared_ints(),
             }),
             ..Default::default()
         }
@@ -1512,7 +1561,6 @@ impl Game<'_> {
     /// `ApplyMobEffect.apply`: one of `to_apply` (a single id or a list) for a
     /// random duration and amplifier between the level-based bounds.
     fn apply_mob_effect(&mut self, mob: usize, effect: &serde_json::Value, level: u32) {
-        use horizon_client::enchant::level_value;
         let Some(m) = self.mobs.get_mut(mob) else {
             return;
         };
@@ -1556,19 +1604,41 @@ impl Game<'_> {
         attacker: Option<&str>,
         direct: &str,
     ) {
+        let source = HitSource {
+            direct: Some(direct),
+            // EntityFlagsPredicate.isFlying: gliding or flying.
+            direct_motion: self
+                .player
+                .as_ref()
+                .map(|p| (p.fall_distance, p.fall_flying || p.flying)),
+            ..Default::default()
+        };
+        self.post_attack_bursts_from(held, victim, origin, attacker, source);
+    }
+    /// [`Self::post_attack_bursts`] for a hit whose source is already known.
+    fn post_attack_bursts_from(
+        &mut self,
+        held: &ItemStack,
+        victim: &str,
+        origin: Option<[f64; 3]>,
+        attacker: Option<&str>,
+        source: HitSource<'_>,
+    ) {
         let Some(p) = self.player.as_ref() else {
             return;
         };
-        // EntityFlagsPredicate.isFlying: gliding or flying.
-        let motion = (p.fall_distance, p.fall_flying || p.flying);
         let feet = [p.position.x, p.position.y, p.position.z];
         let ctx = EffectContext {
             this: Some(victim),
             attacker,
-            direct_attacker: Some(direct),
-            is_direct: attacker.is_some_and(|a| a == direct),
+            direct_attacker: source.direct,
+            is_direct: source
+                .is_direct
+                .unwrap_or_else(|| attacker == source.direct),
             items: Some(world_items!(self)),
-            direct_motion: Some(motion),
+            this_motion: source.victim_motion,
+            attacker_motion: source.attacker_motion,
+            direct_motion: source.direct_motion,
             // `Enchantment.damageContext`: ORIGIN is the victim's position.
             origin,
             ..Default::default()
@@ -1873,11 +1943,27 @@ impl Game<'_> {
     }
     /// `EnchantmentHelper.doPostAttackEffectsWithItemSource`'s victim loop:
     /// each equipment slot's chance, damage from the attacker's random, then wear.
-    pub(super) fn mob_post_attack(
+    pub(in crate::game) fn mob_post_attack(
         &mut self,
         target: u32,
         attacker: Option<Who>,
         direct: Option<&str>,
+        damage_type: Option<&str>,
+    ) {
+        let source = HitSource {
+            direct,
+            ..Default::default()
+        };
+        self.mob_post_attack_from(target, attacker, source, damage_type);
+    }
+    /// [`Self::mob_post_attack`] for a caller that knows the entities themselves: with a known
+    /// `is_direct`, a None `direct` is no direct entity. With a None `is_direct` it is the
+    /// attacker, and the types are compared.
+    pub(in crate::game) fn mob_post_attack_from(
+        &mut self,
+        target: u32,
+        attacker: Option<Who>,
+        source: HitSource<'_>,
         damage_type: Option<&str>,
     ) {
         let attacker_kind = match attacker {
@@ -1895,7 +1981,14 @@ impl Game<'_> {
             None => None,
         };
         let attacker = attacker.filter(|_| attacker_kind.is_some());
-        let direct = direct.or(attacker_kind.as_deref());
+        let (direct, is_direct) = match source.is_direct {
+            Some(is_direct) => (source.direct, is_direct),
+            None => {
+                let direct = source.direct.or(attacker_kind.as_deref());
+                let same = direct.is_some() && direct == attacker_kind.as_deref();
+                (direct, same)
+            }
+        };
         use horizon_client::mobs::finalize as f;
         let Some(m) = self.mobs.iter().find(|m| m.id == target) else {
             return;
@@ -1943,7 +2036,10 @@ impl Game<'_> {
                     this: Some(&kind),
                     attacker: attacker_kind.as_deref(),
                     direct_attacker: direct,
-                    is_direct: direct.is_some() && direct == attacker_kind.as_deref(),
+                    is_direct,
+                    this_motion: source.victim_motion,
+                    attacker_motion: source.attacker_motion,
+                    direct_motion: source.direct_motion,
                     damage_type,
                     items: Some(world_items!(self)),
                     origin,
@@ -2089,7 +2185,7 @@ impl Game<'_> {
             };
             let vanilla_repair = repair_from_xp(
                 &world_stations!(self).enchantments,
-                Some(world_items!(self)),
+                world_items!(self),
                 &stack,
                 amount,
                 &mut self.world.random,
@@ -2197,15 +2293,9 @@ impl Game<'_> {
     /// how many of the ammunition stack one drawn projectile uses (1, or the
     /// weapon's enchantments' `ammo_use` over 1, as an int). `ProjectileWeaponItem.useAmmo`
     /// reads 0 as an intangible projectile and a count over the stack as none.
-    pub(super) fn process_ammo_use(&mut self, weapon: &ItemStack, ammo: &str) -> i32 {
+    pub(super) fn process_ammo_use(&mut self, weapon: &ItemStack, ammo: &ItemStack) -> i32 {
         let e = &world_stations!(self).enchantments;
-        e.process_ammo_use(
-            weapon,
-            ammo,
-            Some(world_items!(self)),
-            &mut self.world.random,
-            1,
-        )
+        e.process_ammo_use(weapon, ammo, world_items!(self), &mut self.world.random, 1)
     }
     /// Soul Speed (`data/minecraft/enchantment/soul_speed.json`), the parts of
     /// `Enchantment.runLocationChangedEffects` and `tick` that file uses. The
@@ -2413,6 +2503,13 @@ impl Game<'_> {
                 );
             }
         }
+        // A newly worn stack runs none while it is broken.
+        let stand = &self.armor_stands[index];
+        let run: [bool; 8] = std::array::from_fn(|i| {
+            let broken = || (stand.equipment[i].as_ref()).is_some_and(|s| self.stack_broken(s));
+            moved || landed || (changed[i] && !broken())
+        });
+        self.stand_soul_speed(index, changed, run);
         let stand = &self.armor_stands[index];
         let at = [stand.position.x, stand.position.y, stand.position.z];
         let who = Who::Mob(stand.id);
@@ -2421,10 +2518,7 @@ impl Game<'_> {
             .iter()
             .zip(horizon_client::entities::ArmorStand::SLOTS)
             .enumerate()
-            .filter(|(i, _)| moved || landed || changed[*i])
-            .filter(|(_, (stack, _))| {
-                moved || landed || !stack.as_ref().is_some_and(|stack| self.stack_broken(stack))
-            })
+            .filter(|(i, _)| run[*i])
             .map(|(_, (stack, slot))| (stack.as_ref(), slot));
         let disks = location_disks(
             &self.stations().enchantments,
@@ -2450,7 +2544,7 @@ impl Game<'_> {
     /// `ReplaceDisk.apply`: the blocks of the disk around `at` that pass the
     /// predicate become the effect's state, and each placement is a game event.
     pub(super) fn replace_disk(&mut self, effect: &Value, level: u32, at: [f64; 3], who: Who) {
-        let registry = self.pack.assets.registry;
+        let registry = &self.pack.assets.registry;
         let spec = &effect["block_state"];
         let Some(default) = spec["id"].as_str().and_then(|n| registry.default_state(n)) else {
             return;
@@ -2783,14 +2877,14 @@ fn mending_entries(
 /// `LootContextParams.TOOL`, so `minecraft:match_tool` judges that item.
 pub(in crate::game) fn repair_from_xp(
     enchantments: &Enchantments,
-    items: Option<&Items>,
+    items: &Items,
     stack: &ItemStack,
     amount: u32,
     random: &mut LegacyRandom,
 ) -> u32 {
     let ctx = EffectContext {
-        tool: Some(&stack.item),
-        items,
+        tool: Some(stack),
+        items: Some(items),
         ..Default::default()
     };
     enchantments.modify_value(
@@ -2884,7 +2978,9 @@ pub(super) fn soul_speed_tick(
 mod tests {
     use crate::game::damage_item_tests::{Rule, with_wear_part};
     use horizon_client::mobs::{Mob, finalize};
+    use horizon_client::motion::PlayerMotion;
     use horizon_core::geometry::Vec3;
+    use std::sync::Arc;
 
     #[test]
     #[ignore = "daily"]
@@ -3016,9 +3112,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn thorns_and_boots_wear_break_the_equipped_piece() {
-        use horizon_client::items::ItemStack;
-        use horizon_client::motion::PlayerMotion;
-        use horizon_core::geometry::Vec3;
         super::super::native_entity_refs::tests::with_game(|game| {
             game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
             let mut chest = ItemStack::new("minecraft:diamond_chestplate", 1);
@@ -3044,8 +3137,6 @@ mod tests {
     fn leaving_spectator_runs_the_worn_armor_location_effects_at_once() {
         use horizon_client::chunk::Chunk;
         use horizon_client::command::args::GameMode;
-        use horizon_client::motion::PlayerMotion;
-        use std::sync::Arc;
         let mut resources = None;
         let mut game = crate::game::native_machines::tests::server_game(&mut resources);
         game.build_registries();
@@ -3092,8 +3183,6 @@ mod tests {
     fn leaving_spectator_applies_soul_speed_at_once() {
         use horizon_client::chunk::Chunk;
         use horizon_client::command::args::GameMode;
-        use horizon_client::motion::PlayerMotion;
-        use std::sync::Arc;
         let mut resources = None;
         let mut game = crate::game::native_machines::tests::server_game(&mut resources);
         game.build_registries();
@@ -3158,9 +3247,7 @@ mod tests {
     #[ignore = "daily"]
     fn a_mob_spear_stab_runs_its_post_attack_effects_on_the_victim() {
         use horizon_client::mobs::{Damage, DamageKind, MobEvent, Species, Who};
-        use horizon_core::geometry::Vec3;
         super::super::native_entity_refs::tests::with_game(|game| {
-            use horizon_client::motion::PlayerMotion;
             game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
             let kind = |id: &str| game.res.mob_types().get(id).unwrap().clone();
             let mut spear = ItemStack::new("minecraft:iron_spear", 1);
@@ -3224,9 +3311,7 @@ mod tests {
     #[ignore = "daily"]
     fn a_refused_stab_of_the_player_does_not_ignite() {
         use horizon_client::mobs::{MobEvent, Who};
-        use horizon_core::geometry::Vec3;
         super::super::native_entity_refs::tests::with_game(|game| {
-            use horizon_client::motion::PlayerMotion;
             game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
             let stab = || {
                 vec![
@@ -3313,7 +3398,7 @@ mod tests {
             "slots": ["any"],
             "effects": {"minecraft:repair_with_xp": [{"effect": {"type": "minecraft:multiply", "factor": 2}}]}
         });
-        let enchantments = super::Enchantments::default()
+        let enchantments = Enchantments::default()
             .with_entries([("test:first", &definition), ("test:second", &definition)])
             .unwrap()
             .unwrap();
@@ -3351,7 +3436,7 @@ mod tests {
 
     #[test]
     fn mending_picks_damaged_candidate_in_equipment_slot_order_from_player_rng() {
-        let enchantments = super::Enchantments::default().with_entries([("minecraft:mending", &serde_json::json!({
+        let enchantments = Enchantments::default().with_entries([("minecraft:mending", &serde_json::json!({
             "description": "Mending", "supported_items": "minecraft:diamond_pickaxe", "weight": 1,
             "max_level": 1, "min_cost": {"base": 1, "per_level_above_first": 0},
             "max_cost": {"base": 1, "per_level_above_first": 0}, "anvil_cost": 1,
@@ -3421,7 +3506,7 @@ mod tests {
 
     #[test]
     fn mending_pick_counts_each_matching_enchantment() {
-        use super::{Enchantments, PLAYER_SLOTS, PlayerSlot};
+        use super::{PLAYER_SLOTS, PlayerSlot};
         let definition = serde_json::json!({
             "description": "Repair", "supported_items": "minecraft:diamond_pickaxe",
             "weight": 1, "max_level": 1, "anvil_cost": 1,
@@ -3633,18 +3718,19 @@ mod tests {
             stack
         };
         let mut random = LegacyRandom::new(7);
+        let items = Items::empty();
         // The sword matches: 5 xp repairs 10 of the stack's 20 damage and uses
         // it all up; 2 damage would eat 1 xp (2 * 5 / 10, vanilla's integer
         // order) and leave 4.
         let sword = gated("minecraft:diamond_sword");
-        let to_repair = repair_from_xp(&e, None, &sword, 5, &mut random);
+        let to_repair = repair_from_xp(&e, &items, &sword, 5, &mut random);
         assert_eq!(to_repair, 10);
         assert_eq!(repaired_and_left(5, sword.damage, to_repair), (10, 0));
         assert_eq!(repaired_and_left(5, 2, to_repair), (2, 4));
         // The axe matches no tool condition: 1 xp per damage point, so 5 xp
         // repairs 5 damage; 2 damage would eat 2 xp and leave 3.
         let axe = gated("minecraft:diamond_axe");
-        let to_repair = repair_from_xp(&e, None, &axe, 5, &mut random);
+        let to_repair = repair_from_xp(&e, &items, &axe, 5, &mut random);
         assert_eq!(to_repair, 5);
         assert_eq!(repaired_and_left(5, axe.damage, to_repair), (5, 0));
         assert_eq!(repaired_and_left(5, 2, to_repair), (2, 3));
@@ -3654,9 +3740,7 @@ mod tests {
 
     #[test]
     fn weapon_post_attack_judges_each_attacker_and_victim() {
-        use super::{EffectContext, Enchantments, weapon_post_attack};
-        use horizon_core::random::LegacyRandom;
-        use std::sync::Arc;
+        use super::{EffectContext, weapon_post_attack};
 
         let plain = Enchantments::default();
         assert!(!plain.has_native_post_attack());

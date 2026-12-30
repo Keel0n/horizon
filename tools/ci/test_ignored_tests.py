@@ -1,8 +1,11 @@
 """Resource-backed test processes receive private, disposable homes."""
 import contextlib
 import io
+import json
 import os
 from pathlib import Path
+import sys
+import tempfile
 from types import SimpleNamespace
 import unittest
 import zlib
@@ -73,7 +76,11 @@ class IgnoredTestsHomeTest(unittest.TestCase):
                 for key in ("HORIZON_LAUNCHER_TRASH", "HORIZON_LAUNCHER_CLIPBOARD", "HORIZON_LAUNCHER_DESKTOP"):
                     case.assertEqual(Path(env[key]).parent, home.parent)
                 homes.append(home)
-                self.stdout = ["test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured\n"]
+                self.stdout = [
+                    "test fixture ... ok\n",
+                    "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; "
+                    "8 filtered out; finished in 0.00s\n",
+                ]
 
             def wait(self):
                 return 0
@@ -97,6 +104,90 @@ class IgnoredTestsHomeTest(unittest.TestCase):
             self.assertEqual(environments[1]["RUST_MIN_STACK"], "33554432")
             self.assertNotEqual(homes[0], homes[1])
             self.assertTrue(all(not home.parent.exists() for home in homes))
+
+
+class NeedsFooterTest(unittest.TestCase):
+    def test_inherited_nocapture_does_not_expose_test_body_output(self):
+        test = "fixture::expected"
+        selected = f"test {test} ... ok"
+        good = ("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; "
+                "8 filtered out; finished in 0.00s")
+        # Captured libtest output is a complete parent record. In no-capture mode
+        # printing during the test splits that record, and a nested invocation can
+        # expose another passing record with the parent's exact test name.
+        cases = (
+            ("printing", [f"test {test} ... diagnostic from the body", "ok", good]),
+            ("nested", [selected, good, selected, good]),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            for label, uncaptured in cases:
+                for setting in ("1", "0"):
+                    with self.subTest(label=label, setting=setting):
+                        script = (
+                            "import os; "
+                            "assert os.environ['RUST_TEST_THREADS'] == '1'; "
+                            "assert os.environ['HORIZON_FAKE_NEEDS'] == 'fixture'; "
+                            f"print({chr(10).join(uncaptured)!r} if "
+                            "os.environ.get('RUST_TEST_NOCAPTURE', '0') != '0' else "
+                            f"{chr(10).join([selected, good])!r})"
+                        )
+                        command = [sys.executable, "-c", script, "-p", "horizon-core", "--exact", test]
+                        report = Path(directory) / f"{label}-{setting}.json"
+                        with patch.dict(os.environ, HORIZON_FAKE_NEEDS="fixture",
+                                        RUST_TEST_NOCAPTURE=setting, RUST_TEST_THREADS="1"), \
+                                patch.object(ignored_tests, "needs_commands", return_value=[command]), \
+                                contextlib.redirect_stdout(io.StringIO()):
+                            result = ignored_tests.run_one_process_each("HORIZON_FAKE_NEEDS", report=report)
+                            self.assertEqual(os.environ["RUST_TEST_NOCAPTURE"], setting)
+                            self.assertEqual(os.environ["RUST_TEST_THREADS"], "1")
+                        self.assertEqual(result, 0)
+                        verdict = json.loads(report.read_text(encoding="utf-8"))
+                        self.assertEqual(verdict["passed"], [{"package": "horizon-core", "test": test}])
+                        self.assertEqual(verdict["problems"], [])
+
+    def test_exact_selected_result_and_complete_final_footer_are_required(self):
+        test = "fixture::expected"
+        selected = f"test {test} ... ok"
+        good = ("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; "
+                "8 filtered out; finished in 0.00s")
+        zero = good.replace("1 passed", "0 passed")
+        mixed = good.replace("0 ignored", "1 ignored")
+        cases = (
+            ("valid", ["running 1 test", selected, good, ""], 0, 0),
+            ("child_then_valid", ["test fixture::child ... ok", good, selected, good], 0, 0),
+            ("interleaved", ["test fixture::child ... ok " + selected, good], 0, 0),
+            ("should_panic", [f"test {test} - should panic ... ok", good], 0, 0),
+            ("child_then_zero", ["test fixture::child ... ok", good, "running 0 tests", zero], 0, 1),
+            ("selected_then_zero", [selected, good, zero], 0, 1),
+            ("mixed", [selected, mixed], 0, 1),
+            ("malformed", [selected, "test result: ok. 1 passed;"], 0, 1),
+            ("missing_footer", [selected], 0, 1),
+            ("child_only", ["test fixture::child ... ok", good], 0, 1),
+            ("wrong_identity", ["test fixture::other ... ok", good], 0, 1),
+            ("duplicate_selected", [selected, selected, good], 0, 1),
+            ("failed_selected", [f"test {test} ... FAILED", good], 0, 1),
+            ("zero_only", [zero], 0, 1),
+            ("nonzero", [selected, good], 1, 1),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            for label, lines, code, expected in cases:
+                with self.subTest(label=label):
+                    # An actual subprocess supplies controlled libtest output. No Cargo,
+                    # game resources, or test executables are needed for this runner check.
+                    script = f"import sys; print({chr(10).join(lines)!r}); sys.exit({code})"
+                    command = [sys.executable, "-c", script, "-p", "horizon-core", "--exact", test]
+                    report = Path(directory) / f"{label}.json"
+                    with patch.dict(os.environ, HORIZON_FAKE_NEEDS="fixture"), \
+                            patch.object(ignored_tests, "needs_commands", return_value=[command]), \
+                            contextlib.redirect_stdout(io.StringIO()):
+                        result = ignored_tests.run_one_process_each("HORIZON_FAKE_NEEDS", report=report)
+                    self.assertEqual(result, expected)
+                    verdict = json.loads(report.read_text(encoding="utf-8"))
+                    entry = {"package": "horizon-core", "test": test}
+                    self.assertEqual(verdict["passed"], [entry] if expected == 0 else [])
+                    self.assertEqual(verdict["problems"], [] if expected == 0 else [
+                        {**entry, "kind": "failed", "panic": None, "policy": None}])
+                    self.assertEqual(verdict["incomplete"], [])
 
 
 class LegsTest(unittest.TestCase):

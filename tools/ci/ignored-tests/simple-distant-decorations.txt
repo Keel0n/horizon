@@ -1,0 +1,2 @@
+# Simple Distant Decorations starts over in a new level (#28079).
+horizon-client game::remote_objects::tests::a_new_level_reusing_an_id_does_not_start_it_out_far lib daily game-boot

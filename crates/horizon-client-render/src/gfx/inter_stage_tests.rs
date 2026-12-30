@@ -151,6 +151,18 @@ fn composed() -> Vec<(&'static str, Vec<&'static str>, String)> {
             entity.clone() + include_str!("../prepared_model.wgsl"),
         ),
         (
+            "block instances",
+            vec!["entity.wgsl", "block_instance.wgsl"],
+            entity.clone() + include_str!("../block_instance.wgsl"),
+        ),
+        (
+            "still skulls",
+            vec!["entity.wgsl", "static_entity.wgsl", "still_skull.wgsl"],
+            entity.clone()
+                + include_str!("../static_entity.wgsl")
+                + include_str!("../still_skull.wgsl"),
+        ),
+        (
             "improved transparency clouds",
             vec!["entity.wgsl", "oit.wgsl", "oit_clouds.wgsl"],
             entity.clone() + include_str!("../oit.wgsl") + include_str!("../oit_clouds.wgsl"),
@@ -171,6 +183,16 @@ fn composed() -> Vec<(&'static str, Vec<&'static str>, String)> {
             "visibility buffer",
             vec!["terrain.wgsl", "visbuffer.wgsl"],
             super::terrain_shader() + include_str!("../visbuffer.wgsl"),
+        ),
+        (
+            "per-quad culling",
+            vec!["terrain.wgsl", "quad_cull.wgsl"],
+            super::terrain_shader() + include_str!("quad_cull.wgsl"),
+        ),
+        (
+            "shadow quad culling",
+            vec!["terrain.wgsl", "flat/shadow_cull.wgsl"],
+            super::terrain_shader() + include_str!("flat/shadow_cull.wgsl"),
         ),
         // Ray tracing's unpacking of sections into its store (gfx/rt/scene.rs's `Unpacker`).
         (
@@ -302,6 +324,7 @@ fn the_audit_parses_the_assembled_passes() {
     for (file, entry) in [
         ("mod_celestial.wgsl", "fs_celestial_layer"),
         ("terrain_mesh_cull.wgsl", "cs_cull_meshlets_phase1"),
+        ("flat/shadow_cull.wgsl", "flatten_shadow"),
         ("frame_gen/interpolation.wgsl", "interpolate_pass"),
         ("frame_gen/motion.wgsl", "fs_motion"),
         ("world_post.wgsl", "fs_taa"),

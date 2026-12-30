@@ -466,6 +466,31 @@ fn a_drunk_potion_keeps_its_custom_effects_flags() {
     assert_eq!(flags(&game, "jump_boost"), Some((false, true, true, 600)));
 }
 
+/// `Consumable.startConsuming`: a drink that takes no time is drunk by the click itself, with its
+/// own effects, and no use begins.
+#[test]
+#[ignore = "daily"]
+fn a_drink_that_takes_no_time_is_drunk_by_the_click() {
+    let mut resources = None;
+    let mut game = player_game(&mut resources);
+    for (item, effect, left) in [
+        ("minecraft:potion", "speed", Some("minecraft:glass_bottle")),
+        ("minecraft:ominous_bottle", "bad_omen", None),
+    ] {
+        let mut stack = with_flagged_effects(ItemStack::new(item, 1), &[("speed", 600, &[])]);
+        let seconds = Tag::Float(0.0_f32.to_bits());
+        stack.data_mut().set_other(
+            "minecraft:consumable",
+            Some(Tag::compound([("consume_seconds", seconds)])),
+        );
+        *game.held_mut() = Some(stack.clone());
+        assert!(game.use_potion_item(&stack).unwrap(), "{item}");
+        assert_eq!(game.using, None, "{item}");
+        assert!(flags(&game, effect).is_some(), "{item}");
+        assert_eq!(game.held().map(|stack| &*stack.item), left, "{item}");
+    }
+}
+
 /// `Arrow.doPostHurtEffects` gives `PotionContents.forEachEffect`'s scaled copies: a tipped
 /// arrow's custom effect lasts an eighth and keeps its ambient, particle and icon flags.
 #[test]

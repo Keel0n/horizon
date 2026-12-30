@@ -7,7 +7,13 @@ pub(super) fn marker() -> (tempfile::TempDir, Marker) {
     // The endpoint refuses a parent others can write to; `tempdir` follows the umask (0775 under 0002).
     std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let parent = root.path().canonicalize().unwrap();
-    let directory = parent.join(std::ffi::OsStr::from_bytes(b"fresh-\xff"));
+    // macOS refuses a file name that isn't UTF-8.
+    let name: &[u8] = if cfg!(target_os = "macos") {
+        b"fresh"
+    } else {
+        b"fresh-\xff"
+    };
+    let directory = parent.join(std::ffi::OsStr::from_bytes(name));
     let marker = Marker::new(directory).unwrap();
     (root, marker)
 }
@@ -185,8 +191,10 @@ fn full_backlog_cannot_block_connect_past_its_deadline() {
         .unwrap();
     let listener =
         std::os::unix::net::UnixListener::bind(marker.directory.join("control")).unwrap();
+    // The least a system takes: macOS reads 0 as its maximum.
+    let backlog = if cfg!(target_os = "macos") { 1 } else { 0 };
     // SAFETY: live listener, lowering the backlog exposes exhaustion with one queued client.
-    assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+    assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), backlog) }, 0);
     let _queued = connect(&marker, deadline()).unwrap();
     let (send, receive) = mpsc::channel();
     std::thread::spawn(move || {

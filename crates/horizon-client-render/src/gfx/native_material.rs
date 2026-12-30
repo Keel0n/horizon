@@ -73,12 +73,12 @@ struct HorizonMaterialOut {
     @location(13) displaced: f32,
     @location(14) @interpolate(flat) normal: vec3<f32>,@lit_varying@
 }@lit_fn@
-// `slot`: the corner's in the arena page, whose look is its quad's (`horizon_look`).
+// `slot`: the look address of the quad (`horizon_look`).
 fn horizon_material_vertex(position: vec3<f32>, uv: vec2<f32>, layer: u32, color: vec4<f32>,
-    light: vec2<u32>, origin: vec4<f32>, slot: u32, corner: u32) -> HorizonMaterialOut {
+    light: vec2<u32>, origin: vec4<f32>, slot: u32, corner: u32, center: vec3<f32>) -> HorizonMaterialOut {
     let look = horizon_look(slot);
     let ao = horizon_look_ao(look, corner);
-    let pos = horizon_material_displace(position + origin.xyz, uv, layer, color, light, look, ao);
+    let pos = horizon_material_displace(position + origin.xyz, uv, layer, color, light, look, ao, origin.w, center);
     var out = horizon_material_out(pos, uv, layer, color, vec2<f32>(light), look, ao);
     // The section's fade-in (`RenderSection.getVisibility`), as how far it is from whole: 0
     // (whole) where nothing fades. It is the same for the whole section, so the flat varying
@@ -135,7 +135,7 @@ fn horizon_material_out(pos: vec3<f32>, uv: vec2<f32>, layer: u32, color: vec4<f
     @location(2) layer: u32, @location(3) color: vec4<f32>, @location(4) light: vec2<u32>,
     @location(5) origin: vec4<f32>) -> HorizonMaterialOut {
     return horizon_material_vertex(position, horizon_terrain_terrain_uv(uv, origin.w), layer,
-        color, light, origin, vertex, vertex & 3u);
+        color, light, origin, vertex, vertex & 3u, vec3<f32>(0.0));
 }
 @vertex fn horizon_material_vs_flat(
     @builtin(vertex_index) vertex: u32,
@@ -144,14 +144,15 @@ fn horizon_material_out(pos: vec3<f32>, uv: vec2<f32>, layer: u32, color: vec4<f
 ) -> HorizonMaterialOut {
     let origin = horizon_terrain_slot_origins[horizon_terrain_block_slots[vertex >> 6u]];
     return horizon_material_vertex(position, horizon_terrain_terrain_uv(uv, origin.w), layer,
-        color, light, origin, vertex, vertex & 3u);
+        color, light, origin, vertex, vertex & 3u, vec3<f32>(0.0));
 }
 // Solid draws reading the arena page (`SECTION_CORNER`), in either layout of the solid quads.
 fn horizon_material_corner(s: horizon_terrain_SectionCorner, vertex: u32, origin: vec4<f32>)
     -> HorizonMaterialOut {
     let c = horizon_terrain_corner_inputs(s.c);
     return horizon_material_vertex(c.position, horizon_terrain_terrain_uv(c.uv, origin.w), c.layer,
-        c.color, c.light, origin, s.slot, vertex & 3u);
+        c.color, c.light, origin, horizon_look_address(s, vertex), vertex & 3u,
+        horizon_quad_center(vertex, origin.w, c.uv));
 }
 @vertex fn horizon_material_vs_section(@builtin(vertex_index) vertex: u32,
     @location(5) origin: vec4<f32>) -> HorizonMaterialOut {
@@ -322,6 +323,12 @@ fn horizon_look_ao(look: vec2<u32>, corner: u32) -> f32 {
 // it (`unorm8x4`), which on some devices (NVIDIA) differs from the vertex fetch by one 1/255
 // step for some bytes: a pack's material and shadow see the engine's colours.
 alias HorizonCorner = horizon_terrain_CornerInputs;
+// Two narrow records share a slot. Keep the vertex index to tell them apart, even
+// when the corner came from a 24-byte record elsewhere in the page.
+fn horizon_look_address(s: horizon_terrain_SectionCorner, vertex: u32) -> u32 {
+    return select(s.slot, vertex,
+        vertex >= horizon_terrain_NARROW_BASE && vertex < horizon_terrain_RECORD_BASE);
+}
 // A flat draw's origin of the corner: its block's slot's.
 fn horizon_corner_origin(s: horizon_terrain_SectionCorner) -> vec4<f32> {
     return horizon_terrain_slot_origins[horizon_terrain_block_slots[s.slot >> 6u]];
@@ -538,7 +545,7 @@ pub struct MaterialPipelines {
 
 /// The solid pipelines of a material with a depth pre-pass as they draw without it, testing
 /// and writing depth themselves: the same picture, drawn whichever way is faster
-/// (`prepass_tune`).
+/// (`tune`).
 pub struct PlainPipelines {
     pub solid: wgpu::RenderPipeline,
     /// The flat draws' solid and translucent, as `MaterialPipelines::flat`.
@@ -649,10 +656,30 @@ pub(super) fn layer_table(name: &str, table: &[(u32, u32)]) -> String {
     out + "        default: { return 0u; }\n    }\n}\n"
 }
 
+/// Use the page's own decoder for all layouts. Only a pack that reads the field
+/// gets the three extra corner reads. Vertex-buffer draws have no page binding.
+pub(super) fn quad_uv_entries(source: &str, call: &str) -> String {
+    let known = call.contains("@quad_uv@") && horizon_shader_api::stages::has_quad_uv_input(source);
+    let body = if known {
+        "var sum = horizon_terrain_terrain_uv(current, w);
+    for (var i = 1u; i < 4u; i++) {
+        let c = horizon_terrain_corner_inputs(horizon_terrain_section_corner(v ^ i).c);
+        sum += horizon_terrain_terrain_uv(c.uv, w);
+    }
+    return vec3<f32>(sum * 0.25, 1.0);"
+    } else {
+        "return vec3<f32>(0.0);"
+    };
+    let call = call.replace("@quad_uv@", if known { ", center" } else { "" });
+    format!(
+        "{call}\nfn horizon_quad_center(v: u32, w: f32, current: vec2<u32>) -> vec3<f32> {{\n    {body}\n}}\n"
+    )
+}
+
 /// Where a corner of terrain is drawn without a vertex stage.
 pub(super) const DISPLACE_VANILLA: &str = "
 fn horizon_material_displace(pos: vec3<f32>, uv: vec2<f32>, layer: u32, color: vec4<f32>,
-    light: vec2<u32>, look: vec2<u32>, ao: f32) -> vec3<f32> {
+    light: vec2<u32>, look: vec2<u32>, ao: f32, section_w: f32, center: vec3<f32>) -> vec3<f32> {
     return pos;
 }
 ";
@@ -664,7 +691,7 @@ fn horizon_material_displace(pos: vec3<f32>, uv: vec2<f32>, layer: u32, color: v
 pub(super) const DISPLACE_PACK: &str = "
 override horizon_material_translucent: bool = false;
 fn horizon_material_displace(pos: vec3<f32>, uv: vec2<f32>, layer: u32, color: vec4<f32>,
-    light: vec2<u32>, look: vec2<u32>, ao: f32) -> vec3<f32> {
+    light: vec2<u32>, look: vec2<u32>, ao: f32, section_w: f32, center: vec3<f32>) -> vec3<f32> {
     let fluid = (u32(round(color.a * 255.0)) & 8u) == 0u;
     let lit = min(vec2(f32(light.y), f32(light.x)) / 240.0, vec2(1.0));
     let code = (look.x >> 24u) & 7u;
@@ -674,9 +701,21 @@ fn horizon_material_displace(pos: vec3<f32>, uv: vec2<f32>, layer: u32, color: v
     let horizon_shaded = vec4(horizon_line_in(color.rgb), 1.0);
     return vertex(VertexInput(pos, uv, horizon_sprite_material(layer & 0x7fffu), lit,
         vec4(horizon_line_in(tint), 1.0), horizon_line_in(vec3(horizon_look_shade(code))).x,
-        horizon_line_in(vec3(ao)).x, face, kind@shaded_tint@));
+        horizon_line_in(vec3(ao)).x, face, kind@shaded_tint@, horizon_material_translucent,
+        horizon_terrain_instance_visibility(section_w)@quad_uv@@block_emission@));
 }
 ";
+
+/// The high nibble stores 15 minus the emitted level (mesher::giving_off).
+/// Decode the unmodified alpha byte, independent of the block and sky light samples.
+pub(super) fn vertex_emission(wrapper: &str, source: &str) -> String {
+    let arg = if horizon_shader_api::stages::has_block_emission_input(source) {
+        ", f32(15u - (u32(round(color.a * 255.0)) >> 4u)) / 15.0"
+    } else {
+        ""
+    };
+    wrapper.replace("@block_emission@", arg)
+}
 
 /// The surface target (the post stage's `scene_surface`): the bits of four floats, x the normal
 /// (two snorm16 in its bits), y smoothness, z the pack's data, w the fragment's depth. Stored
@@ -906,11 +945,17 @@ fn shader_source_with(
         "{source}\n// Horizon's terrain (terrain.wgsl)\n{}{}{}{}{}{}{}{pbr}{}{}",
         vanilla_terrain(),
         super::native_post::line_helpers(linear),
-        if vertex {
-            shaded(DISPLACE_PACK)
-        } else {
-            DISPLACE_VANILLA.to_owned()
-        },
+        quad_uv_entries(
+            source,
+            &shaded(&vertex_emission(
+                if vertex {
+                    DISPLACE_PACK
+                } else {
+                    DISPLACE_VANILLA
+                },
+                source
+            ))
+        ),
         layer_table("horizon_sprite_tags", tags),
         layer_table("horizon_sprite_material", materials),
         section_corner(),
@@ -1969,7 +2014,7 @@ mod tests {
         let material = "fn material(input: MaterialInput) -> Surface {\n    \
                 return Surface(input.albedo * input.tint * vec4(input.colored_light, 1.0));\n}\n";
         let vertex = "fn vertex(input: VertexInput) -> vec3<f32> {\n    \
-                return input.position + input.tint.rgb;\n}\n";
+                return input.position + select(input.tint.rgb * input.block_emission + input.quad_uv_center, vec3(0.0), input.translucent);\n}\n";
         let files = [
             (MANIFEST, manifest),
             ("material.wgsl", material),
@@ -2404,7 +2449,6 @@ mod tests {
                 }],
             });
             let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: None,
                 bind_group_layouts: &[Some(&globals), Some(&empty), Some(&empty), Some(&outs)],
                 ..Default::default()
             });
@@ -2760,7 +2804,6 @@ struct TestOut {{
             entries: &[],
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: None,
             bind_group_layouts: &[
                 Some(&globals),
                 Some(&empty),
@@ -2901,6 +2944,128 @@ struct TestOut {{
         }
     }
 
+    /// A narrow page at a nonzero offset, including a face with its own alpha codes
+    /// (so its corners are fetched indirectly). Material and shadow lookups must see
+    /// each quad's original tint, face, shade and four AO values after a page move.
+    #[test]
+    fn narrow_corners_keep_their_own_looks() {
+        use crate::mesher::{QuadLook, narrow};
+        use wgpu::util::DeviceExt;
+
+        const QUADS: usize = 97;
+        const START: usize = 64;
+        let mut geometry = vec![
+            [
+                0xff48_aac3,
+                0x7f99_3319,
+                0xe480_0800,
+                0x0456_8155,
+                0x00de_fabc,
+                0x0325_0321
+            ];
+            QUADS
+        ];
+        geometry[11][3] |= 1 << 28;
+        let looks: Vec<_> = (0..QUADS)
+            .map(|q| {
+                let k = (q % 17) as u32;
+                QuadLook([
+                    0x0500_0000 | (k % 6) << 27 | (k * 0x010203),
+                    0x8040_2010 + k,
+                ])
+            })
+            .collect();
+        let mut encoded = Vec::new();
+        assert!(narrow::with_looks(
+            &mut geometry,
+            QUADS,
+            &looks,
+            &mut encoded
+        ));
+        assert!(geometry.len() < QUADS);
+        let mut page = vec![[0u32; 6]; START];
+        page.extend(geometry);
+        let mut side = vec![QuadLook::default(); START];
+        side.extend(encoded);
+
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some((_, device, queue)) = crate::gfx::test_gpu::optional_device() else {
+            return;
+        };
+        let source = vanilla_terrain()
+            + &section_corner()
+            + crate::gfx::looks::LOOK_WGSL
+            + &format!(
+                "
+@group(0) @binding(29) var<storage, read_write> decoded: array<vec2<u32>>;
+@compute @workgroup_size(4)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
+    let v = horizon_terrain_NARROW_BASE + {START}u * 8u + id.x;
+    let corner = horizon_terrain_section_corner(v);
+    decoded[id.x] = horizon_look(horizon_look_address(corner, v));
+}}"
+            );
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: None,
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: None,
+            layout: None,
+            module: &shader,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let buffer = |contents: &[u8]| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: None,
+                contents,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            })
+        };
+        let output = buffer(bytemuck::cast_slice(&[QuadLook::default(); 4 * QUADS]));
+        let bind = |index, binding, buf: &wgpu::Buffer| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &pipeline.get_bind_group_layout(index),
+                entries: &[wgpu::BindGroupEntry {
+                    binding,
+                    resource: buf.as_entire_binding(),
+                }],
+            })
+        };
+        let groups = [
+            bind(0, 29, &output),
+            bind(
+                1,
+                crate::gfx::flat::ARENA_BINDING,
+                &buffer(bytemuck::cast_slice(&page)),
+            ),
+            bind(2, 0, &buffer(bytemuck::cast_slice(&side))),
+        ];
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&pipeline);
+            for (i, group) in groups.iter().enumerate() {
+                pass.set_bind_group(i as u32, group, &[]);
+            }
+            pass.dispatch_workgroups(QUADS as u32, 1, 1);
+        }
+        queue.submit([encoder.finish()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        wgpu::util::DownloadBuffer::read_buffer(&device, &queue, &output.slice(..), move |r| {
+            tx.send(r.unwrap().to_vec()).unwrap()
+        });
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let decoded: Vec<QuadLook> = bytemuck::pod_collect_to_vec(&rx.recv().unwrap());
+        assert_eq!(decoded.len(), 4 * QUADS);
+        for (q, actual) in decoded.as_chunks::<4>().0.iter().enumerate() {
+            assert_eq!(actual, &[looks[q]; 4], "quad {q}");
+        }
+    }
+
     /// A pack's material and shadow pass take their solid corners through the engine's own
     /// section path (terrain.wgsl's `section_corner` and `corner_inputs`, prefixed into the
     /// material's module): for the same compact records and the same wide vertex words, every
@@ -3022,7 +3187,6 @@ struct TestOut {{
             let outs = group_layout(&[storage(0, false)]);
             let empty = group_layout(&[]);
             let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: None,
                 bind_group_layouts: &[Some(&empty), Some(&pages), Some(&outs)],
                 ..Default::default()
             });
@@ -3366,7 +3530,6 @@ struct TestOut {{
 
     #[test]
     fn mesh_variant_validates_for_example_packs_and_minimal_fixture() {
-        use horizon_shader_api::{Pack, StageKind, check};
         use std::collections::BTreeMap;
 
         let validate = |label: &str, wgsl: &str| {
@@ -3400,7 +3563,7 @@ struct TestOut {{
         // 1. Minimal [material] fixture (no [vertex], no looks).
         let mut files = BTreeMap::new();
         files.insert(
-            horizon_shader_api::MANIFEST.to_owned(),
+            MANIFEST.to_owned(),
             b"schema = 1\nid = \"minimal_mesh\"\nname = \"Minimal Mesh\"\nversion = \"1.0.0\"\napi = \"0.2\"\n[material]\nfile = \"mat.wgsl\"\n".to_vec(),
         );
         files.insert(
@@ -3485,12 +3648,11 @@ struct TestOut {{
 
     #[test]
     fn mesh_variant_invariant_support_probe() {
-        use horizon_shader_api::{Pack, StageKind, check};
         use std::collections::BTreeMap;
 
         let mut files = BTreeMap::new();
         files.insert(
-            horizon_shader_api::MANIFEST.to_owned(),
+            MANIFEST.to_owned(),
             b"schema = 1\nid = \"invariant_probe\"\nname = \"Invariant Probe\"\nversion = \"1.0.0\"\napi = \"0.2\"\n[material]\nfile = \"mat.wgsl\"\n".to_vec(),
         );
         files.insert(

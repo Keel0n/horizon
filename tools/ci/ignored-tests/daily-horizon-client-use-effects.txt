@@ -1,0 +1,2 @@
+# A stack's own use_effects in the server's replay of its player's moves; needs prepared resources.
+horizon-client game::prediction_packets_tests::a_stacks_own_use_effects_slow_the_replay lib daily resources

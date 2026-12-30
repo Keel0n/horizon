@@ -247,3 +247,51 @@ fn siblings_share_caches_and_keep_their_structure_starts() {
     }
     assert!(with_starts > 0, "no structure start in the scanned area");
 }
+
+/// A start dropped from the cache and built again is the start as it was made, and not the one
+/// placement had reached: pieces keep what they placed. So a start dropped before its last chunk is
+/// decorated can place something twice.
+#[test]
+#[ignore = "daily"]
+fn a_rebuilt_start_is_the_unplaced_one() {
+    let data = prepared_data();
+    let mut worker = generator(&data, 1234).worker();
+    let keys: Vec<_> = (-24..24)
+        .flat_map(|x| (-24..24).map(move |z| ChunkPos::new(x, z)))
+        .collect();
+    // What a save keeps of the starts: the placement state, and none of the lazily filled caches.
+    let saved = |worker: &mut GeneratorWorker, key: ChunkPos| -> Vec<horizon_core::nbt::Tag> {
+        (worker.structure_starts(key).iter())
+            .map(|start| {
+                (start.save()).unwrap_or_else(|| panic!("{} at {key:?} has no save", start.name))
+            })
+            .collect()
+    };
+    let all = |worker: &mut GeneratorWorker| -> Vec<(ChunkPos, Vec<horizon_core::nbt::Tag>)> {
+        keys.iter()
+            .map(|&key| (key, saved(worker, key)))
+            .filter(|(_, starts)| !starts.is_empty())
+            .collect()
+    };
+    let made = all(&mut worker);
+    assert!(!made.is_empty());
+    worker.forget_structure_starts();
+    let rebuilt = all(&mut worker);
+    assert_eq!(made.len(), rebuilt.len());
+    for (made, rebuilt) in made.iter().zip(&rebuilt) {
+        assert!(made == rebuilt, "the start at {:?} differs", made.0);
+    }
+
+    let mut placed = 0;
+    for (key, made) in &made {
+        let mut region: [ProtoChunk; 9] = std::array::from_fn(|i| {
+            let (dx, dz) = (i as i32 % 3 - 1, i as i32 / 3 - 1);
+            worker
+                .generate_proto(ChunkPos::new(key.x + dx, key.z + dz))
+                .expect("proto")
+        });
+        worker.decorate(&mut region).expect("decorate");
+        placed += usize::from(saved(&mut worker, *key) != *made);
+    }
+    assert!(placed > 0, "no start keeps what its placement did");
+}

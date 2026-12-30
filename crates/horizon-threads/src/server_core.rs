@@ -269,7 +269,7 @@ impl Drop for WorkerQuota {
 /// Compute and publish the dedicated worker CPU set from the current process topology (excluding
 /// the server thread's reserved core when one is active) and `available_parallelism()`.
 /// Returns `None` outside Linux, when another quota guard is active, or when the allowed set
-/// already fits within `available_parallelism()`.
+/// already fits within `available_parallelism()` or would be narrowed to one CPU.
 pub fn take_worker_quota() -> Option<WorkerQuota> {
     if !cfg!(target_os = "linux") {
         return None;
@@ -296,6 +296,12 @@ fn take_worker_quota_for(limit: usize) -> Option<WorkerQuota> {
         }
     };
     let cpus = quota_worker_set(&cores, &allowed, limit)?;
+    if cpus.len() == 1 {
+        eprintln!(
+            "Horizon: ignoring HORIZON_SERVER_QUOTA_CPUS because pinning all region workers to one CPU can delay ticks"
+        );
+        return None;
+    }
     let id = NEXT_QUOTA_ID.fetch_add(1, Ordering::Relaxed);
     *active_limit = Some(ActiveQuota {
         id,
@@ -1439,6 +1445,13 @@ mod tests {
             quota_worker_set(&cores, &allowed, 5),
             Some(vec![0, 1, 2, 4, 5])
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn worker_quota_leaves_workers_unpinned_for_one_cpu() {
+        let _test = RESERVATION_TEST.lock().unwrap();
+        assert!(take_worker_quota_for(1).is_none());
     }
 
     #[cfg(target_os = "linux")]

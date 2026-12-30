@@ -1,0 +1,3 @@
+ids = ["method:prelude::ClientViewClientHost::client_item_entity_stack"]
+why = "Client mods can read which item a dropped item entity holds (for a loot HUD) from the entity data the server sent this client, without decoding every play packet through client_packet_body."
+migrate = "Additive. Read ClientHost::client_item_entity_stack(entity); None means a stale handle, an entity this client is not shown, another kind of entity, or an empty or unreadable stack."

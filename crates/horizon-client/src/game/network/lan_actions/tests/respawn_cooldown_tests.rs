@@ -16,6 +16,10 @@ fn a_guest_respawned_after_death_has_no_item_cooldown_left() {
             .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
         let mut player = guest(1);
         player.dead = true;
+        player.saved = Some(horizon_core::nbt::Tag::compound([(
+            "raid_omen_position",
+            horizon_core::nbt::Tag::IntArray(vec![1, 64, 2]),
+        )]));
         player.spawn = Some([5.5, 64.0, 5.5]);
         let host = game.lan.as_mut().unwrap();
         host.hub.guests.push(player);
@@ -26,6 +30,13 @@ fn a_guest_respawned_after_death_has_no_item_cooldown_left() {
         game.guest_respawn(1);
         let host = game.lan.as_ref().unwrap();
         assert!(!host.hub.guests[0].dead);
+        assert!(
+            host.hub.guests[0]
+                .saved
+                .as_ref()
+                .and_then(|tag| tag.get("raid_omen_position"))
+                .is_none()
+        );
         let play = &host.play[&1];
         assert!(!play.cooldowns.is_on_cooldown("minecraft:ender_pearl"));
         assert!(play.cooldowns.is_empty());

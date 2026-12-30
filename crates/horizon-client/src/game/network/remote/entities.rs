@@ -45,14 +45,8 @@ impl Game<'_> {
             self.detach_replaced_rider(id);
         }
         // ClientLevel.addEntity removes the entity under this id first
-        // (removeEntity, DISCARDED): a camera on the entity it replaces
-        // returns to the local player, with its spectator chain cleared.
-        if self.remote.as_ref().is_some_and(|r| r.camera == Some(id)) {
-            if let Some(r) = self.remote.as_mut() {
-                r.camera = None;
-            }
-            self.check_entity_post_effect(true);
-        }
+        // (removeEntity, DISCARDED): a camera on it does not move to the new one.
+        self.keep_leaving_camera(id);
         let [yaw, pitch, head] = rotation;
         let at = Vec3::new(position[0], position[1], position[2]);
         let mob_type = if kind == "minecraft:player" {
@@ -66,8 +60,9 @@ impl Game<'_> {
         if kind == "minecraft:experience_orb" {
             // Its value (ExperienceOrb.DATA_VALUE) follows in SetEntityData.
             self.orbs.retain(|o| o.id != id as u32);
-            self.orbs
-                .push(ExperienceOrb::new(id as u32, at, Vec3::ZERO, 1));
+            let mut orb = ExperienceOrb::new(id as u32, at, Vec3::ZERO, 1);
+            orb.rotation = [yaw, pitch];
+            self.orbs.push(orb);
         }
         if let Some(t) = mob_type {
             // The window's copy of the server's mob: no mod part goals —
@@ -94,6 +89,17 @@ impl Game<'_> {
                 );
             }
 
+            r.glowing.remove(&id);
+            // An AddEntity can replace an id without RemoveEntities. A discarded
+            // entity's old UUID may already have been assigned to a different id.
+            if let Some(old) = r.entities.get(&id)
+                && old.uuid != uuid
+                && r.entity_uuids.get(&old.uuid) == Some(&id)
+            {
+                r.entity_uuids.remove(&old.uuid);
+            }
+            r.entity_uuids.insert(uuid, id);
+            r.entities_left = false;
             r.entities.insert(
                 id,
                 Tracked {
@@ -134,6 +140,7 @@ impl Game<'_> {
                     velocity: Vec3::ZERO,
                     rotation: [yaw, pitch],
                     previous_rotation: [yaw, pitch],
+                    on_ground: false,
                     age: 0,
                     dimensions_override: None,
                     render_bounds_override: None,
@@ -174,11 +181,6 @@ impl Game<'_> {
         // of thousands of falling blocks first (#13007). A miss still falls
         // through to the searches below, as before.
         use crate::game::entity::Entity as _;
-        let mut scene = horizon_client::collisions::SceneCollisions {
-            world: &self.world,
-            binding: self.collision,
-            subject: None,
-        };
         let own_kind = self.tracked_entity_kind(id);
         if own_kind == TrackedKind::Discarded {
             return;
@@ -191,10 +193,13 @@ impl Game<'_> {
         {
             return;
         }
-        let mob = self
-            .mob_index
-            .get_mut(&mut self.mobs, id as u32)
-            .filter(|_| !dragon);
+        let mob_at = self.remote_mob_slot(id).filter(|_| !dragon);
+        let mut scene = horizon_client::collisions::SceneCollisions {
+            world: &self.world,
+            binding: self.collision,
+            subject: None,
+        };
+        let mob = mob_at.map(|i| &mut self.mobs[i]);
         let tracked = self
             .remote
             .as_ref()
@@ -241,9 +246,15 @@ impl Game<'_> {
                     yaw: m.yaw,
                     pitch: m.head_pitch,
                 };
+                let pace = interpolation_pace(r.session.server_version());
                 let handler = r.stepped.entry(id).or_insert_with(|| {
-                    let interval = horizon_client::lan::tracking::settings(&m.kind.id).1;
-                    SteppedInterpolation::new(interval as i32)
+                    let interval = horizon_client::lan::tracking::settings(&m.kind.id).1 as i32;
+                    let handler = SteppedInterpolation::paced(interval, pace);
+                    if &*m.kind.id == "minecraft:player" {
+                        handler.over(3)
+                    } else {
+                        handler
+                    }
                 });
                 if let Some(at) = stepped_move(handler, packet, entity, position, path, rotation) {
                     // snapTo: setOldPosAndRot too.
@@ -261,14 +272,16 @@ impl Game<'_> {
                 let entity = PosRot {
                     position: [a.position.x, a.position.y, a.position.z],
                     yaw: a.yaw,
-                    pitch: 0.0,
+                    pitch: a.pitch,
                 };
+                let pace = interpolation_pace(r.session.server_version());
                 let handler = r.stepped.entry(id).or_insert_with(|| {
                     let interval =
                         horizon_client::lan::tracking::settings("minecraft:armor_stand").1;
-                    SteppedInterpolation::new(interval as i32)
+                    SteppedInterpolation::paced(interval as i32, pace)
                 });
                 if let Some(at) = stepped_move(handler, packet, entity, position, path, rotation) {
+                    a.pitch = interpolated_pitch(a.pitch, at.pitch);
                     a.snap(
                         Vec3::new(at.position[0], at.position[1], at.position[2]),
                         at.yaw,
@@ -446,12 +459,14 @@ impl Game<'_> {
             let rows = &mut self.resident_entities.general.rows;
             if let Some(i) = rows.iter().position(|row| row.id == id as u32) {
                 rows.update(i, |row| {
+                    row.on_ground = on_ground;
                     if path.is_some() {
                         row.position = at;
                         row.previous = at;
                     }
                     if let Some((yaw, pitch)) = rotation {
                         row.rotation = [yaw, pitch];
+                        row.previous_rotation = row.rotation;
                     }
                 });
                 return;
@@ -502,7 +517,7 @@ impl Game<'_> {
             }
         }
         self.turn_remote_object(id, rotation.map(|(yaw, _)| yaw), on_ground);
-        self.move_remote_text_display(id, position, rotation);
+        self.move_remote_text_display(id, path.is_some().then_some(position), rotation);
         self.turn_remote_projectile(id, rotation);
     }
     pub(super) fn detach_remote_tracking_entity_body(&mut self, id: i32) {

@@ -433,6 +433,10 @@ pub(crate) fn copy_to_clipboard_quietly(cx: &mut App, item: gpui::ClipboardItem)
     if let Some(text) = item.text() {
         sync_system_clipboard(text);
     }
+    #[cfg(target_os = "windows")]
+    if let Some(gpui::ClipboardEntry::Image(image)) = item.entries().first() {
+        sync_windows_clipboard_image(&image.bytes, image.format);
+    }
 }
 
 /// Copies to the clipboard, or into `HORIZON_LAUNCHER_CLIPBOARD` when a test run sets it
@@ -443,6 +447,91 @@ pub(crate) fn copy_to_clipboard(cx: &mut App, item: gpui::ClipboardItem) {
         None => glass_toast::say(tr("Copied the picture")),
     }
     copy_to_clipboard_quietly(cx, item);
+}
+
+/// GPUI's Windows clipboard only writes custom registered formats (`"PNG"`, `"JFIF"`), omitting
+/// standard `CF_DIB`. Without `CF_DIB`, Windows does not synthesize `CF_BITMAP`, so Chromium/
+/// Electron apps, browsers, Discord, Paint and most Windows apps see no image on paste.
+/// Write `CF_DIB` alongside the original registered format so every Windows app can paste it.
+#[cfg(target_os = "windows")]
+fn sync_windows_clipboard_image(bytes: &[u8], format: gpui::ImageFormat) {
+    use std::ptr::{copy_nonoverlapping, null_mut};
+    use std::time::Duration;
+    use windows_sys::Win32::Foundation::{GlobalFree, HANDLE};
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+    };
+    use windows_sys::Win32::System::Memory::{
+        GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
+    };
+    use windows_sys::Win32::System::Ole::CF_DIB;
+
+    let Some(dib) = horizon_launcher::screenshots::encode_dib(bytes) else {
+        return;
+    };
+
+    unsafe fn set_bytes(format_id: u32, data: &[u8]) -> bool {
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, data.len());
+        if hmem.is_null() {
+            return false;
+        }
+        let ptr = GlobalLock(hmem);
+        if ptr.is_null() {
+            GlobalFree(hmem);
+            return false;
+        }
+        copy_nonoverlapping(data.as_ptr(), ptr.cast::<u8>(), data.len());
+        GlobalUnlock(hmem);
+        if SetClipboardData(format_id, hmem as HANDLE).is_null() {
+            GlobalFree(hmem);
+            return false;
+        }
+        true
+    }
+
+    struct ClipboardGuard;
+    impl Drop for ClipboardGuard {
+        fn drop(&mut self) {
+            unsafe {
+                CloseClipboard();
+            }
+        }
+    }
+
+    let mut opened = false;
+    for attempt in 0..5 {
+        if unsafe { OpenClipboard(null_mut()) } != 0 {
+            opened = true;
+            break;
+        }
+        if attempt < 4 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    if !opened {
+        return;
+    }
+    let _guard = ClipboardGuard;
+
+    unsafe {
+        if EmptyClipboard() == 0 {
+            return;
+        }
+        let _ = set_bytes(u32::from(CF_DIB), &dib);
+        let native_name: Option<&[u16]> = match format {
+            gpui::ImageFormat::Png => Some(&[b'P' as u16, b'N' as u16, b'G' as u16, 0]),
+            gpui::ImageFormat::Jpeg => {
+                Some(&[b'J' as u16, b'F' as u16, b'I' as u16, b'F' as u16, 0])
+            }
+            _ => None,
+        };
+        if let Some(name) = native_name {
+            let registered = RegisterClipboardFormatW(name.as_ptr());
+            if registered != 0 {
+                let _ = set_bytes(registered, bytes);
+            }
+        }
+    }
 }
 
 /// GPUI's Wayland clipboard sends the last key press's serial, which a compositor ignores
@@ -721,8 +810,8 @@ pub(crate) fn selected_game_state<'a>(
 }
 
 /// Looks up the active instance `id` in `instances`, returning its trimmed non-empty display name
-/// and whether that instance has its own selectable Home view (`Default` or `Own`) where Stop
-/// already lives.
+/// and whether its Home view can be selected to reach Stop. Copied registry packs with
+/// ambiguous IDs still need Stop on the current page.
 pub(crate) fn other_game_info<'a>(
     instances: &'a [instances::Instance],
     id: Option<&str>,
@@ -731,10 +820,13 @@ pub(crate) fn other_game_info<'a>(
         return (None, false);
     };
     let name = Some(instance.name.trim()).filter(|s| !s.is_empty());
-    let has_home = matches!(
-        instance.kind,
-        instances::Kind::Default | instances::Kind::Own
-    );
+    let has_home = match instance.kind {
+        instances::Kind::Default | instances::Kind::Own => true,
+        instances::Kind::Pack => {
+            crate::instances_page::registry_pack_on_home(instances, &instance.work).is_some()
+        }
+        instances::Kind::Port => false,
+    };
     (name, has_home)
 }
 

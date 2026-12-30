@@ -62,7 +62,13 @@ pub fn open(mode: Mode, cx: &mut App) {
             app_id: Some("horizon-launcher".into()),
             ..Default::default()
         },
-        |window, cx| cx.new(|cx| Setup::new(mode, window, cx)),
+        |window, cx| {
+            let settings = Settings::load();
+            // Set here and not in `Setup::new`: the language is the whole process's, so a test
+            // that builds a `Setup` would change it for every test running beside it.
+            i18n::set(settings.language());
+            cx.new(|cx| Setup::new(mode, &settings, window, cx))
+        },
     )
     .expect("window");
     cx.on_window_closed(|cx, _| cx.quit()).detach();
@@ -90,10 +96,8 @@ fn setup_data_roots() -> Roots {
 }
 
 impl Setup {
-    fn new(mode: Mode, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(mode: Mode, settings: &Settings, window: &mut Window, cx: &mut Context<Self>) -> Self {
         crate::startup::after_first_frame(window, crate::startup::cleanup_updates);
-        let settings = Settings::load();
-        i18n::set(settings.language());
         titlebar::apply_appearance(window, settings.appearance);
         Self {
             mode,
@@ -585,7 +589,9 @@ mod tests {
     #[gpui::test]
     async fn setup_keeps_the_exact_folder_chosen_in_the_picker(cx: &mut gpui::TestAppContext) {
         let window = cx.add_empty_window();
-        let setup = window.update(|window, cx| cx.new(|cx| Setup::new(Mode::Install, window, cx)));
+        let settings = Settings::default();
+        let setup = window
+            .update(|window, cx| cx.new(|cx| Setup::new(Mode::Install, &settings, window, cx)));
         setup.update(window, |setup, cx| setup.choose_folder(cx));
         let folder = std::path::PathBuf::from(r"C:\games\horizon_launcher");
         window.simulate_path_prompt_response(|_| Some(vec![folder.clone()]));

@@ -16,7 +16,6 @@ import json
 import os
 import platform
 import subprocess
-from pathlib import Path
 try:
     from . import lab, test_rust_parity as base
 except ImportError:

@@ -1,0 +1,4 @@
+# Who hears a clicked block (Level.playSound with and without the player): what the host sends the clicker
+# and the others, and what the clicker's own client plays.
+horizon-client game::lan_actions::guest_body::tests::sounds::a_clicker_is_sent_only_the_sounds_its_own_client_does_not_play lib daily resources
+horizon-client game::remote::level_sound_tests::a_click_plays_only_the_sound_the_server_leaves_out lib daily resources

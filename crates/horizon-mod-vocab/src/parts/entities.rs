@@ -49,7 +49,7 @@ pub fn entity_parts() -> PartsRef {
             );
         }
     }
-    PartsRef::Shared(&installed.keys)
+    installed_keys(installed)
 }
 
 impl Parts {
@@ -154,24 +154,26 @@ pub fn entity_providers<T: ?Sized + 'static, C: Copy + 'static>(
         return None;
     }
     Some(EntityProviders {
-        exact,
-        living,
-        all,
+        exact: provider_list(exact),
+        living: provider_list(living),
+        all: provider_list(all),
         entity,
         context,
+        crossing: key.crossing,
         handler: PhantomData,
     })
 }
 
-// no wire: provider lookup borrows static capability dispatch tables and process-local type identity.
+// no wire: provider lookup retains capability dispatch tables and process-local type identity.
 /// An entity's providers of one capability ([`entity_providers`]).
 // exhaustive: its fields are private, so mods cannot build or destructure it
 pub struct EntityProviders<T: ?Sized + 'static, C: 'static> {
-    pub(crate) exact: &'static [CapabilityPart<EntityProviderOf>],
-    pub(crate) living: &'static [CapabilityPart<EntityProviderOf>],
-    pub(crate) all: &'static [CapabilityPart<EntityProviderOf>],
+    pub(crate) exact: ProviderList<EntityProviderOf>,
+    pub(crate) living: ProviderList<EntityProviderOf>,
+    pub(crate) all: ProviderList<EntityProviderOf>,
     pub(crate) entity: EntityRef,
     pub(crate) context: C,
+    pub(crate) crossing: Option<super::EntityCrossing<T, C>>,
     pub(crate) handler: PhantomData<fn() -> Box<T>>,
 }
 
@@ -179,8 +181,8 @@ fn ask_entity_tier<T: ?Sized + 'static, C: Copy + 'static>(
     parts: &[CapabilityPart<EntityProviderOf>],
     before_game: bool,
     host: &mut dyn ServerHost,
-    entity: EntityRef,
-    context: C,
+    (entity, context): (EntityRef, C),
+    crossing: Option<&super::EntityCrossing<T, C>>,
 ) -> Option<Capability<T>> {
     let start = if before_game {
         0
@@ -194,7 +196,7 @@ fn ask_entity_tier<T: ?Sized + 'static, C: Copy + 'static>(
         if !crate::mod_index_on(part.mod_index) {
             continue;
         }
-        if let Some(handler) = EntityProviderOf::get::<T, C>(&part.provider)
+        if let Some(handler) = EntityProviderOf::get::<T, C>(&part.provider, crossing)
             .and_then(|provider| provider.provide(host, entity, context))
         {
             return Some(Capability {
@@ -214,19 +216,21 @@ impl<T: ?Sized + 'static, C: Copy + 'static> EntityProviders<T, C> {
     pub fn ask(self, host: &mut dyn ServerHost, game: bool) -> Option<Capability<T>> {
         let (entity, context) = (self.entity, self.context);
         let family_parts = |family: EntityCapabilityFamily| match family {
-            EntityCapabilityFamily::Living => self.living,
-            EntityCapabilityFamily::All => self.all,
+            EntityCapabilityFamily::Living => &self.living[..],
+            EntityCapabilityFamily::All => &self.all[..],
         };
         for before_game in [true, false] {
             if !before_game && game {
                 return None;
             }
-            if let Some(found) = ask_entity_tier(self.exact, before_game, host, entity, context) {
+            let crossing = self.crossing.as_ref();
+            let asked = (entity, context);
+            if let Some(found) = ask_entity_tier(&self.exact, before_game, host, asked, crossing) {
                 return Some(found);
             }
             for family in EntityCapabilityFamily::ALL {
                 if let Some(found) =
-                    ask_entity_tier(family_parts(family), before_game, host, entity, context)
+                    ask_entity_tier(family_parts(family), before_game, host, asked, crossing)
                 {
                     return Some(found);
                 }
@@ -284,7 +288,7 @@ impl dyn Registrar + '_ {
             key.name,
             kind,
             false,
-            EntityProviderOf::of(Arc::new(provider)),
+            EntityProviderOf::of(Arc::new(provider)).crossing(key.crossing.as_ref()),
         );
     }
     /// Answer entity capability `key` for every entity type (living or not, vanilla and
@@ -311,7 +315,7 @@ impl dyn Registrar + '_ {
             key.name,
             kind,
             true,
-            EntityProviderOf::of(Arc::new(provider)),
+            EntityProviderOf::of(Arc::new(provider)).crossing(key.crossing.as_ref()),
         );
     }
     /// Request that `entity_tick_pre` and `entity_tick_post` fire right around each ticking

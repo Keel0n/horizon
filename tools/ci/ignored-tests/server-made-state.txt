@@ -1,0 +1,6 @@
+horizon-client game::maps::tests::a_server_cannot_make_maps_without_end lib daily game-boot
+horizon-client game::remote::server_made_state_tests::a_server_cannot_make_advancements_without_end lib daily game-boot
+horizon-client game::remote::server_made_state_tests::a_server_cannot_make_cooldown_groups_without_end lib daily game-boot
+horizon-client game::remote::server_made_state_tests::a_server_cannot_make_players_without_end lib daily game-boot
+horizon-client game::remote::server_made_state_tests::a_hidden_player_past_the_remembered_names_keeps_their_lines_hidden lib daily game-boot
+horizon-client game::remote::server_made_state_tests::a_server_cannot_grow_the_social_names_or_missing_maps_without_end lib daily game-boot

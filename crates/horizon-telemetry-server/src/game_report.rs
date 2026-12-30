@@ -279,7 +279,8 @@ pub fn issue(fields: &Map<String, Value>) -> Issue {
             bullets(&list("context"))
         ));
     }
-    let name = neutralise(get("name")).replace(['*', '_', '~', '|', '[', ']'], "");
+    // Formatting goes first: taken out afterwards, it could put a mention back together.
+    let name = neutralise(&get("name").replace(['*', '_', '~', '|', '[', ']'], ""));
     let by = if name.is_empty() {
         String::new()
     } else {
@@ -289,7 +290,12 @@ pub fn issue(fields: &Map<String, Value>) -> Issue {
         "Reported from the game{by}\n\n<sub>Opened by Horizon's Report Bugs screen. The player saw this text before \
          sending it; they have this issue's link and don't get GitHub notifications.</sub>"
     );
-    let head = parts.join("\n\n");
+    let mut head = parts.join("\n\n");
+    // Escaping lengthens text, so a report can pass GitHub's limit without any log, and would be
+    // refused at every try. It is cut at a whole line, with room left for the footer.
+    if let Some((end, _)) = head.char_indices().nth(MAX_ISSUE_CHARS - 1_000) {
+        head.truncate(head[..end].rfind('\n').unwrap_or(end));
+    }
     let log = get("log");
     let body = if log.is_empty() {
         format!("{head}\n\n{footer}")
@@ -317,5 +323,32 @@ pub fn issue(fields: &Map<String, Value>) -> Issue {
         title: neutralise(get("title")),
         body,
         labels,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn formatting_in_a_name_cannot_hide_a_mention() {
+        let fields = json!({ "category": "bug", "title": "x", "name": "@*someone #_12" });
+        let body = issue(fields.as_object().unwrap()).body;
+        assert!(
+            !body.contains("@someone") && !body.contains("#12"),
+            "{body}"
+        );
+    }
+
+    #[test]
+    fn a_report_that_escaping_lengthens_still_fits_an_issue() {
+        let rows = vec![json!(["<".repeat(200), "<".repeat(200)]); 60];
+        let fields = json!({ "category": "bug", "title": "x", "system": rows });
+        let body = issue(fields.as_object().unwrap()).body;
+        assert!(body.chars().count() <= 65_536, "{}", body.chars().count());
+        assert!(body.ends_with("don't get GitHub notifications.</sub>"));
+        // The last table row kept is a whole one.
+        assert!(body.contains("|\n\nReported from the game"));
     }
 }

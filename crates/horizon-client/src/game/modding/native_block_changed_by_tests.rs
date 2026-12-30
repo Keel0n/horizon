@@ -184,7 +184,7 @@ fn a_rollback_restores_a_chest_and_a_sign_from_what_block_changed_by_kept() {
             let (kept_chest, kept_sign) = (kept([1, 64, 0]), kept([2, 64, 0]));
             assert_eq!((&kept_chest, &kept_sign), (&chest, &sign));
             // The rollback: the blocks back in one edit, then their data.
-            let registry = game.pack.assets.registry;
+            let registry = &game.pack.assets.registry;
             let state = |name: &str| {
                 registry
                     .default_state(name)
@@ -251,7 +251,7 @@ fn a_bulk_edit_reports_one_positions_writes_in_order() {
     mod_platform::testing::with_mods(mods, || {
         with_guests(|game| {
             open(game);
-            let registry = game.pack.assets.registry;
+            let registry = &game.pack.assets.registry;
             let state = |name: &str| {
                 registry
                     .default_state(name)
@@ -305,7 +305,7 @@ fn a_bulk_edits_second_removal_carries_the_chest_it_placed() {
             assert!(game.run_command(
                 "setblock 9 64 0 chest{Items:[{Slot:0b,id:\"minecraft:apple\",count:20}]}"
             ));
-            let registry = game.pack.assets.registry;
+            let registry = &game.pack.assets.registry;
             let state = |name: &str| {
                 registry
                     .default_state(name)
@@ -365,7 +365,7 @@ fn a_bulk_edits_second_removal_has_no_name_or_lock_from_the_first() {
             assert!(game.run_command(
                 r#"setblock 11 64 0 chest{CustomName:"Stash",lock:{items:"minecraft:diamond"}}"#
             ));
-            let registry = game.pack.assets.registry;
+            let registry = &game.pack.assets.registry;
             let state = |name: &str| {
                 registry
                     .default_state(name)
@@ -423,7 +423,7 @@ fn a_bulk_edit_gives_each_write_the_block_entity_made_for_it() {
         with_guests(|game| {
             open(game);
             assert!(game.run_command("setblock 12 64 0 chest[facing=east]"));
-            let registry = game.pack.assets.registry;
+            let registry = &game.pack.assets.registry;
             let state = |name: &str| {
                 registry
                     .default_state(name)
@@ -555,7 +555,7 @@ fn a_bulk_edit_reports_the_instance_it_removed_without_making_another() {
             .chunks
             .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
         super::Game::sync_block_change_causes();
-        let registry = game.pack.assets.registry;
+        let registry = &game.pack.assets.registry;
         let state = |name: &str| {
             registry
                 .default_state(name)
@@ -605,7 +605,8 @@ fn a_bulk_edit_reports_the_instance_it_removed_without_making_another() {
     });
 }
 
-/// A falling block's landing is the falling block's change: its entity, not `Unknown`.
+/// A falling block's landing is the falling block's change: its entity, not `Unknown`. So is the
+/// frogspawn that it breaks.
 #[test]
 #[ignore = "daily"]
 fn a_falling_blocks_landing_names_the_falling_block() {
@@ -632,6 +633,19 @@ fn a_falling_blocks_landing_names_the_falling_block() {
             let join = game.falling[0].join;
             let block = game.falling.extract(join).unwrap();
             let id = block.id;
+            assert!(game.run_command("setblock 7 65 0 frogspawn"));
+            game.falling_block_breaks(
+                &block,
+                vec![horizon_core::position::BlockPos::new(7, 65, 0)],
+            );
+            let broken = causes(&heard, [7, 65, 0]);
+            assert!(
+                matches!(
+                    broken.as_slice(),
+                    [_, BlockChangeCause::Entity { kind, .. }] if kind == "minecraft:falling_block"
+                ),
+                "{broken:?}"
+            );
             game.finish_falling_block(block, [7, 64, 0]);
             game.falling.retire_extracted(id, join);
             let causes = causes(&heard, [7, 64, 0]);

@@ -72,14 +72,18 @@ impl Game<'_> {
         }
     }
 
-    /// `PlayerList.respawn` after a death and after a first exit from the End: of the saved
+    /// `PlayerList.respawn` after a death and after a first exit from the End: of the mod
     /// compound only `PlayerPersisted` goes to the new player (NeoForge's
     /// `PlayerEvent.Clone` keeps that sub-compound). Called before the respawn's clone event.
     pub(in crate::game) fn keep_only_player_persisted(&mut self, conn: u32) {
         if let Some(host) = self.lan.as_mut() {
-            host.hub
-                .guests
-                .update_connection(conn, |g| keep_player_persisted(&mut g.saved));
+            host.hub.guests.update_connection(conn, |g| {
+                // ServerPlayer.restoreFrom never copies raidOmenPosition.
+                if let Some(Tag::Compound(data)) = &mut g.saved {
+                    data.remove(&"raid_omen_position".into());
+                }
+                keep_player_persisted(&mut g.saved);
+            });
         }
     }
 }

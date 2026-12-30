@@ -8,6 +8,7 @@ fn release(tag: &str, nightly: bool, asset: bool) -> Release {
         date: String::new(),
         time: String::new(),
         asset: asset.then(|| ("horizon.tar.gz".into(), 1)),
+        withdrawn: false,
         prerelease: false,
         minecraft: None,
         nightly: nightly.then(|| "nightly".into()),

@@ -416,8 +416,29 @@ fn row(item: Item, s: &Settings, screens: &[PackScreen]) -> Row<Item> {
     Row::new(item, name, value).about(description(item, s, screens))
 }
 
-/// The pack list, and Horizon's own setting beside it.
-fn pack_sheet(s: &Settings) -> Sheet<Tab, Item> {
+fn refused_row(s: &Settings, refused: Option<&(String, String)>, i: u16) -> bool {
+    let Some((id, file)) = refused else {
+        return false;
+    };
+    s.horizon.shader_pack == *id
+        && s.shader_packs.get(usize::from(i)).is_some_and(|pack| {
+            // A refreshed list uses the filename as key when the manifest stops parsing.
+            pack.kind == Kind::Horizon
+                && (pack.key == *id
+                    || (id.starts_with("horizon:") && pack.key == *file && pack.file == *file))
+        })
+}
+
+pub(crate) fn shadow_cache_reason(cacheable: bool) -> Option<&'static str> {
+    (!cacheable).then_some("Load a world with a pack that supports Shadow Cache.")
+}
+
+/// The pack list and Horizon's own settings beside it.
+fn pack_sheet(
+    s: &Settings,
+    cacheable: bool,
+    refused: Option<&(String, String)>,
+) -> Sheet<Tab, Item> {
     let packs = (0..s.shader_packs.len()).map(|i| Item::Pack(i as u16));
     let installed = packs.chain([Item::Folder]);
     let about = lang::get(if s.shader_packs.is_empty() {
@@ -428,12 +449,24 @@ fn pack_sheet(s: &Settings) -> Sheet<Tab, Item> {
     let groups = vec![
         Group {
             name: INSTALLED,
-            rows: installed.map(|item| row(item, s, &[])).collect(),
+            rows: installed
+                .map(|item| {
+                    if let Item::Pack(i) = item
+                        && refused_row(s, refused, i)
+                    {
+                        let pack = &s.shader_packs[usize::from(i)];
+                        return Row::new(item, pack.title.clone(), Value::Switch(false)).about(
+                            lang::get("Shader pack refused. Press to clear the selection."),
+                        );
+                    }
+                    row(item, s, &[])
+                })
+                .collect(),
         },
         Group {
             name: BUILT_IN,
             rows: vec![
-                row(Item::ShadowCache, s, &[]),
+                row(Item::ShadowCache, s, &[]).inactive(shadow_cache_reason(cacheable)),
                 row(Item::RayTracing, s, &[]),
             ],
         },
@@ -508,8 +541,10 @@ pub(crate) struct ShaderScreen {
     written: BTreeMap<String, BTreeMap<String, String>>,
     /// What the renderer's ray tracing is to a pack that asks for it (`OptionsUi::draw`).
     pub(crate) rays: Option<RayStatus>,
+    pub(crate) cacheable_shadows: bool,
     /// Whether a shader pack is currently compiling in the background (`OptionsUi::draw`).
     pub(crate) loading: bool,
+    pub(crate) refused: Option<(String, String)>,
 }
 
 impl ShaderScreen {
@@ -613,7 +648,9 @@ impl shell::Screen for ShaderScreen {
             packs,
             options,
             self.rays,
+            self.cacheable_shadows,
             self.loading,
+            &self.refused,
             self.pending(s),
         ))
     }
@@ -622,7 +659,7 @@ impl shell::Screen for ShaderScreen {
     fn sheets(&self, s: &Settings) -> Vec<Sheet<Tab, Item>> {
         let screens = screens(s);
         let pending = self.pending(s);
-        let mut sheets = vec![pack_sheet(s)];
+        let mut sheets = vec![pack_sheet(s, self.cacheable_shadows, self.refused.as_ref())];
         for (i, screen) in screens.iter().enumerate() {
             let about = if pending {
                 lang::get(PENDING)
@@ -661,11 +698,12 @@ impl shell::Screen for ShaderScreen {
                 let Some(p) = s.shader_packs.get(usize::from(i)) else {
                     return Vec::new();
                 };
-                let next_pack = if s.horizon.shader_pack == p.key {
-                    String::new()
-                } else {
-                    p.key.clone()
-                };
+                let next_pack =
+                    if s.horizon.shader_pack == p.key || refused_row(s, self.refused.as_ref(), i) {
+                        String::new()
+                    } else {
+                        p.key.clone()
+                    };
                 self.pick_pack(s, next_pack)
                     .into_iter()
                     .map(Output::Event)

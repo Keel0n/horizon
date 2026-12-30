@@ -48,6 +48,10 @@ impl Game<'_> {
     /// Allow the input method only while a text box has focus.
     pub(super) fn sync_ime(&mut self) {
         let want = self.text_field_focused();
+        // ios: while a controller plays, its own on-screen keyboard types and the system one
+        // stays away; a finger on the screen takes over from the pad and brings it up.
+        #[cfg(target_os = "ios")]
+        let want = want && self.touch_wants_keyboard() && !self.pad.in_use;
         if want != self.ime_allowed
             && let Some(window) = &self.window
         {
@@ -181,7 +185,7 @@ impl Game<'_> {
                 Screen::CommandBlock => self.command_block_type(text),
                 Screen::Social => self.social_type(text),
                 Screen::DebugOptions => self.debug_options_type(text),
-                Screen::Options => self.ui.options.type_text(&self.gui.atlas, text),
+                Screen::Options => self.options_type_text(text),
                 Screen::WorldOptions => self.world_options_text(Some(text)),
                 Screen::BlockEditor => self.block_editor_type(text),
                 Screen::Inventory | Screen::Creative if self.mod_browser_typing() => {

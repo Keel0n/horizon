@@ -155,17 +155,29 @@ files on every server data load, merged as your own maps are, and each load repl
 
 - `neoforge:flammable` (`ignite_odds`, `burn_odds`): fire asks a mod's fire hook first, then this
   map, then vanilla's table. Burn odds are clamped to 300, as a hook's answer is.
-- `neoforge:oxidizables` (`next_oxidation_stage`): the stage a random tick weathers a block to, its
-  properties kept. A mapped block weathers only where the game's weathering already ticks it
-  (vanilla's copper blocks), so naming another block does not make it age by itself.
-- `neoforge:waxables` (`waxed`): the twin honeycomb waxes a block to, for the player's honeycomb
-  and the dispenser's, its properties kept.
+- `neoforge:oxidizables` (`next_oxidation_stage`, optional `generate_block_transform`): the stage a
+  random tick weathers a block to, its properties kept. A mapped block weathers only where the
+  game's weathering already ticks it (vanilla's copper blocks), so naming another block does not
+  make it age by itself. `generate_block_transform` false still weathers forward and still
+  records the inverse step, so lightning still steps back through it, but that entry gives the
+  axe no mapped scrape step back from it. When another entry shares the stage, the axe takes the
+  entry that generates a transform; the axe's own transform table can still apply to a block it
+  already knows.
+- `neoforge:waxables` (`waxed`, optional `generate_block_transform`): the twin honeycomb waxes a
+  block to, for the player's honeycomb and the dispenser's, its properties kept.
+  `generate_block_transform` false still waxes forward, and the twin still counts as waxed, but
+  that entry gives the axe no mapped wax-off from it. When another entry shares the twin, the axe
+  takes the entry that generates a transform; the axe's own transform table can still apply to a
+  block it already knows.
 
 The axe reads the inverse maps before its own transform table: the oxidation inverse scrapes one
-stage back, the waxing inverse takes the wax off. They are derived from the forward maps on every
-load, never declared. Where several blocks share a next stage or a waxed twin, the one with the
-lowest block registry id is the one given back. That is a Horizon choice: NeoForge keeps whichever
-its map iteration met last.
+stage back, the waxing inverse takes the wax off. They are derived on every load from all forward
+map entries, never declared. The axe only steps from entries whose `generate_block_transform` is
+absent or true. Where several blocks share a next stage or a waxed twin, the one with the lowest
+block registry id among all entries is the one the full inverse gives back, and the one among
+those that generate a transform is the one the axe gives back. That is a Horizon choice: NeoForge
+keeps whichever its map iteration met last. A present `generate_block_transform` that is not a
+boolean skips the whole entry with a warning naming the map and the block.
 
 Random-tick oxidation, honeycomb, dispenser waxing and the axe each move exactly one step, so a
 chain that loops only alternates there. Lightning resets a struck block along the whole oxidation
@@ -200,7 +212,8 @@ several under `transformers`:
 provider with its predicates, `disallowed_faces`, `sound`, `particle`, `loot`, `drop_strategy`,
 `item_damage_per_use` and the rest.
 
-- The transformer's own list comes first; the block's entry counts where nothing there matched.
+- The transformer's own list comes first, then `neoforge:block_transform_appenders`, then the
+  block's entry where nothing earlier matched.
 - An entry applies only to the block it is attached to, even where its provider would match others.
   A tag as the key is refused.
 - Files merge by transformer: a later pack's hoe entry leaves an earlier pack's axe entry alone. A
@@ -208,8 +221,31 @@ provider with its predicates, `disallowed_faces`, `sound`, `particle`, `loot`, `
 - An entry that can't be read is left out with an error in the log; the others still load.
 - Horizon clients get the map, so they predict the use.
 
-`generate_block_transform` and `block_transform_appenders` are not read
-yet ([arismoko/horizon#3359](https://github.com/arismoko/horizon/issues/3359)).
+`neoforge:block_transform_appenders` adds transforms to a `minecraft:block_transformer` entry
+itself. The file is `data/neoforge/data_maps/block_transformer/block_transform_appenders.json`
+(contributed files use `data_maps/neoforge:block_transformer/block_transform_appenders`). The
+value is a bare list of the same `BlockTransformData` entries a transformer file holds, with no
+`entries` object around it:
+
+```json
+{ "values": { "minecraft:axe": [
+  { "block_state_provider": { "type": "minecraft:rule_based", "rules": [
+      { "if_true": { "type": "minecraft:matching_blocks", "blocks": "#mymod:axe_transformable" },
+        "then": { "id": "mymod:transformed_block" } } ] },
+    "sound": "minecraft:item.axe.strip", "item_damage_per_use": 1 } ] } }
+```
+
+- Files merge by appending lists: a later pack's entries follow an earlier pack's for the same
+  transformer. A per-entry `replace` takes that transformer over; a `remove` drops the whole
+  value. Pack order is the append order, and the first entry whose face and provider match wins.
+- The transformer's own list still comes first; appenders run next; transformables last. The
+  axe's derived scrape and wax-off steps keep their current precedence.
+- An empty list is valid and appends nothing. A value that is not a list, or an entry that
+  cannot bind or cannot be sent to clients, is left out with an error; sibling entries and
+  other transformers still load, and a later pack's non-list value leaves an earlier pack's
+  list for that transformer in place. A file with only `remove` (no `values`) still applies.
+- A tag key expands to that tag's transformer ids. A key the registry does not hold never fires.
+- Horizon clients get the map, so they predict the use. A reload replaces the bound store.
 
 `host.biome_key("minecraft:plains")` resolves a `BiomeKey` in the installed
 server world registry. Its `id(host)` returns `Ok(canonical_id)`, and

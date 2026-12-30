@@ -55,8 +55,8 @@ impl crate::TooltipAppender for TooltipAppenderPart {
 }
 
 /// The tooltip appenders the mods registered, in registration order.
-pub fn tooltip_appenders() -> &'static [TooltipAppenderPart] {
-    installed().map_or(&[], |installed| &installed.keys.tooltip_appenders)
+pub fn tooltip_appenders() -> impl std::ops::Deref<Target = [TooltipAppenderPart]> {
+    installed_field(&[][..], |installed| &installed.keys.tooltip_appenders)
 }
 /// What answers an item capability for one item: given where the stack lives, its handler, or
 /// none to leave it to the next provider. A closure is one.
@@ -119,7 +119,7 @@ impl dyn Registrar + '_ {
             key.name,
             item,
             false,
-            ItemProviderOf::of(Arc::new(provider)),
+            ItemProviderOf::of(Arc::new(provider)).crossing(key.crossing.as_ref()),
         );
     }
     /// `item_capability`, asked ahead of the game's own provider.
@@ -129,7 +129,12 @@ impl dyn Registrar + '_ {
         item: &str,
         provider: impl Fn(&mut dyn ServerHost, &ItemPlace) -> Option<Box<T>> + Send + Sync + 'static,
     ) {
-        self.provide_item_capability(key.name, item, true, ItemProviderOf::of(Arc::new(provider)));
+        self.provide_item_capability(
+            key.name,
+            item,
+            true,
+            ItemProviderOf::of(Arc::new(provider)).crossing(key.crossing.as_ref()),
+        );
     }
 }
 
@@ -249,7 +254,8 @@ impl ItemsCapabilityProviders for InstalledProviders {
     }
 
     fn place_provider(&self, name: &str) -> Option<(Arc<dyn PlaceProvider>, &'static str)> {
-        let part = installed()?.keys.place_providers.get(name)?;
+        let table = installed()?;
+        let part = table.keys.place_providers.get(name)?;
         crate::mod_index_on(part.mod_index).then(|| (part.provider.clone(), part.mod_id))
     }
 }

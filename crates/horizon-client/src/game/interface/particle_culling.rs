@@ -26,8 +26,11 @@ impl Game<'_> {
         camera: glam::DVec3,
     ) -> ParticleOcclusionContext<'_> {
         let at = camera.to_array().map(|value| value.floor() as i32);
-        let camera_inside_opaque =
-            state_is_opaque(self.res.facts().get(self.world.block(at[0], at[1], at[2])));
+        let camera_inside_opaque = state_is_opaque(
+            self.res
+                .facts()
+                .get(self.world.drawn_block(at[0], at[1], at[2])),
+        );
         let mode =
             if self.model_packs_are_vanilla() && self.player.is_some() && !camera_inside_opaque {
                 self.settings.horizon.particle_culling

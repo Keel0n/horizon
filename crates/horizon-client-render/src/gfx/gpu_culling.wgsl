@@ -497,8 +497,7 @@ struct ScanOut {
     total: vec4<u32>,
 }
 
-// SUBGROUP_SCAN_START
-fn wg_reduce_sum(vals: vec4<u32>, lane: u32, sg_lane: u32, sg_size: u32) -> vec4<u32> {
+fn wg_reduce_sum(vals: vec4<u32>, lane: u32) -> vec4<u32> {
     partial[lane] = vals;
     workgroupBarrier();
     for (var step = 128u; step > 0u; step >>= 1u) {
@@ -512,7 +511,7 @@ fn wg_reduce_sum(vals: vec4<u32>, lane: u32, sg_lane: u32, sg_size: u32) -> vec4
     return res;
 }
 
-fn wg_exclusive_scan(vals: vec4<u32>, lane: u32, sg_lane: u32, sg_size: u32) -> ScanOut {
+fn wg_exclusive_scan(vals: vec4<u32>, lane: u32) -> ScanOut {
     partial[lane] = vals;
     workgroupBarrier();
     for (var step = 1u; step < 256u; step <<= 1u) {
@@ -529,14 +528,13 @@ fn wg_exclusive_scan(vals: vec4<u32>, lane: u32, sg_lane: u32, sg_size: u32) -> 
     workgroupBarrier();
     return ScanOut(excl, total);
 }
-// SUBGROUP_SCAN_END
 
 // One workgroup per page: scans all 4 distance bands together in a single
 // workgroup scan with stride-1 coalesced global accesses per band.
 // Band 0's draws land first in the page's contiguous draw region,
 // then band 1's, band 2's, and band 3's; within each band draws stay in
 // deterministic id order.
-fn scan_page(page: u32, lane: u32, phase: u32, sg_lane: u32, sg_size: u32) {
+fn scan_page(page: u32, lane: u32, phase: u32) {
     let blocks = (params.ids + BLOCK - 1u) / BLOCK;
     let base0 = block_base(page, 0u, phase, blocks);
     let base1 = base0 + blocks;
@@ -555,7 +553,7 @@ fn scan_page(page: u32, lane: u32, phase: u32, sg_lane: u32, sg_size: u32) {
                 atomicLoad(&counts[base3 + lane]),
             );
         }
-        let scan_res = wg_exclusive_scan(vals, lane, sg_lane, sg_size);
+        let scan_res = wg_exclusive_scan(vals, lane);
         let totals = scan_res.total;
         let band_bases = vec4<u32>(
             0u,
@@ -607,7 +605,7 @@ fn scan_page(page: u32, lane: u32, phase: u32, sg_lane: u32, sg_size: u32) {
             );
         }
     }
-    let page_totals = wg_reduce_sum(totals, lane, sg_lane, sg_size);
+    let page_totals = wg_reduce_sum(totals, lane);
     var running = vec4<u32>(
         0u,
         page_totals.x,
@@ -627,7 +625,7 @@ fn scan_page(page: u32, lane: u32, phase: u32, sg_lane: u32, sg_size: u32) {
                 atomicLoad(&counts[base3 + b]),
             );
         }
-        let scan_res = wg_exclusive_scan(vals, lane, sg_lane, sg_size);
+        let scan_res = wg_exclusive_scan(vals, lane);
         if b < blocks {
             let starts = running + scan_res.excl;
             if vals.x > 0u {
@@ -661,7 +659,7 @@ fn scan_page(page: u32, lane: u32, phase: u32, sg_lane: u32, sg_size: u32) {
 
 @compute @workgroup_size(256)
 fn scan(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
-    scan_page(group.x, lane, 0u, 0u, 1u);
+    scan_page(group.x, lane, 0u);
 }
 
 var<workgroup> held: array<u32, 64>;

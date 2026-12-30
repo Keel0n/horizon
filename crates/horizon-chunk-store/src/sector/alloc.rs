@@ -152,7 +152,6 @@ mod tests {
         assert_eq!(a.alloc(2).unwrap(), 6);
         a.free(8, 2);
         a.free(12, 4);
-        assert_eq!(a.end, 10.min(a.end));
         assert_eq!(a.end, 8);
         assert_eq!(a.alloc(3).unwrap(), 8);
         assert_eq!(a.end, 11);

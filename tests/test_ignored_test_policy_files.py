@@ -114,9 +114,16 @@ class PolicyFiles(unittest.TestCase):
     def test_each_needs_test_runs_alone_and_must_report_one_pass(self):
         self.write("wasm-fixture.txt",
                    "pkg a::one VAR needs\npkg-lib b::two VAR needs-plain\npkg c::three VAR needs\npkg d::other OTHER needs\n")
-        one_pass = "test result: ok. 1 passed; 0 failed; 0 ignored;\n"
+        def one_pass(name):
+            return (f"running 1 test\ntest {name} ... ok\n\n"
+                    "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; "
+                    "8 filtered out; finished in 0.00s\n")
+
+        zero = ("running 0 tests\n\n"
+                "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; "
+                "9 filtered out; finished in 0.00s\n")
         # Passes; matches nothing; reports its pass but the process exits non-zero (a crash after the summary).
-        runs = iter([(one_pass, 0), ("test result: ok. 0 passed; 0 failed; 0 ignored;\n", 0), (one_pass, 101)])
+        runs = iter([(one_pass("a::one"), 0), (zero, 0), (one_pass("c::three"), 101)])
         commands = []
 
         class Process:

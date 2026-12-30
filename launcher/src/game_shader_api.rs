@@ -32,7 +32,7 @@ const MAX_REPLY: usize = 64 * 1024;
 
 /// The folder, its shader lines and its lazy Wasm compatibility snapshot. No folder: every
 /// folder's operations go by these lines (a test's game). The last one is an installed game that
-/// didn't say its lines, the launcher's own line standing in ([`said`]).
+/// could not be played or did not say its lines, the launcher's own line standing in ([`said`]).
 type Current = (Option<PathBuf>, Vec<String>, Rc<Target>, Option<Game>);
 
 /// Only workers may open SDK records or read cached calls.
@@ -75,6 +75,7 @@ impl Drop for Operation {
 /// modpack into its own profile) it goes by its own folder's game until it ends, and the outer
 /// one's game comes back. A game that gave no answer before is asked again first (off the
 /// window's thread), so what the operation picks goes by its answer once it gives one.
+/// A folder without an instance uses the launcher's default game.
 pub fn for_home(home: &Path) -> Operation {
     let same = OPERATION.with(|current| {
         let current = current.borrow();
@@ -85,13 +86,19 @@ pub fn for_home(home: &Path) -> Operation {
     if same {
         return Operation { outer: None };
     }
-    let version = version_of(home);
+    let (version, blocked) = crate::instances::list()
+        .into_iter()
+        .find(|instance| instance.home == home)
+        .map_or_else(
+            || (crate::backend::resolve_version(None).ok(), None),
+            |instance| version_of(&instance),
+        );
     let (lines, unsaid) = of_game(version.clone(), true);
     begin((
         Some(home.to_owned()),
         lines,
         Rc::new(Target::new(version)),
-        unsaid,
+        blocked.or(unsaid),
     ))
 }
 
@@ -113,9 +120,8 @@ fn begin(operation: Current) -> Operation {
 }
 
 /// The shader API lines served by the game the running operation is for ([`for_home`]); outside
-/// one, by the game the selected instance plays. With no game installed yet, or one that
-/// doesn't say, the line this launcher's own build serves; a shader pack is not installed by
-/// that line for a game that is installed ([`said`]).
+/// one, by the game the selected instance plays. When no playable game answers, previews use
+/// the line this launcher's own build serves. Installs check the answer separately ([`said`]).
 pub fn served() -> Vec<String> {
     if let Some((_, lines, ..)) = OPERATION.with(|current| current.borrow().clone()) {
         return lines;
@@ -128,9 +134,9 @@ pub fn served() -> Vec<String> {
 }
 
 /// Whether the installed game the running operation is for (outside one, the selected
-/// instance's) said its lines itself. One that didn't (it was slow, failed, or is too old to
-/// say) is not taken to serve the launcher's own line: a shader pack picked by that line could
-/// replace one the game runs with one it refuses. The next operation asks that game again.
+/// instance's) said its lines itself. Install requires an answer when an installed game is
+/// configured, even if it cannot currently be played: a shader pack picked by the launcher's
+/// own line could replace one the game runs with one it refuses.
 pub fn said() -> Result<(), String> {
     let unsaid = OPERATION
         .with(|current| {
@@ -140,12 +146,8 @@ pub fn said() -> Result<(), String> {
                 .map(|(.., unsaid)| unsaid.is_some())
         })
         .unwrap_or_else(|| {
-            of_game(
-                crate::instances::selected().resolve_version(None).ok(),
-                false,
-            )
-            .1
-            .is_some()
+            let (version, blocked) = version_of(&crate::instances::selected());
+            blocked.is_some() || of_game(version, false).1.is_some()
         });
     match unsaid {
         true => Err("the installed game didn't say which shader API it serves. Try again".into()),
@@ -153,16 +155,18 @@ pub fn said() -> Result<(), String> {
     }
 }
 
-/// The installed version the instance playing in `home` plays. A folder no instance plays in
-/// yet (a modpack's profile being installed) gets the launcher's version, as a new instance
-/// does.
-fn version_of(home: &Path) -> Option<String> {
-    match crate::instances::list()
-        .into_iter()
-        .find(|i| i.home == home)
-    {
-        Some(instance) => instance.resolve_version(None).ok(),
-        None => crate::backend::resolve_version(None).ok(),
+/// The version the instance can play, or its configured installed game if Play is blocked.
+fn version_of(instance: &crate::instances::Instance) -> (Option<String>, Option<Game>) {
+    match instance.resolve_version(None) {
+        Ok(tag) => (Some(tag), None),
+        Err(_) => {
+            let installed = crate::backend::installed();
+            let settings = crate::backend::Settings::load();
+            let blocked = instance
+                .installed_version(&installed, settings.selected.as_deref())
+                .map(|tag| game_of(&tag));
+            (None, blocked)
+        }
     }
 }
 

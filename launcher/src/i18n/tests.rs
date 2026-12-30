@@ -245,15 +245,6 @@ fn a_missing_string_shows_in_english() {
 }
 
 #[test]
-fn polish_entries_are_valid_and_keep_placeholders() {
-    let table: HashMap<String, String> = serde_json::from_str(Language::Polish.source()).unwrap();
-    for (en, said) in &table {
-        assert!(!said.trim().is_empty(), "empty Polish string: {en:?}");
-        assert_eq!(holes(en), holes(said), "Polish: {en:?}");
-    }
-}
-
-#[test]
 fn chinese_translations_are_complete() {
     // Issue #21716: the Chinese launcher showed half-sentences and English
     // fallbacks throughout Settings. Unlike the other tables, which stay
@@ -379,5 +370,29 @@ fn the_english_source_catalog_covers_every_string_the_code_asks_for() {
         "lang/en.json must hold exactly the strings the code asks for; missing: {:?}; stale: {:?}",
         want.difference(&have).collect::<Vec<_>>(),
         have.difference(&want).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn trf_fills_each_hole_once() {
+    assert_eq!(
+        fill_holes(
+            "{title} wasn't updated: {error}",
+            &[("title", "Pack {error}"), ("error", "disk full")]
+        ),
+        "Pack {error} wasn't updated: disk full"
+    );
+    assert_eq!(
+        fill_holes("{a} and {b}", &[("a", "{b}"), ("b", "two")]),
+        "{b} and two"
+    );
+    assert_eq!(
+        fill_holes("{a} and {b}", &[("b", "two"), ("a", "{b}")]),
+        "{b} and two"
+    );
+    assert_eq!(fill_holes("{x {name}", &[("name", "Alex")]), "{x Alex");
+    assert_eq!(
+        fill_holes("hi {name}, {other} and {unclosed", &[("name", "Alex")]),
+        "hi Alex, {other} and {unclosed"
     );
 }

@@ -340,13 +340,17 @@ impl Snapshot {
     }
 }
 
-fn fingerprint(registry: &BlockRegistry, root: &Path) -> io::Result<[u8; 32]> {
-    snapshots::fingerprint(LABEL, VERSION, registry, root)
+fn fingerprint(
+    registry: &BlockRegistry,
+    root: &Path,
+    key_use: snapshots::KeyUse,
+) -> io::Result<[u8; 32]> {
+    snapshots::fingerprint(LABEL, VERSION, registry, root, key_use)
 }
 
 pub(super) fn load_in(dir: &Path, root: &Path, registry: &BlockRegistry) -> Option<BlockFacts> {
     let expanded = snapshots::read(dir, FILE_NAME, MAGIC, VERSION, || {
-        fingerprint(registry, root)
+        fingerprint(registry, root, snapshots::KeyUse::Find)
     })?;
     let snapshot: Snapshot = postcard::from_bytes(&expanded).ok()?;
     snapshot.restore(registry).ok()
@@ -373,19 +377,20 @@ fn store_in(
 pub(super) fn store_in_background(
     dir: &Path,
     root: &Path,
-    registry: &'static BlockRegistry,
+    registry: &BlockRegistry,
     facts: &BlockFacts,
     stamps_before: &snapshots::SourceStamps,
 ) -> io::Result<()> {
     let snapshot = capture(registry, facts)?;
     let (dir, root, stamps_before) = (dir.to_owned(), root.to_owned(), stamps_before.clone());
+    let registry = registry.clone();
     let pending = horizon_core::background_writes::begin();
     note_write_started();
     let spawned = std::thread::Builder::new()
         .name("block-facts-snapshot".into())
         .spawn(move || {
             let (_pending, _local_pending) = (pending, PendingWrite);
-            let written = write_checked(&dir, &root, registry, &snapshot, &stamps_before);
+            let written = write_checked(&dir, &root, &registry, &snapshot, &stamps_before);
             if let Err(error) = written {
                 log::debug!("block facts snapshot not written: {error}");
             }
@@ -453,7 +458,7 @@ fn write_checked(
     snapshot: &Snapshot,
     stamps_before: &snapshots::SourceStamps,
 ) -> io::Result<()> {
-    let fingerprint = fingerprint(registry, root)?;
+    let fingerprint = fingerprint(registry, root, snapshots::KeyUse::Store)?;
     if snapshots::source_stamps(root)? != *stamps_before {
         return Err(invalid("block sources changed during load"));
     }

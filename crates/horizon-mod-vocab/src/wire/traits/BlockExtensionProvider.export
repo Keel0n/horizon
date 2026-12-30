@@ -1,0 +1,1 @@
+A block or block entity provider of a `#[mod_api::extension]` capability as it crosses between native and wasm mods.

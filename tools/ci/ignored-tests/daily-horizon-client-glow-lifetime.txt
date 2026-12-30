@@ -1,0 +1,2 @@
+# A glow set by a server ends with its entity (#27992); needs prepared client resources.
+horizon-client game::remote::dimension_transition_tests::a_glow_ends_with_the_entity_that_had_it lib daily resources

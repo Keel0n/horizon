@@ -1,6 +1,7 @@
 """The Cargo timings summary reads the report Cargo writes and ranks units by duration."""
 import importlib.util
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -67,6 +68,21 @@ class CargoTimingsTests(unittest.TestCase):
             "     7.0s start=    0.0s a lib (build)",
             "     5.0s start=    0.0s b lib (build)",
         ])
+
+    def test_cli_reads_utf8_reports_with_unicode_package_names(self):
+        unit = {"name": "\u0141probe", "target": "lib", "mode": "build", "start": 0.0, "duration": 3.0}
+        with tempfile.TemporaryDirectory() as tmp:
+            report = Path(tmp) / "cargo-timing.html"
+            report.write_text(f"const UNIT_DATA = {json.dumps([unit], ensure_ascii=False)};", encoding="utf-8")
+            for encoding, name in (("utf-8", "\u0141probe"), ("cp1252", r"\u0141probe")):
+                with self.subTest(encoding=encoding):
+                    result = subprocess.run(
+                        [sys.executable, str(ROOT / "tools/ci/cargo_timings.py"), str(report)],
+                        env={**os.environ, "PYTHONUTF8": "0", "PYTHONIOENCODING": f"{encoding}:strict"},
+                        encoding=encoding, capture_output=True,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn(f"{name} lib (build)", result.stdout)
 
     def test_the_command_line_rejects_a_negative_top_with_an_argument_error(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -23,7 +23,7 @@ fn isolated() -> bool {
 }
 
 fn fixture() -> (tempfile::TempDir, PathBuf) {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::runtime_leases::real_tempdir();
     drop(Registry::with_release(root.path(), crate::locks::Release::Close).unwrap());
     let path = root.path().join("run-records").join("a".repeat(64));
     std::fs::create_dir_all(&path).unwrap();

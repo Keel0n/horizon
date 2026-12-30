@@ -18,6 +18,7 @@ Horizon's own format.
 | Format, stages, check | `crates/horizon-shader-api` | API 0.2, final (preview) |
 | Authoring tool | `horizon-shader` (same crate) | `new`, `check`, `pack` |
 | Templates | `crates/horizon-shader-api/templates/` | post, sky, material |
+| Built-in pack | `crates/horizon-shader-api/packs/clear_view` | Clear View, a one-pass grade in the game's own list, off until picked |
 | Example pack | `crates/horizon-shader-api/packs/golden_hour` | a warm sky and two post passes |
 | Horizon's HDR look as a pack | `crates/horizon-shader-api/packs/horizon_hdr` | material, entity and tonemap stages over the look file the renderer itself starts with |
 | In the game: every stage | Options > Video Settings > Shaders > Shader Packs | sky, material, post passes, hot reload |
@@ -50,6 +51,9 @@ my_pack 0.1.0 (shader API 0.2): FAILED
 ```
 
 `--json` prints the same for tools (`ok`, `id`, `version`, `api`, `sha256`, `stages`, `problems`).
+Successful checks also report `buffer_bytes` and `fixed_texture_bytes`, including zero in JSON.
+These are the declared costs against the two resource limits. Fixed textures count both versions.
+The totals exclude scaled targets and do not measure GPU memory use.
 
 ## Trying a pack in the game
 
@@ -609,6 +613,7 @@ description = "Shadows and the light of blocks."   # the tooltip of the button o
 items = ["shadow_softness", "block_light"]
 ```
 
+A pack can declare up to 256 pages with up to 64 items each, counting links and empty slots.
 Every page has to be reached from the first and every option has to be on a page, or the check refuses the pack.
 
 Each `[[options]]` entry is a WGSL `override` of the same name, set when the game builds the pipeline: no text
@@ -621,6 +626,27 @@ override saturation: f32 = 1.15;   // type = "float"; bool → bool, int → i32
 The game shows the options on the pack's settings screen. Branches on an option are on a constant, so the GPU
 skips the side that isn't taken.
 
+To control which terrain fragments cast shadows, set `file = "caster.wgsl"` in `[shadow]`.
+The file below changes the translucent cutoff and keeps the usual solid coverage and transmission.
+Only `discard` rejects a fragment. Returning zero alpha still writes depth, including for solid casters.
+See [terrain shadow fragments](api/shaders-reference-0.2.md#terrain-shadow-fragments) for the inputs.
+
+```wgsl
+fn shadow(input: ShadowInput) -> vec4<f32> {
+    if input.translucent {
+        if input.sprite.a < 0.3 { discard; }
+    } else if !input.covered { discard; }
+    return input.transmission;
+}
+```
+
+For light shafts that need the sprite separately from tinted transmission, set `sprite = true` in
+`[shadow]`. In a raster or compute post pass, when `frame.has_shadow != 0u`, use
+`textureLoad(horizon_shadow_sprite, p, 0)` at the same texel `p` as `shadow_color`. It gives the nearest
+surviving translucent terrain sample before tint and colour conversion, with its sampled alpha even on
+water. Empty texels are transparent black. This adds one RGBA16Float map (32 MiB at 2048²).
+Older API 0.2 builds reject the new key. Omit it to keep the original layout.
+
 The shadow map is most of what a pack with `[shadow]` costs: each frame the terrain in the light's square is drawn again.
 Options can size it, so players pick their own quality. While `option` is off there is no map and no shadow pass
 (`frame.has_shadow` reads 0); `resolution_option` and `distance_option` name an `int` option, or a `choice` whose values
@@ -628,6 +654,17 @@ are numbers, whose value replaces `resolution` or `distance`, checked against th
 at the new size. These two need no `override` in your WGSL: the frame has the map's size. `entities_option`
 names a `bool` option that lets entities cast into the map while it is on (a "mob shadows" switch): while it is off the
 map holds the terrain alone and entities get vanilla's round shadows back. It needs no `override` either.
+
+Set `entity_file = "caster.wgsl"` in `[shadow]` to choose which opaque entity fragments cast,
+including retained block entities. The standalone file declares only one function. Its atlas
+sample and UV, vertex alpha and default decision (`sprite.a * alpha >= 0.5`) are available
+before depth is written. Unlit overlays stay excluded. The entities switch still applies.
+
+```wgsl
+fn entity_shadow(input: EntityShadowInput) -> bool {
+    return input.covered && input.uv.y > 0.25;
+}
+```
 
 ```toml
 [shadow]

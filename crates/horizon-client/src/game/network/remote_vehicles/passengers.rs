@@ -175,11 +175,13 @@ impl Game<'_> {
             }
         }
         let aboard = riders.contains(&me);
-        if aboard && let Some(r) = self.remote.as_mut() {
-            r.first_passenger = accepted.first() == Some(&me);
-            r.passenger_index = accepted.iter().position(|&p| p == me).unwrap_or(0);
+        // Also when a passenger of the player's own vehicle moved to this one.
+        if let Some(r) = self.remote.as_mut() {
+            r.refresh_passenger_index();
         }
         if aboard {
+            // The seat places the player now: an unsent move of a client mod's is gone.
+            self.drop_local_position_base();
             if let Some((mount_yaw, mount_pitch)) = equine_view {
                 snap_entity_rotation(
                     &mut self.yaw,

@@ -1,0 +1,4 @@
+horizon-client game::item_attack_tests::spear_stab_delivers_hurt_enemy_to_the_equipped_part lib daily resources
+horizon-client game::spear_dragon_tests::spear_jab_and_charge_break_a_vulnerable_crystal_without_wear lib daily resources
+horizon-client game::spear_dragon_tests::removing_a_crystal_during_a_jab_spares_its_neighbor lib daily resources
+horizon-client game::enchant_effect_dispatch_tests::a_spear_jab_tells_the_enchantment_which_crystal_broke lib daily resources

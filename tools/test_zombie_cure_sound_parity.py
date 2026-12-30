@@ -5,7 +5,6 @@ The real method runs on a recording ClientLevel, without an audio device or
 prepared game resources. Compare sound names, coordinates, volume/pitch bits,
 and the entity random afterwards, including silent mobs.
 """
-import json
 import os
 from pathlib import Path
 import platform

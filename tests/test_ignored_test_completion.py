@@ -25,9 +25,27 @@ def summary(passed=0, failed=0, ignored=0):
 
 class IgnoredTests(unittest.TestCase):
     def run_output(self, output, code=0):
-        with patch.object(ignored_tests.subprocess, "run", return_value=subprocess.CompletedProcess([], code, output)), contextlib.redirect_stdout(io.StringIO()) as log:
+        # Synthetic Cargo output must not become a cached result of a Git source lookup.
+        with patch.object(ignored_tests.subprocess, "run", return_value=subprocess.CompletedProcess([], code, output)), \
+                patch.object(ignored_tests, "tracked_rust_paths", return_value=set()), \
+                patch.object(ignored_tests, "source_lines", return_value=None), \
+                contextlib.redirect_stdout(io.StringIO()) as log:
             result = ignored_tests.run("example", [])
         return result, log.getvalue()
+
+    def test_mocked_run_does_not_hide_a_later_tracked_panic_location(self):
+        ignored_tests.tracked_rust_paths.cache_clear()
+        ignored_tests.source_lines.cache_clear()
+        self.addCleanup(ignored_tests.tracked_rust_paths.cache_clear)
+        self.addCleanup(ignored_tests.source_lines.cache_clear)
+        self.run_output(target(1, "test broken ... FAILED\n"
+                               "thread 'broken' panicked at src/lib.rs:12:3:\n",
+                               summary(failed=1)), 101)
+        location = "crates/horizon-client-core/src/lib.rs:1:1"
+        with contextlib.redirect_stdout(io.StringIO()) as log:
+            ignored_tests.failure_diagnostics("test actual ... FAILED\n"
+                                              f"thread 'actual' panicked at {location}:\n")
+        self.assertIn(f"panicked at {location}", log.getvalue())
 
     def test_success_and_multiple_targets(self):
         output = target(1, "test first ... ok\n", summary(passed=1))
@@ -49,6 +67,19 @@ class IgnoredTests(unittest.TestCase):
         self.assertEqual(result, {"good": True, "bad": False})
         with patch.object(ignored_tests, "known_failures", return_value={("example", "bad"): None}), patch.object(ignored_tests, "run", return_value=result), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(ignored_tests.main(["example"]), 0)
+
+    def test_a_failure_whose_line_cannot_be_read_fails_the_run_beside_a_known_one(self):
+        known = "test known ... FAILED\n"
+        for line in ("child: test new ... FAILED\n", "test new ... child output\nFAILED\n", ""):
+            with self.subTest(line=line):
+                result, log = self.run_output(target(2, known + line, summary(failed=2)), 101)
+                self.assertIsNone(result)
+                self.assertIn("1 failed tests without a result line", log)
+        # In a later target too: each one's failures are counted apart.
+        output = target(1, known, summary(failed=1)) + target(1, "x test new ... FAILED\n", summary(failed=1))
+        self.assertIsNone(self.run_output(output, 101)[0])
+        # A test that reports twice, as one that reruns its own executable, is one failure.
+        self.assertEqual(self.run_output(target(1, known + known, summary(failed=1)), 101)[0], {"known": False})
 
     def test_plain_known_failure_that_passes_requires_removal(self):
         result, _ = self.run_output(target(1, "test repaired ... ok\n", summary(passed=1)))
@@ -244,7 +275,7 @@ class IgnoredTests(unittest.TestCase):
         self.assertEqual(execute.call_args.args, ("horizon-client-lib", [], 2, 3))
 
     def daily_main(self, shards, rows, run):
-        report = Path(tempfile.mkdtemp()) / "report.json"
+        report = Path(self.enterContext(tempfile.TemporaryDirectory())) / "report.json"
         with patch.object(ignored_tests, "known_failures", return_value={}), \
                 patch.object(ignored_tests, "harness_inputs", return_value={}), \
                 patch.object(ignored_tests, "listed_entries", return_value=rows), \

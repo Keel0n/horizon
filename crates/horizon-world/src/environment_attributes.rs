@@ -423,7 +423,7 @@ impl Attribute {
     }
 
     /// `EnvironmentAttribute.valueCodec`: the type's codec, then `AttributeRange.validate`.
-    fn value(&self, json: &Json) -> Result<Value, String> {
+    pub fn value(&self, json: &Json) -> Result<Value, String> {
         let value = match self.kind {
             Kind::Boolean => Value::Bool(boolean(json)?),
             Kind::TriState => Value::TriState(TriState::parse(json)?),
@@ -908,6 +908,15 @@ impl AttributeMap {
 
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    /// Whether both maps hold the same entries in the same order, every number to its bits: `==`
+    /// tells two functions apart, and the printed form 0.0 from -0.0.
+    pub fn same_entries(&self, other: &Self) -> bool {
+        self.0.len() == other.0.len()
+            && self.0.iter().zip(&other.0).all(|((a, x), (b, y))| {
+                a.id == b.id && x == y && format!("{x:?}") == format!("{y:?}")
+            })
     }
 
     pub fn get(&self, attribute: &Attribute) -> Option<&Entry> {

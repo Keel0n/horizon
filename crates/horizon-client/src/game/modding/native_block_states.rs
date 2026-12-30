@@ -1,7 +1,7 @@
 //! Block state ids and names, and item tags, for native mods:
 //! registry queries with no level, so they answer anywhere a host is given.
 use super::Game;
-use super::api_values::{TryIntoApi, TryIntoEngine, block_metadata_table};
+use super::api_values::{TryIntoApi, TryIntoEngine};
 use horizon_client::blocks::BlockFacts;
 use horizon_client::command::{Reader, args::Registries, block};
 use horizon_client::items::{ItemStack, Items};
@@ -27,14 +27,16 @@ use std::sync::{Arc, Mutex};
 /// (`Host::block_states`) and level views (`LevelHost::block_states`).
 #[derive(Clone, Copy)]
 pub(in crate::game) struct BlockTables<'a> {
-    pub registry: &'static BlockRegistry,
+    pub registry: &'a BlockRegistry,
     pub block_registries: &'a Registries,
     pub facts: &'a BlockFacts,
     pub behaviours: &'a Behaviours,
     pub items: &'a Items,
+    /// The published tag service for parts called through this lightweight host.
+    pub tag_items: Option<&'a Items>,
     pub motion: &'a horizon_client::motion::MotionResources,
-    pub collision: &'a BlockCollisionRegistry<'a>,
-    pub suffocation: &'a horizon_world::suffocation::SuffocationRegistry<'static>,
+    pub collision: &'a BlockCollisionRegistry,
+    pub suffocation: &'a horizon_world::suffocation::SuffocationRegistry,
     pub mob_data: Option<&'a horizon_client::mobs::MobData>,
     pub mob_types: Option<&'a HashMap<String, Arc<horizon_client::mobs::MobType>>>,
     pub stations: &'a horizon_client::stations::StationData,
@@ -455,7 +457,7 @@ impl BlockTables<'_> {
     }
 }
 
-super::native_tags::impl_tags!(BlockTables<'_>, tables, Some(tables.items));
+super::native_tags::impl_tags!(BlockTables<'_>, tables, tables.tag_items);
 
 impl mod_api::Host for BlockTables<'_> {
     fn backend(&self) -> Option<mod_api::BackendRef<'_>> {
@@ -478,7 +480,10 @@ impl mod_api::prelude::BlockStatesBackend for BlockTables<'_> {
             "block_metadata_name",
             mod_api::__private::LoadAccess::Metadata,
         );
-        mod_api::BlockMetadata::name(block_metadata_table()?, block)
+        mod_api::BlockMetadata::name(
+            super::native_worldgen::WorkerResources::definitions(self.registry)?,
+            block,
+        )
     }
     fn block_metadata_property(
         &self,
@@ -489,7 +494,11 @@ impl mod_api::prelude::BlockStatesBackend for BlockTables<'_> {
             "block_metadata_property",
             mod_api::__private::LoadAccess::Metadata,
         );
-        mod_api::BlockMetadata::property(block_metadata_table()?, state, name)
+        mod_api::BlockMetadata::property(
+            super::native_worldgen::WorkerResources::definitions(self.registry)?,
+            state,
+            name,
+        )
     }
     fn block_metadata_visit_properties(
         &self,
@@ -500,7 +509,11 @@ impl mod_api::prelude::BlockStatesBackend for BlockTables<'_> {
             "block_metadata_visit_properties",
             mod_api::__private::LoadAccess::Metadata,
         );
-        mod_api::BlockMetadata::visit_properties(block_metadata_table()?, state, visit)
+        mod_api::BlockMetadata::visit_properties(
+            super::native_worldgen::WorkerResources::definitions(self.registry)?,
+            state,
+            visit,
+        )
     }
     fn block_metadata_with(
         &self,
@@ -512,7 +525,12 @@ impl mod_api::prelude::BlockStatesBackend for BlockTables<'_> {
             "block_metadata_with",
             mod_api::__private::LoadAccess::Metadata,
         );
-        mod_api::BlockMetadata::with(block_metadata_table()?, state, name, value)
+        mod_api::BlockMetadata::with(
+            super::native_worldgen::WorkerResources::definitions(self.registry)?,
+            state,
+            name,
+            value,
+        )
     }
     fn block_metadata_of(
         &self,
@@ -523,7 +541,11 @@ impl mod_api::prelude::BlockStatesBackend for BlockTables<'_> {
             "block_metadata_of",
             mod_api::__private::LoadAccess::Metadata,
         );
-        mod_api::BlockMetadata::of(block_metadata_table()?, block, properties)
+        mod_api::BlockMetadata::of(
+            super::native_worldgen::WorkerResources::definitions(self.registry)?,
+            block,
+            properties,
+        )
     }
     fn block_state_replaceable(&self, state: mod_api::BlockState) -> Option<bool> {
         mod_api::__private::check_access(
@@ -840,11 +862,12 @@ impl mod_api::prelude::BlockStatesBackend for BlockTables<'_> {
 impl Game<'_> {
     pub(in crate::game) fn block_tables(&self) -> BlockTables<'_> {
         BlockTables {
-            registry: self.pack.assets.registry,
+            registry: &self.pack.assets.registry,
             block_registries: &self.pack.block_registries,
             facts: self.res.facts(),
             behaviours: self.res.behaviours(),
             items: self.items(),
+            tag_items: self.native_tag_items(),
             motion: self.motion,
             collision: self.collision,
             suffocation: self.mob_suffocation(),
@@ -976,7 +999,11 @@ impl Game<'_> {
     /// (`{...}`); and, as `/setblock`'s argument, for anything after the
     /// block.
     pub(super) fn block_state_id(&self, name: &str) -> Option<BlockStateId> {
-        parse(&self.pack.block_registries, self.pack.assets.registry, name)
+        parse(
+            &self.pack.block_registries,
+            &self.pack.assets.registry,
+            name,
+        )
     }
     /// The state `state` as `/setblock` takes it back
     /// (`BlockStateParser.serialize`): its block, then each property in
@@ -1180,13 +1207,15 @@ pub(super) fn match_state_properties(
 
 /// The command registries' block table of `registry` alone, built once: what
 /// the parser checks properties against, whether a world is open or not.
-pub(super) fn block_registries(registry: &'static BlockRegistry) -> Arc<Registries> {
-    static CACHE: Mutex<Vec<(usize, Arc<Registries>)>> = Mutex::new(Vec::new());
-    let key = std::ptr::from_ref(registry) as usize;
+pub(super) fn block_registries(registry: &BlockRegistry) -> Arc<Registries> {
+    static CACHE: Mutex<Vec<(std::sync::Weak<dyn Send + Sync>, Arc<Registries>)>> =
+        Mutex::new(Vec::new());
+    let key = registry.state_table_identity();
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, reg)) = cache.iter().find(|(cached, _)| *cached == key) {
+    if let Some((_, reg)) = cache.iter().find(|(cached, _)| cached.ptr_eq(&key)) {
         return reg.clone();
     }
+    cache.retain(|(table, _)| table.strong_count() != 0);
     let reg = Arc::new(Registries {
         blocks: super::chat::block_properties(registry).into(),
         ..Registries::default()

@@ -134,6 +134,9 @@ static ART: &[Art] = art![
     Nintendo DPadDown "nx_down",
     Nintendo DPadLeft "nx_left",
     Nintendo DPadRight "nx_right",
+    Nintendo C "nx_c",
+    Nintendo GL "nx_gl",
+    Nintendo GR "nx_gr",
     Steam South "st_a",
     Steam East "st_b",
     Steam West "st_x",
@@ -150,6 +153,10 @@ static ART: &[Art] = art![
     Steam DPadDown "st_down",
     Steam DPadLeft "st_left",
     Steam DPadRight "st_right",
+    Steam L4 "st_l4",
+    Steam L5 "st_l5",
+    Steam R4 "st_r4",
+    Steam R5 "st_r5",
 ];
 
 /// Which glyph shows an action, and where its picture comes from: the provider the engine's
@@ -383,18 +390,19 @@ fn printed(button: Button, style: GlyphStyle) -> &'static str {
     match style {
         GlyphStyle::PlayStation => [
             "×", "○", "□", "△", "L1", "R1", "L2", "R2", "Create", "Options", "L3", "R3", "↑", "↓",
-            "←", "→",
+            "←", "→", "L4", "L5", "R4", "R5", "C", "GL", "GR",
         ][i],
         GlyphStyle::Nintendo => [
             "B", "A", "Y", "X", "L", "R", "ZL", "ZR", "−", "+", "LS", "RS", "↑", "↓", "←", "→",
+            "L4", "L5", "R4", "R5", "C", "GL", "GR",
         ][i],
         GlyphStyle::Steam => [
             "A", "B", "X", "Y", "L1", "R1", "L2", "R2", "View", "Menu", "L3", "R3", "↑", "↓", "←",
-            "→",
+            "→", "L4", "L5", "R4", "R5", "C", "GL", "GR",
         ][i],
         GlyphStyle::Xbox | GlyphStyle::Auto => [
             "A", "B", "X", "Y", "LB", "RB", "LT", "RT", "View", "Menu", "LS", "RS", "↑", "↓", "←",
-            "→",
+            "→", "L4", "L5", "R4", "R5", "C", "GL", "GR",
         ][i],
     }
 }
@@ -728,15 +736,66 @@ mod tests {
 
     #[test]
     fn every_family_has_its_own_file_for_every_button() {
+        // These are the positional buttons shared by all four families. Keep
+        // this list explicit: Button::ALL also contains family-specific
+        // buttons, so slicing it by enum order silently drops coverage when a
+        // new button is inserted.
+        const COMMON_BUTTONS: [Button; 16] = [
+            Button::South,
+            Button::East,
+            Button::West,
+            Button::North,
+            Button::LeftBumper,
+            Button::RightBumper,
+            Button::LeftTrigger,
+            Button::RightTrigger,
+            Button::Select,
+            Button::Start,
+            Button::LeftStick,
+            Button::RightStick,
+            Button::DPadUp,
+            Button::DPadDown,
+            Button::DPadLeft,
+            Button::DPadRight,
+        ];
         for (style, prefix) in [
             (GlyphStyle::Xbox, "xb_"),
             (GlyphStyle::PlayStation, "psx_"),
             (GlyphStyle::Nintendo, "nx_"),
             (GlyphStyle::Steam, "st_"),
         ] {
-            for button in Button::ALL {
+            for button in COMMON_BUTTONS {
                 let name = file(button, style).unwrap_or_else(|| panic!("{button:?}"));
                 assert!(name.starts_with(prefix), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn family_specific_buttons_keep_their_print_when_art_is_unavailable() {
+        let atlas = atlas();
+        for (button, family, label) in [
+            (Button::C, GlyphStyle::Nintendo, "C"),
+            (Button::GL, GlyphStyle::Nintendo, "GL"),
+            (Button::GR, GlyphStyle::Nintendo, "GR"),
+            (Button::L4, GlyphStyle::Steam, "L4"),
+            (Button::L5, GlyphStyle::Steam, "L5"),
+            (Button::R4, GlyphStyle::Steam, "R4"),
+            (Button::R5, GlyphStyle::Steam, "R5"),
+        ] {
+            assert!(file(button, family).is_some());
+            for style in [
+                GlyphStyle::Xbox,
+                GlyphStyle::PlayStation,
+                GlyphStyle::Nintendo,
+                GlyphStyle::Steam,
+            ] {
+                if style != family {
+                    let glyph = Glyph::physical(button, style);
+                    assert_eq!(art(&atlas, glyph), None);
+                    assert_eq!(glyph.text(), label);
+                    assert_eq!(width(&atlas, glyph), key_label_width(&atlas, label));
+                }
             }
         }
     }

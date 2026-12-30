@@ -12,6 +12,10 @@ pub(super) enum MenuOpen {
 pub(in crate::game) struct GuestPlay {
     mining: Option<Mining>,
     destroy_delay: u32,
+    /// The last server tick a firework was attached to the guest, for the movement replay's excuse.
+    pub(in crate::game) boosted: Option<u64>,
+    /// The last ping the guest had answered at that replay's turn before.
+    pub(in crate::game) answered: Option<u64>,
     using: Option<(usize, u32)>,
     use_duration: i32,
     use_start: super::using_item::UseStart,
@@ -90,7 +94,7 @@ pub(in crate::game) struct GuestPlay {
     /// `Stats.LEAVE_GAME` is counted: a guest is saved more than once on the
     /// way out, the statistic is awarded once (`Game::award_leave_game`).
     pub(super) left_game: bool,
-    last_inventory: Option<u64>,
+    last_inventory: Option<super::advancements::SeenInventory>,
     /// `ServerPlayer.levitationStartPos` and `levitationStartTime`.
     levitation: Option<([f64; 3], u64)>,
     /// The fall, lava ride, Nether trip and blast the guest's advancements track.
@@ -159,6 +163,22 @@ pub(in crate::game) struct OuterPlayer {
     pub(in crate::game) player: Option<PlayerMotion>,
     pub(in crate::game) selected: usize,
     pub(in crate::game) attachments: horizon_mod_runtime::attachments::ResidentAttachments,
+}
+
+/// Feedback suspended while a nested guest acts. Events for the whole level stay on the level.
+struct GuestFeedback {
+    /// The packets queued for that guest.
+    packets: Vec<play::Clientbound>,
+    /// The entity events queued for that guest.
+    entity_events: Vec<i8>,
+    /// The equipment breaks queued for that guest.
+    equipment_breaks: Vec<i8>,
+    /// The cooldown packets queued for that guest.
+    cooldown_events: Vec<(std::sync::Arc<str>, i32)>,
+    /// The player-source sounds queued for that guest.
+    player_sounds: Vec<(String, [f64; 3], f32, f32)>,
+    /// The `Level.playSound(player, …)` sounds queued for that guest, with their source.
+    level_sounds: Vec<(String, [f64; 3], f32, f32, mod_api::SoundSource)>,
 }
 
 /// The game's own state while a guest's is swapped in (`enter_guest`), and
@@ -230,7 +250,7 @@ pub(super) struct GuestSwap {
     message: Option<(String, std::time::Instant)>,
     host_ender: Option<((i32, i32, i32), Option<u64>)>,
     adv_loaded: bool,
-    last_inventory: Option<u64>,
+    last_inventory: Option<super::advancements::SeenInventory>,
     levitation: Option<([f64; 3], u64)>,
     marks: super::advancements::TravelMarks,
     death_cause: Option<String>,
@@ -253,18 +273,7 @@ pub(super) struct GuestSwap {
     building_boxes: BuildingPlayers,
     /// That turn's `known_movement`.
     known_movement: Vec3,
-    /// The packets queued for that guest.
-    packets: Vec<play::Clientbound>,
-    /// The entity events queued for that guest.
-    entity_events: Vec<i8>,
-    /// The equipment breaks queued for that guest.
-    equipment_breaks: Vec<i8>,
-    /// The cooldown packets queued for that guest.
-    cooldown_events: Vec<(std::sync::Arc<str>, i32)>,
-    /// The player-source sounds queued for that guest.
-    player_sounds: Vec<(String, [f64; 3], f32, f32)>,
-    /// The `Level.playSound(player, …)` sounds queued for that guest, with their source.
-    level_sounds: Vec<(String, [f64; 3], f32, f32, mod_api::SoundSource)>,
+    feedback: GuestFeedback,
     /// The host's count of swings started, kept while the guest acts.
     swings: u32,
     /// How many projectiles there were: those added since are the guest's.
@@ -544,9 +553,14 @@ fn reset_use_attack_strength(ticker: &mut i32, before: u32, after: u32) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::native_entity_refs::tests::with_game;
     use super::{copied_respawn_point, reset_use_attack_strength};
     use crate::game::api_values::TryIntoApi;
+    use horizon_client::chunk::Chunk;
     use horizon_client::pose::Pose;
+    use horizon_protocol::packets::play::{ContainerClick, Serverbound};
+    use mod_api::{BlockPart, InteractionResult as Answer, Registrar};
+    use std::sync::Arc;
     #[test]
     fn a_block_break_suppresses_its_positional_duplicate_but_not_an_entity_sound() {
         let mut sound = horizon_client::audio::CapturedSound {
@@ -583,15 +597,12 @@ mod tests {
     #[ignore = "daily"]
     fn menu_rules_match_guest_packets_and_prediction() {
         use horizon_client::{
-            chunk::Chunk,
             containers::{BlockEntity, ModBlockEntity, ModBlockEntityFields, ModMenuType},
             items::ItemStack,
             lan::menu::Slots,
             menu::{Input, Kind, Menu},
         };
-        use horizon_protocol::packets::play::{ContainerClick, Serverbound};
-        use mod_api::{Hooks, MenuPart, MenuSlotRulesEvent, ModEntry, Mods, Registrar};
-        use std::sync::Arc;
+        use mod_api::{Hooks, MenuPart, MenuSlotRulesEvent, ModEntry, Mods};
 
         struct Part;
         #[mod_api::horizon_part]
@@ -975,9 +986,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn crafting_guest_self_swap_keeps_eight_items() {
-        use horizon_client::chunk::Chunk;
-        use horizon_protocol::packets::play::{ContainerClick, Serverbound};
-        use std::sync::Arc;
         super::super::native_guest_turn_tests::with_guests(|game| {
             game.world
                 .chunks
@@ -1038,9 +1046,8 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn closing_a_crafting_grid_puts_the_cursor_stack_back_first() {
-        use horizon_client::{chunk::Chunk, items::ItemStack};
-        use horizon_protocol::packets::play::{ContainerClose, Serverbound};
-        use std::sync::Arc;
+        use horizon_client::items::ItemStack;
+        use horizon_protocol::packets::play::ContainerClose;
         super::super::native_guest_turn_tests::with_guests(|game| {
             game.world
                 .chunks
@@ -1102,10 +1109,7 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn an_inventory_click_behind_an_open_table_changes_nothing() {
-        use horizon_client::chunk::Chunk;
         use horizon_client::items::ItemStack;
-        use horizon_protocol::packets::play::{ContainerClick, Serverbound};
-        use std::sync::Arc;
         super::super::native_guest_turn_tests::with_guests(|game| {
             game.world
                 .chunks
@@ -1166,10 +1170,8 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_place_recipe_behind_an_open_table_moves_nothing() {
-        use horizon_client::chunk::Chunk;
         use horizon_client::items::ItemStack;
-        use horizon_protocol::packets::{play::Serverbound, recipes::PlaceRecipe};
-        use std::sync::Arc;
+        use horizon_protocol::packets::recipes::PlaceRecipe;
         super::super::native_guest_turn_tests::with_guests(|game| {
             game.world
                 .chunks
@@ -1234,11 +1236,10 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_recipe_transfer_into_a_broken_table_moves_nothing() {
-        use horizon_client::chunk::Chunk;
         use horizon_client::items::ItemStack;
         use horizon_client::lan::{Out, PlayerSender, recipes};
         use horizon_protocol::packets::play::Clientbound;
-        use std::sync::{Arc, mpsc};
+        use std::sync::mpsc;
         super::super::native_guest_turn_tests::with_guests(|game| {
             game.world
                 .chunks
@@ -1321,9 +1322,7 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_recipe_transfer_into_a_valid_table_moves_the_ingredients() {
-        use horizon_client::chunk::Chunk;
         use horizon_client::items::ItemStack;
-        use std::sync::Arc;
         super::super::native_guest_turn_tests::with_guests(|game| {
             game.world
                 .chunks
@@ -1371,9 +1370,7 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_grid_transfer_behind_a_broken_table_moves_nothing() {
-        use horizon_client::chunk::Chunk;
         use horizon_client::items::ItemStack;
-        use std::sync::Arc;
         super::super::native_guest_turn_tests::with_guests(|game| {
             game.world
                 .chunks
@@ -1411,10 +1408,7 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn an_inventory_click_behind_a_broken_table_changes_nothing() {
-        use horizon_client::chunk::Chunk;
         use horizon_client::items::ItemStack;
-        use horizon_protocol::packets::play::{ContainerClick, Serverbound};
-        use std::sync::Arc;
         super::super::native_guest_turn_tests::with_guests(|game| {
             game.world
                 .chunks
@@ -1462,9 +1456,7 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn block_menu_handle_and_use_each_count_the_guest_once() {
-        use horizon_client::chunk::Chunk;
         use mod_api::BlockUpdateFlags;
-        use std::sync::Arc;
         super::super::native_guest_turn_tests::with_guests(|game| {
             game.options.dedicated = Some(Vec::new());
             game.world
@@ -1553,9 +1545,8 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn block_menu_click_keeps_spent_action_on_cancellation() {
-        use horizon_client::{chunk::Chunk, lan::guest::GuestKind};
+        use horizon_client::lan::guest::GuestKind;
         use mod_api::BlockUpdateFlags;
-        use std::sync::Arc;
         super::super::native_guest_turn_tests::with_guests(|game| {
             game.options.dedicated = Some(Vec::new());
             game.world
@@ -1589,19 +1580,15 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn block_parts_pick_and_use_on_the_server_and_for_a_guest() {
-        use super::super::{lan::LanSettings, native_entity_refs::tests::with_game};
-        use horizon_client::{
-            chunk::Chunk,
-            lan::{Joined, NetConfig, PlayerSender, guest::Guest, hub::HubConfig},
-        };
+        use super::super::lan::LanSettings;
+        use horizon_client::lan::{Joined, NetConfig, PlayerSender, guest::Guest, hub::HubConfig};
         use horizon_protocol::packets::{configuration::ClientInformation, play};
-        use mod_api::InteractionResult as Answer;
         use mod_api::{
-            self, BlockPart, CloneItemStackEvent, Hooks, Host, ItemPart, ItemStack, Registrar,
-            ServerHost, UseItemOnEvent, UseOnEvent, UseWithoutItemEvent,
+            self, CloneItemStackEvent, Hooks, Host, ItemPart, ItemStack, ServerHost,
+            UseItemOnEvent, UseOnEvent, UseWithoutItemEvent,
         };
         use std::sync::{
-            Arc, Mutex,
+            Mutex,
             atomic::{AtomicI32, AtomicUsize},
         };
 
@@ -1786,7 +1773,7 @@ mod tests {
                     seed: 0,
                     max_players: 2,
                     integrated: true,
-                    levels: game.level_shapes,
+                    levels: game.level_shapes.clone(),
                     level_seeds: game.levels.runtime.seeds(),
                 };
                 game.lan_host(settings, net, config).unwrap();
@@ -2375,14 +2362,8 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn block_part_use_item_on_consumes_once() {
-        use super::super::native_entity_refs::tests::with_game;
-        use horizon_client::chunk::Chunk;
-        use mod_api::InteractionResult as Answer;
-        use mod_api::{self, BlockPart, Hooks, Registrar, ServerHost, UseItemOnEvent};
-        use std::sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering::SeqCst},
-        };
+        use mod_api::{self, Hooks, ServerHost, UseItemOnEvent};
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
         #[derive(Clone)]
         struct BlockUse(Arc<AtomicUsize>);
@@ -2417,7 +2398,7 @@ mod tests {
                 game.world
                     .chunks
                     .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-                let registry = game.pack.assets.registry;
+                let registry = &game.pack.assets.registry;
                 let stone = registry.default_state("minecraft:stone").unwrap();
                 let lever = game
                     .with_props(
@@ -2443,14 +2424,8 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn replacing_empty_note_block_use_does_not_award_vanilla_stats() {
-        use super::super::native_entity_refs::tests::with_game;
-        use horizon_client::chunk::Chunk;
-        use mod_api::InteractionResult as Answer;
-        use mod_api::{self, BlockPart, Hooks, Registrar, ServerHost, UseWithoutItemEvent};
-        use std::sync::{
-            Arc,
-            atomic::{AtomicBool, Ordering::SeqCst},
-        };
+        use mod_api::{self, Hooks, ServerHost, UseWithoutItemEvent};
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
         #[derive(Clone)]
         struct Replacement(Arc<AtomicBool>);
@@ -2994,8 +2969,23 @@ mod pickup_xp_tests {
 }
 
 #[cfg(test)]
+fn host_action_test(game: &mut Game<'_>, motd: &str, max_players: usize) {
+    use horizon_client::lan::NetConfig;
+
+    super::lan::host_test_lan(
+        game,
+        NetConfig {
+            announce: false,
+            ..NetConfig::loopback(0, motd.into(), max_players)
+        },
+        max_players,
+        false,
+    );
+}
+
+#[cfg(test)]
 mod respawn_world_point_tests {
-    use horizon_client::lan::{Joined, NetConfig, Out, PlayerSender, guest::Guest, hub::HubConfig};
+    use horizon_client::lan::{Joined, Out, PlayerSender, guest::Guest};
     use horizon_core::geometry::Vec3;
     use horizon_protocol::packets::{configuration::ClientInformation, play::Clientbound};
     use std::sync::{Arc, atomic::AtomicI32, mpsc};
@@ -3025,33 +3015,7 @@ mod respawn_world_point_tests {
         let personal = [5.5, 101.0, 5.5];
         game.level.world_spawn = Some(world);
         game.spawn = Some(Vec3::new(0.5, 100.0, 0.5));
-        game.lan_host(
-            super::super::lan::LanSettings {
-                port: 0,
-                guest_commands: true,
-                force_game_mode: false,
-            },
-            NetConfig {
-                announce: false,
-                ..NetConfig::loopback(0, "respawn-test".into(), 2)
-            },
-            HubConfig {
-                default_game_mode: 0,
-                guest_commands: true,
-                force_game_mode: false,
-                hardcore: false,
-                view_distance: 2,
-                simulation_distance: 2,
-                dimension: "minecraft:overworld".into(),
-                allow_flight: false,
-                seed: 0,
-                max_players: 2,
-                integrated: false,
-                levels: Default::default(),
-                level_seeds: Default::default(),
-            },
-        )
-        .unwrap();
+        super::host_action_test(&mut game, "respawn-test", 2);
         let (tx, rx) = mpsc::channel();
         let mut guest = Guest::new(
             Joined {
@@ -3122,7 +3086,7 @@ mod swing_echo_tests {
     use super::ItemStack;
     use crate::game::{Audio, Game, Options, Progress, Settings, load_resources};
     use horizon_client::chunk::Chunk;
-    use horizon_client::lan::{Joined, NetConfig, Out, PlayerSender, guest::Guest, hub::HubConfig};
+    use horizon_client::lan::{Joined, Out, PlayerSender, guest::Guest};
     use horizon_core::position::ChunkPos;
     use horizon_protocol::packets::{
         configuration::ClientInformation,
@@ -3192,33 +3156,7 @@ mod swing_echo_tests {
         assert!(game.run_command("forceload add 0 0"));
         assert!(game.run_command("setblock 6 200 4 red_bed[facing=north,part=foot]"));
         assert!(game.run_command("setblock 6 200 3 red_bed[facing=north,part=head]"));
-        game.lan_host(
-            super::super::lan::LanSettings {
-                port: 0,
-                guest_commands: true,
-                force_game_mode: false,
-            },
-            NetConfig {
-                announce: false,
-                ..NetConfig::loopback(0, "swing-echo-test".into(), 2)
-            },
-            HubConfig {
-                default_game_mode: 0,
-                guest_commands: true,
-                force_game_mode: false,
-                hardcore: false,
-                view_distance: 2,
-                simulation_distance: 2,
-                dimension: "minecraft:overworld".into(),
-                allow_flight: false,
-                seed: 0,
-                max_players: 2,
-                integrated: false,
-                levels: Default::default(),
-                level_seeds: Default::default(),
-            },
-        )
-        .unwrap();
+        super::host_action_test(&mut game, "swing-echo-test", 2);
         let (tx, rx) = mpsc::channel();
         let mut guest = Guest::new(
             Joined {
@@ -3325,7 +3263,7 @@ mod guest_close_listener_tests {
     use horizon_client::{
         chunk::Chunk,
         containers::BlockEntity,
-        lan::{Joined, NetConfig, PlayerSender, guest::Guest, hub::HubConfig},
+        lan::{Joined, PlayerSender, guest::Guest},
         sculk::Info,
     };
     use horizon_core::position::ChunkPos;
@@ -3404,33 +3342,7 @@ mod guest_close_listener_tests {
         game.sculk_prepare();
         game.sculk_sync_index();
         assert!(selected(&game).is_none());
-        game.lan_host(
-            super::super::lan::LanSettings {
-                port: 0,
-                guest_commands: true,
-                force_game_mode: false,
-            },
-            NetConfig {
-                announce: false,
-                ..NetConfig::loopback(0, "guest-close-test".into(), 4)
-            },
-            HubConfig {
-                default_game_mode: 0,
-                guest_commands: true,
-                force_game_mode: false,
-                hardcore: false,
-                view_distance: 2,
-                simulation_distance: 2,
-                dimension: "minecraft:overworld".into(),
-                allow_flight: false,
-                seed: 0,
-                max_players: 4,
-                integrated: false,
-                levels: Default::default(),
-                level_seeds: Default::default(),
-            },
-        )
-        .unwrap();
+        super::host_action_test(&mut game, "guest-close-test", 4);
 
         let mut receivers = Vec::new();
         for conn in 1..=3 {
@@ -3611,7 +3523,7 @@ mod item_on_block_cooldown_tests {
     use super::ItemStack;
     use crate::game::{Audio, Game, Options, Progress, Settings, load_resources};
     use horizon_client::chunk::Chunk;
-    use horizon_client::lan::{Joined, NetConfig, Out, PlayerSender, guest::Guest, hub::HubConfig};
+    use horizon_client::lan::{Joined, Out, PlayerSender, guest::Guest};
     use horizon_core::position::ChunkPos;
     use horizon_protocol::packets::{
         configuration::ClientInformation,
@@ -3674,33 +3586,7 @@ mod item_on_block_cooldown_tests {
             .add_empty_chunk(ChunkPos::new(0, 0))
             .unwrap();
         assert!(game.run_command("forceload add 0 0"));
-        game.lan_host(
-            super::super::lan::LanSettings {
-                port: 0,
-                guest_commands: true,
-                force_game_mode: false,
-            },
-            NetConfig {
-                announce: false,
-                ..NetConfig::loopback(0, "use-cooldown-test".into(), 2)
-            },
-            HubConfig {
-                default_game_mode: 0,
-                guest_commands: true,
-                force_game_mode: false,
-                hardcore: false,
-                view_distance: 2,
-                simulation_distance: 2,
-                dimension: "minecraft:overworld".into(),
-                allow_flight: false,
-                seed: 0,
-                max_players: 2,
-                integrated: false,
-                levels: Default::default(),
-                level_seeds: Default::default(),
-            },
-        )
-        .unwrap();
+        super::host_action_test(&mut game, "use-cooldown-test", 2);
         let (tx, rx) = mpsc::channel();
         let mut guest = Guest::new(
             Joined {

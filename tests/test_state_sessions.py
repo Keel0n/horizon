@@ -52,13 +52,14 @@ class SessionDefinitionTest(unittest.TestCase):
         self.assertEqual(checked['steps'], [{'commands': [], 'ticks': 2}])
 
     def test_session_file_object_and_list(self):
-        one = Path(tempfile.mkdtemp()) / 'one.json'
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        one = folder / 'one.json'
         one.write_text(json.dumps(session()))
         self.assertEqual([s['name'] for s in state_sessions.load_session_file(one)], ['mine'])
-        many = Path(tempfile.mkdtemp()) / 'many.json'
+        many = folder / 'many.json'
         many.write_text(json.dumps([session(), session(name='other')]))
         self.assertEqual([s['name'] for s in state_sessions.load_session_file(many)], ['mine', 'other'])
-        empty = Path(tempfile.mkdtemp()) / 'empty.json'
+        empty = folder / 'empty.json'
         empty.write_text('[]')
         with self.assertRaises(ValueError):
             state_sessions.load_session_file(empty)
@@ -89,7 +90,7 @@ class MatrixVerdictTest(unittest.TestCase):
                 'block_entities': [], 'scheduled_ticks': {'block': [], 'fluid': []}}
 
     def write(self, rows):
-        path = Path(tempfile.mkdtemp()) / 'dump.jsonl'
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'dump.jsonl'
         path.write_text(''.join(json.dumps(r) + '\n' for r in rows))
         return path
 
@@ -125,8 +126,8 @@ class MatrixVerdictTest(unittest.TestCase):
                 mock.patch.object(state_sessions.seed_agent, 'java_option', return_value='-javaagent:x'), \
                 mock.patch.object(state_sessions.state_dump, 'dump_agent_jar', return_value=Path('dump.jar')), \
                 mock.patch.object(state_sessions, 'run_session_on_vanilla', side_effect=fake_vanilla):
-            code, report = state_sessions.run_matrix(
-                sessions, Path('binary'), Path('resources'), Path(tempfile.mkdtemp()) / 'out')
+            out = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'out'
+            code, report = state_sessions.run_matrix(sessions, Path('binary'), Path('resources'), out)
         self.assertEqual(code, 2)
         self.assertEqual(attempted, [s['name'] for s in sessions])
         self.assertEqual(report.count(': NO CAPTURE'), 2)
@@ -166,19 +167,19 @@ class MatrixVerdictTest(unittest.TestCase):
             steps=[{'commands': ['setblok 0 -60 4 minecraft:chest'], 'ticks': 1}]))
         server = FakeServer()
         with self.assertRaises(SystemExit) as caught:
-            state_sessions.apply_steps(server, bad, [], 'vanilla')
+            state_sessions.apply_steps(server, bad, 'vanilla')
         self.assertIn('setblok 0 -60 4 minecraft:chest', str(caught.exception))
         self.assertEqual(server.stepped, [])
         good = state_sessions.validate_session(session(
             steps=[{'commands': ['time set noon'], 'ticks': 2}]))
         server = FakeServer()
-        self.assertEqual(state_sessions.apply_steps(server, good, [], 'vanilla'), 0)
+        self.assertEqual(state_sessions.apply_steps(server, good, 'vanilla'), 0)
         self.assertEqual(server.stepped, [2])
 
     def test_shared_setup_failure_is_status_2_with_a_report(self):
         import subprocess
         import sys
-        out = Path(tempfile.mkdtemp()) / 'out'
+        out = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'out'
         argv = ['state_sessions.py', 'run', '--binary', 'b', '--resources', 'r', '--out', str(out)]
         with mock.patch.object(sys, 'argv', argv), \
                 mock.patch.object(state_sessions, 'run_matrix',

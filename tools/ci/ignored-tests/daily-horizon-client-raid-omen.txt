@@ -1,0 +1,5 @@
+# PACKAGE TEST TARGET daily REASON, sorted.
+horizon-client game::raids::omen_tests::a_lower_raid_moves_only_toward_a_still_claimed_workstation lib daily resources
+horizon-client game::raids::omen_tests::a_moved_workstation_cannot_pull_a_new_raid_into_the_upper_raid lib daily resources
+horizon-client game::raids::omen_tests::a_saved_omen_survives_a_new_game_and_is_consumed_once lib daily resources
+horizon-client game::raids::omen_tests::overlapping_guest_omens_start_each_raid_at_its_own_village lib daily resources

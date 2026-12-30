@@ -50,6 +50,17 @@ pub(super) fn mount_columns(m: &Mob) -> usize {
         0
     }
 }
+
+/// A llama's menu can cover fewer slots than its saved chest.
+fn store_cargo(saved: &mut Vec<Option<ItemStack>>, items: Vec<Option<ItemStack>>) {
+    if saved.len() < CHEST_SIZE {
+        saved.resize(CHEST_SIZE, None);
+    }
+    for (slot, item) in saved.iter_mut().zip(items) {
+        *slot = item;
+    }
+}
+
 /// Whether the mount has a horse inventory (`AbstractHorse`, `AbstractNautilus`).
 pub(super) fn has_mount_menu(species: Species) -> bool {
     equine::is_equine(species) || llama::is_llama(species) || nautilus::is_nautilus(species)
@@ -68,11 +79,18 @@ fn shows_body(species: Species) -> bool {
 #[derive(Default)]
 pub(super) struct MountMenu {
     open: Option<Open>,
+    /// The mounts a guest's turn wrote by command (and whether their inventory
+    /// was replaced): the menu put aside for the turn hears of them after it.
+    written: Vec<(u32, bool)>,
 }
 impl MountMenu {
     /// The mount whose menu is open.
     pub(super) fn opened_mob(&self) -> Option<u32> {
         self.open.as_ref().map(|o| o.mob)
+    }
+    /// What the turn that held this menu wrote ([`Game::mount_menu_written`]).
+    pub(super) fn take_written(&mut self) -> Vec<(u32, bool)> {
+        std::mem::take(&mut self.written)
     }
 }
 struct Open {
@@ -86,6 +104,9 @@ struct Open {
     /// `shouldRenderSaddleSlot` / `shouldRenderArmorSlot`.
     show_saddle: bool,
     show_armor: bool,
+    /// The mount's inventory was replaced under the menu
+    /// (`AbstractHorse.hasInventoryChanged`): the next tick closes it.
+    replaced: bool,
 }
 
 /// `EntityTypeTags.CAN_WEAR_HORSE_ARMOR`.
@@ -147,6 +168,7 @@ impl Game<'_> {
             items,
             show_saddle: shows_saddle(species),
             show_armor,
+            replaced: false,
         });
         self.show_mount_menu();
     }
@@ -182,13 +204,16 @@ impl Game<'_> {
             items: vec![None; columns * 3],
             show_saddle: shows_saddle(species),
             show_armor: shows_body(species),
+            replaced: false,
         });
         self.show_mount_menu();
         true
     }
     fn show_mount_menu(&mut self) {
-        if self.remote.is_none() && self.lan_acting.is_none() {
-            self.carried = None;
+        // `ServerPlayer.openHorseInventory` closes the open menu first: a crafting table gives its
+        // stacks back. Without one, a stack a command put on the cursor stays there.
+        if self.craft_size == 3 && self.remote.is_none() && self.lan_acting.is_none() {
+            self.leave_grid();
         }
         self.station = None;
         self.container = None;
@@ -244,18 +269,37 @@ impl Game<'_> {
         let Some(open) = self.mount_menu.open.as_ref() else {
             return;
         };
-        let mob = open.mob;
+        let (mob, replaced) = (open.mob, open.replaced);
         let mount = self
             .mount_mob_index(mob)
             .map(|i| (self.mobs[i].alive(), self.mobs[i].bounds()));
         let valid = match mount {
-            Some((true, bounds)) => self.within_entity_interaction_range(&bounds, 4.0),
+            Some((true, bounds)) if !replaced => self.within_entity_interaction_range(&bounds, 4.0),
             _ => false,
         };
         if !valid {
             self.close_container();
             self.set_screen(Screen::Playing);
             self.capture(true);
+        }
+    }
+    /// A command wrote mount `id`'s chest: an open menu's copy takes the new
+    /// contents, so closing it doesn't put the old ones back.
+    pub(super) fn mount_menu_written(&mut self, id: u32, replaced: bool) {
+        if self.lan_acting.is_some() {
+            self.mount_menu.written.push((id, replaced));
+        }
+        if self.remote.is_some() || self.mount_menu.opened_mob() != Some(id) {
+            return;
+        }
+        let Some(index) = self.mount_mob_index(id) else {
+            return;
+        };
+        let mut items = self.mobs[index].extra.items.clone();
+        items.resize(CHEST_SIZE, None);
+        if let Some(open) = self.mount_menu.open.as_mut() {
+            open.items = items;
+            open.replaced |= replaced;
         }
     }
     /// Closing the screen keeps what is in the slots on the mount.
@@ -277,7 +321,7 @@ impl Game<'_> {
         };
         let (saddle, armor) = (open.saddle.clone(), open.armor.clone());
         let body = open.show_armor.then_some(armor);
-        let items = open.items.clone();
+        let items = open.items[..open.columns * 3].to_vec();
         self.mount_store(index, saddle, body, items);
     }
     /// The slots of mount `index` as its menu shows them: the saddle, the
@@ -341,14 +385,20 @@ impl Game<'_> {
         let body_on = body
             .as_ref()
             .is_some_and(|b| b.is_some() && m.extra.body_id().is_none());
-        m.set_saddle(saddle);
+        // `Mob.createEquipmentSlotContainer`'s `setTheItem`: a stack put in the
+        // slot is a guaranteed drop.
+        let set = |m: &mut horizon_client::mobs::Mob, slot: usize, stack: Option<ItemStack>| {
+            let put_on = stack.is_some() && m.extra.slot_stack(slot) != stack.as_ref();
+            m.extra.set_slot_stack(slot, stack);
+            if put_on {
+                horizon_client::mobs::finalize::guarantee_equipped_drop(m, slot);
+            }
+        };
+        set(m, horizon_items::equipment::SADDLE, saddle);
         if let Some(body) = body {
-            m.extra.set_body_stack(body);
+            set(m, horizon_items::equipment::BODY, body);
         }
-        let mut items = items;
-        let keep = m.extra.items.len().max(CHEST_SIZE);
-        items.resize(keep, None);
-        m.extra.items = items;
+        store_cargo(&mut m.extra.items, items);
         let (x, z) = (at[0].floor() as i32 >> 4, at[2].floor() as i32 >> 4);
         self.world.mark_dirty((x, z));
         // `LivingEntity.onEquipItem`: `playSeededSound` at the mount's feet on
@@ -498,17 +548,20 @@ impl Game<'_> {
         if !self.mount_active() || self.remote.is_some() {
             return false;
         }
-        let Some(r) = self.renderer.as_ref() else {
-            return true;
-        };
-        let batch = HudBatch::new(
-            [r.config.width, r.config.height],
-            self.settings.gui_scale_inputs(),
-        );
+        let batch = HudBatch::new(self.slot_viewport(), self.settings.gui_scale_inputs());
         let Some(slot) = self.slot_at(&batch, self.cursor.input().0, self.cursor.input().1) else {
             return true;
         };
         let shift = self.has_shift_down();
+        self.mount_click_slot(slot, right, shift)
+    }
+    /// The click on `slot`; false leaves it to the inventory's own handling.
+    fn mount_click_slot(&mut self, slot: usize, right: bool, shift: bool) -> bool {
+        // The next tick closes a replaced menu: a stack put in its slots now
+        // would go to a chest the mount no longer has.
+        if self.mount_menu.open.as_ref().is_some_and(|o| o.replaced) {
+            return true;
+        }
         if shift {
             self.mount_quick_move(slot);
         } else if slot >= SADDLE {
@@ -744,6 +797,24 @@ mod tests {
     use horizon_client::items::{ItemInfo, Items};
     use horizon_core::nbt::Tag;
     use std::collections::{HashMap, HashSet};
+
+    #[test]
+    fn hidden_cargo_survives_writes_to_a_smaller_llama_menu() {
+        let mut saved = vec![None; CHEST_SIZE];
+        saved[0] = Some(ItemStack::new("minecraft:stone", 1));
+        saved[3] = Some(ItemStack::new("minecraft:diamond", 7));
+        let apples = ItemStack::new("minecraft:apple", 2);
+        store_cargo(&mut saved, vec![None, Some(apples.clone()), None]);
+        assert_eq!(
+            &saved[..4],
+            &[
+                None,
+                Some(apples),
+                None,
+                Some(ItemStack::new("minecraft:diamond", 7))
+            ]
+        );
+    }
 
     fn test_items() -> Items {
         let mut items = Items::for_tests(Default::default());

@@ -78,10 +78,120 @@ pub(super) fn assign(v: &Stage, f: &Stage, errors: &mut Vec<Error>) -> Varyings 
             }
         }
     }
+    if locations.len() > MAX_LOCATIONS {
+        // Only what both stages declare as a varying: a name the fragment stage uses for its
+        // own constant (ChocLite's `const vec3 moonlight`) keeps its location, as before.
+        let both: std::collections::HashSet<&str> = (v.outs.iter())
+            .filter(|o| f.ins.iter().any(|i| i.name == o.name))
+            .map(|o| o.name.as_str())
+            .collect();
+        pack(&mut locations, &mut split, &both);
+    }
     Varyings {
         locations,
         split,
         private,
+    }
+}
+
+/// The locations a program's varyings may take: the weakest GPUs' inter-stage limit (OpenGL 3.3
+/// drivers allow 15, `inter_stage_tests::LIMIT` in horizon-client-render), which is also
+/// WebGPU's guaranteed 16 less one for terrain's `hz_cutout`.
+const MAX_LOCATIONS: usize = 15;
+
+/// Varyings past `MAX_LOCATIONS` (ChocLite's composite passes two dozen, most of them `vec3`s and
+/// `float`s): the pack's own float scalars and vectors of the same interpolation, packed
+/// component by component into `vec4`s (`hz_pk_<n>`), a vector split across two of them where
+/// it must. Each becomes a plain global of both stages, copied into its parts at the end of
+/// the vertex stage and out of them at the start of the fragment stage, as split varyings are.
+/// Nothing is packed when packing would not bring the count under the limit any closer.
+fn pack(
+    locations: &mut BTreeMap<String, (u32, String)>,
+    split: &mut BTreeMap<String, (String, Vec<(String, String)>)>,
+    both: &std::collections::HashSet<&str>,
+) {
+    // (qualifiers, type size) of a float scalar or vector of the pack's.
+    let packable = |name: &str, decl: &str| -> Option<(String, usize)> {
+        if name.starts_with("hz_") || name.starts_with("horizon") || !both.contains(name) {
+            return None;
+        }
+        let (before, after) = decl.split_once('@')?;
+        if after.trim().trim_end_matches(';').trim() != "" {
+            return None;
+        }
+        let mut words: Vec<&str> = before.split_whitespace().collect();
+        let size = match words.pop()? {
+            "float" => 1,
+            "vec2" => 2,
+            "vec3" => 3,
+            "vec4" => 4,
+            _ => return None,
+        };
+        if words.contains(&"flat") {
+            return None;
+        }
+        Some((words.join(" "), size))
+    };
+    let mut groups: BTreeMap<String, Vec<(String, usize, String)>> = BTreeMap::new();
+    for (name, (_, decl)) in locations.iter() {
+        if let Some((qualifiers, size)) = packable(name, decl) {
+            groups
+                .entry(qualifiers)
+                .or_default()
+                .push((name.clone(), size, decl.clone()));
+        }
+    }
+    let mut parts: Vec<(String, String)> = Vec::new();
+    for (qualifiers, mut vars) in groups {
+        let components: usize = vars.iter().map(|v| v.1).sum();
+        if components.div_ceil(4) >= vars.len() {
+            continue;
+        }
+        // Largest first: fewer vectors split across two parts.
+        vars.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let first = parts.len();
+        let mut used = 0usize;
+        for (name, size, decl) in vars {
+            locations.remove(&name);
+            let mut copies = Vec::new();
+            let mut done = 0;
+            while done < size {
+                let part = first + used / 4;
+                let at = used % 4;
+                let n = (size - done).min(4 - at);
+                let swizzle = format!(".{}", &"xyzw"[at..at + n]);
+                let access = if size == 1 {
+                    String::new()
+                } else {
+                    format!(".{}", &"xyzw"[done..done + n])
+                };
+                copies.push((format!("hz_pk_{part}{swizzle}"), access));
+                done += n;
+                used += n;
+            }
+            let plain = decl
+                .split(' ')
+                .filter(|w| !qualifiers.split(' ').any(|q| q == *w));
+            split.insert(name, (plain.collect::<Vec<_>>().join(" "), copies));
+        }
+        let qualifiers = if qualifiers.is_empty() {
+            String::new()
+        } else {
+            format!("{qualifiers} ")
+        };
+        for k in 0..used.div_ceil(4) {
+            parts.push((
+                format!("hz_pk_{}", first + k),
+                format!("{qualifiers}vec4 @;"),
+            ));
+        }
+    }
+    // The rest keep their order, the parts after them.
+    let mut rest: Vec<(String, (u32, String))> = std::mem::take(locations).into_iter().collect();
+    rest.sort_by_key(|(_, (location, _))| *location);
+    let rest = rest.into_iter().map(|(n, (_, d))| (n, d));
+    for (k, (name, decl)) in rest.chain(parts).enumerate() {
+        locations.insert(name, (k as u32, decl));
     }
 }
 

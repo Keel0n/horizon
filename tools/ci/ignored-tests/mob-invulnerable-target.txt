@@ -1,0 +1,2 @@
+# A mob never hunts, fights back against, keeps as its target or flees an invulnerable mob, using prepared vanilla resources.
+horizon-client-lib mobs::goals::peaceful_targets_tests::goals_leave_an_invulnerable_mob_alone lib daily resources

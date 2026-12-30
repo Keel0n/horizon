@@ -1,6 +1,7 @@
 package dev.horizonlab.parity;
 
 import com.google.gson.*;
+import com.mojang.serialization.JsonOps;
 import java.io.*;
 import java.lang.reflect.*;
 import java.nio.charset.StandardCharsets;
@@ -16,10 +17,12 @@ import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.client.renderer.item.ItemModelResolver;
 import net.minecraft.client.tutorial.Tutorial;
 import net.minecraft.core.*;
+import net.minecraft.core.component.DataComponentPatch;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.resources.Identifier;
+import net.minecraft.resources.RegistryOps;
 import net.minecraft.tags.TagKey;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
@@ -95,6 +98,10 @@ public final class VanillaFirstPersonOracle {
         return h == InteractionHand.MAIN_HAND ? "main" : "off";
     }
 
+    static String described(SwingAnimation animation) {
+        return animation.type().ordinal() + " " + animation.duration();
+    }
+
     static InteractionResult result(String name) {
         return switch (name) {
             case "success" -> InteractionResult.SUCCESS;
@@ -167,7 +174,7 @@ public final class VanillaFirstPersonOracle {
         @Override public void attack(Entity entity) { events.add("attack"); }
         @Override public boolean swing(InteractionHand hand, SwingAnimation animation, boolean send) {
             boolean started = super.swing(hand, animation, send);
-            events.add("swing " + hand(hand) + " " + animation.duration() + " " + started);
+            events.add("swing " + hand(hand) + " " + described(animation) + " " + started);
             return started;
         }
         @Override public void itemUsed(InteractionHand hand) {
@@ -192,7 +199,7 @@ public final class VanillaFirstPersonOracle {
         // reset and the swing); its STAB packet, sound and lunge are
         // absorbed like the other packets and level effects here.
         @Override public void piercingAttack(SwingAnimation animation, PiercingWeapon weapon) {
-            events.add("piercing " + animation.duration());
+            events.add("piercing " + described(animation));
             try {
                 var mc = field(MultiPlayerGameMode.class, "minecraft").get(this);
                 var player = (LocalPlayer) field(Minecraft.class, "player").get(mc);
@@ -228,9 +235,12 @@ public final class VanillaFirstPersonOracle {
         var stack = new ItemStack(BuiltInRegistries.ITEM.getValue(Identifier.parse(a.get(0).getAsString())), a.get(1).getAsInt());
         // An optional third element patches the PIERCING_WEAPON component:
         // "piercing" puts a silent one on, "-piercing" takes the item's
-        // default off.
+        // default off. A map is a component patch as commands write it.
         if (a.size() > 2) {
-            if (a.get(2).getAsString().equals("piercing")) {
+            if (a.get(2).isJsonObject()) {
+                var ops = RegistryOps.create(JsonOps.INSTANCE, ParityData.lookup);
+                stack.applyComponents(DataComponentPatch.CODEC.parse(ops, a.get(2)).getOrThrow());
+            } else if (a.get(2).getAsString().equals("piercing")) {
                 stack.set(DataComponents.PIERCING_WEAPON,
                     new PiercingWeapon(false, false, Optional.empty(), Optional.empty()));
             } else {

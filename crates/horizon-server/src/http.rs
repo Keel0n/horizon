@@ -29,15 +29,37 @@ impl Request {
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.as_str())
     }
-    /// One `key=value` from the query string (no percent-decoding: the API's values are numbers and
-    /// tokens).
-    pub fn param(&self, key: &str) -> Option<&str> {
+    /// One `key=value` from the query string, decoded: clients write the comma of `types=join,chat` and a
+    /// file name's space as `%2C` and `%20` or `+`.
+    pub fn param(&self, key: &str) -> Option<String> {
         self.query
             .split('&')
             .filter_map(|p| p.split_once('='))
             .find(|(k, _)| *k == key)
-            .map(|(_, v)| v)
+            .map(|(_, v)| decoded(v))
     }
+}
+
+/// A query value without its `%XX` and `+`; a `%` that starts no escape stays.
+fn decoded(value: &str) -> String {
+    let hex = |b: u8| char::from(b).to_digit(16).map(|d| d as u8);
+    let mut out = Vec::with_capacity(value.len());
+    let mut rest = value.as_bytes();
+    while let [first, tail @ ..] = rest {
+        rest = tail;
+        out.push(match (first, tail) {
+            (b'+', _) => b' ',
+            (b'%', [high, low, after @ ..]) => match hex(*high).zip(hex(*low)) {
+                Some((high, low)) => {
+                    rest = after;
+                    high << 4 | low
+                }
+                None => b'%',
+            },
+            _ => *first,
+        });
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// A connection a streamed response writes to, plain TCP or TLS.
@@ -102,6 +124,8 @@ impl Response {
         let Ok(length) = std::fs::metadata(&path).map(|m| m.len()) else {
             return Self::error(404, "no such file");
         };
+        // A quote would end the quoted name, and a line break the header.
+        let name = name.replace(|c: char| c.is_control() || matches!(c, '"' | '\\'), "_");
         let mut response = Self::text(200, "application/octet-stream", "")
             .with("Content-Length", length.to_string())
             .with(
@@ -315,20 +339,36 @@ fn finish_tls(
     stream.sock.flush()
 }
 
-/// Serves `handle` on `listener` until the process ends, a thread per connection.
+/// Only the accept loop is joined. Existing requests (including event streams) own their sockets.
+#[must_use]
+pub struct Listener {
+    stop: std::sync::mpsc::Sender<()>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        let _ = self.stop.send(());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Serves `handle` while the returned guard lives, a thread per connection.
 pub fn serve(
     listener: TcpListener,
     handle: impl Fn(&Request) -> Response + Send + Sync + 'static,
-) -> std::io::Result<()> {
+) -> std::io::Result<Listener> {
     serve_with_tls(listener, None, WRITE_TIMEOUT, handle)
 }
 
-/// Serves `handle` over TLS on `listener` until the process ends, a thread per connection.
+/// Like [`serve`], over TLS.
 pub fn serve_tls(
     listener: TcpListener,
     tls: Arc<rustls::ServerConfig>,
     handle: impl Fn(&Request) -> Response + Send + Sync + 'static,
-) -> std::io::Result<()> {
+) -> std::io::Result<Listener> {
     serve_with_tls(listener, Some(tls), WRITE_TIMEOUT, handle)
 }
 
@@ -338,13 +378,29 @@ fn serve_with_tls(
     tls: Option<Arc<rustls::ServerConfig>>,
     write_timeout: Duration,
     handle: impl Fn(&Request) -> Response + Send + Sync + 'static,
-) -> std::io::Result<()> {
-    let handle = std::sync::Arc::new(handle);
-    std::thread::Builder::new()
+) -> std::io::Result<Listener> {
+    use std::sync::mpsc::{RecvTimeoutError, TryRecvError, channel};
+
+    listener.set_nonblocking(true)?;
+    let handle = Arc::new(handle);
+    let (stop, shutdown) = channel();
+    let thread = std::thread::Builder::new()
         .name("api".into())
         .spawn(move || {
-            let open = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            for stream in listener.incoming().flatten() {
+            let open = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            while shutdown.try_recv() == Err(TryRecvError::Empty) {
+                let Ok((stream, _)) = listener.accept() else {
+                    if shutdown.recv_timeout(Duration::from_millis(10))
+                        != Err(RecvTimeoutError::Timeout)
+                    {
+                        break;
+                    }
+                    continue;
+                };
+                // On some platforms accepted sockets inherit the listener's nonblocking flag.
+                if stream.set_nonblocking(false).is_err() {
+                    continue;
+                }
                 let Some(slot) = Slot::take(&open, MAX_OPEN) else {
                     continue;
                 };
@@ -388,7 +444,10 @@ fn serve_with_tls(
                     });
             }
         })?;
-    Ok(())
+    Ok(Listener {
+        stop,
+        thread: Some(thread),
+    })
 }
 
 /// A client connection to the control API, plain TCP or TLS pinned by SHA-256 fingerprint.
@@ -509,6 +568,41 @@ mod tests {
     }
 
     #[test]
+    fn query_values_are_decoded() {
+        let request = |query: &str| Request {
+            method: "GET".into(),
+            path: "/".into(),
+            query: query.into(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+        for (query, value) in [
+            ("v=join%2Cchat", "join,chat"),
+            ("v=my%20old+world.zip", "my old world.zip"),
+            ("v=a%2Bb%26c%3D%25", "a+b&c=%"),
+            ("v=%C3%A9t%c3%a9", "été"),
+            ("v=50%&w=1", "50%"),
+            ("v=%zz%4", "%zz%4"),
+            ("v=", ""),
+        ] {
+            assert_eq!(request(query).param("v").as_deref(), Some(value), "{query}");
+        }
+        assert_eq!(request("w=1").param("v"), None);
+    }
+
+    #[test]
+    fn a_downloads_name_stays_inside_its_header() {
+        let file = std::env::temp_dir().join(format!("horizon-http-name-{}", std::process::id()));
+        std::fs::write(&file, "zip").unwrap();
+        let response = Response::file(file.clone(), "a\"b\r\nX: 1 é.zip");
+        assert!(response.headers.contains(&(
+            "Content-Disposition",
+            "attachment; filename=\"a_b__X: 1 é.zip\"".into()
+        )));
+        std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
     fn a_request_trickled_past_its_deadline_is_refused() {
         let request = b"GET /status HTTP/1.1\r\nHost: x\r\n\r\n";
         let quick = read_request_within(Trickle(request, Duration::ZERO), Duration::from_secs(5));
@@ -539,7 +633,7 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let (done, finished) = std::sync::mpsc::channel();
         let done = std::sync::Mutex::new(done);
-        serve_with_tls(listener, None, Duration::from_millis(300), move |_| {
+        let _listener = serve_with_tls(listener, None, Duration::from_millis(300), move |_| {
             let done = done.lock().unwrap().clone();
             let mut response = Response::text(200, "application/octet-stream", "");
             response.stream = Some(Box::new(move |stream| {
@@ -568,7 +662,7 @@ mod tests {
     fn round_trip() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
-        serve(listener, |r| {
+        let _listener = serve(listener, |r| {
             Response::json(
                 200,
                 &serde_json::json!({
@@ -604,7 +698,7 @@ mod tests {
     fn a_line_past_the_limit_is_a_400() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
-        serve(listener, |_| Response::text(200, "text/plain", "ok")).unwrap();
+        let _listener = serve(listener, |_| Response::text(200, "text/plain", "ok")).unwrap();
         let mut stream = TcpStream::connect(address).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))

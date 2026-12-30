@@ -139,7 +139,7 @@ fn two_claims_need_an_override_and_only_its_mod_runs() {
     });
 }
 
-fn lists(dir: &std::path::Path) -> Arc<Mutex<crate::game::dedicated::Lists>> {
+pub(super) fn lists(dir: &std::path::Path) -> Arc<Mutex<crate::game::dedicated::Lists>> {
     Arc::new(Mutex::new(crate::game::dedicated::Lists {
         ops: OpList::new(dir.join("ops.json")),
         white: WhiteList::new(dir.join("whitelist.json")),

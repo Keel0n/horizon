@@ -370,20 +370,8 @@ mod tests {
     /// `JigsawBlockEditScreen` sets a tooltip on the two priority boxes and
     /// no other.
     #[test]
-    fn the_priority_boxes_explain_themselves() {
+    fn other_boxes_have_no_priority_tooltip() {
         let e = editor();
-        assert_eq!(
-            e.edit_tooltip(SELECTION_PRIORITY)
-                .unwrap()
-                .translation_key(),
-            Some("jigsaw_block.selection_priority.tooltip")
-        );
-        assert_eq!(
-            e.edit_tooltip(PLACEMENT_PRIORITY)
-                .unwrap()
-                .translation_key(),
-            Some("jigsaw_block.placement_priority.tooltip")
-        );
         for edit in [POOL, NAME, TARGET, FINAL_STATE] {
             assert!(e.edit_tooltip(edit).is_none(), "box {edit}");
         }

@@ -588,11 +588,20 @@ impl Drop for Harness {
 
 impl Harness {
     fn new(seed: u64) -> Self {
-        let mut harness = Self {
+        Self {
             seed,
             rng: Rng(seed),
             scratch: Scratch::new(),
-            config: Config::default(),
+            config: Config {
+                enabled: true,
+                instance: INSTANCE,
+                log: String::new(),
+                velocity: VelocityConfig {
+                    enabled: false,
+                    ..VelocityConfig::default()
+                },
+                ..Config::default()
+            },
             ledger: None,
             ids: IdPool::default(),
             w: World::new(),
@@ -605,18 +614,7 @@ impl Harness {
             log: VecDeque::new(),
             steps: 0,
             stats: BTreeMap::new(),
-        };
-        harness.config = Config {
-            enabled: true,
-            instance: INSTANCE,
-            log: String::new(),
-            velocity: VelocityConfig {
-                enabled: false,
-                ..VelocityConfig::default()
-            },
-            ..Config::default()
-        };
-        harness
+        }
     }
 
     fn note(&mut self, line: String) {

@@ -1096,6 +1096,17 @@ def do_compare(results_dir, min_pairs=4, write_summary=True):
         print(f"verdict: INCONCLUSIVE -- pair IDs {sorted(per_pair)} are not the contiguous 0..{len(per_pair) - 1} sequence the generator emits; alternating order cannot be claimed")
         return finish("INCONCLUSIVE", EXIT_INCONCLUSIVE)
 
+    # The contiguous IDs above cannot expose entirely missing trailing pairs.
+    # Honor the planned count when recorded; old manifests may omit it.
+    if "pairs" in manifest:
+        declared = manifest["pairs"]
+        if type(declared) is not int or declared <= 0:
+            print("verdict: INCONCLUSIVE -- manifest pairs must be a positive integer")
+            return finish("INCONCLUSIVE", EXIT_INCONCLUSIVE)
+        if len(per_pair) != declared:
+            print(f"verdict: INCONCLUSIVE -- requested {declared} pairs, acquired {len(per_pair)} complete pairs")
+            return finish("INCONCLUSIVE", EXIT_INCONCLUSIVE)
+
     common_keys = set.intersection(*[set(r["numbers"]) for r in runs]) if runs else set()
     primary = primary_key(common_keys)
     summary["primary_metric"] = primary

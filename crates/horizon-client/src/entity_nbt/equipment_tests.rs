@@ -112,3 +112,41 @@ fn saved_mob_equipment_loads_and_saves_byte_identically() {
         assert_eq!(bytes(&saved), file, "{name} saves back unchanged");
     }
 }
+
+#[test]
+fn plain_mob_gear_keeps_its_stack_id_on_disk() {
+    use horizon_core::provenance::StackId;
+    crate::lan::provenance::maybe_disk_codec(true, || {
+        let (_, id, species, snbt) = CASES[0];
+        let tag = parse_snbt(snbt).unwrap().0;
+        let mut mob = mob_from_nbt(&tag, &types(id, species), 1, None).unwrap();
+        let mut sword = crate::items::ItemStack::new("minecraft:iron_sword", 1);
+        sword.stack_id = StackId::from_raw(77);
+        mob.extra.equipment[horizon_items::equipment::MAINHAND] = Some(sword);
+        let saved = mob_to_nbt(&mob, UUID, None, None, |_| None);
+        let hand = saved.get("equipment").unwrap().get("mainhand").unwrap();
+        assert_eq!(crate::save::item_from_nbt(hand).unwrap().stack_id.raw(), 77);
+    });
+}
+
+#[test]
+fn tracked_book_keeps_gear_enchantments_in_the_stored_component() {
+    use horizon_core::provenance::StackId;
+    use horizon_items::equipment::MAINHAND;
+    crate::lan::provenance::maybe_disk_codec(true, || {
+        let (_, id, species, snbt) = CASES[0];
+        let tag = parse_snbt(snbt).unwrap().0;
+        let mut mob = mob_from_nbt(&tag, &types(id, species), 1, None).unwrap();
+        let mut book = crate::items::ItemStack::new("minecraft:enchanted_book", 1);
+        book.stack_id = StackId::from_raw(77);
+        mob.extra.equipment[MAINHAND] = Some(book);
+        let levels = vec![("minecraft:sharpness".into(), 2)];
+        crate::mobs::finalize::set_slot_enchantments(&mut mob, MAINHAND, levels.clone());
+        let saved = mob_to_nbt(&mob, UUID, None, None, |_| None);
+        let hand = saved.get("equipment").unwrap().get("mainhand").unwrap();
+        let book = crate::save::item_from_nbt(hand).unwrap();
+        assert_eq!(book.stack_id.raw(), 77);
+        assert_eq!(book.stored_enchantments(), levels.as_slice());
+        assert!(book.data().unwrap().enchantments.is_empty());
+    });
+}

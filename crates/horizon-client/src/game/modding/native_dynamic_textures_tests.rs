@@ -307,3 +307,203 @@ fn a_mods_dynamic_texture_draws_under_its_id_until_it_is_freed() {
         });
     });
 }
+
+#[test]
+fn sprite_quad_maps_uvs_for_atlas_sprites_and_dynamic_textures() {
+    use crate::game::native_hooks::draw_sprite_quad;
+    use horizon_client::hud::{Blend, Rect, rgba};
+
+    let mut atlas = horizon_client::hud::HudAtlas::boot();
+    atlas.sprites.insert(
+        "test:panel".into(),
+        Rect {
+            u0: 0.25,
+            v0: 0.5,
+            u1: 0.75,
+            v1: 1.0,
+            w: 32,
+            h: 16,
+        },
+    );
+    let mut textures = DynamicTextures::default();
+    let canvas = Identifier::parse("api-only:canvas").unwrap();
+    textures
+        .create(
+            &atlas,
+            Some("api-only"),
+            &canvas,
+            [16, 16],
+            &GREEN.repeat(16 * 16),
+        )
+        .unwrap();
+    let handle = textures.lookup("api-only:canvas").unwrap().0;
+
+    let corners = [[10.0, 0.0], [20.0, 10.0], [10.0, 20.0], [0.0, 10.0]];
+    let uv = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+
+    // A GUI sprite maps unit UV corners into its atlas rect; the translation moves the corners.
+    let mut batch = HudBatch::scratch(SIZE);
+    assert!(draw_sprite_quad(
+        &atlas,
+        &textures,
+        &mut batch,
+        "test:panel",
+        corners,
+        uv,
+        None,
+        [5.0, 7.0],
+    ));
+    assert!(batch.blends.is_empty());
+    let placed = [[15.0, 7.0], [25.0, 17.0], [15.0, 27.0], [5.0, 17.0]];
+    let mapped = [[0.25, 0.5], [0.75, 0.5], [0.75, 1.0], [0.25, 1.0]];
+    assert_eq!(batch.vertices.len(), 6);
+    for (v, (pos, uv)) in batch.vertices.iter().zip([
+        (placed[0], mapped[0]),
+        (placed[1], mapped[1]),
+        (placed[2], mapped[2]),
+        (placed[0], mapped[0]),
+        (placed[2], mapped[2]),
+        (placed[3], mapped[3]),
+    ]) {
+        assert_eq!(v.pos, pos);
+        assert_eq!(v.uv, uv);
+        assert_eq!(v.color, u32::MAX);
+    }
+
+    // A live dynamic texture binds its texture, keeps fractional UVs and multiplies by the tint.
+    let tint = 0x8033_4455;
+    let cropped = [[0.5, 0.0], [1.0, 0.0], [1.0, 0.5], [0.5, 0.5]];
+    let mut batch = HudBatch::scratch(SIZE);
+    assert!(draw_sprite_quad(
+        &atlas,
+        &textures,
+        &mut batch,
+        "api-only:canvas",
+        corners,
+        cropped,
+        Some(tint),
+        [0.0, 0.0],
+    ));
+    assert_eq!(batch.vertices.len(), 6);
+    assert_eq!(batch.blends.len(), 1);
+    assert_eq!(batch.blends[0].0, 0..6);
+    assert_eq!(batch.blends[0].1, Blend::DynamicTexture(handle));
+    let [a, r, g, b] = tint.to_be_bytes();
+    let color = rgba(r, g, b, a);
+    for (i, v) in batch.vertices.iter().enumerate() {
+        let corner = corners[[0, 1, 2, 0, 2, 3][i]];
+        let uv = cropped[[0, 1, 2, 0, 2, 3][i]];
+        assert_eq!(v.pos, corner);
+        assert_eq!(v.uv, uv);
+        assert_eq!(v.color, color);
+    }
+
+    // A live dynamic texture accepts UVs beyond one tile and keeps them for its sampler.
+    let tiled = [[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]];
+    let mut batch = HudBatch::scratch(SIZE);
+    assert!(draw_sprite_quad(
+        &atlas,
+        &textures,
+        &mut batch,
+        "api-only:canvas",
+        corners,
+        tiled,
+        None,
+        [0.0, 0.0],
+    ));
+    assert_eq!(batch.vertices.len(), 6);
+    assert_eq!(batch.blends.len(), 1);
+    for (i, v) in batch.vertices.iter().enumerate() {
+        assert_eq!(v.uv, tiled[[0, 1, 2, 0, 2, 3][i]]);
+    }
+
+    // Clipping an axis-aligned quad with non-affine UVs keeps the original triangles' UVs.
+    let mut batch = HudBatch::scratch(SIZE);
+    let full = [[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0]];
+    let non_affine = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 0.0]];
+    assert!(draw_sprite_quad(
+        &atlas,
+        &textures,
+        &mut batch,
+        "test:panel",
+        full,
+        non_affine,
+        None,
+        [0.0, 0.0],
+    ));
+    batch.clip_since(0, 0.0, 0.0, 50.0, 50.0);
+    assert!(!batch.vertices.is_empty());
+    assert!(
+        batch
+            .vertices
+            .iter()
+            .all(|v| v.pos[0] >= 0.0 && v.pos[0] <= 50.0 && v.pos[1] >= 0.0 && v.pos[1] <= 50.0)
+    );
+    assert!(
+        batch
+            .vertices
+            .iter()
+            .filter(|v| v.pos == [50.0, 50.0])
+            .all(|v| v.uv == [0.5, 0.75]),
+        "a clipped non-affine quad must keep its triangle UVs: {:?}",
+        batch
+            .vertices
+            .iter()
+            .map(|v| (v.pos, v.uv))
+            .collect::<Vec<_>>()
+    );
+
+    // A GUI sprite refuses UVs outside its atlas rect instead of sampling neighboring sprites.
+    let crossing = [[0.0, 0.0], [2.0, 0.0], [2.0, 1.0], [0.0, 1.0]];
+    let mut batch = HudBatch::scratch(SIZE);
+    for span in [crossing, [[-0.1, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]] {
+        assert!(!draw_sprite_quad(
+            &atlas,
+            &textures,
+            &mut batch,
+            "test:panel",
+            corners,
+            span,
+            None,
+            [0.0, 0.0],
+        ));
+    }
+    assert!(batch.vertices.is_empty() && batch.blends.is_empty());
+
+    // Unknown or freed sprites and non-finite coordinates draw nothing.
+    let mut batch = HudBatch::scratch(SIZE);
+    let mut bad_corners = corners;
+    bad_corners[1][0] = f32::NAN;
+    let mut bad_uv = uv;
+    bad_uv[2][1] = f32::INFINITY;
+    for (name, c, u, translation) in [
+        ("test:panel", bad_corners, uv, [0.0, 0.0]),
+        ("test:panel", corners, bad_uv, [0.0, 0.0]),
+        ("test:missing", corners, uv, [0.0, 0.0]),
+        ("test:panel", corners, uv, [f32::NAN, 0.0]),
+        ("api-only:canvas", corners, uv, [f32::INFINITY, 0.0]),
+    ] {
+        assert!(!draw_sprite_quad(
+            &atlas,
+            &textures,
+            &mut batch,
+            name,
+            c,
+            u,
+            None,
+            translation
+        ));
+    }
+    assert!(batch.vertices.is_empty() && batch.blends.is_empty());
+    textures.free(Some("api-only"), &canvas).unwrap();
+    assert!(!draw_sprite_quad(
+        &atlas,
+        &textures,
+        &mut batch,
+        "api-only:canvas",
+        corners,
+        uv,
+        None,
+        [0.0, 0.0],
+    ));
+}

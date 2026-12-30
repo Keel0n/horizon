@@ -28,7 +28,7 @@ alone in its own process; supply the built fixtures and `HORIZON_WASM_STD` expli
 failure. The one-process runner selects it with `--exact` without `--ignored`; ordinary data shards skip it
 when the variable is absent and require it to pass when present.
 
-`daily` marks a test moved out of `verify` into the daily run (CONTRIBUTING.md "CI tiers"): it is
+`daily` marks a test moved out of `verify` into the daily run. It is
 `#[ignore = "daily"]` in its source, and its row, in a new `daily-PACKAGE-TOPIC.txt` with the rows sorted,
 names its cargo target
 (`lib`, `bin:NAME` or `test:NAME`) and why it is a daily test (`slow`, `game-boot`, `resources`, `child-process`,
@@ -88,11 +88,11 @@ verify-tree fails an un-ignored test that starts a child process (`check_process
 `Command`, directly or through a helper of its file or one listed in `tools/ci/process-spawns.txt`. Such a test is a
 `daily` row with reason `child-process`.
 
-`verify` times its test binaries (`tools/ci/run_test_binaries.py --time-limits 2,5`): a test over 5 s is rerun once,
-alone after all binary workers finish, with the same binary and environment. It fails by name if that isolated
-rerun also exceeds 5 s, fails, or has no passing timed record; both times are printed. The 2 s warnings stay as they
-are, so a warned test stays until someone moves it. Initial times are wall time with three binaries and their test
-threads running at once, not isolated measurements. Documentation examples and `verify`'s Python steps are not timed.
+The hosted [`verify-test` job](../../../.github/workflows/ci.yml) runs the built test binaries four at a time.
+For standalone checks, [`run_test_binaries.py`](../run_test_binaries.py) accepts `--time-limits`,
+`--network-guard` on Linux, and `--no-data-skips` as opt-in guards. With `--time-limits 2,5`, tests over 2 s warn
+and tests over 5 s rerun alone after the parallel workers finish. The runner reports a failure by name if the isolated
+rerun also exceeds 5 s, fails, or lacks a passing timing record. Use that result when choosing the `slow` daily reason.
 
 Save admission is checked on the thread that opened the entities' passes. Independent fixtures
 can hold their own passes concurrently. The visibility-unwind fixtures still require prepared

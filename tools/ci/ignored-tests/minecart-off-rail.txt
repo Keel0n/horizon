@@ -1,0 +1,3 @@
+# A minecart item used on a block that is no rail fails and ends the click, using prepared vanilla resources.
+horizon-client game::minecarts::tests::a_minecart_item_used_off_a_rail_fails lib daily resources
+horizon-client game::remote::tests::sync_parity_tests::a_minecart_used_off_a_rail_ends_a_connected_players_click lib daily resources

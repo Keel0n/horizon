@@ -138,7 +138,11 @@ impl Game<'_> {
     /// `BlockPlaceContext.canPlace` on this client's level for `stack` clicked
     /// at `hit`: whether the clicked block or the block on `hit.face` can be
     /// replaced by `stack`.
-    fn remote_block_place_can_place(&mut self, hit: &super::super::Hit, stack: &ItemStack) -> bool {
+    pub(in crate::game) fn remote_block_place_can_place(
+        &mut self,
+        hit: &super::super::Hit,
+        stack: &ItemStack,
+    ) -> bool {
         let ctx = horizon_world::level::PlaceContext {
             clicked_pos: horizon_core::position::BlockPos::new(hit.pos[0], hit.pos[1], hit.pos[2]),
             face: horizon_core::geometry::Direction::ALL[face_direction(hit.face) as usize],
@@ -152,13 +156,8 @@ impl Game<'_> {
             item: stack.item.to_string(),
             can_use_game_master_blocks: self.can_use_game_master_blocks(),
         };
-        self.with_level(|b, level, _| {
-            let mut level = DryLevel::new(level);
-            b.block_place_can_place(
-                &mut level,
-                &mut horizon_world::level::Ticks::default(),
-                &ctx,
-            )
+        self.with_placed_stack(stack, |b, level, live| {
+            b.block_place_can_place_dry(&mut DryLevel::new(level), live, &ctx)
         })
     }
 
@@ -205,18 +204,24 @@ impl Game<'_> {
                 ),
                 inside: hit.inside,
             };
+            use horizon_world::level::{LevelAccess as _, classes::Class};
             let mut ticks = horizon_world::level::Ticks::default();
+            let state = level.block_state(hit.block);
             let result = if without_item {
-                use horizon_world::level::LevelAccess as _;
-                let state = level.block_state(hit.block);
                 b.use_without_item(&mut level, &mut ticks, state, hit, player)
             } else if hand == Hand::Main {
-                b.use_item_on(&mut level, &mut ticks, hit, player, held.map(|s| &*s.item))
+                b.use_item_on_branch(
+                    &mut level,
+                    &mut ticks,
+                    state,
+                    hit,
+                    player,
+                    held.map(|s| &*s.item),
+                )
+                .0
             } else {
                 // `ServerPlayerGameMode.useItemOn`: only the main hand follows a
                 // TRY_WITH_EMPTY_HAND with `useWithoutItem`.
-                use horizon_world::level::LevelAccess as _;
-                let state = level.block_state(hit.block);
                 b.block_use_item_on(
                     &mut level,
                     &mut ticks,
@@ -227,9 +232,37 @@ impl Game<'_> {
                 )
                 .unwrap_or(InteractionResult::Pass)
             };
+            // CakeBlock.useWithoutItem: when eating fails, an empty main hand
+            // still consumes the click on plain cake without swinging.
+            let result = if result == InteractionResult::Pass
+                && hand == Hand::Main
+                && held.is_none()
+                && b.data(state).is(Class::Cake)
+            {
+                InteractionResult::Consume
+            } else {
+                result
+            };
             let sounds = std::mem::take(&mut level.sounds);
             (result, (level.into_changes(), sounds))
         })
+    }
+
+    /// Apply a successful `BlockItem.place` under the packet that placed it.
+    pub(super) fn predict_held_block(
+        &mut self,
+        hand: Hand,
+        stack: &ItemStack,
+        placed: &DryPlace,
+        seq: i32,
+    ) {
+        self.predict_place(placed, seq);
+        let pos = placed.0;
+        self.apply_predicted_item([pos.x, pos.y, pos.z], stack);
+        self.with_hand(hand, |g| {
+            g.consume_placed_item(&*stack.item == "minecraft:powder_snow_bucket");
+            g.swing_arm();
+        });
     }
 
     /// MultiPlayerGameMode.useItemOn inside startPrediction, for a block item:
@@ -292,6 +325,15 @@ impl Game<'_> {
         if !self.may_build() && !self.stack_can_place_on_in_adventure(stack, hit.pos) {
             return None;
         }
+        self.preview_block_placement(hit, stack)
+    }
+
+    /// `BlockItem.place` after the caller has chosen the placement target.
+    pub(super) fn preview_block_placement(
+        &mut self,
+        hit: &super::super::Hit,
+        stack: &ItemStack,
+    ) -> Option<DryPlace> {
         let ctx = horizon_world::level::PlaceContext {
             clicked_pos: horizon_core::position::BlockPos::new(hit.pos[0], hit.pos[1], hit.pos[2]),
             face: horizon_core::geometry::Direction::ALL[face_direction(hit.face) as usize],
@@ -305,11 +347,11 @@ impl Game<'_> {
             item: stack.item.to_string(),
             can_use_game_master_blocks: self.can_use_game_master_blocks(),
         };
-        let registry = self.pack.assets.registry;
-        self.with_level(|b, level, _| {
+        let registry = &self.pack.assets.registry.clone();
+        self.with_placed_stack(stack, |b, level, live| {
             let mut level = DryLevel::new(level);
             let mut ticks = horizon_world::level::Ticks::default();
-            match b.place_block(&mut level, &mut ticks, &ctx) {
+            match b.place_block_dry(&mut level, live, &mut ticks, &ctx) {
                 horizon_world::level::PlaceOutcome::Placed { pos, state } => {
                     // `BlockItem.updateBlockStateFromTag` runs inside
                     // `placeBlock` on this client too (`MultiPlayerGameMode.
@@ -323,8 +365,9 @@ impl Game<'_> {
                     let placed =
                         super::super::block_items::item_block_state_in(registry, state, stack);
                     if placed != state {
-                        b.set_block(
+                        b.set_block_dry(
                             &mut level,
+                            live,
                             &mut ticks,
                             pos,
                             placed,
@@ -356,7 +399,7 @@ impl Game<'_> {
             let aim = if &*stack.item == "minecraft:bucket" {
                 self.bucket_hit()
             } else {
-                self.pick()
+                self.pick_without_ghosts()
             };
             if !aim.is_some_and(|hit| self.can_place_on_in_adventure(hit.pos)) {
                 return (false, None, Vec::new());
@@ -389,7 +432,7 @@ impl Game<'_> {
         let Some((content, sound, _)) = self.predicted_bucket_contents(stack) else {
             return (false, None, Vec::new());
         };
-        let Some(hit) = self.pick() else {
+        let Some(hit) = self.pick_without_ghosts() else {
             return (false, None, Vec::new());
         };
         let target = self.bucket_target(content, &hit);
@@ -460,9 +503,9 @@ impl Game<'_> {
         };
         let source = |want: Option<Fluid>| {
             let fluid_hit = self.pick_fluid();
-            // pick_fluid steps through waterlogged blocks, but their water is
-            // a source the SOURCE_ONLY ray stops at (and a BucketPickup).
-            if let Some(hit) = self.pick()
+            // pick_fluid tests a waterlogged block's water, not its outline, but
+            // the SOURCE_ONLY ray stops at both (and the block is a BucketPickup).
+            if let Some(hit) = self.pick_without_ghosts()
                 && facts(hit.pos).waterlogged
             {
                 let eye = self.aim().map_or(hit.point, |(eye, _)| eye);
@@ -491,7 +534,7 @@ impl Game<'_> {
             return !self.may_build() || !source(None);
         }
         if horizon_client::items::bucket_contents(id).is_some() {
-            return !self.may_build() || self.pick().is_none();
+            return !self.may_build() || self.pick_without_ghosts().is_none();
         }
         if id == "minecraft:glass_bottle" {
             // A dragon's breath cloud never counts here: its owner is not
@@ -617,11 +660,18 @@ impl Game<'_> {
     /// `LivingEntity.updateUsingItem` never completes one.
     pub(super) fn patched_held_use_body(&self, stack: &ItemStack) -> bool {
         let (ticks, blocks) = horizon_client::item_sync::patched_use(stack);
-        ticks.map_or(blocks, |ticks| ticks > 0)
-            && self
-                .items()
-                .get(&stack.item)
-                .is_none_or(|i| i.consumable.is_none())
+        match ticks {
+            Some(ticks) => {
+                ticks > 0
+                    && self
+                        .items()
+                        .get(&stack.item)
+                        .is_none_or(|i| i.consumable.is_none())
+            }
+            // `Item.use` asks the consumable first: `blocks_attacks` counts for a
+            // stack without one, or whose own the server took away.
+            None => blocks && self.consumable(stack).is_none(),
+        }
     }
 
     /// The rest of Minecraft.startUseItem once the main hand's target passed:
@@ -647,7 +697,7 @@ impl Game<'_> {
             .canceled_swing()
         {
             if swing {
-                self.swing_hand(Hand::Off, SwingAnimation::DEFAULT);
+                self.with_hand(Hand::Off, Game::swing_arm);
             }
             self.suppress_legacy_block();
             return;
@@ -742,7 +792,7 @@ impl Game<'_> {
             .is_some_and(|s| &*s.item == "minecraft:brush")
         {
             let elapsed = ticks + 1;
-            let hit = self.pick().filter(|_| in_hand);
+            let hit = self.pick_without_ghosts().filter(|_| in_hand);
             if let Some(hit) = &hit
                 && elapsed % 10 == 5
             {
@@ -866,7 +916,7 @@ impl Game<'_> {
         if let Some(consumable) = self.consumable(&stack) {
             self.emit_consume(&consumable, &stack, 16);
         }
-        if let Some((nutrition, saturation)) = info.food
+        if let Some((nutrition, saturation)) = horizon_client::item_sync::food(&stack, info.food)
             && let Some(r) = self.remote.as_mut()
         {
             // FoodData.eat(nutrition, saturation), as finish_consuming does;
@@ -890,6 +940,83 @@ mod tests {
         level::{LevelAccess, PlacementContext, PlacementSource},
         registry::BlockStateId,
     };
+
+    #[test]
+    #[ignore = "daily"]
+    fn fluid_placement_predicts_the_source_above_the_clicked_floor() {
+        use crate::game::native_entity_refs::tests::with_client_game;
+        use crate::game::remote::tests::{connect_menu_test, spawn_menu_test};
+
+        with_client_game(|game| {
+            let _connection = connect_menu_test(game);
+            spawn_menu_test(game);
+            game.streaming
+                .insert_remote(&mut game.world, Chunk::empty(0, 0));
+            let registry = &game.pack.assets.registry;
+            let stone = registry.default_state("minecraft:stone").unwrap();
+            let water = registry.default_state("minecraft:water").unwrap();
+            let pad = registry.default_state("minecraft:lily_pad").unwrap();
+            game.world.set(0, 62, 0, stone).unwrap();
+            game.world.set(0, 63, 0, water).unwrap();
+            game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 65.0, 0.5)).unwrap());
+            game.yaw = 0.0;
+            game.pitch = 90.0;
+            *game.held_mut() = Some(ItemStack::new("minecraft:lily_pad", 2));
+            assert_eq!(game.pick().unwrap().pos, [0, 62, 0]);
+            assert!(
+                !game.remote_use_block(Hand::Main),
+                "the click reaches UseItem"
+            );
+            assert_eq!(game.world.block(0, 64, 0), game.world.air);
+            assert!(game.remote_use_item(Hand::Main));
+            assert_eq!(game.world.block(0, 63, 0), water);
+            assert_eq!(game.world.block(0, 64, 0), pad);
+            assert_eq!(game.held().unwrap().count, 1);
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn fluid_placement_prediction_uses_server_support_tags() {
+        use crate::game::native_entity_refs::tests::with_client_game;
+        use crate::game::remote::tests::{connect_menu_test, spawn_menu_test};
+        use horizon_protocol::packets::configuration::{RegistryTags, TagEntry, UpdateTags};
+
+        with_client_game(|game| {
+            let _connection = connect_menu_test(game);
+            spawn_menu_test(game);
+            game.streaming
+                .insert_remote(&mut game.world, Chunk::empty(0, 0));
+            let registry = &game.pack.assets.registry;
+            let lava = registry.default_state("minecraft:lava").unwrap();
+            let pad = registry.default_state("minecraft:lily_pad").unwrap();
+            game.world.set(0, 63, 0, lava).unwrap();
+            game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 65.0, 0.5)).unwrap());
+            game.yaw = 0.0;
+            game.pitch = 90.0;
+            *game.held_mut() = Some(ItemStack::new("minecraft:lily_pad", 2));
+
+            let builtin = &game.remote.as_ref().unwrap().builtin;
+            let id = builtin
+                .get("minecraft:fluid")
+                .unwrap()
+                .id("minecraft:lava")
+                .unwrap();
+            game.remote_update_tags(&UpdateTags {
+                registries: vec![RegistryTags {
+                    registry: "minecraft:fluid".into(),
+                    tags: vec![TagEntry {
+                        name: "minecraft:supports_lily_pad".into(),
+                        ids: vec![id],
+                    }],
+                }],
+            });
+            assert!(game.remote_use_item(Hand::Main));
+            assert_eq!(game.world.block(0, 63, 0), lava);
+            assert_eq!(game.world.block(0, 64, 0), pad);
+            assert_eq!(game.held().unwrap().count, 1);
+        });
+    }
 
     #[test]
     fn dry_level_forwards_mod_placement_and_survival_rules() {
@@ -1107,7 +1234,7 @@ mod tests {
                 game.world
                     .chunks
                     .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-                let registry = game.pack.assets.registry;
+                let registry = &game.pack.assets.registry;
                 let air = game.res.facts().air;
                 let stone = registry.default_state("minecraft:stone").unwrap();
                 let expected_log = registry

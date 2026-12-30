@@ -350,6 +350,9 @@ impl TerrainTiers {
             let back = self.packed.iter().filter(|&&(x, z)| hot(x, z));
             self.queue.extend(back);
         }
+        // Ordering a new sweep's columns counts towards its first tick: about 0.1 ms for a view of
+        // 32 chunks and 1.5 ms for one of 128.
+        let started = Instant::now();
         if self.queue.is_empty() {
             if self
                 .started
@@ -366,8 +369,12 @@ impl TerrainTiers {
             self.queue
                 .sort_unstable_by_key(|&(x, z)| (x >> AREA_SHIFT, z >> AREA_SHIFT));
             self.cold_since.retain(|key, _| chunks.contains_key(key));
+            // Keep the ordered queue for the next tick if setup spent this one.
+            if started.elapsed() >= budget {
+                self.record_busy(started);
+                return;
+            }
         }
-        let started = Instant::now();
         let mut visited = 0u32;
         while let Some(key) = self.queue.pop() {
             let Some(chunk) = chunks.get(&key) else {
@@ -395,6 +402,10 @@ impl TerrainTiers {
                 break;
             }
         }
+        self.record_busy(started);
+    }
+
+    fn record_busy(&mut self, started: Instant) {
         let ns = started.elapsed().as_nanos() as u64;
         self.stats.busy_ns += ns;
         self.stats.busy_max_ns = self.stats.busy_max_ns.max(ns);
@@ -542,7 +553,7 @@ mod tests {
 
     #[test]
     fn a_sweep_packs_one_area_after_the_other() {
-        // Four areas; a tick with no time still visits four columns.
+        // Four areas. Once ordered, each continuation visits at least four columns.
         let mut chunks = ChunkMap::default();
         for x in -8..8 {
             for z in -8..8 {
@@ -560,7 +571,9 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert!(sweep(0, Duration::from_secs(60)).is_empty());
-        let areas = (0..16)
+        // The columns are cold now. Ordering spent this tick, so none may be packed yet.
+        assert!(sweep(COLD_TICKS, Duration::ZERO).is_empty());
+        let areas = (1..=16)
             .map(|tick| sweep(COLD_TICKS + tick, Duration::ZERO))
             .last()
             .unwrap();

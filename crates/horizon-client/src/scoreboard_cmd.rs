@@ -42,9 +42,9 @@ pub trait Env {
     fn named(&mut self, name: &str) -> Holder;
     /// The executing entity; `player` is whether it is the player.
     fn source(&mut self) -> Option<(Holder, bool)>;
-    /// `ComponentArgument.getResolvedComponent`: selectors and scores resolved.
-    fn resolve(&mut self, c: Comp) -> Comp {
-        c
+    /// `ComponentArgument.getResolvedComponent`: selectors, scores and nbt resolved.
+    fn resolve(&mut self, c: Comp) -> CmdResult<Comp> {
+        Ok(c)
     }
     fn feedback(&mut self, message: Text);
 }
@@ -175,7 +175,7 @@ fn component(ctx: &Context, name: &str, env: &mut dyn Env) -> CmdResult<Comp> {
     };
     let value: Comp =
         serde_json::from_str(json).map_err(|e| err("argument.component.invalid", &[&e]))?;
-    Ok(env.resolve(value))
+    env.resolve(value)
 }
 fn objective_name(ctx: &Context, env: &dyn Env, name: &str) -> CmdResult<String> {
     let id = string(ctx, name);

@@ -490,6 +490,12 @@ mod filesystem;
 #[cfg(test)]
 mod tests;
 
+// A lease refuses a path that goes through a link, and macOS reaches its temporary folder through one (`/var`).
+#[cfg(test)]
+pub(crate) fn real_tempdir() -> tempfile::TempDir {
+    tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap()
+}
+
 // Unrelated libtest threads can fork while a close-owned claim is live. Its inherited
 // descriptor can outlive a test's local Drop, although production retains claims to exit.
 // Lifetime/drop assertions therefore need a process with no unrelated fork owners.

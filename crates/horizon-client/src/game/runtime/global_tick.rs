@@ -179,6 +179,8 @@ pub(super) struct LevelState {
     pub level: Arc<horizon_client::save::Level>,
     pub sky_light: bool,
     pub caps: Arc<Caps>,
+    /// Simulation inputs only. The server owns the fake players themselves.
+    fakes: Vec<super::lan::PresentFake>,
     /// The last message of each region the global tick has applied.
     pub acked: Arc<FxHashMap<RegionId, u64>>,
     pub exploits: horizon_server_files::exploits::Exploits,
@@ -199,6 +201,8 @@ pub(super) struct GlobalTick {
     pub(super) scores: super::global_scores::GlobalScores,
     /// Counts the changes to the ops, bans and whitelist (region_players.rs).
     pub(super) lists: AtomicU64,
+    /// `player-idle-timeout` in minutes, which every region reads at each tick without a lock.
+    pub(super) idle_minutes: std::sync::atomic::AtomicI32,
     /// The raids, the dragon fight and the raid ids the level's games hand each other
     /// (game/runtime/region_level_data.rs).
     pub(super) data: super::region_level_data::SharedLevelData,
@@ -523,6 +527,11 @@ impl LevelState {
             level,
             sky_light: g.streaming.sky_light,
             caps: Arc::new(caps),
+            fakes: g
+                .lan
+                .iter()
+                .flat_map(|host| host.present_fakes_in(g.dim.id()))
+                .collect(),
             acked: Arc::new(acked.clone()),
             exploits: g.exploits,
         }
@@ -627,12 +636,16 @@ impl Game<'_> {
     /// border, the rules and the level data. What it changed itself and the global tick has not applied yet is
     /// applied again on top, so its own players never see the old value come back.
     pub(super) fn read_global(&mut self) {
+        // A region's tick begins here, so what a game latches per tick is latched before its players' packets.
+        self.begin_game_tick();
         let Some(id) = self.region_id() else {
             return;
         };
         let Some(s) = self.regions.global.snapshot(self.dim) else {
             return;
         };
+        // The region can acquire or lose ground even between two reads of the same tick.
+        self.read_region_fakes(&s.fakes);
         // Each region ticks on its own schedule: a tick before the global tick published another snapshot, or after
         // it published two, still moves the region's clock on by one tick, never back and never twice to one time.
         let runs = self.clock.world_runs();

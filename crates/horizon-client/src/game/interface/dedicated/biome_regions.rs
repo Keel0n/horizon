@@ -19,14 +19,18 @@ fn parse(text: &str) -> Result<Settings, String> {
 
 /// Records `server.toml`'s choices in `world`'s biome regions before it opens. A section that
 /// does not read stops the start.
-pub(super) fn choose(world: &std::path::Path) -> horizon_client::Result<()> {
+pub(super) fn choose(
+    world: &std::path::Path,
+    lock: &horizon_client::save::SessionLock,
+) -> horizon_client::Result<()> {
     let settings = match std::fs::read_to_string("server.toml") {
         Ok(text) => parse(&text).map_err(|e| format!("server.toml: {e}"))?,
         Err(why) if why.kind() == std::io::ErrorKind::NotFound => Settings::default(),
         Err(why) => return Err(format!("server.toml: {why}").into()),
     };
-    horizon_client::save::biome_regions::choose(
+    horizon_client::save::biome_regions::choose_locked(
         world,
+        lock,
         settings.missing == Missing::Vanilla,
         settings.adopt_installed,
     )

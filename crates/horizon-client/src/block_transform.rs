@@ -164,6 +164,60 @@ pub struct Transformers {
     transformers: HashMap<String, Vec<Transform>>,
 }
 
+/// NeoForge's `neoforge:block_transform_appenders`: extra transforms appended
+/// to a `minecraft:block_transformer` entry, tried after that entry's own list
+/// and before `neoforge:transformables`.
+#[derive(Default)]
+pub struct BlockTransformAppenders {
+    by_transformer: HashMap<String, Vec<Transform>>,
+}
+
+impl BlockTransformAppenders {
+    /// Add one `BlockTransformData`, read as an entry of the `transformer`
+    /// registry entry is.
+    pub fn insert(
+        &mut self,
+        registry: &BlockRegistry,
+        providers: &HashMap<&str, &Value>,
+        transformer: &str,
+        data: &Value,
+    ) -> std::result::Result<(), String> {
+        validate_entries(std::slice::from_ref(data))?;
+        let transform =
+            Transform::bind(data, registry, providers).ok_or("invalid block_state_provider")?;
+        self.by_transformer
+            .entry(transformer.to_owned())
+            .or_default()
+            .push(transform);
+        Ok(())
+    }
+
+    /// The first appended transform for `id` that allows the clicked face and
+    /// provides a state.
+    pub fn apply<'a>(
+        &'a self,
+        items: &Items,
+        registry: &BlockRegistry,
+        id: &str,
+        face: &str,
+        around: &dyn Around,
+    ) -> Option<(&'a Transform, BlockState)> {
+        if self.by_transformer.is_empty() {
+            return None;
+        }
+        let mut rng = LegacyRandom::new(around.random_seed());
+        self.by_transformer.get(id)?.iter().find_map(|transform| {
+            if !transform.allows(face) {
+                return None;
+            }
+            let state = transform
+                .provider
+                .state(items, registry, around, &mut rng)?;
+            Some((transform, state))
+        })
+    }
+}
+
 /// NeoForge's `neoforge:transformables`: at most one transform for a source block and a
 /// transformer, tried after the transformer's own list.
 #[derive(Default)]
@@ -1287,5 +1341,92 @@ mod tests {
             .2;
         assert_eq!(snow.name, "minecraft:snow");
         assert_eq!(snow.properties.get("layers").map(String::as_str), Some("4"));
+    }
+
+    #[test]
+    fn appenders_match_a_tag_predicate_and_keep_list_order() {
+        let registry = test_registry();
+        let mut items = Items::empty();
+        items.block_tags.insert(
+            "fixture:appendable".into(),
+            ["minecraft:dirt".into()].into_iter().collect(),
+        );
+        let default_state = |name: &str| {
+            registry
+                .state(registry.default_state(name).unwrap())
+                .unwrap()
+                .clone()
+        };
+        let probe = Probe {
+            pos: [0, 64, 0],
+            biome: "minecraft:plains",
+            origin: default_state("minecraft:dirt"),
+            above: default_state("minecraft:air"),
+        };
+        let providers = HashMap::new();
+        let mut appenders = BlockTransformAppenders::default();
+        appenders
+            .insert(
+                &registry,
+                &providers,
+                "minecraft:axe",
+                &json!({
+                    "block_state_provider": {
+                        "type": "minecraft:rule_based",
+                        "rules": [{
+                            "if_true": {
+                                "type": "minecraft:matching_blocks",
+                                "blocks": "#fixture:appendable"
+                            },
+                            "then": {"id": "minecraft:stone"}
+                        }]
+                    },
+                    "sound": "minecraft:item.axe.strip",
+                    "item_damage_per_use": 1
+                }),
+            )
+            .unwrap();
+        appenders
+            .insert(
+                &registry,
+                &providers,
+                "minecraft:axe",
+                &json!({"block_state_provider": {"id": "minecraft:emerald_block"}}),
+            )
+            .unwrap();
+        let (transform, state) = appenders
+            .apply(&items, &registry, "minecraft:axe", "up", &probe)
+            .expect("the tag predicate matches dirt");
+        assert_eq!(state.name, "minecraft:stone");
+        assert_eq!(transform.sound, "minecraft:item.axe.strip");
+        assert_eq!(transform.damage, 1);
+
+        let stone = Probe {
+            origin: default_state("minecraft:stone"),
+            ..probe
+        };
+        assert_eq!(
+            appenders
+                .apply(&items, &registry, "minecraft:axe", "up", &stone)
+                .unwrap()
+                .1
+                .name,
+            "minecraft:emerald_block"
+        );
+        assert!(
+            BlockTransformAppenders::default()
+                .apply(&items, &registry, "minecraft:axe", "up", &stone)
+                .is_none()
+        );
+        assert!(
+            appenders
+                .insert(
+                    &registry,
+                    &providers,
+                    "minecraft:axe",
+                    &json!({"sound": "minecraft:item.axe.strip"}),
+                )
+                .is_err()
+        );
     }
 }

@@ -29,6 +29,8 @@ impl VulkanDeviceRequest {
     }
 
     /// Request an additional Vulkan device extension (additive and deduplicated).
+    /// Only the extension is turned on, not the features it adds, but for
+    /// `VK_KHR_buffer_device_address`, which comes with its `bufferDeviceAddress` feature.
     pub fn request_device_extension(&mut self, name: impl Into<String>) {
         let name = name.into();
         if !name.is_empty() && !self.device_extensions.iter().any(|e| e == &name) {

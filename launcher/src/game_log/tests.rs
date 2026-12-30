@@ -229,12 +229,25 @@ fn the_shared_log_has_no_home_folder_or_names() {
 }
 
 #[test]
+fn a_name_that_marks_a_token_does_not_keep_the_token_in_the_log() {
+    let names = vec!["token".to_string(), "accessToken".to_string()];
+    let out = private("token:abc123:069a79f4 --accessToken sekret", None, &names);
+    assert!(!out.contains("abc123") && !out.contains("sekret"), "{out}");
+    let home = Path::new("/home/Session ID is");
+    let out = private("/home/Session ID is abc123", Some(home), &[]);
+    assert!(!out.contains("abc123"), "{out}");
+}
+
+#[test]
 fn a_long_log_sends_its_end() {
     let log: String = (0..30_000).map(|i| format!("line {i}\n")).collect();
     let sent = fit(&log);
     assert_eq!(sent.lines().count(), MAX_LINES);
     assert!(sent.starts_with("line 5000\n") && sent.ends_with("line 29999\n"));
     assert_eq!(fit("short\n"), "short\n");
+    // Prefer the last complete line over a partial tail of an earlier huge line.
+    let log = format!("{}\nlast complete line\r\n", "x".repeat(MAX_BYTES));
+    assert_eq!(fit(&log), "last complete line\r\n");
 }
 
 #[test]
@@ -247,6 +260,30 @@ fn a_single_huge_line_still_sends_its_end() {
     let text = "€".repeat(4_000_000);
     let sent = fit(&text);
     assert_eq!(sent.len(), MAX_BYTES - 1, "cut at the next char boundary");
+}
+
+#[test]
+fn a_huge_final_line_with_newline_still_sends_its_end() {
+    // A terminal line ending belongs to that line, rather than a following empty line.
+    let text = format!("{}end\n", "x".repeat(11 << 20));
+    let sent = fit(&text);
+    assert_eq!(sent.len(), MAX_BYTES);
+    assert!(sent == &text[text.len() - MAX_BYTES..]);
+
+    let text = format!("earlier line\r\n{}end\r\n", "x".repeat(11 << 20));
+    let sent = fit(&text);
+    assert_eq!(sent.len(), MAX_BYTES);
+    assert!(sent == &text[text.len() - MAX_BYTES..]);
+}
+
+#[test]
+fn a_huge_final_unicode_line_with_newline_keeps_whole_characters() {
+    // 12,000,002 bytes: the byte cap starts one byte into a 3-byte character.
+    let text = format!("{}x\n", "\u{20ac}".repeat(4_000_000));
+    let sent = fit(&text);
+    assert_eq!(sent.len(), MAX_BYTES - 2);
+    let expected = format!("{}x\n", "\u{20ac}".repeat((MAX_BYTES - 4) / 3));
+    assert!(sent == expected);
 }
 
 #[test]
@@ -263,12 +300,25 @@ fn an_unterminated_last_line_counts_toward_the_cap() {
     assert_eq!(fit(&text).lines().count(), MAX_LINES);
 }
 
-/// A one-request HTTP server that answers `body` and hands back what it was sent.
+/// A one-request HTTP server that answers `body` and hands back what it was sent. If no request
+/// arrives within ten seconds it fails instead of waiting forever.
 fn stub(body: &'static str) -> (String, std::thread::JoinHandle<String>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
+    listener.set_nonblocking(true).unwrap();
     let served = std::thread::spawn(move || {
-        let (stream, _) = listener.accept().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(std::time::Instant::now() < deadline, "stub got no request");
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(e) => panic!("stub could not accept: {e}"),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
         let mut reader = BufReader::new(stream);
         let mut head = String::new();
         let mut length = 0;
@@ -295,8 +345,49 @@ fn stub(body: &'static str) -> (String, std::thread::JoinHandle<String>) {
     (url, served)
 }
 
+/// Serialises the tests that set the paste URL or the launcher's proxy.
+static SHARE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Puts environment variables back how they were.
+struct SavedEnv(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+impl SavedEnv {
+    fn take(names: &[&'static str]) -> Self {
+        let saved = names
+            .iter()
+            .map(|name| (*name, std::env::var_os(name)))
+            .collect();
+        for name in names {
+            std::env::remove_var(name);
+        }
+        SavedEnv(saved)
+    }
+}
+
+impl Drop for SavedEnv {
+    fn drop(&mut self) {
+        for (name, value) in &self.0 {
+            match value {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+        }
+    }
+}
+
+/// Clears the announced proxy, even when a test panics with one still set.
+struct ProxyOff;
+
+impl Drop for ProxyOff {
+    fn drop(&mut self) {
+        crate::proxy::announce(None, None);
+    }
+}
+
 #[test]
 fn shares_and_deletes_through_the_paste_api() {
+    let _env = SHARE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _saved = SavedEnv::take(&[PASTE_ENV]);
     let (url, served) =
         stub(r#"{"success":true,"id":"Ab12","url":"https://mclo.gs/Ab12","token":"t0k"}"#);
     std::env::set_var(PASTE_ENV, &url);
@@ -335,4 +426,68 @@ fn shares_and_deletes_through_the_paste_api() {
         "mclo.gs didn't take the log: Required field 'content' not found."
     );
     std::env::remove_var(PASTE_ENV);
+}
+
+#[test]
+fn shares_and_deletes_through_the_players_proxy() {
+    let _env = SHARE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _tls = crate::proxy::TLS_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _proxy_off = ProxyOff;
+    let _saved = SavedEnv::take(&["NO_PROXY", "no_proxy", PASTE_ENV]);
+    let (proxy, served) =
+        stub(r#"{"success":true,"id":"Ab12","url":"https://mclo.gs/Ab12","token":"t0k"}"#);
+    crate::proxy::announce(Some(proxy), None);
+    std::env::set_var(PASTE_ENV, "http://paste.invalid/1");
+
+    let shared = share("[main/INFO]: hello\n").unwrap();
+    let request = served.join().unwrap();
+    let (delete_proxy, delete_served) = stub(r#"{"success":true}"#);
+    crate::proxy::announce(Some(delete_proxy), None);
+    let deleted = unshare(&shared);
+    let delete_request = delete_served.join().unwrap();
+
+    assert_eq!(shared.id, "Ab12");
+    assert!(
+        request.starts_with("POST http://paste.invalid/1/log "),
+        "sharing does not use the proxy: {request}"
+    );
+    assert_eq!(deleted, Ok(()));
+    assert!(
+        delete_request.starts_with("DELETE http://paste.invalid/1/log/Ab12 "),
+        "deleting does not use the proxy: {delete_request}"
+    );
+}
+
+#[test]
+fn an_invalid_proxy_cannot_fall_back_to_direct_log_sharing() {
+    let _env = SHARE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _tls = crate::proxy::TLS_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _proxy_off = ProxyOff;
+    let _saved = SavedEnv::take(&["NO_PROXY", "no_proxy"]);
+    crate::proxy::announce(Some("http://".into()), None);
+    assert!(agent("https://paste.invalid/1/log").is_err());
+}
+
+#[test]
+fn a_shared_log_holds_no_sign_in_token() {
+    let jwt = "eyJraWQiOiI.eyJ4dWlkIjoi.c2lnbmF0dXJl";
+    let log = format!(
+        "(Session ID is token:{jwt}:069a79f4)\n\
+         Setting user: token:abc123:069a79f4 ok\n\
+         args: [--accessToken, --version] --accessToken abc123 --x\n\
+         bare {jwt}\nThe next line stays.\n"
+    );
+    let shared = private(&log, None, &[]);
+    assert!(
+        !shared.contains("abc123") && !shared.contains("eyJ"),
+        "{shared}"
+    );
+    assert!(
+        shared.ends_with("--x\nbare <token>\nThe next line stays.\n"),
+        "{shared}"
+    );
 }

@@ -76,6 +76,7 @@ struct StungUndo {
     angry_at: Option<Who>,
     angry_at_ref: Option<[i32; 4]>,
     last_hurt_by: Option<Who>,
+    last_hurt_by_uuid: Option<[i32; 4]>,
     last_hurt_by_ref: Option<[i32; 4]>,
     last_hurt_by_time: i32,
     target: Option<Who>,
@@ -109,7 +110,7 @@ impl Default for Bee {
 }
 
 fn st(m: &mut Mob) -> &mut Bee {
-    m.extra.bee.get_or_insert_with(Default::default)
+    m.extra.bee.get_or_insert_default()
 }
 pub fn get(m: &Mob) -> Option<&Bee> {
     m.extra.bee.as_deref()
@@ -124,6 +125,19 @@ pub fn set_angry_at_resolved(m: &mut Mob, who: Who) {
     let b = st(m);
     b.angry_at = Some(who);
     b.angry_at_ref = None;
+}
+/// A bee that turns from one player to another: the anger at the first is not
+/// anger at the second, so `updatePersistentAnger` starts it anew.
+pub(super) fn forget_anger_target(m: &mut Mob) {
+    if m.species() == Species::Bee {
+        st(m).angry_at = None;
+    }
+}
+/// Keep the anger of a bee at a player who left the level by their UUID.
+pub fn set_angry_at_absent(m: &mut Mob, uuid: [i32; 4]) {
+    let b = st(m);
+    b.angry_at = Some(Who::Mob(0));
+    b.angry_at_ref = Some(uuid);
 }
 fn flag(m: &Mob, f: u8) -> bool {
     get(m).is_some_and(|b| b.flags & f != 0)
@@ -443,6 +457,7 @@ pub fn sting(m: &mut Mob, who: Who, cx: &mut Cx) {
         angry_at: get(m).and_then(|b| b.angry_at),
         angry_at_ref: get(m).and_then(|b| b.angry_at_ref),
         last_hurt_by: m.ai.last_hurt_by,
+        last_hurt_by_uuid: m.ai.last_hurt_by_uuid,
         last_hurt_by_ref: m.ai.last_hurt_by_ref,
         last_hurt_by_time: m.ai.last_hurt_by_time,
         target: m.ai.target,
@@ -465,6 +480,7 @@ pub fn sting_refused(m: &mut Mob) {
         return;
     };
     m.ai.last_hurt_by = undo.last_hurt_by;
+    m.ai.last_hurt_by_uuid = undo.last_hurt_by_uuid;
     m.ai.last_hurt_by_ref = undo.last_hurt_by_ref;
     m.ai.last_hurt_by_time = undo.last_hurt_by_time;
     m.ai.target = undo.target;
@@ -834,7 +850,24 @@ impl Pollinate {
     fn find_flower(&mut self, m: &mut Mob, w: &MobWorld) -> Option<[i32; 3]> {
         let mut cache = HashMap::new();
         let mut found = None;
-        for p in manhattan_box(block_pos(m), 5, 5, 5) {
+        let at = block_pos(m);
+        // Where no section around the bee lists a flower there is no block to read.
+        let flowers = w
+            .block_tags
+            .get("minecraft:bee_attractive")
+            .is_some_and(|tag| {
+                w.world.may_hold(
+                    at.map(|v| v.saturating_sub(5)),
+                    at.map(|v| v.saturating_add(5)),
+                    |state| tag.contains(&*w.facts.get(state).name),
+                )
+            });
+        let near = if flowers {
+            manhattan_box(at, 5, 5, 5)
+        } else {
+            Vec::new()
+        };
+        for p in near {
             if !attracts_bees(w, p) {
                 continue;
             }

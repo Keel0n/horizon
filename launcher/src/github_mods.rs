@@ -62,17 +62,35 @@ fn plain(part: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
+/// `text` with its `%XX` escapes read, or None when one is broken or they don't spell UTF-8.
+fn unescaped(text: &str) -> Option<String> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut bytes = text.bytes();
+    while let Some(b) = bytes.next() {
+        if b != b'%' {
+            out.push(b);
+            continue;
+        }
+        let digit = |b: Option<u8>| char::from(b?).to_digit(16);
+        let (high, low) = (digit(bytes.next())?, digit(bytes.next())?);
+        out.push((high << 4 | low) as u8);
+    }
+    String::from_utf8(out).ok()
+}
+
 /// A ref (branch, tag, sha) as GitHub names them: no spaces, no `..`, nothing a URL would read.
 fn ref_ok(r: &str) -> bool {
     !r.is_empty()
         && !r.contains("..")
+        && r != "@"
+        && !r.contains("@{")
         && !r.starts_with('/')
         && !r.ends_with('/')
         && r.bytes().all(|b| {
             b.is_ascii_graphic()
                 && !matches!(
                     b,
-                    b'?' | b'#' | b'%' | b'\\' | b'*' | b'^' | b'~' | b':' | b'[' | b'@'
+                    b'?' | b'#' | b'%' | b'\\' | b'*' | b'^' | b'~' | b':' | b'['
                 )
         })
 }
@@ -102,10 +120,11 @@ pub fn parse(text: &str) -> Result<Link, String> {
         None => Target::Latest,
         Some(tail) => {
             let tail = tail.trim_end_matches('/');
+            // GitHub's own links escape some characters of a name: v1.2+26.3 reads v1.2%2B26.3.
             let value = |prefix: &str| {
                 tail.strip_prefix(prefix)
+                    .and_then(unescaped)
                     .filter(|v| ref_ok(v))
-                    .map(str::to_owned)
             };
             if let Some(tag) = value("releases/tag/") {
                 Target::Tag(tag)
@@ -191,8 +210,8 @@ pub fn api(path: &str) -> Result<Option<serde_json::Value>, String> {
     match backend::get_unless_missing(&url) {
         Ok(Some(response)) => response.into_json().map(Some).map_err(|e| e.to_string()),
         Ok(None) => Ok(None),
-        Err(e) if e.contains("rate limit") => Err(RATE_LIMIT.into()),
-        Err(e) => Err(e),
+        Err(crate::download_retry::Failure::GitHubRateLimit) => Err(RATE_LIMIT.into()),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -1204,7 +1223,7 @@ pub fn install_planned(
         selected,
         plan,
         progress,
-        crate::browser::horizon::install_pinned,
+        crate::browser::horizon::install_github_pin,
     )
 }
 

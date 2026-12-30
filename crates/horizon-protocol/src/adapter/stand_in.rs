@@ -108,6 +108,10 @@ thread_local! {
 pub(crate) struct Restoring(());
 
 impl Restoring {
+    pub(crate) fn active() -> bool {
+        RESTORING.get()
+    }
+
     pub(crate) fn start() -> Self {
         RESTORING.set(true);
         Self(())

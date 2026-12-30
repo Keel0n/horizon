@@ -17,6 +17,7 @@ use mod_api::{
 use std::sync::{Arc, Mutex};
 
 const PEDESTAL: &str = "set_placed_probe:pedestal";
+const DOOR: &str = "set_placed_probe:door";
 
 #[derive(Debug, PartialEq)]
 struct BlockNotice {
@@ -32,6 +33,8 @@ struct Probe {
     block_notices: Arc<Mutex<Vec<BlockNotice>>>,
     item_notices: Arc<Mutex<Vec<[i32; 3]>>>,
     switch_slot: Arc<Mutex<bool>>,
+    /// Whether each new half of a door had its block entity when its change was told.
+    halves: Arc<Mutex<Vec<([i32; 3], bool)>>>,
 }
 
 /// The pedestal's block-entity part, kept a separate type from `Probe`: one
@@ -55,6 +58,20 @@ impl BlockEntityPart for ProbeEntity {
 
 #[mod_api::horizon_part]
 impl BlockPart for Probe {
+    fn on_block_state_change(
+        &self,
+        level: mod_api::LevelSide<'_>,
+        event: &mut mod_api::OnBlockStateChangeEvent,
+    ) {
+        let mod_api::LevelSide::Server(level) = level else {
+            return;
+        };
+        let pos = [event.pos.x, event.pos.y, event.pos.z];
+        if pos[0] == 14 {
+            let entity = level.block_entity_data_at(pos).is_some();
+            self.halves.lock().unwrap().push((pos, entity));
+        }
+    }
     fn set_placed_by(&self, host: &mut dyn ServerHost, event: &mut SetPlacedByEvent<'_>) {
         self.order.lock().unwrap().push("block");
         assert_eq!(event.level.block_state(host, event.pos), Some(event.state));
@@ -111,10 +128,14 @@ impl ItemPart for Probe {
 #[mod_api::__subscriptions]
 impl Hooks for Probe {
     fn register(&self, r: &mut dyn mod_api::Registrar, _: &mod_api::RegistrationContext) {
-        let kind = r.block_entity_type("pedestal").blocks(&[PEDESTAL]).build();
+        let kind = r
+            .block_entity_type("pedestal")
+            .blocks(&[PEDESTAL, DOOR])
+            .build();
         r.block_entity_part(&kind, ProbeEntity).unwrap();
         for block in [
             PEDESTAL,
+            DOOR,
             "minecraft:shulker_box",
             "minecraft:wither_skeleton_skull",
             "minecraft:wither_skeleton_wall_skull",
@@ -131,6 +152,9 @@ impl Hooks for Probe {
         event
             .blocks
             .push(mod_api::Block::new(PEDESTAL, "minecraft:stone"));
+        event
+            .blocks
+            .push(mod_api::Block::new(DOOR, "minecraft:oak_door"));
     }
 }
 
@@ -323,7 +347,37 @@ fn block_part_set_placed_by_runs_from_code_transactions_and_items() {
         );
         game.selected = 0;
 
-        // 7. Unloaded position refuses cleanly and unsubscribed blocks fire no callback.
+        // 7. The second half that vanilla's `setPlacedBy` puts above a door is a block with an entity
+        //    like the first, placed by hand and from code.
+        place(game, [14, 64, 2], ItemStack::new(DOOR, 1));
+        let door = game.pack.assets.registry.default_state(DOOR).unwrap();
+        assert_eq!(
+            game.level_set_block(
+                level,
+                [14, 64, 6],
+                door,
+                BlockUpdateFlags::NEIGHBORS | BlockUpdateFlags::CLIENTS,
+            ),
+            Ok(true)
+        );
+        assert_eq!(level.set_placed_by(game, [14, 64, 6], None), Ok(true));
+        for z in [2, 6] {
+            for (y, init) in [(64, 1), (65, 0)] {
+                let Some(BlockEntity::Mod(entity)) = game.world.block_entities.get(&(14, y, z))
+                else {
+                    panic!("no block entity in the door's half at y {y}, z {z}");
+                };
+                assert_eq!(entity.nbt.get(&"Init".into()), Some(&Tag::Int(init)));
+            }
+        }
+        // The write that makes the upper half makes its block entity before anyone hears of it.
+        let halves = probe.halves.lock().unwrap().clone();
+        for z in [2, 6] {
+            assert!(halves.contains(&([14, 65, z], true)), "{halves:?}");
+            assert!(!halves.contains(&([14, 65, z], false)), "{halves:?}");
+        }
+
+        // 8. Unloaded position refuses cleanly and unsubscribed blocks fire no callback.
         assert_eq!(level.set_placed_by(game, [64, 64, 64], None), Ok(false));
         assert_eq!(
             game.level_set_block(level, [2, 64, 4], stone, BlockUpdateFlags::NONE),
@@ -370,6 +424,18 @@ fn block_part_set_placed_by_runs_from_code_transactions_and_items() {
                     stack_item: Some(PEDESTAL.into()),
                     stack_count: Some(2),
                 },
+                BlockNotice {
+                    pos: [14, 64, 2],
+                    placer_present: true,
+                    stack_item: Some(DOOR.into()),
+                    stack_count: Some(1),
+                },
+                BlockNotice {
+                    pos: [14, 64, 6],
+                    placer_present: false,
+                    stack_item: None,
+                    stack_count: None,
+                },
             ]
         );
         assert_eq!(
@@ -377,7 +443,7 @@ fn block_part_set_placed_by_runs_from_code_transactions_and_items() {
             [[8, 64, 2], [10, 64, 6], [12, 64, 2]]
         );
 
-        // 8. The fourth wither skull enqueues a wither BlockEvent. Processing it clears the
+        // 9. The fourth wither skull enqueues a wither BlockEvent. Processing it clears the
         //    pattern and drops the skull's listener, so BlockPart::set_placed_by must run first.
         let soul_sand = game
             .pack

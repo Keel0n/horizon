@@ -31,6 +31,7 @@ fn item(id: u32, at: Vec3) -> ItemEntity {
             extra: None,
         },
         health: 5,
+        destroyed: false,
         fire_ticks: 0,
         position: at,
         previous: at,
@@ -96,15 +97,15 @@ fn items_past_the_simulation_distance_enter_no_end_gateway() {
     );
     game.find_end_gateway_portals();
     assert!(
-        game.end.gateways.contains_key(&1),
+        game.end.travel.travellers.contains_key(&1),
         "the ticking item went into its gateway"
     );
     assert!(
-        !game.end.gateways.contains_key(&2),
+        !game.end.travel.travellers.contains_key(&2),
         "the item past the simulation distance never entered its gateway"
     );
     // It waits there: the gateways' pass leaves it alone.
-    game.handle_end_gateway_portals();
+    game.handle_item_gateway_portals();
     assert!(game.dropped.iter().any(|d| d.id == 2));
 }
 
@@ -153,7 +154,7 @@ fn a_fast_item_crosses_an_end_gateway_with_no_other_portal_loaded() {
     game.dropped.update(0, |e| e.position.x = 41.5);
     game.find_end_gateway_portals();
     assert!(
-        game.end.gateways.contains_key(&1),
+        game.end.travel.travellers.contains_key(&1),
         "the fast item crossed the gateway this tick"
     );
 }

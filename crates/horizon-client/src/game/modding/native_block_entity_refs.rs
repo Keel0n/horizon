@@ -17,12 +17,15 @@ use mod_api::{
     BlockEntityTypeKey, LevelRef, PlayerRef, Transaction,
 };
 
+#[path = "native_block_entity_refs/transfer.rs"]
+mod transfer;
+
 /// The most chunks one `level_block_entities` read spans.
 const MAX_BLOCK_ENTITY_CHUNKS: i64 = 64;
 
 impl Game<'_> {
     fn native_block_entity_target(&self, entity: BlockEntityRef) -> Option<(&World, &BlockEntity)> {
-        let world = self.native_level_read_world(entity.fields().level)?;
+        let world = self.native_level_view_world(entity.fields().level)?;
         let fields = entity.fields();
         if world.block_entities.generation(&(
             fields.position[0],
@@ -35,10 +38,11 @@ impl Game<'_> {
         Some((world, loaded_block_entity(world, fields.position)?))
     }
 
-    /// Find a block entity in a loaded chunk of an open level, or on a client in
-    /// the level it shows. An entity taken out for its tick cannot be read in that tick.
+    /// Find a block entity in a loaded chunk of an open level. On the client this
+    /// includes mod block entities in viewed levels. An entity taken out for
+    /// its tick cannot be read in that tick.
     pub(super) fn block_entity(&self, level: LevelRef, pos: [i32; 3]) -> Option<BlockEntityRef> {
-        let world = self.native_level_read_world(level)?;
+        let world = self.native_level_view_world(level)?;
         loaded_block_entity(world, pos)?;
         let generation = world.block_entities.generation(&(pos[0], pos[1], pos[2]))?;
         Some(mod_api::__private::game::block_entity_ref(
@@ -53,7 +57,7 @@ impl Game<'_> {
         level: LevelRef,
         pos: [i32; 3],
     ) -> Option<BlockEntityRef> {
-        let world = self.native_level_read_world(level)?;
+        let world = self.native_level_view_world(level)?;
         if !world.loaded(pos[0], pos[2]) {
             return None;
         }
@@ -294,6 +298,16 @@ impl Game<'_> {
             }
         }
         self.journal_block_entity(key);
+        // A mod's block entity loaded with a lock has it among its own fields too, and they are
+        // saved as they are: a lock taken off here would come back with the next load.
+        if let Some(BlockEntity::Mod(entity)) = self.world.block_entities.get_mut(&key)
+            && matches!(entity.nbt.get(&"lock".into()), Some(Tag::Compound(_)))
+        {
+            match tag.get(&"lock".into()) {
+                Some(new) => entity.nbt.insert("lock".into(), new.clone()),
+                None => entity.nbt.remove(&"lock".into()),
+            };
+        }
         self.world.set_block_lock(key, &Tag::Compound(tag));
         self.block_entity_updated(key);
         self.container_changed(key);

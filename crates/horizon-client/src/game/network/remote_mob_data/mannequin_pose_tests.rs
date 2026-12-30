@@ -2,6 +2,7 @@
 //! bent (Entity.isCrouching is the pose), swimming and fall_flying lying
 //! forward (LivingEntity.isVisuallySwimming), sleeping on its back the way its
 //! body faces when no bed gives the direction (LivingEntityRenderer.setupRotations).
+//! Another player is drawn by the same pose (horizon-rust/horizon#29265).
 use super::super::lan;
 use super::apply;
 use super::tests::fixture_mob;
@@ -21,7 +22,11 @@ const POSES: [(&str, Pose); 5] = [
 
 /// A mannequin as a client spawns it, its body turned to `body` degrees.
 fn client(body: f32) -> Mob {
-    let mut m = fixture_mob("minecraft:mannequin");
+    client_of("minecraft:mannequin", body)
+}
+
+fn client_of(kind: &str, body: f32) -> Mob {
+    let mut m = fixture_mob(kind);
     super::client_defaults(&mut m);
     (m.body_yaw, m.previous_body_yaw) = (body, body);
     m
@@ -42,14 +47,17 @@ fn model_up(m: &Mob) -> glam::Vec3 {
         .normalize()
 }
 
-/// The drawn state a mannequin in `pose` must have.
+/// The drawn state a mannequin or another player in `pose` must have.
 fn assert_drawn(m: &Mob, pose: Pose, body: f32, case: &str) {
     assert_eq!(m.extra.avatar_pose, pose, "{case}: the pose arrived");
-    assert_eq!(
-        m.extra.crouching,
-        pose == Pose::Crouching,
-        "{case}: the model crouches with the pose"
-    );
+    // A player crouches by its shared flags instead.
+    if &*m.kind.id == "minecraft:mannequin" {
+        assert_eq!(
+            m.extra.crouching,
+            pose == Pose::Crouching,
+            "{case}: the model crouches with the pose"
+        );
+    }
     let lying_forward = matches!(pose, Pose::Swimming | Pose::FallFlying);
     let swim = if lying_forward { 1.0 } else { 0.0 };
     assert_eq!(m.extra.swim.amount(1.0), swim, "{case}: swim amount");
@@ -136,21 +144,26 @@ fn a_mannequin_loaded_with_a_pose_is_drawn_in_it() {
     }
 }
 
-/// A server's mannequin: `DATA_POSE` alone sets the drawn pose, and the
-/// shared flags' fall-flying bit glides it as it does a player.
+/// A server's mannequin or other player: `DATA_POSE` alone sets the drawn
+/// pose (a dead player some servers lay down has no bed), and the shared
+/// flags' fall-flying bit glides a mannequin as it does a player.
 #[test]
-fn a_servers_mannequin_pose_reaches_its_drawn_state() {
-    for (name, pose) in POSES {
-        let mut m = client(90.0);
+fn a_servers_avatar_pose_reaches_its_drawn_state() {
+    for (kind, (name, pose)) in ["minecraft:mannequin", "minecraft:player"]
+        .into_iter()
+        .flat_map(|k| POSES.map(|p| (k, p)))
+    {
+        let mut m = client_of(kind, 90.0);
         let values = [(6, serializer::POSE, Value::Id(pose.id()))];
         apply(&mut m, &values, &Builtin::default(), 99);
         settle(&mut m);
-        assert_drawn(&m, pose, 90.0, &format!("server {name}"));
+        assert_drawn(&m, pose, 90.0, &format!("server {kind} {name}"));
         // Back to standing: the pose's drawn state goes with it.
         let values = [(6, serializer::POSE, Value::Id(0))];
         apply(&mut m, &values, &Builtin::default(), 99);
         settle(&mut m);
-        assert_drawn(&m, Pose::Standing, 90.0, &format!("server {name} stood up"));
+        let case = format!("server {kind} {name} stood up");
+        assert_drawn(&m, Pose::Standing, 90.0, &case);
     }
     let mut m = client(0.0);
     let values = [(0, serializer::BYTE, Value::Byte(-128))];
@@ -190,17 +203,18 @@ fn a_crouching_mannequins_torso_bends() {
     assert_eq!(body_x_rot(&m), 0.5, "crouched");
 }
 
-/// A dying sleeping mannequin with no bed only rolls over as any dying mob
-/// does (the death roll comes before the lay-down), not lying and rolling.
+/// A dying sleeping mannequin with no bed only rolls over (the death roll
+/// comes before the lay-down), not lying and rolling. `setupRotations` leaves
+/// a sleeper's body yaw out, so it rolls as a standing one turned to 180 does.
 #[test]
 fn a_dying_sleeping_mannequin_only_rolls() {
-    let draw = |pose: Pose| {
-        let mut m = client(90.0);
+    let draw = |pose: Pose, body: f32| {
+        let mut m = client(body);
         m.extra.avatar_pose = pose;
         m.death_time = 10;
         horizon_client::mobs::render::base_transform_at(&m, 1.0, glam::Mat4::IDENTITY)
     };
-    let (got, want) = (draw(Pose::Sleeping), draw(Pose::Standing));
+    let (got, want) = (draw(Pose::Sleeping, 90.0), draw(Pose::Standing, 180.0));
     assert!(got.abs_diff_eq(want, 1.0e-5), "{got} != {want}");
 }
 

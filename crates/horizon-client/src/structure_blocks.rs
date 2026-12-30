@@ -1,7 +1,11 @@
 //! Block entities placed by world generation (structure chests, barrels and
 //! template containers): turned into client containers, with loot tables
 //! unpacked as `RandomizableContainer.unpackLootTable` would on first open.
-use crate::{containers::BlockEntity, items::ItemStack};
+pub use crate::items::{has_pending_map, take_pending_map};
+use crate::{
+    containers::BlockEntity,
+    items::{ItemStack, put_pending_map},
+};
 use std::{
     cell::RefCell,
     path::Path,
@@ -12,42 +16,20 @@ use {
     horizon_world::{item_defaults::ItemDefaults, loot::LootData, worldgen::generator::ProtoChunk},
 };
 
-/// The `custom_data` key holding an exploration map's search until the game
-/// runs it (vanilla runs `ExplorationMapFunction` when the chest is unpacked,
-/// on first access; the search is deferred until the game can resolve it).
-const PENDING_MAP: &str = "horizon:exploration_map";
-const CUSTOM_DATA: &str = "minecraft:custom_data";
-
-/// A generated chest's item, with its exploration map search kept in
-/// `minecraft:custom_data` (which vanilla loads as is).
+/// A rolled stack's item, count and damage.
 fn loot_item(s: &horizon_world::loot::LootStack) -> ItemStack {
-    let mut item = ItemStack {
+    ItemStack {
         stack_id: horizon_core::provenance::StackId::NONE,
         item: Arc::from(s.item.as_str()),
         count: s.count.max(0) as u32,
         damage: s.damage.max(0) as u32,
         extra: None,
-    };
-    if let Some(map) = &s.exploration {
-        let search = Tag::compound([
-            ("destination", Tag::String(map.destination.as_str().into())),
-            ("decoration", Tag::String(map.decoration.as_str().into())),
-            ("zoom", Tag::Byte(map.zoom as i8)),
-            ("search_radius", Tag::Int(map.search_radius)),
-            (
-                "skip_existing_chunks",
-                Tag::Byte(i8::from(map.skip_existing_chunks)),
-            ),
-        ]);
-        item.data_mut()
-            .other
-            .push((CUSTOM_DATA.into(), Tag::compound([(PENDING_MAP, search)])));
     }
-    item
 }
 
 /// A rolled stack as an item with its enchantments (stored ones on a
-/// book), potion and ominous bottle level.
+/// book), potion, ominous bottle level and components, and its exploration
+/// map search kept in `minecraft:custom_data` (which vanilla loads as is).
 pub fn loot_item_with_components(s: &horizon_world::loot::LootStack) -> ItemStack {
     let mut item = loot_item(s);
     for (id, level) in &s.enchantments {
@@ -76,49 +58,11 @@ pub fn loot_item_with_components(s: &horizon_world::loot::LootStack) -> ItemStac
     for (id, value) in &s.components {
         item.data_mut().set_loot_component(id, value);
     }
-    item
-}
-
-/// The exploration map search an item still waits for, removed from it.
-pub fn take_pending_map(item: &mut ItemStack) -> Option<horizon_world::loot::ExplorationMap> {
-    let data = item.extra.as_mut().map(std::sync::Arc::make_mut)?;
-    let i = data
-        .other
-        .iter()
-        .position(|(k, t)| k == CUSTOM_DATA && t.get(PENDING_MAP).is_some())?;
-    let (_, mut custom) = data.other.remove(i);
-    let search = match &mut custom {
-        Tag::Compound(c) => c.remove(&JavaString::from(PENDING_MAP))?,
-        _ => return None,
-    };
-    if matches!(&custom, Tag::Compound(c) if !c.is_empty()) {
-        data.other.insert(i, (CUSTOM_DATA.into(), custom));
+    // After the components: the search shares `custom_data` with the stack's own.
+    if let Some(search) = &s.exploration {
+        put_pending_map(&mut item, search);
     }
-    let text = |k: &str| match search.get(k) {
-        Some(Tag::String(s)) => Some(s.to_string_lossy()),
-        _ => None,
-    };
-    let int = |k: &str| match search.get(k) {
-        Some(Tag::Int(v)) => Some(*v),
-        Some(Tag::Byte(v)) => Some(i32::from(*v)),
-        _ => None,
-    };
-    Some(horizon_world::loot::ExplorationMap {
-        destination: text("destination")?,
-        decoration: text("decoration")?,
-        zoom: int("zoom").unwrap_or(2).clamp(0, 4) as u8,
-        search_radius: int("search_radius").unwrap_or(50),
-        skip_existing_chunks: int("skip_existing_chunks").unwrap_or(1) != 0,
-    })
-}
-
-/// Whether an item still waits for its exploration map search.
-pub fn has_pending_map(item: &ItemStack) -> bool {
-    item.data().is_some_and(|d| {
-        d.other
-            .iter()
-            .any(|(k, t)| k == CUSTOM_DATA && t.get(PENDING_MAP).is_some())
-    })
+    item
 }
 
 /// The loot data and the [`loot_key`] it was loaded for; None until
@@ -166,7 +110,10 @@ pub fn load_thread_loot_data(
     overlay: &horizon_world::loot::PackOverlay,
     defaults: &ItemDefaults,
 ) -> Option<Arc<LootData>> {
-    let data = load_loot(root, overlay, defaults).data;
+    let data = load_loot(root, overlay, defaults, || {
+        LootData::load(root, overlay, defaults)
+    })
+    .data;
     THREAD_LOOT.with(|own| *own.borrow_mut() = data.clone());
     data
 }
@@ -186,9 +133,10 @@ fn load_loot(
     root: &Path,
     overlay: &horizon_world::loot::PackOverlay,
     defaults: &ItemDefaults,
+    build: impl FnOnce() -> std::io::Result<LootData>,
 ) -> LoadedLoot {
     let _step = crate::spans::startup::step("loot.data");
-    let data = match LootData::load(root, overlay, defaults) {
+    let data = match build() {
         Ok(data) => Some(Arc::new(data)),
         Err(e) => {
             log::warn!("Horizon: loot tables unavailable, structure containers stay empty: {e}");
@@ -218,7 +166,9 @@ pub fn loot_data(
         .as_ref()
         .is_none_or(|loaded| loaded.defaults_generation != defaults.generation())
     {
-        *loot = Some(load_loot(root, overlay, defaults));
+        *loot = Some(load_loot(root, overlay, defaults, || {
+            LootData::load(root, overlay, defaults)
+        }));
     }
     loot.as_ref().and_then(|loaded| loaded.data.clone())
 }
@@ -231,11 +181,25 @@ pub fn world_loot_data(
     overlay: &horizon_world::loot::PackOverlay,
     defaults: &ItemDefaults,
 ) -> Option<Arc<LootData>> {
+    world_loot_data_with(root, overlay, defaults, || {
+        LootData::load(root, overlay, defaults)
+    })
+}
+
+/// Share the world's loot with structure containers. On a cache miss the
+/// server can supply a load using the registries it already opened.
+pub fn world_loot_data_with(
+    root: &Path,
+    overlay: &horizon_world::loot::PackOverlay,
+    defaults: &ItemDefaults,
+    build: impl FnOnce() -> std::io::Result<LootData>,
+) -> Option<Arc<LootData>> {
     reuse_or_load(
         &mut LOOT.lock().unwrap_or_else(|e| e.into_inner()),
         root,
         overlay,
         defaults,
+        build,
     )
 }
 
@@ -244,12 +208,13 @@ fn reuse_or_load(
     root: &Path,
     overlay: &horizon_world::loot::PackOverlay,
     defaults: &ItemDefaults,
+    build: impl FnOnce() -> std::io::Result<LootData>,
 ) -> Option<Arc<LootData>> {
     let key = loot_key(root, overlay);
     if loot.as_ref().is_none_or(|loaded| {
         loaded.key != key || loaded.defaults_generation != defaults.generation()
     }) {
-        *loot = Some(load_loot(root, overlay, defaults));
+        *loot = Some(load_loot(root, overlay, defaults, build));
     }
     loot.as_ref().and_then(|loaded| loaded.data.clone())
 }
@@ -283,7 +248,7 @@ fn text(nbt: &Compound, key: &str) -> Option<String> {
 /// before a container's loot is unpacked: `StructureTemplate.placeInWorld`
 /// hands the template's block entity NBT to `loadWithComponents`, which is
 /// what a chunk load does with a saved one.
-fn generated_block_entity(block: &str, nbt: &Compound) -> Option<BlockEntity> {
+pub(crate) fn generated_block_entity(block: &str, nbt: &Compound) -> Option<BlockEntity> {
     let declared = crate::block_entity_types::type_for(block);
     // A mod sign has no vanilla block name; its saved entity id is still vanilla's.
     let fallback = BlockEntity::for_block(block).or_else(|| {
@@ -522,19 +487,24 @@ mod tests {
         std::fs::write(root.join("items.json"), "{}").unwrap();
         let defaults = horizon_world::item_defaults::read(&root).unwrap();
         let mut slot = None;
-        let first =
-            reuse_or_load(&mut slot, &root, &PackOverlay::NONE, &defaults).expect("loot data");
-        let again = reuse_or_load(&mut slot, &root, &PackOverlay::NONE, &defaults).unwrap();
+        let mut load = |overlay: &PackOverlay, defaults: &ItemDefaults| {
+            reuse_or_load(&mut slot, &root, overlay, defaults, || {
+                LootData::load(&root, overlay, defaults)
+            })
+            .unwrap()
+        };
+        let first = load(&PackOverlay::NONE, &defaults);
+        let again = load(&PackOverlay::NONE, &defaults);
         assert!(Arc::ptr_eq(&first, &again));
         let files = [(
             "loot_table/chests/x".to_owned(),
             vec![br#"{"pools": []}"#.to_vec()],
         )];
         let packs = PackOverlay::new(&files);
-        let other = reuse_or_load(&mut slot, &root, &packs, &defaults).unwrap();
+        let other = load(&packs, &defaults);
         assert!(!Arc::ptr_eq(&first, &other));
         let next_defaults = horizon_world::item_defaults::read(&root).unwrap();
-        let next = reuse_or_load(&mut slot, &root, &packs, &next_defaults).unwrap();
+        let next = load(&packs, &next_defaults);
         assert!(!Arc::ptr_eq(&other, &next));
 
         let snapshot = LootSnapshot::default();
@@ -567,14 +537,14 @@ mod tests {
             names: Vec::new(),
             components: Vec::new(),
         };
-        let mut item = loot_item(&stack);
+        let mut item = loot_item_with_components(&stack);
         assert!(has_pending_map(&item));
         // The rest of custom_data stays.
         if let Some(Tag::Compound(c)) = item
             .data_mut()
             .other
             .iter_mut()
-            .find(|(k, _)| k == CUSTOM_DATA)
+            .find(|(k, _)| k == "minecraft:custom_data")
             .map(|(_, t)| t)
         {
             c.insert("note".into(), Tag::Int(7));
@@ -588,6 +558,7 @@ mod tests {
                 zoom: 1,
                 search_radius: 50,
                 skip_existing_chunks: false,
+                required: false,
             }
         );
         assert!(!has_pending_map(&item));
@@ -597,12 +568,12 @@ mod tests {
         assert_eq!(custom[0].1.get("note"), Some(&Tag::Int(7)));
         // Only the search: the component goes away with it.
         stack.item = "minecraft:abandoned_camp_map".into();
-        let mut item = loot_item(&stack);
+        let mut item = loot_item_with_components(&stack);
         take_pending_map(&mut item).unwrap();
         assert!(item.data().unwrap().other.is_empty());
         // A plain item has nothing pending.
         stack.exploration = None;
-        assert!(!has_pending_map(&loot_item(&stack)));
+        assert!(!has_pending_map(&loot_item_with_components(&stack)));
     }
 
     /// The End cities' tower tops save their banners' patterns in the

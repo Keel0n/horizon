@@ -51,7 +51,11 @@ impl Game<'_> {
             if self.remote.is_none() {
                 // the cooldown of ItemStack.use's applyAfterUseComponentSideEffects.
                 self.apply_use_cooldown(&stack);
-                self.finish_consuming(info, &consumable, &stack);
+                if super::potions::is_drink(&stack) {
+                    self.drink(self.held_slot(), &stack);
+                } else {
+                    self.finish_consuming(info, &consumable, &stack);
+                }
             }
             return true;
         }

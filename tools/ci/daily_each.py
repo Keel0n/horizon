@@ -38,9 +38,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from tools.ci import ignored_shards, ignored_tests as policy  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
-# A test's output is read back only to classify its failure; one that prints without end is cut here.
+# Read at most this much output to classify a failure, even when a test prints much more.
 OUTPUT_BYTES = 8_000_000
-PASSED = re.compile(r"^test result: ok\. 1 passed;", re.M)
+# Libtest's final summary can lie far beyond the retained diagnostic prefix.
+SUMMARY_BYTES = 4096
+# The log names this many of a leg's slowest tests.
+SLOWEST = 15
+PASSED = re.compile(rb"test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; "
+                    rb"[0-9]+ filtered out; finished in [0-9]+(?:\.[0-9]+)?s")
 # The reasons of rows whose tests can't run here, and why.
 SKIPPED = {"wasm-fixture": "needs the compiled wasm fixture, no workflow builds it"}
 
@@ -49,13 +54,16 @@ def build(package, dest):
     """`package`'s library tests as one program at `dest`; the exit status of the build."""
     built = subprocess.run(["cargo", "test", "--locked", "-p", package, "--lib", "--no-run",
                             "--message-format=json-render-diagnostics"],
+                           # Never a build without the daily tests, whatever the caller's environment says.
+                           env={**os.environ, "HORIZON_SKIP_DAILY_TESTS": "0"},
                            stdout=subprocess.PIPE, text=True, cwd=ROOT)
     if built.returncode:
         return built.returncode
     programs = []
     for line in built.stdout.splitlines():
         message = json.loads(line) if line.startswith("{") else {}
-        if message.get("executable") and message["target"]["name"] == package.replace("-", "_"):
+        if (message.get("reason") == "compiler-artifact" and message.get("executable")
+                and message.get("profile", {}).get("test")):
             programs.append(message["executable"])
     if len(programs) != 1:
         print(f"::error::expected one test program of {package}, found {len(programs)}")
@@ -136,12 +144,25 @@ def run_one(program, test, folder, timeout):
             try:
                 os.killpg(process.pid, signal.SIGKILL)
             except ProcessLookupError:
-                pass
+                pass  # the group is gone
+            except PermissionError:  # macOS answers so for a group with only ended processes left in it
+                if process.poll() is None:
+                    raise
             process.wait()
+        # A child fixture can print its own summary, so only the complete final line of
+        # the successful process counts, not a matching substring earlier in its output.
+        if status == 0:
+            start = max(0, output.seek(0, os.SEEK_END) - SUMMARY_BYTES)
+            output.seek(start)
+            tail = output.read(SUMMARY_BYTES)
+            if start:
+                tail = tail.partition(b"\n")[2]  # discard a possibly cut line
+            footer = tail.rstrip(b"\r\n").rsplit(b"\n", 1)[-1]
+            if PASSED.fullmatch(footer):
+                return True, ended, ""
         output.seek(0)
         text = output.read(OUTPUT_BYTES).decode("utf-8", errors="replace")
-    passed = status == 0 and bool(PASSED.search(text))
-    return passed, ended, "" if passed else text
+    return False, ended, text
 
 
 def diagnose(test, ended, text):
@@ -191,12 +212,15 @@ def run(shard, program, report_path, jobs, timeout, minutes):
     policy.write_report(report_path, {"shard": shard, "tests": len(marks), "complete": False})
     print(f"{shard}: {len(tests)} tests, {jobs} at a time", flush=True)
     started = time.monotonic()
-    results, unsteady = {}, []
+    results, unsteady, seconds = {}, [], {}
 
     def attempt(test):
         if time.monotonic() - started > minutes * 60:
             return test, None
-        return test, run_one(program, test, folder, timeout)
+        began = time.monotonic()
+        result = run_one(program, test, folder, timeout)
+        seconds[test] = seconds.get(test, 0) + time.monotonic() - began
+        return test, result
 
     with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
         for done, future in enumerate(concurrent.futures.as_completed([pool.submit(attempt, test) for test in tests]), 1):
@@ -224,6 +248,8 @@ def run(shard, program, report_path, jobs, timeout, minutes):
             print(f"::error::{package} {item['test']}: {text}" + (f" {item['policy']}" if "policy" in item else ""))
     print(f"{shard}: {report['passed']} passed, {len(report['failed'])} failed, {report['known']} known failures, "
           f"{len(unsteady)} passed on the second try, {report['not_run']} not run, {report['minutes']} min")
+    for test in sorted(seconds, key=seconds.get, reverse=True)[:SLOWEST]:
+        print(f"slowest: {seconds[test]:.0f} s {test}")
     print(*skip_lines({test: skips[test] for test in report["skipped"]}), sep="\n")
     return 1 if red(report) else 0
 

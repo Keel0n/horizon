@@ -5,12 +5,12 @@
 #[path = "extras/reconnect.rs"]
 mod reconnect;
 
-use super::{Dim, Game, Screen};
+use super::{Dim, Game, Screen, play_input::mouse_hold_index};
 use horizon_client::{
     extras::{Corner, Cps, FpsCounter, fov_target},
     extras_hud::{self, Corners},
     hud::{HudBatch, MINIMAP_SPRITE},
-    minimap::{self, Layer, Minimap, View},
+    minimap::{self, Layer, Minimap, View, place_markers},
 };
 use std::{collections::HashSet, time::Duration};
 use winit::event::MouseButton;
@@ -18,8 +18,9 @@ use winit::event::MouseButton;
 #[derive(Default)]
 pub(super) struct ExtrasState {
     fps: FpsCounter,
-    /// Left and right mouse buttons: held, and their clicks.
+    /// Raw left and right button state.
     mouse: [bool; 2],
+    /// Accepted attack and use presses.
     cps: [Cps; 2],
     minimap: Minimap,
     /// The dimension the minimap's tiles belong to.
@@ -55,16 +56,14 @@ impl Game<'_> {
     fn extras_now(&self) -> f64 {
         self.started.elapsed().as_secs_f64()
     }
-    /// Mouse buttons while playing, for mods' clicks.
     pub(super) fn extras_mouse(&mut self, button: MouseButton, pressed: bool) {
-        let i = match button {
-            MouseButton::Left => 0,
-            MouseButton::Right => 1,
-            _ => return,
-        };
-        self.extras.mouse[i] = pressed;
-        // For mods (`input.clicks-per-second`, `native_clicks`).
-        if pressed {
+        if let Some(i) = mouse_hold_index(button) {
+            self.extras.mouse[i] = pressed;
+        }
+    }
+    /// Count the same presses as the HUD, after mixed input has merged overlapping holds.
+    pub(super) fn extras_click(&mut self, button: MouseButton) {
+        if let Some(i) = mouse_hold_index(button) {
             let now = self.extras_now();
             self.extras.cps[i].click(now);
         }
@@ -222,6 +221,11 @@ impl Game<'_> {
             } else {
                 (180.0 + view.yaw, None)
             };
+            let collected = self.native_minimap_markers_now();
+            let composed = self.extras.minimap.composed_view().unwrap_or(view);
+            let markers = place_markers(&composed, map_size, self.dim.id(), &collected, |id| {
+                atlas.gui_lookup(id)
+            });
             let look = extras_hud::MinimapLook {
                 corner: map_corner,
                 size: map_size,
@@ -229,7 +233,18 @@ impl Game<'_> {
                 arrow,
                 north,
             };
-            extras_hud::draw_minimap(batch, atlas, &mut corners, &look);
+            if markers.is_empty() {
+                extras_hud::draw_minimap(batch, atlas, &mut corners, &look);
+            } else {
+                extras_hud::draw_minimap_markers(
+                    batch,
+                    atlas,
+                    &mut corners,
+                    &look,
+                    &markers,
+                    composed.round,
+                );
+            }
         }
         self.draw_pvp_hud(batch, &mut corners);
         self.native_render_gui_post(batch, &mut corners);

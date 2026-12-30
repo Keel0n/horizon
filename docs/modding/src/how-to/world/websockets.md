@@ -24,15 +24,20 @@ static CONNECTED: AtomicBool = AtomicBool::new(false);
 
 #[mod_api::horizon_mod]
 impl Hooks for MyMod {
-    fn client_tick_pre(&self, host: &mut dyn ClientHost, _: &mut ClientTickPreEvent<'_>) {
-        if CONNECTED.load(Ordering::Acquire) {
-            return; // pending or open: do not start another connection
+    fn client_tick_pre(&self, host: &mut dyn ClientHost, _: &mut ClientTickPreEvent) {
+        if host.client_level().is_none() || CONNECTED.load(Ordering::Acquire) {
+            return; // outside a world, or already pending or open
         }
         match host.websocket_open("wss://example.com/live", SOCKET) {
             Ok(_) => CONNECTED.store(true, Ordering::Release),
             Err(WebSocketRefusal::TooMany) => { /* retry on a later tick */ }
             Err(_) => { /* invalid URL or not permitted */ }
         }
+    }
+
+    fn client_player_logging_out(&self, _: &mut dyn ClientHost, _: &mut ClientPlayerLoggingOutEvent) {
+        // Leaving the world retires its sockets without sending a final event.
+        CONNECTED.store(false, Ordering::Release);
     }
 
     fn websocket_event(&self, host: &mut dyn ClientHost, event: &mut WebsocketEventEvent<'_>) {

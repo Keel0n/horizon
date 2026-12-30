@@ -268,7 +268,7 @@ impl Game<'_> {
                 layout.shifted_toggle(self.screen_room_shift(batch))
             })
     }
-    pub(super) fn draw_mod_book(&mut self, batch: &mut HudBatch) -> Option<Vec<(Text, u32)>> {
+    pub(super) fn draw_mod_book(&mut self, batch: &mut HudBatch) -> Option<BookTooltip> {
         let cursor = self.cursor.pixel();
         self.refresh_mod_book();
         let (open, filtering) = self.mod_book_flags()?;

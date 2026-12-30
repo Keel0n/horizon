@@ -77,6 +77,9 @@ pub enum ErrorKind {
     /// The GLSL frontend's limit on nested parsing and lowering was reached.
     #[error("GLSL nesting limit exceeded")]
     NestingLimitExceeded,
+    /// The GLSL frontend's limit on functions times global variables was reached.
+    #[error("GLSL limit on functions with global variables exceeded")]
+    FunctionGlobalsLimitExceeded,
     /// The shader specified an unsupported or invalid profile.
     #[error("Invalid profile: {0}")]
     InvalidProfile(String),

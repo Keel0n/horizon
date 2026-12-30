@@ -282,6 +282,17 @@ impl ProjectileKind {
     pub fn is_item_fireball(&self) -> bool {
         matches!(self, Self::SmallFireball | Self::LargeFireball { .. })
     }
+    /// Whether the game draws the kind as `ThrownItemRenderer`'s item billboard,
+    /// with its quad (`thrown_item_quad` of the game's projectile drawing) raised
+    /// 0.125 blocks: a snowball, an egg, an ender pearl and an ice ball. Llama spit
+    /// shares this quad but `LlamaSpitRenderer` is a model, with its own offset, and
+    /// a fireball's item is drawn as the item model that carries the lift itself.
+    pub fn is_item_billboard(&self) -> bool {
+        matches!(
+            self,
+            Self::Snowball | Self::Egg | Self::EnderPearl | Self::IceBall
+        )
+    }
     /// `EntityType.Builder.eyeHeight`: 0.13 for arrows and tridents, 0 for
     /// wind charges, else the default 0.85 of the box height.
     pub fn eye_height(&self) -> f64 {
@@ -1144,14 +1155,7 @@ impl Projectile {
     /// and llama spit never applies block effects. The two item fireballs then
     /// renew their own flame in `AbstractHurtingProjectile.tick`.
     fn fire_tick(&mut self, w: &impl ProjectileWorld, from: Vec3, client_side: bool) {
-        if !((self.is_thrown() && self.kind != ProjectileKind::LlamaSpit)
-            || self.kind == ProjectileKind::ExperienceBottle
-            || self.is_fireball()
-            || matches!(
-                self.kind,
-                ProjectileKind::WindCharge | ProjectileKind::BreezeWindCharge
-            ))
-        {
+        if !(self.is_throwable_projectile() || self.is_hurting_projectile()) {
             return;
         }
         let previous_fire_ticks = self.fire_ticks;
@@ -1331,7 +1335,7 @@ impl Projectile {
         }
     }
     /// `Arrow.ID_EFFECT_COLOR` (`updateColor`): `PotionContents.getColor` of
-    /// the contents the arrow carries, from its pickup item, or the effect a
+    /// the contents the arrow carries, from its pickup item, else the effect a
     /// stray, bogged or parched adds; -1 while they are
     /// `PotionContents.EMPTY` (a colour and a custom effect alone make them
     /// nonempty, with no potion id at all).
@@ -1342,17 +1346,15 @@ impl Projectile {
         if self.is_spectral_arrow() {
             return -1;
         }
-        let color = match (effect, &self.arrow) {
-            // One added effect is one custom effect: its own colour, opaque.
-            (Some((id, _)), _) => crate::brewing::effect(id).map(|e| e.shown_color() | 0xFF00_0000),
-            // `PotionContents.getColor` already carries the alpha a
-            // `custom_color` was given, as vanilla syncs it. Any arrow item's
-            // contents count, as `updateColor` reads the pickup stack.
-            (None, Some(a)) => (!crate::brewing::contents_empty(&a.pickup_item))
-                .then(|| crate::brewing::contents_color(&a.pickup_item)),
-            _ => None,
-        };
-        color.map_or(-1, |color| color as i32)
+        // `PotionContents.getColor` already carries the alpha a
+        // `custom_color` was given, as vanilla syncs it. Any arrow item's
+        // contents count, as `updateColor` reads the pickup stack.
+        let contents = self.arrow.as_ref().and_then(|a| a.potion_color());
+        // One added effect is one custom effect: its own colour, opaque.
+        let added = || crate::brewing::effect(effect.as_ref()?.0);
+        contents
+            .or_else(|| added().map(|e| e.shown_color() | 0xFF00_0000))
+            .map_or(-1, |color| color as i32)
     }
     pub fn is_fireball(&self) -> bool {
         matches!(
@@ -1414,6 +1416,22 @@ impl Projectile {
         let at = [self.position.x, self.position.y, self.position.z];
         Some(water_bubble_at(at, movement))
     }
+    /// `Projectile.getMovementToShoot`: also used by a firework rocket,
+    /// whose spread follows the motion and lifetime on its own stream.
+    pub fn movement_to_shoot(
+        random: &mut horizon_core::random::EntityRandom,
+        dir: [f64; 3],
+        speed: f32,
+        uncertainty: f32,
+    ) -> Vec3 {
+        let dir = Vec3::new(dir[0], dir[1], dir[2]).normalize();
+        let spread = 0.017_227_5 * f64::from(uncertainty);
+        Vec3::new(
+            (dir.x + random.triangle(0.0, spread)) * f64::from(speed),
+            (dir.y + random.triangle(0.0, spread)) * f64::from(speed),
+            (dir.z + random.triangle(0.0, spread)) * f64::from(speed),
+        )
+    }
     /// Projectile.shoot: normalized direction plus triangular noise, times speed.
     pub fn shoot(
         &mut self,
@@ -1422,14 +1440,7 @@ impl Projectile {
         speed: f32,
         uncertainty: f32,
     ) {
-        let dir = Vec3::new(dir[0], dir[1], dir[2]).normalize();
-        let spread = 0.017_227_5 * f64::from(uncertainty);
-        let v = [
-            (dir.x + random.triangle(0.0, spread)) * f64::from(speed),
-            (dir.y + random.triangle(0.0, spread)) * f64::from(speed),
-            (dir.z + random.triangle(0.0, spread)) * f64::from(speed),
-        ];
-        self.velocity = Vec3::new(v[0], v[1], v[2]);
+        self.velocity = Self::movement_to_shoot(random, dir, speed, uncertainty);
         self.needs_sync = true;
         self.update_rotation();
     }
@@ -1589,10 +1600,7 @@ impl Projectile {
     /// constructor calls it on the ammo stack; the throwable and fireball
     /// constructors do not, so only arrow-family spawns call this.
     pub fn apply_can_break_from_stack(&mut self, stack: &crate::items::ItemStack) {
-        self.can_break = stack
-            .data()
-            .and_then(|d| d.other("minecraft:can_break"))
-            .and_then(can_break_predicate);
+        self.can_break = can_break_from_stack(stack);
     }
     /// `ThrowableItemProjectile.setItem`: one of the stack, which the save
     /// writes back as `Item`.
@@ -1615,6 +1623,44 @@ impl Projectile {
         };
         stack.count = 1;
         self.item = Some(stack);
+    }
+    /// The item of the projectile's one slot: `AbstractArrow.getSlot(0)`, the stack picking it up
+    /// gives, and `Fireball.getSlot(0)`, the item it is drawn as. None for the other projectiles,
+    /// which have no slot.
+    pub fn slot_item(&self) -> Option<&crate::items::ItemStack> {
+        if self.kind.is_item_fireball() {
+            return self.item.as_ref();
+        }
+        self.arrow.as_deref().map(|a| &a.pickup_item)
+    }
+    /// Sets [`Self::slot_item`]; false when it has no slot. `Fireball.setItem`, and
+    /// `AbstractArrow.setPickupItemStack`: an empty stack puts the entity type's own item back
+    /// (`getDefaultPickupItem`), and the arrow keeps its type, whatever it holds. `effect` is the
+    /// tipped arrow's lasting effect from its item.
+    pub fn set_slot_item(
+        &mut self,
+        stack: Option<crate::items::ItemStack>,
+        effect: impl FnOnce(&crate::items::ItemStack) -> Option<(&'static str, i32)>,
+    ) -> bool {
+        if self.slot_item().is_none() {
+            return false;
+        }
+        if self.kind.is_item_fireball() {
+            self.set_item(
+                stack.unwrap_or_else(|| crate::items::ItemStack::new("minecraft:air", 0)),
+            );
+            return true;
+        }
+        let spectral = self.is_spectral_arrow();
+        let stack = stack.unwrap_or_else(|| crate::items::ItemStack::new(self.entity_type(), 1));
+        if let ProjectileKind::Arrow { effect: held, .. } = &mut self.kind {
+            *held = effect(&stack);
+        }
+        if let Some(a) = self.arrow.as_mut() {
+            a.spectral = spectral;
+            a.pickup_item = stack;
+        }
+        true
     }
     /// The angles along the motion as `Projectile.shoot` sets them:
     /// `(float)(Mth.atan2(..) * Mth.RAD_TO_DEG)`, the table `Mth.atan2` and the
@@ -1660,7 +1706,7 @@ impl Projectile {
     }
     /// `AbstractHurtingProjectile`: fireballs, wither skulls, dragon fireballs
     /// and wind charges ease towards their motion with `rotateTowardsMovement`.
-    fn turns_like_hurting_projectile(&self) -> bool {
+    fn is_hurting_projectile(&self) -> bool {
         self.is_fireball()
             || matches!(
                 self.kind,
@@ -2009,17 +2055,8 @@ impl Projectile {
     /// Arrows push themselves (`arrows::tick`); llama spit applies none.
     pub fn applies_block_effects(&self) -> bool {
         self.is_throwable_projectile()
-            || matches!(
-                self.kind,
-                ProjectileKind::SmallFireball
-                    | ProjectileKind::LargeFireball { .. }
-                    // DragonFireball keeps AbstractHurtingProjectile.tick.
-                    | ProjectileKind::DragonFireball
-                    | ProjectileKind::WitherSkull { .. }
-                    | ProjectileKind::WindCharge
-                    | ProjectileKind::BreezeWindCharge
-                    | ProjectileKind::ShulkerBullet { .. }
-            )
+            || self.is_hurting_projectile()
+            || matches!(self.kind, ProjectileKind::ShulkerBullet { .. })
     }
     /// A `ThrowableProjectile`: the thrown kinds but llama spit, a plain
     /// `Projectile` with its own tick.
@@ -2447,7 +2484,7 @@ impl Projectile {
         // (`rotateTowardsMovement(0.2F)`) before it handles a hit, so a hit
         // that leaves it alive (a breeze's deflection, a dragon fireball's own
         // dragon) still has the turn.
-        if impact && self.turns_like_hurting_projectile() && (best.is_some() || block.is_some()) {
+        if impact && self.is_hurting_projectile() && (best.is_some() || block.is_some()) {
             self.rotate_towards_movement(0.2);
         }
         // DragonFireball.onHit does nothing for its own owner (`ownedBy`): the
@@ -2522,7 +2559,7 @@ impl Projectile {
         self.position = to;
         // `AbstractHurtingProjectile.tick` (fireballs and wind charges) eases towards the motion
         // (`ProjectileUtil.rotateTowardsMovement`); the thrown kinds turned in `tick` above.
-        if self.turns_like_hurting_projectile() {
+        if self.is_hurting_projectile() {
             self.rotate_towards_movement(0.2);
         } else if !self.turns_with_update_rotation() {
             self.update_rotation();
@@ -4292,7 +4329,7 @@ mod trail_tests {
 #[cfg(test)]
 mod deflect_tests {
     use super::*;
-    use horizon_core::random::{LegacyRandom, RandomSource};
+    use horizon_core::random::LegacyRandom;
 
     struct Empty(Vec<(Who, Aabb)>);
     impl ProjectileWorld for Empty {
@@ -4415,6 +4452,7 @@ mod pearl_owner_tests {
 #[cfg(test)]
 mod render_light_tests {
     use super::*;
+    use crate::items::ItemStack;
 
     fn shot(kind: ProjectileKind) -> Projectile {
         Projectile::new(kind, Vec3::new(0.5, 64.0, 0.5), None)
@@ -4517,7 +4555,6 @@ mod render_light_tests {
     /// `CHICKEN_VARIANT` component (egg temperate, blue cold, brown warm).
     #[test]
     fn thrown_egg_carries_its_chickens_variant() {
-        use crate::items::ItemStack;
         let variant = |item: &str| {
             let mut egg = Projectile::new(ProjectileKind::Egg, Vec3::ZERO, None);
             egg.set_thrown_stack(&ItemStack::new(item, 1));
@@ -4535,7 +4572,6 @@ mod render_light_tests {
     /// was thrown (one of it), not their kind's plain item.
     #[test]
     fn thrown_snowball_and_egg_keep_the_stack_they_were_thrown_as() {
-        use crate::items::ItemStack;
         let thrown = |kind: ProjectileKind, item: &str| {
             let mut p = Projectile::new(kind, Vec3::ZERO, None);
             p.set_thrown_stack(&ItemStack::new(item, 16));
@@ -4567,7 +4603,6 @@ mod render_light_tests {
     /// kind's sprite.
     #[test]
     fn a_thrown_pearl_draws_and_syncs_the_stack_it_carries() {
-        use crate::items::ItemStack;
         let plain = Projectile::new(ProjectileKind::EnderPearl, Vec3::ZERO, None);
         assert_eq!(plain.drawn_item(), None);
         assert_eq!(plain.item_sprite(), Some("item/ender_pearl"));
@@ -4592,7 +4627,6 @@ mod render_light_tests {
     /// thrown type fly as their kind's item until they carry another.
     #[test]
     fn a_thrown_bottle_and_mod_type_draw_the_stack_they_carry() {
-        use crate::items::ItemStack;
         static BOLT: ThrownType = ThrownType {
             id: "ruby:bolt",
             item: "ruby:gem",

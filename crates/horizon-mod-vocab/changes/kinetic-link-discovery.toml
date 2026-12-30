@@ -1,0 +1,8 @@
+ids = [
+    "type:KineticLink",
+    "type:KineticLink.partner",
+    "type:KineticLink.ratio",
+    "method:KineticHandler::kinetic_links",
+]
+why = "Additive (#28068, part of #23627): a KineticHandler may answer kinetic_links, each a KineticLink naming a partner block and the signed ratio that turns this node's speed into the partner's. kinetic_graph_at follows those partners as well as adjacency, queues each position once, and applies each recorded pair with KineticGraph::link, so a belt or chain between distant pulleys joins one network for every reader of KINETIC. Both ends must declare the link. A pair applies once and ratios that are not reciprocals within solver tolerance conflict the built graph. Self-links and zero, NaN or infinite ratios are skipped; a partner answering no node leaves the reachable side resolving alone. KineticLink derives Wire like KineticNode. Existing handlers compile unchanged and answer no links."
+migrate = "Additive. Existing KineticHandler implementations keep answering kinetic only and take the default empty kinetic_links. Each pulley answers kinetic_links with its partner and ratio so kinetic_info_at and kinetic_speed_at resolve the belted network from either end."

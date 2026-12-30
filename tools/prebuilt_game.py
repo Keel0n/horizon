@@ -12,13 +12,14 @@ native trait mods against it with rustc alone, in seconds, without the game's so
     python3 tools/prebuilt_game.py gather LEGS DIST       # the release folder from every packing leg's DIST, once
                                                           # their build data and surface are checked equal
     python3 tools/prebuilt_game.py index DIST [--nightly NAME] [--previous BUILD DIFF]  # DIST/sdk.json
+    python3 tools/prebuilt_game.py release-notes DIST COMMIT  # Markdown from the verified SDK inventory
 
 Each OS's folder is built on that OS: the proc-macro libraries in it run inside the player's own rustc.
 The folder holds compiler outputs and game-owned registry patch crates, never vanilla data; `build` refuses any other file.
 """
 
 import argparse
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 import hashlib
 import json
 import lzma
@@ -92,6 +93,8 @@ LINK_ARG = "cargo:horizon-executable-link-arg="
 # cargo passes their folders to rustc, a plain rustc gets them from here (`-L native=OUT/native`).
 NATIVE = "native"
 NATIVE_SUFFIXES = (".a", ".lib")
+# The import libraries the launcher adds to rust-mingw's on Windows x64, one name a line.
+IMPORT_LIBRARIES = ROOT / "launcher/src/rust_toolchain/import-libraries.txt"
 # The game's injection points, listed by the staging pass: the launcher routes mods' point injections by it.
 POINTS = "points.json"
 # The staged internals signatures, checked against a mod's declared access list.
@@ -201,6 +204,15 @@ def surface_tool() -> tuple[list[str], dict | None]:
 TIMINGS = "HORIZON_SDK_TIMINGS"
 
 
+def stage_command(stage_tool: Path | None) -> list[str]:
+    """Select the source generator without changing the SDK compiler or its host."""
+    if stage_tool is not None:
+        return [str(stage_tool.resolve())]
+    if toolchain := os.environ.get("HORIZON_SDK_STAGE_TOOLCHAIN"):
+        return ["cargo", f"+{toolchain}", *STAGE_TOOL[1:]]
+    return STAGE_TOOL
+
+
 def stage(target_dir: Path, stage_tool: Path | None = None, prepare=None) -> Path:
     """A copy of HEAD's tracked source with the staging pass run over it (arismoko/horizon#589): every point method gets its
     `#[point]`, internals become public, and the build data is written with HEAD's commit in its header.
@@ -219,10 +231,9 @@ def stage(target_dir: Path, stage_tool: Path | None = None, prepare=None) -> Pat
         (staged / name).parent.mkdir(parents=True, exist_ok=True)
         (staged / name).write_bytes(data)
     arguments = [str(staged), str(staged / POINTS), str(staged / INTERNALS), commit]
-    command = [str(stage_tool.resolve())] if stage_tool is not None else STAGE_TOOL
     print(f"stage_phase=copy_setup seconds={time.monotonic() - setup_started:.3f}", flush=True)
     started = time.monotonic()
-    print(run(command + arguments, cwd=staged,
+    print(run(stage_command(stage_tool) + arguments, cwd=staged,
               env=None if stage_tool is not None else
               {**os.environ, "CARGO_TARGET_DIR": str(target_dir / "tools")}), end="")
     label = "Stage binary execution" if stage_tool is not None else "Stage release build and execution"
@@ -563,6 +574,14 @@ def official_link(artifacts: list[dict], target: Path, folder: Path) -> Path:
     return folder
 
 
+def one_unit(manifest: str) -> list[str]:
+    """Cargo's arguments that build every crate as one unit again. The release profile splits the largest crates to build
+    faster and relies on LTO to optimise across the pieces; the SDK's game is built without LTO."""
+    packages = tomllib.loads(manifest)["profile"][PROFILE].get("package", {})
+    return [word for name, settings in packages.items() if "codegen-units" in settings
+            for word in ("--config", f"profile.{PROFILE}.package.{name}.codegen-units=1")]
+
+
 def build(out: Path, server: bool) -> None:
     layout = package_format(ROOT)
     # Resolved here: the staging and build steps run from the staged copy.
@@ -582,9 +601,13 @@ def build(out: Path, server: bool) -> None:
     rpath = ["-C", "link-arg=-Wl,-rpath,$ORIGIN"] if sys.platform == "linux" else []
     # Encoded flags take precedence over RUSTFLAGS in Cargo.
     environment = {key: value for key, value in os.environ.items() if key != "CARGO_ENCODED_RUSTFLAGS"}
+    if host.endswith("-windows-gnu"):
+        # MinGW has no EGL headers, so SDL's own (which MSVC builds already use) must stand in.
+        for flags_variable in ("CFLAGS_", "CXXFLAGS_"):
+            environment[flags_variable + host.replace("-", "_")] = "-DSDL_USE_BUILTIN_OPENGL_DEFINITIONS"
     # --timings writes target/prebuilt/cargo-timings/, outside the package; the workflow uploads it on its own.
     common = [*(["--timings"] if os.environ.get(TIMINGS) else []), "--target", host, "--profile", PROFILE,
-              "--message-format", "json-render-diagnostics"]
+              "--message-format", "json-render-diagnostics", *one_unit((staged / "Cargo.toml").read_text(encoding="utf-8"))]
     flags = " ".join([rustflags, *rpath])
     if server:
         # The dedicated server's game is horizon-client's, with no Horizon part (docs/layers.md, "What players get").
@@ -815,6 +838,8 @@ def smoke(out: Path) -> None:
     records = []
     with tempfile.TemporaryDirectory(dir=out.parent) as scratch:
         scratch = Path(scratch)
+        if sys.platform == "win32":
+            common += launcher_link(scratch / "imports")
         for mod, (item, externs, dependencies) in mods.items():
             build = f"{identity['commit']} {mod} 0.1.0 {release}"
             rows = {"NATIVE_BUILD": build, "MOD_ENTRIES": f'"{mod}" => crate::hooks,',
@@ -834,6 +859,13 @@ def smoke(out: Path) -> None:
             records.append({"file": library.name, "sha256": sha256(library), "kind": "mod", "mod": mod,
                             "identity": build})
             install_package(installed / "horizon-native-mods" / mod, mod, source, dependencies)
+        if sys.platform == "win32":
+            # The starters call only the mod API. The launcher's patch library also links the whole game, whose own
+            # libraries bring every system library it names onto the link line (horizon-rust/horizon#30175).
+            (scratch / "smoke_patch.rs").write_text("extern crate horizon_mod_host as _;\n")
+            run(["rustc", *common, "--crate-type", "dylib", "--crate-name", "smoke_patch",
+                 "--extern", f"horizon_mod_host={dylib(deps, 'horizon_mod_host')}",
+                 "-o", str(scratch / "smoke_patch.dll"), str(scratch / "smoke_patch.rs")])
     shutil.copy2(out / RUNTIME / EXECUTABLE, installed / EXECUTABLE)
     (installed / "native-mods.json").write_text(json.dumps({"libraries": records}))
     if holder_mark() not in (installed / EXECUTABLE).read_bytes():
@@ -849,6 +881,20 @@ def smoke(out: Path) -> None:
         shutil.copy2(library, api / library.name)
     print(f"smoke: two starter mods, one calling the other, and the game executable built against {out} alone, "
           f"installed in {installed}")
+
+
+def launcher_link(imports: Path) -> list[str]:
+    """The flags that make rustc link as in the launcher's toolchain on Windows x64. It has its MinGW inside Rust's own
+    folder, where rustc ignores it and uses rust-mingw's gcc and few import libraries, plus the ones the launcher adds
+    (launcher/src/rust_toolchain.rs `IMPORT_LIBRARIES`). Without them rustc links with the runner's MinGW, which has
+    every import library and hides a missing one."""
+    gcc = shutil.which("gcc")
+    if gcc is None:
+        sys.exit("smoke: no gcc on PATH to take the launcher's import libraries from")
+    imports.mkdir()
+    for name in IMPORT_LIBRARIES.read_text().split():
+        shutil.copy2(Path(gcc).parent.parent / "x86_64-w64-mingw32/lib" / f"lib{name}.a", imports)
+    return ["-C", "link-self-contained=yes", "-L", f"native={imports}"]
 
 
 # What `smoke` adds to the starter for `smoke_user` to call; never inlined, so the call crosses the libraries.
@@ -1127,6 +1173,56 @@ def authorize(commit: str) -> None:
         sys.exit(f"SDK publication refused: release-blocker issues {blockers} are open")
 
 
+def release_notes(dist: Path, commit: str) -> str:
+    """Format the verified inventory in comparison order. Keep note text literal, even across lines."""
+    with (dist / "sdk.json").open("rb") as source:
+        limit = 16 << 20  # cargo-horizon-mod's limit for a by-name inventory
+        data = source.read(limit + 1)
+    if len(data) > limit:
+        sys.exit("SDK inventory too large")
+    index = json.loads(data)
+    if not re.fullmatch("[0-9a-f]{40}", commit) or index["build"]["commit"] != commit:
+        sys.exit("SDK inventory does not match the release commit")
+    body = f"Exact-build SDK for {commit}; sdk.json inventories every asset and SHA256SUMS is signed for sdk-{commit}.\n"
+    surface = index["surface"]
+    previous = surface.get("previous")
+    notes = surface.get("notes", [])
+    if previous is None and not notes:
+        return body
+    if not isinstance(previous, str) or not re.fullmatch("[0-9a-f]{40}", previous) or previous == commit:
+        sys.exit("Invalid previous SDK in inventory")
+    body += f"\n## Changes since `sdk-{previous}`\n"
+    if not notes:
+        return body + "\nNo change notes for this comparison.\n"
+
+    def literal(text: str) -> str:
+        # Indented code, not a fence that a note could close or Markdown that could ping someone.
+        return "".join(f"    {line}\n" for line in text.splitlines())
+
+    remaining = 120_000 - len(body.encode())
+    seen = set()
+    for note in notes:
+        why, migrate = note["why"], note.get("migrate")
+        ids = []
+        for item in note["ids"]:
+            key = (item, why, migrate)
+            if key not in seen:
+                ids.append(item)
+                seen.add(key)
+        if not ids:
+            continue
+        block = "\n" + literal("Items: " + ", ".join(ids)) + literal("Why: " + why)
+        if migrate:
+            block += literal("Migrate: " + migrate)
+        # Leave room for a pointer to the full inventory within GitHub's release body limit.
+        remaining -= len(block.encode())
+        if remaining < 0:
+            body += "\nSee `surface.notes` in `sdk.json` for the remaining change notes.\n"
+            break
+        body += block
+    return body
+
+
 def validate_release(dist: Path, commit: str) -> None:
     """Check every compiled slice's exact identity and inventory before signing. Never execute archive contents."""
     sys.path.insert(0, str(ROOT))
@@ -1154,7 +1250,8 @@ def validate_release(dist: Path, commit: str) -> None:
     for entries in patches.values():
         for spec in entries.values():
             spec["path"] = f"patches/{Path(spec['path']).name}"
-    for target, suffix in SDK_LEGS:
+
+    def validate_leg(target: str, suffix: str) -> None:
         files = {}
         identity = None
         by_slice = {}
@@ -1203,6 +1300,12 @@ def validate_release(dist: Path, commit: str) -> None:
             sys.exit(f"SDK {target}/{side}: slice contents differ from their compiler/patch inventory")
         if any(files.get(name) != digest for name, digest in patch_files.items()):
             sys.exit(f"SDK {target}/{side}: patch bytes differ from the exact source commit")
+
+    # Each worker reads its own three xz streams. Observe errors in the same order as the inventory.
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        futures = [pool.submit(validate_leg, target, suffix) for target, suffix in SDK_LEGS]
+        for future in futures:
+            future.result()
     print(f"SDK {commit}: complete exact-build assets, host/side/toolchain and patch inventories checked")
 
 
@@ -1290,9 +1393,15 @@ def main() -> None:
     validate_parser = commands.add_parser("validate-release")
     validate_parser.add_argument("dist", type=Path)
     validate_parser.add_argument("commit")
+    notes_parser = commands.add_parser("release-notes")
+    notes_parser.add_argument("dist", type=Path)
+    notes_parser.add_argument("commit")
     args = parser.parse_args()
     if args.command == "authorize":
         authorize(args.commit)
+        return
+    if args.command == "release-notes":
+        sys.stdout.write(release_notes(args.dist, args.commit))
         return
     if args.command == "validate-release":
         validate_release(args.dist.resolve(), args.commit)

@@ -20,7 +20,7 @@
     "reason": "Per-thread stack of the Part-state edits open on this thread, by holder, so an edit of the same holder and key from inside its own edit is refused."
   },
   "client/arm_pose.rs::TEST_POSES": {
-    "type": "std::cell::Cell<Option<&'static[PoseInfo]>>",
+    "type": "std::cell::RefCell<Option<std::sync::Arc<[PoseInfo]>>>",
     "category": "Parts lookup table",
     "reason": "Thread-local test lookup of installed Parts metadata by engine-issued slot."
   },
@@ -44,10 +44,20 @@
     "category": "immutable cache",
     "reason": "Empty or set-once resolved registry lookup returned when no installed Parts inventory supplies one."
   },
+  "content/attached_storage.rs::warn_unreadable::WARNED": {
+    "type": "std::sync::Mutex<Option<std::collections::HashSet<(&'staticstr,&'staticstr)>>,>",
+    "category": "diagnostic latch",
+    "reason": "Attachment types already warned about an unreadable saved value, so each is logged once per process. It only gates the log line, never whether a write is refused."
+  },
   "content/crash.rs::CURRENT_CRASH_OWNER": {
     "type": "Cell<CrashOwner>",
     "category": "crash owner",
     "reason": "The one addition to #2587: call and frame ownership stay local to avoid indirect callbacks on every subscribed dispatch."
+  },
+  "content/crash.rs::RETIRED": {
+    "type": "RefCell<Vec<(u64,Predecessor)>>",
+    "category": "crash owner",
+    "reason": "Keeps predecessors of native frames dropped out of order on this thread until the active guard can skip them when restoring crash attribution."
   },
   "content/registry_keys.rs::ENCHANTMENTS": {
     "type": "std::sync::LazyLock<std::sync::RwLock<Option<horizon_mod_runtime::registry_keys::Names>>,>",
@@ -60,12 +70,17 @@
     "reason": "Fallback for the resolved menu identities when no installed Parts context is active. Each installed context owns its own menu table."
   },
   "content/registry_keys.rs::resolved_block_keys::EMPTY": {
-    "type": "std::sync::OnceLock<horizon_mod_runtime::block_definitions::Blocks>",
+    "type": "std::sync::OnceLock<std::sync::Arc<horizon_mod_runtime::block_definitions::Blocks>,>",
     "category": "immutable cache",
     "reason": "Empty or set-once resolved registry lookup returned when no installed Parts inventory supplies one."
   },
   "content/registry_keys.rs::resolved_entity_types::EMPTY": {
     "type": "std::sync::OnceLock<horizon_mod_runtime::registry_keys::Names>",
+    "category": "immutable cache",
+    "reason": "Empty or set-once resolved registry lookup returned when no installed Parts inventory supplies one."
+  },
+  "content/registry_keys.rs::resolved_game_events::EMPTY": {
+    "type": "std::sync::OnceLock<Names>",
     "category": "immutable cache",
     "reason": "Empty or set-once resolved registry lookup returned when no installed Parts inventory supplies one."
   },
@@ -89,8 +104,13 @@
     "category": "immutable cache",
     "reason": "Empty or set-once resolved registry lookup returned when no installed Parts inventory supplies one."
   },
+  "parts/extension.rs::warn_identity::WARNED": {
+    "type": "std::sync::Mutex<Option<HashSet<(String,String)>>>",
+    "category": "diagnostic latch",
+    "reason": "Pairs of extension trait names already warned about (a provider of another version of the trait passed over by a lookup), so each pair is logged once per process. It only gates the log line, never which provider a lookup takes."
+  },
   "parts/fluids.rs::resolved_fluids::EMPTY": {
-    "type": "OnceLock<horizon_mod_runtime::registry_keys::Names>",
+    "type": "OnceLock<horizon_mod_runtime::registry_keys::Fluids>",
     "category": "immutable cache",
     "reason": "Empty or set-once resolved registry lookup returned when no installed Parts inventory supplies one."
   },
@@ -99,7 +119,7 @@
     "category": "Parts lookup table",
     "reason": "Per-game lookup table and its world/thread validity context, replaced when world tags change."
   },
-  "parts/shared.rs::INSTALLED": {
+  "parts/shared/lookup.rs::INSTALLED": {
     "type": "OnceLock<Installed>",
     "category": "Parts lookup table",
     "reason": "Frozen installed Parts inventory used by engine dispatch and registry lookups."
@@ -109,10 +129,20 @@
     "category": "Parts lookup table",
     "reason": "Immutable empty lookup result before installation."
   },
-  "parts/shared.rs::TEST_PARTS": {
-    "type": "Cell<Option<&'staticInstalled>>",
-    "category": "Parts lookup table",
+  "parts/shared/lookup.rs::TEST_PARTS": {
+    "type": "RefCell<Option<Fixture>>",
+    "category": "test-support",
     "reason": "Per-thread installed lookup inventory for isolated engine tests."
+  },
+  "parts/shared/lookup.rs::install_fixture::NEXT": {
+    "type": "AtomicUsize",
+    "category": "test-support",
+    "reason": "A unique epoch identifies each test installation across worker threads, even when an allocation address is reused."
+  },
+  "parts/shared/lookup.rs::static_name::NAMES": {
+    "type": "LazyLock<std::sync::Mutex<HashSet<&'staticstr>>>",
+    "category": "test-support",
+    "reason": "Deduplicate escaped test names required by static handle APIs without retaining their installations."
   },
   "parts/shared.rs::WORLDGEN_PARTS": {
     "type": "RwLock<(u64,Option<Arc<Parts>>)>",
@@ -185,7 +215,7 @@
     "reason": "Immutable vanilla reload-boundary identifier, allocated once and shared by anchor declarations."
   },
   "world/ticket_controller.rs::TEST_CONTROLLERS": {
-    "type": "std::cell::Cell<Option<&'static[ControllerInfo]>>",
+    "type": "std::cell::RefCell<Option<std::sync::Arc<[ControllerInfo]>>>",
     "category": "Parts lookup table",
     "reason": "Thread-local test lookup of installed Parts metadata by engine-issued slot."
   },

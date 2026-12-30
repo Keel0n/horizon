@@ -1,12 +1,14 @@
 //! Real-game regressions for native handles used during a guest's turn.
 
 use super::lan::LanSettings;
+use horizon_client::items::ItemStack;
 use horizon_client::{
     lan::{Joined, NetConfig, PlayerSender, guest::Guest, hub::HubConfig},
     mobs::Mob,
 };
 use horizon_core::geometry::Vec3;
 use horizon_protocol::packets::configuration::ClientInformation;
+use horizon_protocol::packets::play::Clientbound as C;
 use mod_api::prelude::*;
 use std::sync::{
     Arc,
@@ -46,7 +48,7 @@ pub(in crate::game) fn with_guests_at(
             seed: 0,
             max_players: 2,
             integrated: true,
-            levels: game.level_shapes,
+            levels: game.level_shapes.clone(),
             level_seeds: game.levels.runtime.seeds(),
         };
         game.lan_host(settings, net, config).unwrap();
@@ -246,7 +248,6 @@ fn refused_wire_reload_preserves_hub_and_engine_generation() {
 #[test]
 #[ignore = "daily"]
 fn level_event_excludes_its_source_even_during_another_guests_turn() {
-    use horizon_client::lan::PlayerSender;
     use horizon_world::level::{LevelEvent, LevelEventPlayer};
 
     with_guests(|game| {
@@ -299,6 +300,36 @@ fn level_event_excludes_its_source_even_during_another_guests_turn() {
     });
 }
 
+/// Each connected player keeps their own language across nested turns and settings changes.
+#[test]
+#[ignore = "daily"]
+fn player_locale_follows_the_clients_latest_information() {
+    with_guests(|game| {
+        let (a, b) = (game.player(12).unwrap(), game.player(13).unwrap());
+        game.lan.as_mut().unwrap().hub.guests.update(0, |g| {
+            g.info.language = "de_de".into();
+        });
+        game.as_guest(12, |game| {
+            game.as_guest(13, |game| {
+                assert_eq!(a.locale(game).as_deref(), Some("de_de"));
+                assert_eq!(b.locale(game).as_deref(), Some("en_us"));
+            })
+            .expect("enter the nested guest turn");
+        })
+        .expect("enter the first guest turn");
+        game.lan.as_mut().unwrap().hub.guests.update(0, |g| {
+            g.info.language = "pt_br".into();
+        });
+        assert_eq!(a.locale(game).as_deref(), Some("pt_br"));
+        let stale = mod_api::__private::game::player_ref(a.entity(), 999);
+        assert_eq!(stale.locale(game), None);
+        game.next_entity = 100;
+        let level = game.level(game.dim.id()).unwrap();
+        let fake = game.fake_player(level, 1234, "machine").unwrap();
+        assert_eq!(fake.locale(game), None);
+    });
+}
+
 /// Before arismoko/horizon#228, the host was absent during a guest turn and B and the
 /// online list were invisible to native handles.
 #[test]
@@ -324,8 +355,6 @@ fn another_guest_and_online_players_are_visible_during_a_turn() {
 #[test]
 #[ignore = "daily"]
 fn another_guests_menu_and_push_work_during_a_turn() {
-    use horizon_client::items::ItemStack;
-
     with_guests(|game| {
         for conn in [12, 13] {
             game.as_guest(conn, |game| {
@@ -439,7 +468,7 @@ fn player_set_velocity_replaces_a_guests_motion() {
 #[ignore = "daily"]
 fn another_guests_services_work_during_a_turn() {
     use super::{api_values::TryIntoApi, commands::Target};
-    use horizon_client::{advancements as adv, command::args::Selector, items::ItemStack};
+    use horizon_client::{advancements as adv, command::args::Selector};
     use mod_api::PlayerInventoryKind::{Ender, Player};
     use mod_api::{CriterionContext, CriterionTest, CriterionTestError, TriggerCriterionError};
 
@@ -599,7 +628,6 @@ fn another_guests_services_work_during_a_turn() {
 #[test]
 #[ignore = "daily"]
 fn nested_guest_turns_restore_each_equipment_store() {
-    use horizon_client::items::ItemStack;
     use horizon_items::equipment::{BODY, SADDLE};
 
     with_guests(|game| {
@@ -733,7 +761,7 @@ fn another_guest_follows_a_vehicle_teleported_during_a_turn() {
 #[ignore = "daily"]
 fn a_mounted_guests_turn_publishes_its_teleport_without_dismounting() {
     use super::native_sound_refs::tests::packets;
-    use horizon_protocol::packets::play::{Clientbound as C, relative};
+    use horizon_protocol::packets::play::relative;
 
     with_guests(|game| {
         let horse = game.res.mob_types().get("minecraft:horse").unwrap().clone();
@@ -813,7 +841,6 @@ fn a_mounted_guests_turn_publishes_its_teleport_without_dismounting() {
 #[test]
 #[ignore = "daily"]
 fn server_services_preserve_identity_and_message_delivery() {
-    use horizon_protocol::packets::play::Clientbound as C;
     use mod_api::{ServerHost, Text};
     with_guests(|game| {
         let guests = &mut game.lan.as_mut().unwrap().hub.guests;
@@ -969,16 +996,7 @@ fn canonical_permissions_preserve_owner_and_fake_player_reads() {
         assert!(fake.set_game_mode(game, GameMode::Creative));
         assert_eq!(fake.permission_level(game), Some(0));
         assert_eq!(fake.can_use_game_master_blocks(game), Some(false));
-        let conn = game
-            .lan
-            .as_ref()
-            .unwrap()
-            .hub
-            .guests
-            .iter()
-            .find(|g| g.uuid == fake.uuid())
-            .unwrap()
-            .conn;
+        let conn = guest_connection(game, fake.uuid());
         game.as_guest(conn, |game| {
             assert_eq!(fake.permission_level(game), Some(0));
             assert_eq!(
@@ -1062,16 +1080,7 @@ fn level_players_exclude_fake_players() {
         game.next_entity = 100;
         let level = game.level(game.dim.id()).unwrap();
         let fake = game.fake_player(level, 1234, "machine").unwrap();
-        let conn = game
-            .lan
-            .as_ref()
-            .unwrap()
-            .hub
-            .guests
-            .iter()
-            .find(|g| g.uuid == fake.uuid())
-            .unwrap()
-            .conn;
+        let conn = guest_connection(game, fake.uuid());
         assert_eq!(level_uuids(game), [99, 12, 13]);
         game.as_guest(conn, |game| {
             assert_eq!(level_uuids(game), [12, 13]);
@@ -1207,7 +1216,6 @@ fn set_selected_slot_tells_an_acting_guests_client() {
 #[ignore = "daily"]
 fn a_vetoed_drop_gives_the_stack_back() {
     use super::api_values::TryIntoApi;
-    use horizon_client::items::ItemStack;
     use mod_api::{Flow, Hooks, ItemTossEvent, ModEntry, ServerHost};
     use mod_platform::testing::with_mods;
 
@@ -1255,6 +1263,30 @@ impl mod_api::Hooks for PanicOnce {
     }
 }
 
+fn guest_connection(game: &super::Game<'_>, uuid: u128) -> u32 {
+    game.lan
+        .as_ref()
+        .unwrap()
+        .hub
+        .guests
+        .iter()
+        .find(|g| g.uuid == uuid)
+        .unwrap()
+        .conn
+}
+
+fn load_second_guest(game: &mut super::Game<'_>) {
+    game.lan
+        .as_mut()
+        .unwrap()
+        .hub
+        .update_guest(13, |guest| {
+            guest.loaded = true;
+            guest.load_timeout = 0;
+        })
+        .unwrap();
+}
+
 #[test]
 #[ignore = "daily"]
 fn guest_damage_unwind_restores_and_next_same_connection_hit_lands() {
@@ -1266,15 +1298,7 @@ fn guest_damage_unwind_restores_and_next_same_connection_hit_lands() {
     .into();
     mod_platform::testing::with_mods(mods, || {
         with_guests(|game| {
-            game.lan
-                .as_mut()
-                .unwrap()
-                .hub
-                .update_guest(13, |guest| {
-                    guest.loaded = true;
-                    guest.load_timeout = 0;
-                })
-                .unwrap();
+            load_second_guest(game);
             game.as_guest(13, |g| {
                 use horizon_client::command::args::GameMode;
                 g.set_game_mode(GameMode::Creative);
@@ -1435,15 +1459,7 @@ fn a_panic_in_a_turn_end_callback_still_restores_the_guest() {
     .into();
     mod_platform::testing::with_mods(mods, || {
         with_guests(|game| {
-            game.lan
-                .as_mut()
-                .unwrap()
-                .hub
-                .update_guest(13, |guest| {
-                    guest.loaded = true;
-                    guest.load_timeout = 0;
-                })
-                .unwrap();
+            load_second_guest(game);
             let food =
                 |game: &super::Game<'_>| game.lan.as_ref().unwrap().hub.guest(13).unwrap().food;
             let before = food(game);
@@ -1502,7 +1518,6 @@ fn summon_stand(game: &mut super::Game<'_>) -> mod_api::EntityRef {
 
 /// Whether anything the server sent the acting player since `before` is a chat line.
 fn told_since(game: &super::Game<'_>, before: usize) -> bool {
-    use horizon_protocol::packets::play::Clientbound as C;
     game.guest_packets[before..]
         .iter()
         .any(|p| matches!(p, C::SystemChat(_)))
@@ -1537,7 +1552,6 @@ fn run_command_checks_the_line_at_the_level_given() {
 #[ignore = "daily"]
 fn run_command_runs_as_the_entity_from_where_it_is() {
     use super::api_values::TryIntoApi;
-    use horizon_client::items::ItemStack;
     use mod_api::PermissionLevel::Gamemasters;
     use mod_api::PlayerInventoryKind::Player;
 
@@ -1638,7 +1652,7 @@ fn run_command_answers_false_for_a_bad_line_or_a_stale_handle() {
 #[ignore = "daily"]
 fn run_command_refuses_a_player_whose_level_is_parked() {
     use super::api_values::TryIntoApi;
-    use horizon_client::{gamerules::vanilla::SEND_COMMAND_FEEDBACK, items::ItemStack};
+    use horizon_client::gamerules::vanilla::SEND_COMMAND_FEEDBACK;
     use mod_api::PermissionLevel::Owners;
     use mod_api::PlayerInventoryKind::Player;
 
@@ -2051,7 +2065,7 @@ fn an_interrupted_swap_takes_both_records_out_of_play_at_the_outer_turns_end() {
 #[test]
 #[ignore = "daily"]
 fn a_guests_goat_horn_reaches_a_host_sculk_sensor() {
-    use horizon_client::{containers::BlockEntity, items::ItemStack};
+    use horizon_client::containers::BlockEntity;
 
     with_guests(|game| {
         game.build_registries();
@@ -2097,7 +2111,6 @@ fn a_guests_goat_horn_reaches_a_host_sculk_sensor() {
 #[test]
 #[ignore = "daily"]
 fn a_mod_sends_a_player_titles_as_the_title_command_does() {
-    use horizon_protocol::packets::play::Clientbound as C;
     use mod_api::Text;
     with_guests(|game| {
         let a = game.players().server_players()[0];

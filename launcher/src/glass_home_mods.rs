@@ -254,7 +254,11 @@ impl Launcher {
                 .into_any_element()
             },
         );
-        body.child(list)
+        body.child(crate::a11y::list(
+            "mods-list",
+            div().id("mods-list").flex().flex_col().w_full().child(list),
+            tr("Installed mods"),
+        ))
     }
 
     fn glass_mod_row(
@@ -899,7 +903,6 @@ impl Launcher {
             let project = entry.project.clone();
             let _ = self.mods_remove(&project);
             self.instance_mods.untick(&row.file);
-            self.instance_mods_changed();
             return;
         }
         let result = self.remove_one_mod(row);

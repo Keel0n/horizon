@@ -57,6 +57,25 @@ impl From<crate::BlockStateError> for ViewerPresentationRefusal {
     }
 }
 
+/// Why a private sound request from [`crate::PlayerRef::play_sound_at`] was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub enum PlayerSoundRefusal {
+    /// The handle is stale or does not identify an available listener on this server.
+    Unavailable,
+    /// The event name is malformed, the position cannot be sent, or volume or pitch is invalid.
+    InvalidParameters,
+    /// The server's sound registry does not contain the requested `minecraft:` event.
+    UnknownEvent,
+}
+
+impl crate::NoBackend for PlayerSoundRefusal {
+    fn no_backend() -> Self {
+        Self::Unavailable
+    }
+}
+
 /// Where `player.set_display_score` shows a number, in one viewer's client.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -85,4 +104,29 @@ pub enum PlayerMessageKind {
     /// A private message from another player (`/msg` and its aliases). The sender's own line stays, and
     /// one from the console or a command block is still sent.
     Whisper,
+}
+
+/// Why [`crate::PlayerRef::set_list_name_for`] left a viewer's Tab list alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub enum TabListNameRefusal {
+    /// A handle is stale, the viewer has no client here, or the target is offline.
+    Unavailable,
+    /// The viewer may not see this target or has no Tab entry for it.
+    NotListed,
+    /// The text cannot be carried by this packet.
+    TooLarge,
+}
+
+impl crate::NoBackend for TabListNameRefusal {
+    fn no_backend() -> Self {
+        Self::Unavailable
+    }
+}
+
+impl From<crate::TextFormError> for TabListNameRefusal {
+    fn from(_: crate::TextFormError) -> Self {
+        Self::TooLarge
+    }
 }

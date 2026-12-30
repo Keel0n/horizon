@@ -3,3 +3,5 @@
 horizon-client game::commands::text_commands::text_commands_tests::a_loaded_text_display_resolves_its_saved_text_once lib daily resources
 horizon-client game::commands::text_commands::text_commands_tests::a_selector_joins_with_its_own_separator_and_a_gray_comma_space_by_default lib daily resources
 horizon-client game::commands::text_commands::text_commands_tests::a_title_score_wildcard_is_the_target_it_is_sent_to lib daily resources
+horizon-client game::commands::text_commands::text_commands_tests::an_nbt_block_position_is_relative_to_the_command_source lib daily resources
+horizon-client game::commands::text_commands::text_commands_tests::stored_names_resolve_their_nbt_score_and_selector_parts lib daily resources

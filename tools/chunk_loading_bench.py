@@ -279,12 +279,19 @@ def _hash_conflicts(norms):
     return conflicts
 
 
+_UNSPECIFIED_PAIR_COUNT = object()
+
+
 def compare(base_norm, branch_norm, base_seq=None, branch_seq=None, sequence=None,
-            hash_conflicts=None):
+            hash_conflicts=None, expected_pairs=_UNSPECIFIED_PAIR_COUNT):
     """Return (exit_code, report). base_norm/branch_norm are normalised dicts
     (aggregated already if runs passed). sequence = [(label, norm)] in run order.
-    hash_conflicts = within-side digest inconsistencies from _hash_conflicts."""
+    hash_conflicts = within-side digest inconsistencies from _hash_conflicts.
+    expected_pairs = the full scheduled count, if recorded by wall mode."""
     report = {"phases": {}, "hash_mismatches": [], "errors": []}
+    if expected_pairs is not _UNSPECIFIED_PAIR_COUNT and (
+            type(expected_pairs) is not int or expected_pairs <= 0):
+        report["errors"].append(f"invalid expected pair count: {expected_pairs!r}")
     # identical-binary guard
     bsha = base_norm.get("binary_sha256")
     nsha = branch_norm.get("binary_sha256")
@@ -331,22 +338,39 @@ def compare(base_norm, branch_norm, base_seq=None, branch_seq=None, sequence=Non
     all_pairs_win = bool(sequence) and len(names) > 0
     pairs_seen = 0
     if sequence:
-        entries = []
+        by_pair = {}
+        numbered = any(norm and norm.get("seq") is not None for _, norm in sequence)
         for pos, (lab, norm) in enumerate(sequence):
-            if not norm:
-                continue
-            seq_no = norm.get("seq") if isinstance(norm.get("seq"), int) else pos
-            entries.append((seq_no, pos, lab, norm))
-        entries.sort(key=lambda e: (e[0], e[1]))
-        scheduled = (len(entries) + 1) // 2
+            seq_no = norm.get("seq") if norm else None
+            if seq_no is None:
+                if numbered:
+                    report["errors"].append("missing sequence ID in numbered sequence")
+                    report["verdict"] = "ERROR"
+                    return 2, report
+                seq_no = pos  # wholly unnumbered legacy sequence
+            if type(seq_no) is not int or seq_no < 0:
+                report["errors"].append(f"invalid run sequence ID: {seq_no!r}")
+                report["verdict"] = "ERROR"
+                return 2, report
+            by_pair.setdefault(seq_no // 2, []).append((seq_no, lab, norm))
+        scheduled = max(by_pair, default=-1) + 1
+        if expected_pairs is not _UNSPECIFIED_PAIR_COUNT:
+            if scheduled > expected_pairs:
+                report["errors"].append("run sequence exceeds expected pair count")
+                report["verdict"] = "ERROR"
+                return 2, report
+            scheduled = expected_pairs
         pairs_seen = scheduled
         for name in names:
             wins = 0
-            for p in range(scheduled):
-                pair = entries[2 * p:2 * p + 2]
-                if len(pair) < 2:
-                    break
-                (_, _, lab1, n1), (_, _, lab2, n2) = pair
+            for p, pair in by_pair.items():
+                # Only the two original halves of a scheduled pair may
+                # win. A duplicate/missing ID is never another sample.
+                if sorted(e[0] for e in pair) != [2 * p, 2 * p + 1]:
+                    continue
+                (_, lab1, n1), (_, lab2, n2) = pair
+                if not n1 or not n2:
+                    continue
                 if lab1 == lab2 or lab1 not in ("base", "branch") or lab2 not in ("base", "branch"):
                     continue
                 if n1.get("rc") not in (None, 0) or n2.get("rc") not in (None, 0):
@@ -425,7 +449,9 @@ def compare_paths(base_path, branch_path):
                            "instructions": _instr(bn),
                            "binary_sha256": bn[0].get("binary_sha256") if bn else None}
             return compare(base_norm, branch_norm, sequence=seq,
-                           hash_conflicts=_hash_conflicts(br) + _hash_conflicts(bn))
+                           hash_conflicts=_hash_conflicts(br) + _hash_conflicts(bn),
+                           expected_pairs=doc.get("expected_pairs", _UNSPECIFIED_PAIR_COUNT)
+                           if wall else _UNSPECIFIED_PAIR_COUNT)
     # Separate base/branch inputs are aggregates only: concatenating them
     # would fabricate an interleaving that was never recorded.
     base_norm, base_conf = prepare(base_doc, "base")
@@ -888,7 +914,8 @@ def finish_wall(args, out):
     branch_norm = {"phases": _aggregate(branch_norms), "hashes": _all_hashes(branch_norms),
                    "instructions": None, "binary_sha256": nsha}
     rc, report = compare(base_norm, branch_norm, sequence=seq,
-                         hash_conflicts=_hash_conflicts(base_norms) + _hash_conflicts(branch_norms))
+                         hash_conflicts=_hash_conflicts(base_norms) + _hash_conflicts(branch_norms),
+                         expected_pairs=args.pairs)
     print_report(report)
     (Path(out) / "verdict.json").write_text(json.dumps(report, indent=2))
     # sequence.json lets --compare-only <out-dir> re-derive the same verdict;
@@ -896,7 +923,8 @@ def finish_wall(args, out):
     for (lab, n), r in zip(seq, runs):
         if n.get("binary_sha256"):
             r["binary_sha256"] = n["binary_sha256"]
-    (Path(out) / "sequence.json").write_text(json.dumps({"runs": runs, "evidence": "wall"}, indent=2))
+    (Path(out) / "sequence.json").write_text(json.dumps(
+        {"runs": runs, "evidence": "wall", "expected_pairs": args.pairs}, indent=2))
     return rc
 
 
@@ -1190,6 +1218,90 @@ def self_test(out_dir):
     rcp, repp = compare_paths(pp, pp)
     check("wall evidence replay", rcw == 1 and rcp == 0,
           f"wall rc={rcw} plain rc={rcp}")
+
+    # Sequence IDs are emitted consecutively by the wall scheduler:
+    # even/odd IDs identify one pair regardless of copied-record ordering.
+    def copied_wall_records(entries):
+        return [{"label": label, "seq": seq_no, "rc": 0,
+                 "stdout_json": {"phases": {"decode": 100 if label == "base" else 90},
+                                 "hashes": {"sha256": "aa"}},
+                 "binary_sha256": "base-sha" if label == "base" else "branch-sha"}
+                for seq_no, label in entries]
+
+    def replay_wall(name, entries):
+        path = scratch / f"{name}.json"
+        path.write_text(json.dumps({"evidence": "wall", "runs": copied_wall_records(entries)}))
+        return compare_paths(path, path)
+
+    rc, rep = replay_wall("missing-halves", [(0, "base"), (2, "branch")])
+    check("different scheduled halves cannot form a pair", rc == 1
+          and rep["phases"]["decode"]["pair_wins"] == 0
+          and rep["phases"]["decode"]["pair_total"] == 2,
+          f"rc={rc} pairs={rep['phases']['decode']['pair_wins']}/{rep['phases']['decode']['pair_total']}")
+
+    rc, rep = replay_wall("missing-middle", [(0, "base"), (1, "branch"),
+                                             (4, "base"), (5, "branch")])
+    check("whole missing middle pair counts", rc == 1
+          and rep["phases"]["decode"]["pair_wins"] == 2
+          and rep["phases"]["decode"]["pair_total"] == 3,
+          f"rc={rc} pairs={rep['phases']['decode']['pair_wins']}/{rep['phases']['decode']['pair_total']}")
+
+    rc, rep = replay_wall("duplicate-seq", [(0, "base"), (1, "branch"),
+                                            (2, "branch"), (2, "base")])
+    check("duplicate sequence ID cannot fill missing half", rc == 1
+          and rep["phases"]["decode"]["pair_wins"] == 1
+          and rep["phases"]["decode"]["pair_total"] == 2,
+          f"rc={rc} pairs={rep['phases']['decode']['pair_wins']}/{rep['phases']['decode']['pair_total']}")
+
+    rc, rep = replay_wall("complete-unsorted", [(3, "base"), (1, "branch"),
+                                                (0, "base"), (2, "branch")])
+    check("complete unsorted numbered pairs PROVEN", rc == 0
+          and rep["phases"]["decode"]["pair_wins"] == 2
+          and rep["phases"]["decode"]["pair_total"] == 2,
+          f"rc={rc} pairs={rep['phases']['decode']['pair_wins']}/{rep['phases']['decode']['pair_total']}")
+
+    # The live path knows the full scheduled pair count, even if neither
+    # half of the final pair was copied. The saved wall replay must agree.
+    trailing = scratch / "trailing-pair"
+    (trailing / "runs").mkdir(parents=True)
+    (trailing / "bin-sha256.txt").write_text("bbbb  /x/bin/branch\naaaa  /x/bin/base\n")
+    for record in copied_wall_records([(0, "base"), (1, "branch")]):
+        (trailing / "runs" / f"{record['seq']}-{record['label']}.json").write_text(json.dumps(record))
+    live_rc = finish_wall(_ap.Namespace(pairs=2), trailing)
+    live_rep = json.loads((trailing / "verdict.json").read_text())
+    replay_rc, replay_rep = compare_paths(trailing, trailing)
+    check("known trailing scheduled pair missing in live/replay", live_rc == 1 and replay_rc == 1
+          and live_rep == replay_rep and live_rep["phases"]["decode"]["pair_wins"] == 1
+          and live_rep["phases"]["decode"]["pair_total"] == 2,
+          f"live rc={live_rc} replay rc={replay_rc} "
+          f"pairs={live_rep['phases']['decode']['pair_wins']}/{live_rep['phases']['decode']['pair_total']}")
+
+    # Explicit schedule counts are positive integers, not truthy/falsy
+    # hints that can erase a known schedule or legitimise excess records.
+    for count in (0, -1, True, "2", None, 1):
+        schedule_path = scratch / f"invalid-schedule-{count!r}.json"
+        schedule_path.write_text(json.dumps({"evidence": "wall", "expected_pairs": count,
+                                             "runs": copied_wall_records([(0, "base"), (1, "branch"),
+                                                                          (2, "branch"), (3, "base")])}))
+        rc, rep = compare_paths(schedule_path, schedule_path)
+        check(f"invalid expected pair count {count!r}", rc == 2 and rep["verdict"] == "ERROR",
+              f"rc={rc} verdict={rep['verdict']}")
+
+    for seq_no in (-1, True, "0"):
+        rc, rep = replay_wall(f"invalid-seq-{seq_no!r}", [(seq_no, "base"), (1, "branch")])
+        check(f"invalid explicit sequence ID {seq_no!r}", rc == 2 and rep["verdict"] == "ERROR",
+              f"rc={rc} verdict={rep['verdict']}")
+
+    # Positional fallback applies only to wholly unnumbered legacy data.
+    # A missing explicit ID must not be inferred in a numbered record set.
+    for missing_pos in (0, 1):
+        mixed_records = copied_wall_records([(0, "base"), (1, "branch")])
+        del mixed_records[missing_pos]["seq"]
+        mixed_path = scratch / f"mixed-numbering-{missing_pos}.json"
+        mixed_path.write_text(json.dumps({"evidence": "wall", "runs": mixed_records}))
+        rc, rep = compare_paths(mixed_path, mixed_path)
+        check(f"mixed numbering missing ID at {missing_pos}", rc == 2 and rep["verdict"] == "ERROR",
+              f"rc={rc} verdict={rep['verdict']}")
 
     failed = [r for r in results if not r[1]]
     print(f"self-test: {len(results) - len(failed)}/{len(results)} passed (scratch {scratch})")

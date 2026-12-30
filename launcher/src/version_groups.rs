@@ -213,6 +213,7 @@ mod tests {
             date: String::new(),
             time: String::new(),
             asset: Some(("https://dl.example/x".into(), 1)),
+            withdrawn: false,
             prerelease: !current,
             nightly: Some("nightly".into()),
             minecraft: minecraft.map(str::to_owned),

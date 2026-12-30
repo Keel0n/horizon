@@ -306,7 +306,16 @@ pub fn load(registry: &Path) -> Result<(Vec<Entry>, Vec<Revoked>), Vec<String>> 
             .map_err(|e| e.to_string())
             .and_then(|text| toml::from_str::<Entry>(&text).map_err(|e| e.to_string()));
         match parsed {
-            Ok(entry) if entry.id == stem => entries.push(entry),
+            Ok(entry) if entry.id == stem => {
+                // A version's file is found by its hash, so the hash is a path wherever an entry
+                // goes: a pull request's own text must be nothing but a hash.
+                for v in &entry.versions {
+                    if let Err(e) = hex64(&v.sha256) {
+                        errors.push(format!("{ENTRIES}/{name}: version {}: {e}", v.version));
+                    }
+                }
+                entries.push(entry);
+            }
             Ok(entry) => errors.push(format!(
                 "{ENTRIES}/{name}: its id is {:?}; the file must be {ENTRIES}/{}.toml",
                 entry.id, entry.id
@@ -539,6 +548,7 @@ fn version_at(
         game: v.game.clone(),
         requires: facts.requires,
         dependencies: facts.dependencies,
+        optional_dependencies: facts.optional_dependencies,
         file: File {
             url,
             name: v.file.clone(),
@@ -773,7 +783,34 @@ pub fn build(src: &Sources) -> Result<Index, Vec<String>> {
     };
     let local = src.release.starts_with("file:///");
     index.check_with(local).map_err(|e| vec![e])?;
+    check_pack_pins(&index).map_err(|e| vec![e])?;
     Ok(index)
+}
+
+/// Publication checks the pack as a closed set. An unrelated version in the
+/// registry can satisfy the index-wide range check without being in the pack.
+/// Compatibility with a particular installed game stays a launcher decision.
+fn check_pack_pins(index: &Index) -> Result<(), String> {
+    for pack in index.projects.iter().filter(|p| p.kind == Kind::Modpack) {
+        for v in &pack.versions {
+            if let Some(missing) = index.missing_pack_dependency(v, &|_, _| true) {
+                return Err(format!(
+                    "{} {}: the modpack's pins do not satisfy {} {}",
+                    pack.id, v.version, missing.id, missing.version
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Format a built index for publication. JSON escapes, indentation and the final
+/// newline count towards the same document limits as on the reader.
+pub fn encode(index: &Index) -> Result<String, String> {
+    let mut text = serde_json::to_string_pretty(index).map_err(|e| e.to_string())?;
+    text.push('\n');
+    super::validation::document(&text)?;
+    Ok(text)
 }
 
 /// What a pull request changes, for its reviewers.

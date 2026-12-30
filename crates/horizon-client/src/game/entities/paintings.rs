@@ -596,10 +596,9 @@ impl Game<'_> {
         {
             stack.data_mut().custom_name = Some(name.clone());
         }
-        self.spawn_item(
+        self.spawn_item_own(
             stack,
             super::frames::hanging_drop_position(at, p.step()),
-            [0.0; 3],
             10,
         );
     }

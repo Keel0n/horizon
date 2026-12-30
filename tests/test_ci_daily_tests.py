@@ -7,8 +7,10 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from tests.environment import workflow_bash
+from tests.environment import patched_environment, workflow_bash
+from tools.ci import daily_each
 
 ROOT = Path(__file__).resolve().parents[1]
 # Use the same offline parser as the repository guard, not a runner package.
@@ -74,6 +76,21 @@ class DailyTestsWorkflowTests(unittest.TestCase):
         self.assertEqual([step["uses"].split("@")[0] for step in steps[:secret] if "uses" in step], ["actions/setup-java"])
         for step in steps[:secret]:
             self.assertNotRegex(step.get("run", ""), r"python3?\b|cargo\b|bash \S|\./", step.get("name"))
+
+    def test_only_the_daily_run_builds_the_daily_tests(self):
+        # crates/horizon-test-macros: with the variable, a build has only stand-ins for the daily tests, which fail when run.
+        workflows = ROOT / ".github/workflows"
+        name = "HORIZON_SKIP_DAILY_TESTS"
+        verify = yaml.safe_load((workflows / "ci.yml").read_text(encoding="utf-8"))["jobs"]["verify-test"]
+        self.assertEqual(verify["env"][name], "1")
+        # A testbox runs any command, those that need the daily tests too. Not even a comment there names the variable.
+        self.assertNotIn(name, (workflows / "testbox.yml").read_text(encoding="utf-8"))
+        self.assertNotIn(name, self.text)
+        with patched_environment({name: "1"}), \
+                mock.patch.object(daily_each.subprocess, "run") as run:
+            run.return_value.returncode = 1
+            daily_each.build("horizon-client", "unused")
+        self.assertNotEqual(run.call_args.kwargs["env"][name], "1")
 
     def test_cargo_builds_only_where_there_is_no_data_and_nothing_is_cached(self):
         self.assertNotRegex(yaml.safe_dump(self.jobs["build"]), r"VANILLA|vanilla-data|github\.token|download-artifact")

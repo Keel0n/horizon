@@ -13,6 +13,9 @@ pub fn clientbound(
 ) -> Result<Option<Vec<u8>>> {
     use packet_ids::play::clientbound as cb;
     Ok(match (state, id) {
+        // 26.4 added the connection properties, a map: an older server's transfer has none.
+        (State::Configuration, packet_ids::configuration::clientbound::TRANSFER)
+        | (State::Play, cb::TRANSFER) => Some([payload, &[0]].concat()),
         (State::Play, cb::ADD_ENTITY) => {
             let mut r = Reader::new(payload);
             let entity = r.varint()?;
@@ -93,6 +96,24 @@ mod tests {
                 .filter(|&state| ids.block_state.up(state).is_none())
                 .collect();
             assert!(lost.is_empty(), "{}: {lost:?}", version.name());
+        }
+    }
+
+    // Sand, an anvil and deepslate: 121, 12962 and 33774 in 26.3.
+    #[test]
+    fn a_26_3_server_s_transient_block_takes_the_pinned_state() {
+        use packet_ids::play::clientbound::ADD_TRANSIENT_BLOCK;
+        let session = Session::new(ServerVersion::V26_3);
+        session.set_reading(State::Play);
+        let pos = [1, -60, 3];
+        for (old, pinned) in [(121, 121), (12962, 13375), (33774, 35891)] {
+            let block = play::AddTransientBlock { pos, state: old };
+            let body = strip_id(play::Clientbound::AddTransientBlock(block).encode());
+            // 37 on 26.3's wire.
+            let (id, body) = session.clientbound(37, body).unwrap().unwrap();
+            assert_eq!(id, ADD_TRANSIENT_BLOCK);
+            let shown = play::AddTransientBlock::read(&mut Reader::new(&body)).unwrap();
+            assert_eq!((shown.pos, shown.state), (pos, pinned), "state {old}");
         }
     }
 

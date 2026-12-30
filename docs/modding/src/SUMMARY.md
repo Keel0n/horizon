@@ -43,6 +43,8 @@
 - [Registry keys](concepts/registry-keys.md)
 - [Wire types](concepts/wire-types.md)
 - [Dependencies between mods](concepts/dependencies.md)
+- [Hooks owned by a mod](concepts/mod-hooks.md)
+- [Server services](concepts/services.md)
 - [The native route](concepts/native-route.md)
 - [Testing a mod](concepts/testing.md)
 
@@ -55,6 +57,7 @@
 - [Publishing your mod](how-to/publish.md)
 - [Levels, dimensions and blocks](how-to/world.md)
 - [Items, recipes and loot](how-to/items.md)
+  - [Fishing outside water](how-to/items/fishing-medium.md)
 - [Entities, players and commands](how-to/entities.md)
 - [Client, rendering and sound](how-to/client.md)
   - [Sky, fog and clouds](how-to/client/sky-fog-and-clouds.md)

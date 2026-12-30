@@ -108,6 +108,9 @@ import net.minecraft.world.phys.Vec3;
  * {@code paddle NAME LEFT RIGHT} sends the two boolean paddle states;
  * {@code sounds on|off} records typed sound packets and their complete payloads;
  * {@code events on|off} records each level event: its id, block and data;
+ * {@code motions on|off} records where each item entity starts and how it moves;
+ * {@code click-entity NAME TYPE} and {@code hit-entity NAME TYPE} use and hit the
+ * entity of that type added to the level last, {@code click-entity-off} with the offhand;
  * {@code spawns on|off} records each entity other than a player added to the
  * level, by type and position; {@code damage on|off} records each
  * ClientboundDamageEventPacket's entity id, so a harness can tell a hit
@@ -134,6 +137,7 @@ public final class LocatorBarClient {
     private static volatile boolean sounds;
     private static volatile boolean events;
     private static volatile boolean spawns;
+    private static volatile boolean motions;
     private static volatile boolean damage;
     private static volatile boolean menus;
     private static volatile boolean components;
@@ -226,6 +230,10 @@ public final class LocatorBarClient {
                         players.get(w[1]).useOn(new net.minecraft.core.BlockPos(Integer.parseInt(a[0]), Integer.parseInt(a[1]), Integer.parseInt(a[2])));
                     }
                     case "use" -> players.get(w[1]).use(Float.parseFloat(w[2]));
+                    case "click-entity" -> players.get(w[1]).click(w[2], net.minecraft.world.InteractionHand.MAIN_HAND);
+                    case "click-entity-off" -> players.get(w[1]).click(w[2], net.minecraft.world.InteractionHand.OFF_HAND);
+                    case "hit-entity" -> players.get(w[1]).hit(w[2]);
+                    case "motions" -> motions = w[1].equals("on");
                     case "stab" -> players.get(w[1]).stab();
                     case "arc" -> players.get(w[1]).arc(Integer.parseInt(w[2]));
                     case "sprint" -> players.get(w[1]).sprint();
@@ -568,6 +576,18 @@ public final class LocatorBarClient {
                 net.minecraft.world.InteractionHand.MAIN_HAND,
                 new net.minecraft.world.phys.BlockHitResult(Vec3.atBottomCenterOf(pos).add(0, 1, 0),
                     net.minecraft.core.Direction.UP, pos, false), ++sequence));
+        }
+
+        private final Map<String, Integer> latest = new java.util.concurrent.ConcurrentHashMap<>();
+
+        /** Right-clicks the entity of `type` that was added to the level last. */
+        void click(String type, net.minecraft.world.InteractionHand hand) throws Exception {
+            send(new net.minecraft.network.protocol.game.ServerboundInteractPacket(latest.get(type), hand, Vec3.ZERO, false));
+        }
+
+        /** Hits the entity of `type` that was added to the level last. */
+        void hit(String type) throws Exception {
+            send(new net.minecraft.network.protocol.game.ServerboundAttackPacket(latest.get(type)));
         }
 
         void stab() throws Exception {
@@ -926,6 +946,13 @@ if (ownPoses && p instanceof net.minecraft.network.protocol.game.ClientboundSetE
                             if ((value.id() == 11 || value.id() == 12) && value.value() instanceof Boolean) {
                                 record("paddle " + value.id() + " " + value.value());
                             }
+                        }
+                    }
+                    if (p instanceof net.minecraft.network.protocol.game.ClientboundAddEntityPacket a) {
+                        latest.put(net.minecraft.world.entity.EntityType.getKey(a.getType()).toString(), a.getId());
+                        if (motions && a.getType() == net.minecraft.world.entity.EntityTypes.ITEM) {
+                            record(String.format(java.util.Locale.ROOT, "item %.3f %.3f %.3f moving %.4f %.4f %.4f",
+                                a.getX(), a.getY(), a.getZ(), a.getMovement().x, a.getMovement().y, a.getMovement().z));
                         }
                     }
                     if (spawns && p instanceof net.minecraft.network.protocol.game.ClientboundAddEntityPacket a

@@ -1,0 +1,1 @@
+horizon-client game::commands::terrain_cmds::loot_slot_tests::chest_boats_and_container_carts_take_commands_by_slot_id lib daily resources

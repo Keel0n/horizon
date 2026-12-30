@@ -1,7 +1,7 @@
 //! Entity records that are damaged in themselves. Vanilla reads a chunk whose record is cut off as one without entities,
 //! and its next save writes over the record; one whose data does not unpack it never saves again. Here both are written
 //! over, and what is left of the record is copied beside its region file first. A record that may be fine (the disk
-//! failed, or another program wrote it) is never one of these: `failed_entity_reads` keeps it.
+//! failed, or another program wrote it) is never one of these: the holder skips it on save.
 
 use super::*;
 use horizon_world::region::RegionFile;
@@ -13,23 +13,40 @@ pub(super) type Marks = Mutex<HashMap<(i32, i32), String>>;
 impl SaveDir {
     /// Whether the chunk's entity record is damaged; the writer then keeps a copy before it writes over it
     /// ([`keep_copy`]). `Err` when that can't be told, or the record may be fine.
-    pub(super) fn entity_record_is_damaged(&self, x: i32, z: i32) -> Result<bool> {
-        let path = region_path(&self.root, "entities", x >> 5, z >> 5);
+    pub(super) fn entity_record_damage(&self, x: i32, z: i32) -> Result<Option<String>> {
         if self.backend.is_some() {
-            return Ok(false);
+            return Ok(None);
         }
-        let Some(region) = cached_region(&self.entity_regions, (x >> 5, z >> 5), &path, false)?
-        else {
-            return Ok(false);
-        };
-        let mut region = region.lock().map_err(|_| "region file poisoned")?;
-        let Some(why) = damage(&mut region, ChunkPos::new(x, z))? else {
-            return Ok(false);
-        };
-        let mut marks = self.damaged_entities.lock().map_err(|_| "poisoned")?;
-        marks.insert((x, z), why);
-        Ok(true)
+        record_damage(&self.root, &self.entity_regions, (x, z))
     }
+}
+
+/// [`SaveDir::entity_record_damage`] of a folder of region files.
+pub(super) fn record_damage(
+    root: &Path,
+    cache: &RegionCache,
+    (x, z): (i32, i32),
+) -> Result<Option<String>> {
+    let path = region_path(root, "entities", x >> 5, z >> 5);
+    let Some(region) = cached_region(cache, (x >> 5, z >> 5), &path, false)? else {
+        return Ok(None);
+    };
+    let mut region = region.lock().map_err(|_| "region file poisoned")?;
+    damage(&mut region, ChunkPos::new(x, z))
+}
+
+/// On the writer the read and replacement are already ordered.
+pub(super) fn mark_damage(
+    root: &Path,
+    cache: &RegionCache,
+    marks: &Marks,
+    key: (i32, i32),
+) -> Result<bool> {
+    let Some(why) = record_damage(root, cache, key)? else {
+        return Ok(false);
+    };
+    marks.lock().map_err(|_| "poisoned")?.insert(key, why);
+    Ok(true)
 }
 
 /// What is wrong with the chunk's entity record, `None` for one that reads and for a chunk without one.
@@ -37,7 +54,7 @@ fn damage(region: &mut RegionFile, chunk: ChunkPos) -> Result<Option<String>> {
     if region.timestamp(chunk).is_none() {
         return Ok(None);
     }
-    let read = region.read(chunk)?.map(|r| r.nbt(Limits::saved()));
+    let read = region.read(chunk)?.map(|r| r.nbt(Limits::chunks()));
     let why = match read.transpose() {
         Ok(None) => "the record is cut off".into(),
         // Too large for this reader says nothing against the record.

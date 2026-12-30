@@ -1,0 +1,7 @@
+id = "extension_wasm"
+name = "Extension pair (wasm)"
+version = "0.1.0"
+description = "The wasm half of the native/wasm #[mod_api::extension] pair."
+api = "0.2"
+side = "both"
+capabilities = ["registries"]

@@ -37,7 +37,8 @@ pub(crate) struct NativeRecipeView {
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) slots: Vec<Vec<mod_api::Stack>>,
-    /// Up to four, left to right after the arrow.
+    /// Up to twelve, left to right after the arrow, wrapping onto further
+    /// rows under the first result.
     pub(crate) results: Vec<NativeRecipeResult>,
     /// Fluids the recipe takes and gives, `amount` in millibuckets, each in
     /// a well with its amount under it; at most eight each. A well shows the

@@ -2,7 +2,7 @@
 //! `ServerboundSeenAdvancementsPacket`.
 use crate::{
     Result,
-    buf::{Codec, Reader, Writer},
+    buf::{Codec, Long, Opt, Reader, Str, Writer},
 };
 use horizon_core::nbt::Tag;
 
@@ -48,11 +48,7 @@ impl Codec<UpdateAdvancements> for UpdateAdvancements {
         let mut added = r.vec_for(n)?;
         for _ in 0..n {
             let id = r.string(32767)?;
-            let parent = if r.bool()? {
-                Some(r.string(32767)?)
-            } else {
-                None
-            };
+            let parent = Opt::<Str>::read(r)?;
             let display = if r.bool()? {
                 let title = r.nbt_trusted()?;
                 let description = r.nbt_trusted()?;
@@ -115,7 +111,7 @@ impl Codec<UpdateAdvancements> for UpdateAdvancements {
             let mut criteria = r.vec_for(k)?;
             for _ in 0..k {
                 let name = r.string(32767)?;
-                let at = if r.bool()? { Some(r.i64()?) } else { None };
+                let at = Opt::<Long>::read(r)?;
                 Reader::grow_charged(&mut criteria, k);
                 criteria.push((name, at));
             }
@@ -136,10 +132,7 @@ impl Codec<UpdateAdvancements> for UpdateAdvancements {
         w.varint(v.added.len() as i32);
         for a in &v.added {
             w.string(&a.id);
-            w.bool(a.parent.is_some());
-            if let Some(p) = &a.parent {
-                w.string(p);
-            }
+            Opt::<Str>::write(&a.parent, w);
             w.bool(a.display.is_some());
             if let Some(d) = &a.display {
                 w.nbt(&d.title);
@@ -176,10 +169,7 @@ impl Codec<UpdateAdvancements> for UpdateAdvancements {
             w.varint(criteria.len() as i32);
             for (name, at) in criteria {
                 w.string(name);
-                w.bool(at.is_some());
-                if let Some(at) = at {
-                    w.i64(*at);
-                }
+                Opt::<Long>::write(at, w);
             }
         }
         w.bool(v.show);
@@ -212,7 +202,8 @@ impl Codec<SeenAdvancements> for SeenAdvancements {
 }
 
 // Generated retained-allocation traversals; regenerate with protocol-retained-gen.
-impl crate::retained::OwnedHeap for AdvancementDisplay {
+use crate::retained::OwnedHeap;
+impl OwnedHeap for AdvancementDisplay {
     fn owned_heap_bytes(&self) -> usize {
         let Self {
             title,
@@ -223,17 +214,16 @@ impl crate::retained::OwnedHeap for AdvancementDisplay {
             hidden,
             background,
         } = self;
-        0usize
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(title))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(description))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(icon))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(frame))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(show_toast))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(hidden))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(background))
+        OwnedHeap::owned_heap_bytes(title)
+            .saturating_add(OwnedHeap::owned_heap_bytes(description))
+            .saturating_add(OwnedHeap::owned_heap_bytes(icon))
+            .saturating_add(OwnedHeap::owned_heap_bytes(frame))
+            .saturating_add(OwnedHeap::owned_heap_bytes(show_toast))
+            .saturating_add(OwnedHeap::owned_heap_bytes(hidden))
+            .saturating_add(OwnedHeap::owned_heap_bytes(background))
     }
 }
-impl crate::retained::OwnedHeap for Advancement {
+impl OwnedHeap for Advancement {
     fn owned_heap_bytes(&self) -> usize {
         let Self {
             id,
@@ -244,17 +234,16 @@ impl crate::retained::OwnedHeap for Advancement {
             x,
             y,
         } = self;
-        0usize
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(id))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(parent))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(display))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(requirements))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(telemetry))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(x))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(y))
+        OwnedHeap::owned_heap_bytes(id)
+            .saturating_add(OwnedHeap::owned_heap_bytes(parent))
+            .saturating_add(OwnedHeap::owned_heap_bytes(display))
+            .saturating_add(OwnedHeap::owned_heap_bytes(requirements))
+            .saturating_add(OwnedHeap::owned_heap_bytes(telemetry))
+            .saturating_add(OwnedHeap::owned_heap_bytes(x))
+            .saturating_add(OwnedHeap::owned_heap_bytes(y))
     }
 }
-impl crate::retained::OwnedHeap for UpdateAdvancements {
+impl OwnedHeap for UpdateAdvancements {
     fn owned_heap_bytes(&self) -> usize {
         let Self {
             reset,
@@ -263,20 +252,17 @@ impl crate::retained::OwnedHeap for UpdateAdvancements {
             progress,
             show,
         } = self;
-        0usize
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(reset))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(added))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(removed))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(progress))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(show))
+        OwnedHeap::owned_heap_bytes(reset)
+            .saturating_add(OwnedHeap::owned_heap_bytes(added))
+            .saturating_add(OwnedHeap::owned_heap_bytes(removed))
+            .saturating_add(OwnedHeap::owned_heap_bytes(progress))
+            .saturating_add(OwnedHeap::owned_heap_bytes(show))
     }
 }
-impl crate::retained::OwnedHeap for SeenAdvancements {
+impl OwnedHeap for SeenAdvancements {
     fn owned_heap_bytes(&self) -> usize {
         let Self { action, tab } = self;
-        0usize
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(action))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(tab))
+        OwnedHeap::owned_heap_bytes(action).saturating_add(OwnedHeap::owned_heap_bytes(tab))
     }
 }
 // End generated retained traversals.

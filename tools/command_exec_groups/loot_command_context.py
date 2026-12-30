@@ -7,7 +7,17 @@ PREDICATES = {
     'loot_check:off': {'type': 'minecraft:killed_by_player'},
     'loot_check:on': {'type': 'minecraft:survives_explosion'},
 }
-LOOT_TABLES = {'loot_check:empty': {'pools': []}}
+LOOT_TABLES = {
+    'loot_check:empty': {'pools': []},
+    # Empty in vanilla; data packs fill it.
+    'minecraft:entities/player': {'type': 'minecraft:entity', 'pools': [{
+        'rolls': 1,
+        'condition': {'type': 'minecraft:all_of', 'terms': [
+            {'type': 'minecraft:killed_by_player'},
+            {'type': 'minecraft:entity_properties', 'entity': 'this',
+             'predicate': {'minecraft:entity_type': 'minecraft:player'}}]},
+        'entries': [{'type': 'minecraft:item', 'name': 'minecraft:emerald'}]}]},
+}
 
 
 def install(world):
@@ -81,5 +91,13 @@ def cases(cmd, setup):
         cmd(f'/loot give @s loot {tagged_modifier}'),
         cmd(f'/loot give @s fish {tagged_modifier} 3 220 3', expect_result=0),
         cmd(f'/loot give @s loot {{pools:[{{rolls:0,entries:[{shared},{shared}]}}]}}', expect_result=0),
+        # `Entity.getLootTable`: a mob's own table, which may not exist, else its type's.
+        *setup('/summon pig 3.5 220 3.5 {NoAI:1b,Age:-100,Tags:["loot_kill_0"]}',
+               '/summon pig 3.5 220 3.5 {NoAI:1b,DeathLootTable:"entities/sheep",Tags:["loot_kill_1"]}',
+               '/summon pig 3.5 220 3.5 {NoAI:1b,DeathLootTable:"loot_check:gone",Tags:["loot_kill_2"]}'),
+        *(cmd(f'/loot give @s kill @e[tag=loot_kill_{i},limit=1]') for i in range(3)),
+        cmd('/loot give @s kill @s', expect_result=1),
+        *setup('/kill @e[type=pig]', '/clear @s minecraft:emerald', '/clear @s minecraft:porkchop',
+               '/clear @s minecraft:mutton'),
         *setup('/scoreboard objectives remove loot_cb', '/clear @s minecraft:stick'),
     ]

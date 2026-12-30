@@ -36,7 +36,7 @@ AABB.Builder.build	skip:java		builder
 Vec3.dot	port	crates/horizon-core/src/geometry/mod.rs::Vec3::dot	-
 Vec3.add	port	crates/horizon-core/src/geometry/mod.rs::Vec3::add_vector	all three add overloads
 Vec3.distanceToSqr	port	crates/horizon-core/src/geometry/mod.rs::Vec3::distance_squared	both overloads
-Vec3.offsetRandomXZ	port	crates/horizon-world/src/level/removal.rs::jukebox_pop_position	specialised to the 0.7 offset used by the jukebox and composter
+Vec3.offsetRandomXZ	port	crates/horizon-world/src/level/removal.rs::pop_above_position	specialised to the 0.7 offset used by the jukebox and composter
 Vec3.length	port	crates/horizon-core/src/geometry/mod.rs::Vec3::length	-
 Vec3.lengthSqr	port	crates/horizon-core/src/geometry/mod.rs::Vec3::length_squared	-
 Vec3.horizontalDistanceSqr	port	crates/horizon-core/src/geometry/mod.rs::Vec3::horizontal_distance_squared	-

@@ -375,12 +375,12 @@ fn meta_for(kind: &str, j: usize, position: [f64; 3]) -> Vec<(u8, i32, Value)> {
         "minecraft:mannequin" => meta.push((
             21,
             serializer::RESOLVABLE_PROFILE,
-            Value::Profile(horizon_protocol::entity_data::Profile {
+            Value::Profile(Box::new(horizon_protocol::entity_data::Profile {
                 name: Some(format!("bench-{j}")),
                 uuid: Some(uuid_for(j)),
                 slim: Some(j.is_multiple_of(2)),
                 ..Default::default()
-            }),
+            })),
         )),
         kind if is_projectile(kind) && j.is_multiple_of(5) => meta.push((
             14,

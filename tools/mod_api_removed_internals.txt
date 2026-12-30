@@ -5,8 +5,35 @@
 # One line per path: the path as internals.json writes it, then the issue, as `path  #issue`. A line for some of a
 # path's entries names their kind, their cfg or both: `path  kind=field  #issue`, `path  kind=fn  cfg=unix  #issue`
 # (`cfg=` alone: the unconditional ones). Lines starting with # are comments.
+# Display frames now use the entity view angles so only yaw wraps.
+horizon_client::game::text_displays::angle  kind=fn  #31633
+# Runtime layout combinations are now owned snapshots, not permanently leaked tables.
+horizon_client::game::runtime_levels::Leaked::tables  kind=field  #30298
+horizon_client::game::runtime_levels::leaked_table  kind=fn  #30298
+# The local hand queues and tick picks now live in HandInput and Crosshair.
+horizon_client::game::Game<'_>::attack_clicks  kind=field  #28905
+horizon_client::game::Game<'_>::clicks  kind=field  #28905
+horizon_client::game::Game<'_>::client_targeting  kind=field  #28905
+horizon_client::game::Game<'_>::entity_reach_override  kind=field  #28905
+horizon_client::game::Game<'_>::tick_hit  kind=field  #28905
+horizon_client::game::Game<'_>::tick_mob  kind=field  #28905
+horizon_client::game::Game<'_>::use_clicks  kind=field  #28905
+horizon_client::game::hand::ATTACK_CLICKS  kind=const  #28905
+horizon_client::game::hand::USE_CLICKS  kind=const  #28905
+horizon_client::game::Game<'_>::physical_hotbar_stamps  kind=field  #28905
+horizon_client::game::Game<'_>::physical_hotbar_presses  kind=field  #28905
+horizon_client::game::Game<'_>::hotbar_seq  kind=field  #28905
+horizon_client::game::Game<'_>::hotbar_presses  kind=field  #28905
+horizon_client::game::Game<'_>::mod_hotbar_click  kind=field  #28905
+# Moved to horizon_hooks::pack_browser::Hit; re-exported at horizon_client_render::pack_browser::Hit (#27811).
+horizon_client_render::pack_browser::Hit  kind=struct  #27811
+# Every text field reads Ctrl+A by the layout's letter now, so chat needs no path of its own.
+horizon_client_render::chat::ChatScreen::key_after_shortcut  kind=method  #30360
+# `review_player_placement` returns the reviewed placement, for `place_reviewed` to make that one and no other.
+horizon_client::game::native_hooks::Game<'_>::player_placement_canceled  kind=method  #30041
 horizon_client::game::native_book_backings::Key  kind=struct  #22884
 horizon_client::game::native_teams::color_name  #27314
+horizon_client::game::native_panel_recipes::tab_places  #28064
 horizon_client::game::native_book_backings::Key::dimension  #22884
 horizon_client::game::native_book_backings::Key::pos  #22884
 horizon_client::game::native_book_backings::Key::slot  #22884
@@ -14,6 +41,57 @@ horizon_client::game::native_book_scope::MenuSnapshot::block  #22884
 horizon_client_render::audio::ModAudioChunk  #18600
 horizon_client_render::audio::ModAudioSource  #18600
 horizon_client::game::permission_service::PermissionService::query  #17822
+# Searches the maps of any roll now, held ones too (`search_loot_maps`).
+horizon_client::game::maps::Game<'_>::resolve_pending_map  #27684
+# Maps and compasses use `add_or_drop`, which throws what doesn't fit along the view.
+horizon_client::game::maps::Game<'_>::give_or_drop_stack  #29569
+# `player_team` is the viewer's own team on a server too.
+horizon_client::game::perspective::Game<'_>::own_team  #30403
+# A loot stack keeps its attribute modifiers as the component they are.
+horizon_world::loot::AttributeAddition  #27686
+# Moved into horizon-world, where loot tables test the same item predicates as the commands.
+horizon_client::game::commands::item_predicate::AttributeEntry  #27686
+horizon_client::game::commands::item_predicate::AttributeEntry::amount  #27686
+horizon_client::game::commands::item_predicate::AttributeEntry::attribute  #27686
+horizon_client::game::commands::item_predicate::AttributeEntry::id  #27686
+horizon_client::game::commands::item_predicate::AttributeEntry::operation  #27686
+horizon_client::game::commands::item_predicate::AttributeEntry::slot  #27686
+horizon_client::game::commands::item_predicate::EffectInstance  #27686
+horizon_client::game::commands::item_predicate::EffectInstance::ambient  #27686
+horizon_client::game::commands::item_predicate::EffectInstance::amplifier  #27686
+horizon_client::game::commands::item_predicate::EffectInstance::duration  #27686
+horizon_client::game::commands::item_predicate::EffectInstance::id  #27686
+horizon_client::game::commands::item_predicate::EffectInstance::visible  #27686
+horizon_client::game::commands::item_predicate::MAX_NESTING_DEPTH  #27686
+horizon_client::game::commands::item_predicate::canonical_id  #27686
+horizon_client::game::commands::item_predicate::double_of  #27686
+horizon_client::game::commands::item_predicate::eval_sub_predicate  #27686
+horizon_client::game::commands::item_predicate::extract_attribute_modifiers  #27686
+horizon_client::game::commands::item_predicate::extract_bundle_items  #27686
+horizon_client::game::commands::item_predicate::extract_container_items  #27686
+horizon_client::game::commands::item_predicate::extract_enchantment_levels  #27686
+horizon_client::game::commands::item_predicate::extract_potion_contents  #27686
+horizon_client::game::commands::item_predicate::filterable_raw_str  #27686
+horizon_client::game::commands::item_predicate::filterable_raw_tag  #27686
+horizon_client::game::commands::item_predicate::holder_set_matches  #27686
+horizon_client::game::commands::item_predicate::int_of  #27686
+horizon_client::game::commands::item_predicate::is_any_int_bounds  #27686
+horizon_client::game::commands::item_predicate::list_slice  #27686
+horizon_client::game::commands::item_predicate::matches_attribute_entry_predicate  #27686
+horizon_client::game::commands::item_predicate::matches_collection  #27686
+horizon_client::game::commands::item_predicate::matches_double_bounds  #27686
+horizon_client::game::commands::item_predicate::matches_enchantment_predicate  #27686
+horizon_client::game::commands::item_predicate::matches_firework_explosion_predicate  #27686
+horizon_client::game::commands::item_predicate::matches_int_bounds  #27686
+horizon_client::game::commands::item_predicate::matches_item_predicate_nbt  #27686
+horizon_client::game::commands::item_predicate::matches_mob_effects_predicate  #27686
+horizon_client::game::commands::item_predicate::matches_potions_predicate  #27686
+horizon_client::game::commands::item_predicate::tag_contains  #27686
+horizon_client::game::commands::item_predicate::tag_str  #27686
+horizon_client::game::commands::item_predicate::unsigned_byte_of  #27686
+horizon_client_core::potions::Category  #27686
+horizon_client_core::potions::EffectDef  #27686
+horizon_client_core::potions::EffectModifierDef  #27686
 horizon_client::game::dispenser::section_order  #19368
 horizon_client::game::dispenser::place_rotation  #22714
 horizon_client::game::native_replay::DEVICE_NAMES  #19310
@@ -88,6 +166,18 @@ horizon_client::game::replay::Replay::identity  kind=field  #19246
 horizon_client::game::studio::archive_unchanged  kind=fn  #19246
 horizon_client::game::studio::note_written  kind=fn  #19246
 horizon_client_render::gfx::Renderer::pack_atlas  #20466
+# The terrain encoding now carries solid, far, water and look formats together.
+horizon_client_render::gfx::Renderer::far_narrow_quads  kind=field  #28822
+horizon_client_render::gfx::Renderer::narrow_quads  kind=field  #28822
+horizon_client_render::gfx::Renderer::packed_quads  kind=field  #28822
+horizon_client_render::gfx::Renderer::ray_looks  kind=field  #28822
+horizon_client_render::gfx::Renderer::terrain_looks  kind=field  #28822
+horizon_client_render::gfx::Renderer::water_records  kind=field  #28822
+horizon_client_render::gfx::Renderer::follow_far_narrow_layout  kind=method  #28822
+horizon_client_render::gfx::Renderer::follow_narrow_layout  kind=method  #28822
+horizon_client_render::gfx::Renderer::follow_water_records  kind=method  #28822
+# The encoded copy and its submission travel separately until the queue accepts the frame.
+horizon_client_render::gfx::frame_export::Copy  kind=struct  #28822
 horizon_client_render::gfx::Renderer::pack_material_atlases  #20466
 horizon_client::game::creatures::mob_group::Group<M>::deferred  kind=field  #18420
 horizon_client::game::creatures::mob_islands::Foreign<'_>::defers  kind=field  #18420
@@ -114,12 +204,20 @@ horizon_client_render::sprites::Sprites::decode_file_data  kind=method  #20091
 horizon_client::game::Game<'_>::block_reach  kind=field  #23127
 horizon_client::game::Game<'_>::entity_reach  kind=field  #23127
 horizon_client::game::hand::Game<'_>::update_interaction_ranges  kind=method  #23127
+horizon_client::game::hand::GameHands<'_,'_>::attack_kinetic  #28730
 horizon_client::game::lan_actions::GuestSwap::block_reach  kind=field  #23127
 horizon_client::game::lan_actions::GuestSwap::entity_reach  kind=field  #23127
 # The displaced player of a guest turn waits in `lan_outer_players`, where a hit can lend their body.
 horizon_client::game::lan_actions::GuestSwap::attachments  kind=field  #27460
 horizon_client::game::lan_actions::GuestSwap::player  kind=field  #27460
 horizon_client::game::lan_actions::GuestSwap::selected  kind=field  #27460
+# The outer turn keeps these queues together in GuestSwap::feedback.
+horizon_client::game::lan_actions::GuestSwap::cooldown_events  kind=field  #28837
+horizon_client::game::lan_actions::GuestSwap::entity_events  kind=field  #28837
+horizon_client::game::lan_actions::GuestSwap::equipment_breaks  kind=field  #28837
+horizon_client::game::lan_actions::GuestSwap::level_sounds  kind=field  #28837
+horizon_client::game::lan_actions::GuestSwap::packets  kind=field  #28837
+horizon_client::game::lan_actions::GuestSwap::player_sounds  kind=field  #28837
 horizon_client_render::mesher::mod_geometry::Renderer  kind=struct  #19713
 horizon_client::game::native_entity_layers::Game<'_>::mod_layers  #22892
 horizon_client::game::native_entity_layers::LayerRegistration<'_>::routed  kind=field  #22892
@@ -295,6 +393,11 @@ horizon_client::game::mob_gear::MAX_COST_SPAN  #21724
 horizon_client::game::mob_gear::MIN_COST  #21724
 horizon_client::game::mount_menu::body_armor_fits  #23117
 horizon_client::game::functions::datapack_names  kind=fn  #20846
+# Malformed loot conditions now use binding errors and the existing safe-mode recovery path.
+horizon_client::game::functions::registry_graph::Graph::warnings  kind=field  #28085
+horizon_client::game::functions::registry_graph::fields::Fields::warn_condition  kind=method  #28085
+horizon_client::game::functions::registry_graph::fields::Fields::warnings  kind=field  #28085
+horizon_client::game::functions::registry_graph::warning_lines  kind=fn  #28085
 horizon_client_lib::menu::Menu::damageable  kind=method  #21886
 horizon_client::game::pad::hardware::PadRouter::connected  kind=method  cfg=not (feature = "controllers")  #21896
 horizon_client::game::split::Split<'_>::lost  #21896
@@ -369,6 +472,7 @@ horizon_client::game::trident::Game<'_>::trident_max_damage  kind=method  #22227
 horizon_client::game::use_hand::Game<'_>::bow_volley  kind=method  #22227
 horizon_client::game::remote_projectiles::Game<'_>::remote_eye  kind=method  #22138
 horizon_client::game::remote_mob_use::dye_color  kind=fn  #22244
+horizon_client::game::sheep_dye::Game<'_>::sheep_would_take_dye  #29790
 horizon_client::game::sulfur_cubes::Game<'_>::burning_arrow_primes  #22447
 horizon_client::game::deflect::attackable  #22416
 horizon_client::game::deflect::redirectable  #22416
@@ -435,6 +539,8 @@ horizon_client_render::particles::ParticleEngine::made  kind=field  #24174
 horizon_client::game::campfire_douse::Game<'_>::modified_campfire  #22649
 horizon_client::game::native_components::ITEM_ENVIRONMENT_DAMAGE  kind=const  #23774
 horizon_client::game::native_feature_types::BIOME_WARNED  #22396
+horizon_client::game::native_feature_types::BLOCK_ENTITY_WARNED  #30481
+horizon_client::game::native_feature_types::unbacked  #30481
 horizon_client::game::native_merchant_refs::registry_index  #19382
 # Standalone textures replace the HUD atlas page and its slot allocator.
 horizon_client_render::hud::dynamic_textures::Cuts  #19396
@@ -673,6 +779,7 @@ horizon_polytone::creative_tabs::Addition  kind=struct  #15370
 horizon_polytone::creative_tabs::ItemPredicate  kind=enum  #15370
 horizon_polytone::creative_tabs::TabModifier  kind=struct  #15370
 horizon_client::game::persist::Game<'_>::clear_crystal_fire  kind=method  #16909
+horizon_client::game::persist::Game<'_>::count_down_crystal_portal_cooldowns  #28733
 
 # The graphics benchmark's autotune groups, scene measurements and vsync profile variants.
 horizon_bench::autotune::Group  kind=enum  #25540
@@ -760,6 +867,9 @@ horizon_client_lib::lan::far::Key  kind=type  #25993
 horizon_client_lib::lan::far::ReadBody  kind=type  #25993
 horizon_client_lib::lan::far::Reader  kind=type  #25993
 
+# ItemEntity's landing now posts HIT_GROUND directly after fallOn.
+horizon_client::game::sculk::Game<'_>::item_landing_event  kind=method  #31747
+horizon_client::game::sculk::SculkState::falling_items  kind=field  #31747
 # An item's crash details are kept by reference and formatted only when a report is written.
 horizon_client::game::item_draw::ITEM_CRASH_KEYS  kind=const  #27090
 horizon_client::game::item_draw::ItemCrashGuard  kind=struct  #27090
@@ -883,8 +993,36 @@ horizon_client_lib::server_perf::world::LevelCounts  #27349
 horizon_client_lib::server_perf::world::MobCost  #27349
 horizon_client_lib::server_perf::world::MobCosts  #27349
 horizon_client_lib::server_perf::world::WorkerJobs  #27349
+# F3 shape-only entries moved to horizon-client-debug. horizon-client-lib re-exports all seven modules.
+horizon_client_lib::debug_chart::DebugCharts  kind=struct  #27349
+horizon_client_lib::debug_chart::SampleLogger  kind=struct  #27349
+horizon_client_lib::debug_entries::Category  kind=enum  #27349
+horizon_client_lib::debug_entries::DebugEntries  kind=struct  #27349
+horizon_client_lib::debug_entries::Entry  kind=struct  #27349
+horizon_client_lib::debug_entries::Profile  kind=enum  #27349
+horizon_client_lib::debug_entries::Status  kind=enum  #27349
+horizon_client_lib::debug_keys::DebugAction  kind=enum  #27349
+horizon_client_lib::debug_keys::DebugKeys  kind=struct  #27349
+horizon_client_lib::debug_keys::KeyAction  kind=enum  #27349
+horizon_client_lib::debug_keys::OpenScreen  kind=enum  #27349
+horizon_client_lib::debug_layout::Columns  kind=struct  #27349
+horizon_client_lib::debug_layout::Contents  kind=struct  #27349
+horizon_client_lib::debug_layout::Displayer  kind=struct  #27349
+horizon_client_lib::debug_layout::Group  kind=enum  #27349
+horizon_client_lib::debug_layout::Widget  kind=struct  #27349
+horizon_client_lib::debug_overlay::MemoryMeter  kind=struct  #27349
+horizon_client_lib::debug_overlay::PaintCache  kind=struct  #27349
+horizon_client_lib::debug_overlay::PaintLayout  kind=type  #27349
+horizon_client_lib::debug_overlay::ProcessMemory  kind=struct  #27349
+horizon_client_lib::debug_subscriber::DebugSubscriber  kind=struct  #27349
+horizon_client_lib::debug_subscriber::ValueMaps  kind=struct  #27349
+horizon_client_lib::debug_subscriber::ValueWrapper  kind=struct  #27349
 # The entities of a stored tree that are written elsewhere are taken out one by one (`stored_tree::merge`).
 horizon_client::game::persist::tag_overlaps_uuids  #25473
+# One table of the mobs by id answers all three.
+horizon_client::game::persist::save_index::SaveIndex::mob_first  kind=field  #28978
+horizon_client::game::persist::save_index::SaveIndex::mob_live  kind=field  #28978
+horizon_client::game::persist::save_index::SaveIndex::mob_unremoved  kind=field  #28978
 horizon_client_render::font::Font::has_default  #27425
 # Every section draw goes through `draw_sections_from`, and whether translucent quads read the page is the device's flat answer.
 horizon_client_render::gfx::Renderer::draw_sections  #27536
@@ -919,3 +1057,130 @@ horizon_client_render::gfx::Renderer::cloud_buffer  #27879
 horizon_client_render::gfx::Renderer::cloud_capacity  #27879
 horizon_client_render::gfx::Renderer::cloud_index_buffer  #27879
 horizon_client_render::gfx::Renderer::cloud_index_capacity  #27879
+# A command's late answer remembers who asked in one place (`Asker`).
+horizon_client::game::commands::extra::Game<'_>::deliver_perf_lines  #28217
+horizon_client::game::commands::extra::PerfRecording::console  #28217
+horizon_client::game::commands::extra::PerfRecording::rcon  #28217
+horizon_client::game::commands::extra::PerfRecording::source  #28217
+horizon_client::game::commands::extra::PerfStart::console  #28217
+horizon_client::game::commands::extra::PerfStart::rcon  #28217
+horizon_client::game::commands::extra::PerfStart::source  #28217
+horizon_client::game::commands::extra::ProfileFetch::source  #28217
+horizon_client::game::raids::Game<'_>::load_raid_omen_position  #28288
+horizon_client::game::raids::Game<'_>::save_raid_omen_position  #28288
+horizon_client::game::raids::Raiding::omen_loaded  #28288
+horizon_client::game::raids::Raiding::omen_position  #28288
+horizon_client::game::levels::Game<'_>::clear_failed_entity_reads  #28454
+# Formatted wrapping now slices the span cursor directly; the old per-line split helper is gone.
+horizon_client_render::font::split_at  #28648
+# A hit's direct entity is named in the hit's own `PendingAttacker` entry (`direct_name`).
+horizon_client::game::combat::CombatTracker::pending_direct  #28736
+# The shader pack pre-pass tuner now also chooses per-quad culling: `gfx::tune`, `Tune`.
+horizon_client_render::gfx::prepass_tune  #28818
+horizon_client_render::gfx::prepass_tune::Key  #28818
+horizon_client_render::gfx::prepass_tune::PrepassTune  #28818
+horizon_client_render::gfx::prepass_tune::Trial  #28818
+horizon_client::game::memory::shared  #28806
+# Every `limit_slots` counts on its own, so a slot carries its filters and limits as ordered `checks`.
+horizon_client::game::commands::items::SlotCandidate::filters  #28931
+horizon_client::game::commands::items::SlotCandidate::limit  #28931
+# A crafter fires `trigger_recipe_crafted`, the player's own path, and `advancements::recipe_crafted` tests it.
+horizon_client::game::machines::crafter::Game<'_>::trigger_crafter_recipe_crafted  kind=method  #28909
+horizon_client::game::machines::crafter::recipe_matches  #28909
+# The present thread takes sets of frames, a mod's or Horizon's own, instead of a pair.
+horizon_client_render::gfx::frame_gen::Pair  #29315
+# The table a kill rolls comes from the body itself, so a roll no longer names its kind.
+horizon_client::game::loot_rolls::KillRoll<'_>::kind  #29142
+# A shown recipe resolves its stacks and wells page by page, so Shown keeps counts and a cache instead.
+horizon_client::game::native_panel_recipes::Shown::extra_inputs  #29091
+horizon_client::game::native_panel_recipes::Shown::extra_outputs  #29091
+horizon_client::game::native_panel_recipes::Shown::fluid_inputs  #29091
+horizon_client::game::native_panel_recipes::Shown::fluid_outputs  #29091
+horizon_client::game::native_panel_recipes::Shown::slots  #29091
+horizon_client::game::initial_spawn::Game<'_>::spawn_area_missing  kind=method  #29248
+# The projectile tick is split at waiting armor stands; the whole-batch helpers are test-only now.
+horizon_client::game::creatures::Game<'_>::tick_projectiles_now  kind=method  #29308
+horizon_client::game::entity_sections::Game<'_>::tick_projectiles  kind=method  #29308
+# A command target's view reads the player without its vehicle first: `entity_view_of`, `player_entity_looking`.
+horizon_client::game::advancements::Game<'_>::player_entity  kind=method  #29227
+# Far terrain builds its generator from the level's own one, not from the preset's name.
+horizon_client_lib::vanillagen::VanillaTerrain::preset  #29058
+# `save_root` finds the vehicle a rider is saved with, and `with_save_index` also drops the index when a save unwinds.
+horizon_client::game::persist::Game<'_>::mob_root  kind=method  #29053
+horizon_client::game::persist::save_index::Game<'_>::begin_save_index  kind=method  #29053
+horizon_client::game::persist::save_index::Game<'_>::end_save_index  kind=method  #29053
+# Placing an armor stand asks for any entity in the way (`entity_in`), not only other stands.
+horizon_client::game::armor_stands::overlaps  kind=fn  #29816
+# Unused `BakedModel::cube` precomputation and `models::cube` removed; `face_shade` is inlined in `models`.
+horizon_client_render::models::cube::CubeStyle  kind=struct  #29829
+# The F3 overlay's copy is drawn with its blend runs (`PaintCache::replay`), not handed out as bare vertices.
+horizon_client_lib::debug_overlay::PaintCache::fresh  kind=method  #29925
+# SDL on macOS moved to `steam_sdl::macos`: one poll a frame answers from a snapshot, never waiting on the worker.
+horizon_client::game::pad::hardware::steam_sdl::ANY_MAPPED  kind=static  #30221
+horizon_client::game::pad::hardware::steam_sdl::GilrsInfo::new  kind=method  cfg=feature = "controllers"  #30221
+horizon_client::game::pad::hardware::steam_sdl::Job  kind=type  #30221
+horizon_client::game::pad::hardware::steam_sdl::WORKER  kind=static  #30221
+horizon_client::game::pad::hardware::steam_sdl::any_mapped  kind=fn  #30221
+horizon_client::game::pad::hardware::steam_sdl::close  kind=fn  cfg=all(feature = "controllers", target_os = "macos")  #30221
+horizon_client::game::pad::hardware::steam_sdl::connected  kind=fn  cfg=feature = "controllers"  #30221
+horizon_client::game::pad::hardware::steam_sdl::forget  kind=fn  cfg=feature = "controllers"  #30221
+horizon_client::game::pad::hardware::steam_sdl::mapped  kind=fn  cfg=feature = "controllers"  #30221
+horizon_client::game::pad::hardware::steam_sdl::pump  kind=fn  cfg=feature = "controllers"  #30221
+horizon_client::game::pad::hardware::steam_sdl::replay  kind=fn  cfg=feature = "controllers"  #30221
+horizon_client::game::pad::hardware::steam_sdl::state_any  kind=fn  cfg=feature = "controllers"  #30221
+horizon_client::game::pad::hardware::steam_sdl::state_for  kind=fn  cfg=feature = "controllers"  #30221
+horizon_client::game::pad::hardware::steam_sdl::with_sdl  kind=fn  cfg=all(feature = "controllers", target_os = "macos")  #30221
+horizon_client::game::server_travel::drop_hook  kind=fn  #30440
+horizon_client::game::boats::Game<'_>::vehicle_fall_reset  kind=method  #27679
+# `nobody_plays_yet` lends the core without a `/pregen` task too.
+horizon_client::game::commands::pregen::Game<'_>::pregenerates_unwatched  kind=method  #30957
+# Resident entities own the join checkpoint and the discard operation.
+horizon_client::game::transactions::entities::EntityJournal::bolts  kind=field  #30542
+horizon_client::game::transactions::entities::EntityJournal::mark  kind=field  #30542
+horizon_client::game::transactions::entities::EntityJournal::potions  kind=field  #30542
+horizon_client::game::transactions::entities::Game<'_>::discard_joined_since  kind=method  #30542
+# The model cache switches are gone, so there are no per-cache options to pass.
+horizon_client_render::block_entity_render::CacheOptions  kind=struct  #31380
+# WebSocket numbers count on across worlds in one counter, no longer in each queue.
+horizon_client::game::native_websocket::WebSocketQueue::next_id  kind=field  #31468
+# Park portal processes, palette indexes and gateway travel with each dimension.
+horizon_client::game::levels::Parked::portal_sections  kind=field  #28905
+horizon_client::game::levels::Parked::portal_states  kind=field  #28905
+horizon_client::game::levels::Parked::travel_sections  kind=field  #28905
+horizon_client::game::nether_portal::Portals::entities  kind=field  #28905
+horizon_client::game::nether_portal::Portals::sections  kind=field  #28905
+horizon_client::game::nether_portal::Portals::travel_sections  kind=field  #28905
+horizon_client::game::end::EndState::areas  kind=field  #28905
+horizon_client::game::end::EndState::arrivals  kind=field  #28905
+horizon_client::game::end::EndState::gateways  kind=field  #28905
+horizon_client::game::end::EndState::tickets  kind=field  #28905
+horizon_client::game::levels::Parked::end_areas  kind=field  #28905
+horizon_client::game::levels::Parked::end_arrivals  kind=field  #28905
+horizon_client::game::levels::Parked::end_gateways  kind=field  #28905
+horizon_client::game::levels::Parked::end_tickets  kind=field  #28905
+# fishing_medium is a mod API hook now: mod_api::FishingMedium is the type, and the native function takes its call.
+horizon_client::game::native_hooks::fishing_medium::NativeFishingMedium  #31703
+horizon_client::game::native_hooks::fishing_medium::NativeFishingMedium::loot_table  #31703
+horizon_client::game::native_hooks::fishing_medium::NativeFishingMedium::lure_ticks  #31703
+horizon_client::game::native_hooks::fishing_medium::NativeFishingMedium::surface  #31703
+horizon_client::game::native_hooks::fishing_medium::super::Game<'_>::native_fishing_medium  #31703
+# The suggested graphics preset (#31748) was reverted.
+horizon_client::game::options::preset_suggestion  #29850
+horizon_client::game::options::recommendation  #29850
+horizon_client::game::options::recommendation::Choice  #29850
+horizon_client::game::options::recommendation::Hardware  #29850
+horizon_client::game::options::recommendation::Hardware::ram_mib  #29850
+horizon_client::game::options::recommendation::Hardware::read  #29850
+horizon_client::game::options::recommendation::Hardware::storage  #29850
+horizon_client::game::options::recommendation::Hardware::suggest  #29850
+horizon_client::game::options::recommendation::Hardware::threads  #29850
+horizon_client::game::options::recommendation::Hardware::vram_mib  #29850
+horizon_client::game::options::recommendation::Probe  #29850
+horizon_client::game::options::recommendation::Probe::adapter  #29850
+horizon_client::game::options::recommendation::Probe::hardware  #29850
+horizon_client::game::options::recommendation::Probe::start  #29850
+horizon_client::game::options::recommendation::Probe::started  #29850
+horizon_client::game::options::recommendation::suggest  #29850
+horizon_client_render::graphics_ui::PresetSuggestion  #29850
+# Prepared instances are written directly to the upload buffer, without a CPU mirror.
+horizon_client_render::gfx::Renderer::prepared_uploaded  kind=field  #28779

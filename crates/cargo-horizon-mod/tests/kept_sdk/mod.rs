@@ -29,6 +29,7 @@ pub fn keep_index(entry: &Path, build: &str) -> PathBuf {
     let surface = r#"{"hash":"ab"}"#;
     fs::write(release.path().join("surface.json"), surface).unwrap();
     fs::write(release.path().join(build_data::ARCHIVE), archive).unwrap();
+    fs::write(release.path().join("api-source.tar.xz"), b"api source").unwrap();
     let info = sdk::Build {
         commit: build.into(),
         game: sdk::GAME.into(),

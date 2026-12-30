@@ -156,19 +156,16 @@ fn indexed_pickup_keeps_bound_survivors_and_processes_shifted_tail() {
                     ids,
                     "the shifted row must not be skipped"
                 );
-                assert_eq!(
-                    *notifications.lock().unwrap(),
-                    ["stat", "criterion", "stat"]
-                );
+                assert_eq!(*notifications.lock().unwrap(), ["stat", "criterion"]);
                 assert_eq!(
                     *posts.lock().unwrap(),
                     [(1, None)],
                     "only the whole pickup is heard, not the partial or the refused one"
                 );
                 assert_eq!(game.inventory[0].as_ref().unwrap().count, 64);
-                // Vanilla awards the count the stack had before `Inventory.add`:
-                // the whole 1 and the whole 3, though only 1 of the 3 fit.
-                assert_eq!(game.stats.get("picked_up", "minecraft:apple"), 4);
+                // Only the whole 1 counts: with 1 of the 3 fitting, vanilla's
+                // `Inventory.add` answers false.
+                assert_eq!(game.stats.get("picked_up", "minecraft:apple"), 1);
                 assert_eq!(
                     game.world.random.next_int(),
                     1553932502,
@@ -215,8 +212,8 @@ fn indexed_pickup_keeps_bound_survivors_and_processes_shifted_tail() {
                 }
                 assert_eq!(
                     game.pickups.made().get("item").copied().unwrap_or(0),
-                    2,
-                    "full and partial pickup animations"
+                    1,
+                    "only the whole pickup is shown"
                 );
 
                 // A pickup the full inventory refuses is not heard.

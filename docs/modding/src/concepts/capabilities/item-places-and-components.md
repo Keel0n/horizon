@@ -11,7 +11,8 @@ Register an item's capability with
 `r.item_capability(&ITEM_ITEMS, "mymod:backpack", |host, place| Some(Box::new(Backpack)))`.
 Your provider returns a `ResourceHandler<ItemResource>` for that place. Use
 `r.item_capability_before_game` to answer ahead of the game's provider, which handles
-slots declared with `r.item_container(&item, provider)`, then items carrying
+slots declared with `r.item_container(&item, provider)`, then vanilla shulker box items
+(27 slots in `minecraft:container`), then items carrying
 `minecraft:bundle_contents`. Bundle handlers use the shared vanilla weight rules and insert
 at slot 0, moving the inserted stack to the front. Only slot 0 can be extracted; reads expose
 all contents in front-first order. An empty bundle exposes one empty insertion slot.

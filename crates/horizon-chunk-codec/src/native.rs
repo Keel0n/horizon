@@ -23,7 +23,7 @@ use horizon_world::{
     worldgen::blending::BlendingData,
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io,
     sync::{Arc, RwLock},
 };
@@ -33,11 +33,53 @@ use std::{
 const BLOCK_BIOMES: u8 = 0x80;
 const TAIL_FIELD: usize = 22;
 
+/// Memory the kept remaps of one kind may take. Vanilla's block remap takes one or two MiB.
+const REMAP_BUDGET: usize = 64 * 1024 * 1024;
+
 #[derive(Default)]
 struct RemapCache {
-    blocks: HashMap<(u64, u64), Arc<BlockRemap>>,
-    biomes: HashMap<(u64, u64), Arc<NameRemap>>,
-    fluids: HashMap<(u64, u64), Arc<NameRemap>>,
+    blocks: Remaps<BlockRemap>,
+    biomes: Remaps<NameRemap>,
+    fluids: Remaps<NameRemap>,
+}
+
+/// Remaps by record and active table hash, under [`REMAP_BUDGET`].
+struct Remaps<T> {
+    kept: HashMap<(u64, u64), Arc<T>>,
+    bytes: usize,
+}
+
+impl<T> Default for Remaps<T> {
+    fn default() -> Self {
+        Self {
+            kept: HashMap::new(),
+            bytes: 0,
+        }
+    }
+}
+
+impl<T> Remaps<T> {
+    fn get(&self, key: (u64, u64)) -> Option<Arc<T>> {
+        self.kept.get(&key).cloned()
+    }
+
+    /// Keeps `remap`, unless another thread was first. Past the budget the others go: they are read again when
+    /// a chunk needs them.
+    fn keep(&mut self, key: (u64, u64), remap: T, bytes: usize) -> Arc<T> {
+        if let Some(kept) = self.get(key) {
+            return kept;
+        }
+        if self.bytes + bytes > REMAP_BUDGET {
+            self.kept.clear();
+            self.bytes = 0;
+        }
+        let remap = Arc::new(remap);
+        if bytes <= REMAP_BUDGET {
+            self.bytes += bytes;
+            self.kept.insert(key, Arc::clone(&remap));
+        }
+        remap
+    }
 }
 
 /// A codec for one dimension. Each call supplies its current save context.
@@ -99,8 +141,8 @@ impl ChunkCodec {
         registry: &BlockRegistry,
     ) -> io::Result<Arc<BlockRemap>> {
         let key = (record_hash, active_hash);
-        if let Some(hit) = self.remaps.read().unwrap().blocks.get(&key) {
-            return Ok(Arc::clone(hit));
+        if let Some(hit) = self.remaps.read().unwrap().blocks.get(key) {
+            return Ok(hit);
         }
         let Some(resolver) = &self.resolver else {
             return Err(invalid("native record block state table mismatch"));
@@ -111,9 +153,10 @@ impl ChunkCodec {
         if map.hash() != record_hash || map.state_count() != record_states {
             return Err(invalid("native record block state table mismatch"));
         }
-        let remap = Arc::new(map.remap_to(registry));
+        let remap = map.remap_to(registry);
+        let bytes = remap.bytes();
         let mut cache = self.remaps.write().unwrap();
-        Ok(Arc::clone(cache.blocks.entry(key).or_insert(remap)))
+        Ok(cache.blocks.keep(key, remap, bytes))
     }
 
     fn resolve_biomes(
@@ -123,8 +166,8 @@ impl ChunkCodec {
         biomes: &Biomes,
     ) -> io::Result<Arc<NameRemap>> {
         let key = (record_hash, active_hash);
-        if let Some(hit) = self.remaps.read().unwrap().biomes.get(&key) {
-            return Ok(Arc::clone(hit));
+        if let Some(hit) = self.remaps.read().unwrap().biomes.get(key) {
+            return Ok(hit);
         }
         let Some(resolver) = &self.resolver else {
             return Err(invalid("native record biome table mismatch"));
@@ -135,15 +178,16 @@ impl ChunkCodec {
         if map.hash() != record_hash || map.is_empty() {
             return Err(invalid("native record biome table mismatch"));
         }
-        let remap = Arc::new(map.remap_biomes(biomes)?);
+        let remap = map.remap_biomes(biomes)?;
+        let bytes = remap.bytes();
         let mut cache = self.remaps.write().unwrap();
-        Ok(Arc::clone(cache.biomes.entry(key).or_insert(remap)))
+        Ok(cache.biomes.keep(key, remap, bytes))
     }
 
     fn resolve_fluids(&self, record_hash: u64, active_hash: u64) -> io::Result<Arc<NameRemap>> {
         let key = (record_hash, active_hash);
-        if let Some(hit) = self.remaps.read().unwrap().fluids.get(&key) {
-            return Ok(Arc::clone(hit));
+        if let Some(hit) = self.remaps.read().unwrap().fluids.get(key) {
+            return Ok(hit);
         }
         let Some(resolver) = &self.resolver else {
             return Err(invalid("native record fluid table mismatch"));
@@ -154,9 +198,10 @@ impl ChunkCodec {
         if map.hash() != record_hash || map.is_empty() {
             return Err(invalid("native record fluid table mismatch"));
         }
-        let remap = Arc::new(map.remap_fluids());
+        let remap = map.remap_fluids();
+        let bytes = remap.bytes();
         let mut cache = self.remaps.write().unwrap();
-        Ok(Arc::clone(cache.fluids.entry(key).or_insert(remap)))
+        Ok(cache.fluids.keep(key, remap, bytes))
     }
 
     /// Encode a full chunk. `blending` comes from `BackendRecord::Chunk`.
@@ -485,41 +530,40 @@ fn block_strategy_for(states: usize) -> Strategy {
 }
 
 fn remap_container(
-    container: PalettedContainer,
+    container: &PalettedContainer,
     target: Strategy,
     mut map: impl FnMut(u32) -> io::Result<u32>,
 ) -> io::Result<PalettedContainer> {
     if let Some(palette) = container.palette() {
+        // A four-bit palette is small enough to scan. For larger lists use the set
+        // only for membership: the stored indices still refer to the original order.
+        let mut seen = (palette.len() > 16).then(|| HashSet::with_capacity(palette.len()));
         let mut remapped = Vec::with_capacity(palette.len());
-        let mut fast = true;
         for &old_id in palette {
-            match map(old_id) {
-                Ok(new_id) => {
-                    if remapped.contains(&new_id) {
-                        fast = false;
-                        break;
-                    }
-                    remapped.push(new_id);
-                }
-                Err(_) => {
-                    // An unmapped entry may be a stale unused palette slot left behind by
-                    // `PalettedContainer::set`; remap live cell values before failing.
-                    fast = false;
-                    break;
-                }
+            let Ok(new_id) = map(old_id) else {
+                // A missing ID may be a stale unused slot left by set().
+                break;
+            };
+            let duplicate = match &mut seen {
+                Some(ids) => !ids.insert(new_id),
+                None => remapped.contains(&new_id),
+            };
+            if duplicate {
+                break;
             }
+            remapped.push(new_id);
         }
-        if fast {
-            let (bits, _, words) = container.to_wire();
-            return PalettedContainer::from_wire(target, bits, remapped, words.to_vec())
-                .map_err(|err| invalid(format!("remapped native palette invalid: {err:?}")));
+        if remapped.len() == palette.len() {
+            return PalettedContainer::from_wire(
+                target,
+                container.bits(),
+                remapped,
+                container.words_cow().into_owned(),
+            )
+            .map_err(|err| invalid(format!("remapped native palette invalid: {err:?}")));
         }
-        let values = (0..container.strategy().entries())
-            .map(|index| map(container.get(index)))
-            .collect::<io::Result<Vec<_>>>()?;
-        return Ok(PalettedContainer::from_values(target, &values));
-    }
-    if !container.is_global() {
+        // Rebuild collisions in first live cell order and fail only on live missing IDs.
+    } else if !container.is_global() {
         return Ok(PalettedContainer::new(target, map(container.get(0))?));
     }
     let values = (0..container.strategy().entries())
@@ -565,20 +609,16 @@ fn remap_sections(
     biome_remap: Option<&NameRemap>,
 ) -> io::Result<()> {
     for section in &mut chunk.sections {
-        let mut blocks = section.blocks.clone();
+        let section = Arc::make_mut(section);
         if let Some(remap) = block_remap {
-            blocks = remap_container(blocks, target_blocks, |id| remap.map_state(id))?;
+            section.blocks =
+                remap_container(&section.blocks, target_blocks, |id| remap.map_state(id))?;
         }
-        let mut biomes = section.biomes.clone();
         if let Some(remap) = biome_remap {
-            let target_biomes = biomes.strategy();
-            biomes = remap_container(biomes, target_biomes, |id| remap.map_biome(id))?;
+            section.biomes = remap_container(&section.biomes, section.biomes.strategy(), |id| {
+                remap.map_biome(id)
+            })?;
         }
-        *section = Arc::new(Section {
-            blocks,
-            biomes,
-            light: section.light.clone(),
-        });
     }
     Ok(())
 }
@@ -799,5 +839,93 @@ impl<'a> Reader<'a> {
             });
         }
         Ok(ticks)
+    }
+}
+
+#[cfg(test)]
+mod remap_tests {
+    use super::*;
+
+    #[test]
+    fn remap_leaves_shared_section_and_unmapped_biomes_intact() {
+        let (source, _) = BlockRegistry::from_facts_json_bytes(
+            br#"{"states":[
+                ["minecraft:air",true,false,"",{"id":"minecraft:air"}],
+                ["minecraft:chest",false,false,"",{"id":"minecraft:chest"}]
+            ],"defaults":{"minecraft:air":0,"minecraft:chest":1}}"#,
+        )
+        .unwrap();
+        let bytes = crate::BlockMap::encode(&source).2;
+        let remap = crate::BlockMap::decode(&bytes)
+            .unwrap()
+            .remap_to(crate::tests::context().registry);
+        let mut chunk = Chunk::empty(0, 0);
+        let section = Arc::make_mut(&mut chunk.sections[0]);
+        section.blocks.set(0, 1);
+        section.biomes.set(1, 7);
+        let shared = Arc::clone(&chunk.sections[0]);
+        chunk.sections[1] = Arc::new((*shared).clone());
+
+        remap_sections(&mut chunk, block_strategy(), Some(&remap), None).unwrap();
+        assert_eq!(shared.blocks.get(0), 1);
+        for section in &chunk.sections[..2] {
+            assert_eq!(section.blocks.get(0), 2);
+            assert!(section.biomes.same_storage(&shared.biomes));
+        }
+    }
+
+    #[test]
+    fn invalid_index_is_rejected_before_remapping_duplicate_ids() {
+        // Two identical biome slots. The first two indices are 2 and 3.
+        let mut bytes = vec![2, 2, 0, 0, 2];
+        bytes.extend_from_slice(&14_u64.to_le_bytes());
+        bytes.extend_from_slice(&0_u64.to_le_bytes());
+        let err = Reader(&bytes).container(BIOME_STRATEGY, 1).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            err.to_string(),
+            "invalid native palette: BadIndex { index: 2, palette: 2 }"
+        );
+    }
+
+    #[test]
+    fn large_remapped_palette_keeps_wire_order_until_ids_collide() {
+        let strategy = Strategy::blocks(16);
+        // The first three cells select slots 16, 1, 0. The rest select slot 0.
+        let mut words = vec![0; 4096_usize.div_ceil(12)];
+        words[0] = 16 | (1 << 5);
+        let source =
+            PalettedContainer::from_wire(strategy, 5, (0..17).collect(), words.clone()).unwrap();
+        let distinct = remap_container(&source, strategy, |id| Ok(100 - id)).unwrap();
+        let (bits, palette, stored) = distinct.to_wire();
+        assert_eq!(bits, 5);
+        assert_eq!(palette, (84..=100).rev().collect::<Vec<_>>());
+        assert_eq!(&*stored, words);
+
+        let merged =
+            remap_container(&source, strategy, |id| Ok(if id == 16 { 1 } else { id })).unwrap();
+        let (bits, palette, stored) = merged.to_wire();
+        assert_eq!(bits, 4);
+        assert_eq!(palette, [1, 0]);
+        assert_eq!(stored[0], 0x1111_1111_1111_1100);
+        assert!(
+            stored[1..]
+                .iter()
+                .all(|&word| word == 0x1111_1111_1111_1111)
+        );
+    }
+
+    #[test]
+    fn kept_remaps_stay_under_their_budget() {
+        let mut remaps = Remaps::default();
+        let half = REMAP_BUDGET / 2;
+        remaps.keep((1, 0), 'a', half);
+        remaps.keep((2, 0), 'b', half);
+        assert_eq!(*remaps.keep((1, 0), 'x', half), 'a');
+        assert_eq!((remaps.kept.len(), remaps.bytes), (2, 2 * half));
+        remaps.keep((3, 0), 'c', 1);
+        assert_eq!((remaps.kept.len(), remaps.bytes), (1, 1));
+        assert_eq!(*remaps.keep((4, 0), 'd', REMAP_BUDGET + 1), 'd');
+        assert_eq!((remaps.kept.len(), remaps.bytes), (0, 0));
     }
 }

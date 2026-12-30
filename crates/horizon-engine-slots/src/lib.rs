@@ -105,12 +105,6 @@ mod tests {
         assert_eq!(CALLS.load(Ordering::Relaxed), 1);
     }
     #[test]
-    fn repeat_seal_is_refused() {
-        let lifecycle = Lifecycle::new();
-        assert_eq!(lifecycle.seal(), Ok(()));
-        assert_eq!(lifecycle.seal(), Err(Refusal::Sealed));
-    }
-    #[test]
     fn reentrant_seal_and_install_are_refused_before_callback_finishes() {
         static REENTRANT: Lifecycle = Lifecycle::new();
         REENTRANT

@@ -5,7 +5,7 @@
 //! package's `[native] http`, and reaches public addresses only.
 use super::Game;
 use horizon_server_files::mod_http::{
-    Allowed, ModHttp, ModHttpRule, Target, UrlRefusal, allow_public,
+    Allowed, DEFAULT_MAX_BODY_KIB, ModHttp, ModHttpRule, Target, UrlRefusal, allow_public,
 };
 use mod_api::{HttpFailure, HttpOutcome, HttpRefusal, HttpTicket, MAX_PENDING_HTTP};
 use std::collections::{HashMap, VecDeque};
@@ -178,15 +178,31 @@ impl HttpQueue {
         self.start_allowed(owner, token, allowed, rule.max_body_bytes(), rule.timeout())
     }
 
-    /// Starts `url` for a client mod: public addresses only, with the default body and time limits.
+    /// Starts `url` for a client mod: public addresses only, with the default time limit and the body limit the mod
+    /// asked for.
     pub(super) fn start_public(
         &mut self,
         owner: &'static str,
         url: &str,
         token: u64,
+        max_body_kib: u32,
     ) -> Result<HttpTicket, HttpRefusal> {
-        let rule = ModHttpRule::default();
         let allowed = allow_public(url).map_err(url_refusal)?;
+        self.start_client(owner, token, allowed, max_body_kib)
+    }
+
+    /// A client mod's request to `allowed`: `max_body_kib` counts within the hard maximum, as an admin's does.
+    fn start_client(
+        &mut self,
+        owner: &'static str,
+        token: u64,
+        allowed: Allowed,
+        max_body_kib: u32,
+    ) -> Result<HttpTicket, HttpRefusal> {
+        let rule = ModHttpRule {
+            max_body_kib,
+            ..ModHttpRule::default()
+        };
         self.start_allowed(owner, token, allowed, rule.max_body_bytes(), rule.timeout())
     }
 
@@ -288,8 +304,9 @@ impl SharedHttpQueue {
         owner: &'static str,
         url: &str,
         token: u64,
+        max_body_kib: u32,
     ) -> Result<HttpTicket, HttpRefusal> {
-        self.lock().start_public(owner, url, token)
+        self.lock().start_public(owner, url, token, max_body_kib)
     }
 
     pub(super) fn take_arrived(&self) {
@@ -436,6 +453,8 @@ fn get(url: &str, addresses: Vec<SocketAddr>, max_body: u64, deadline: Instant) 
     if body.len() as u64 > max_body {
         return HttpOutcome::Failed(HttpFailure::TooLarge);
     }
+    // The answer can wait some ticks for its turn: without the room `read_to_end` grew past it.
+    body.shrink_to_fit();
     HttpOutcome::Response { status, body }
 }
 
@@ -471,6 +490,16 @@ impl Game<'_> {
         url: &str,
         token: u64,
     ) -> Result<HttpTicket, HttpRefusal> {
+        self.client_http_get_with_limit(url, token, DEFAULT_MAX_BODY_KIB)
+    }
+
+    /// `http_get_with_limit` on a client: [`Self::client_http_get`] with a body limit of the mod's choosing.
+    pub(in crate::game) fn client_http_get_with_limit(
+        &mut self,
+        url: &str,
+        token: u64,
+        max_body_kib: u32,
+    ) -> Result<HttpTicket, HttpRefusal> {
         let owner = mod_api::content::crash::current_native_mod().ok_or(HttpRefusal::NotInMod)?;
         if !self.options.execution_role.is_client()
             || self.native_grant(|native| native.http).is_none()
@@ -480,10 +509,10 @@ impl Game<'_> {
             );
             return Err(HttpRefusal::NotPermitted);
         }
-        let result = self
-            .native_lifecycle
-            .client_http
-            .start_public(owner, url, token);
+        let result =
+            self.native_lifecycle
+                .client_http
+                .start_public(owner, url, token, max_body_kib);
         if let Err(refusal) = &result {
             log::warn!("mod {owner}: client http_get: refused ({refusal:?})");
         }
@@ -710,7 +739,8 @@ mod tests {
         assert!(queue.pop_ready().is_none());
     }
 
-    /// A client request reaches public addresses only; the listener below is never contacted.
+    /// A client request reaches public addresses only, whatever body limit it asks for; the listener below is never
+    /// contacted.
     #[test]
     fn a_client_request_never_dials_a_local_address() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -718,10 +748,59 @@ mod tests {
         listener.set_nonblocking(true).unwrap();
         let mut queue = HttpQueue::default();
         let url = format!("http://127.0.0.1:{port}/");
-        queue.start_public("mod_a", &url, 1).unwrap();
-        let done = wait(&mut queue);
-        assert!(listener.accept().is_err(), "a connection was made");
-        assert_eq!(done.outcome, HttpOutcome::Failed(HttpFailure::Connection));
+        for max_body_kib in [1024, 8192] {
+            queue.start_public("mod_a", &url, 1, max_body_kib).unwrap();
+            let done = wait(&mut queue);
+            assert!(listener.accept().is_err(), "a connection was made");
+            assert_eq!(done.outcome, HttpOutcome::Failed(HttpFailure::Connection));
+        }
+    }
+
+    /// A client mod's body limit is the one it asked for, never above 8 MiB. Past `allow_public`, which a test's own
+    /// server cannot pass.
+    #[test]
+    fn a_client_request_gets_the_body_limit_it_asked_for_up_to_8_mib() {
+        const MIB: usize = 1 << 20;
+        // The limit asked for, the body's length and whether it is answered.
+        let cases = [
+            (0, 1024, true),
+            (0, 1025, false),
+            (1024, MIB, true),
+            (1024, MIB + 1, false),
+            (4096, 4 * MIB, true),
+            (4096, 4 * MIB + 1, false),
+            (8192, 8 * MIB, true),
+            (u32::MAX, 8 * MIB, true),
+            (u32::MAX, 8 * MIB + 1, false),
+        ];
+        let (host, server) = serve(
+            cases
+                .iter()
+                .map(|&(_, length, _)| (reply("200 OK", "", &vec![b'x'; length]), Duration::ZERO))
+                .collect(),
+        );
+        let url = format!("http://{host}/");
+        let mut queue = queue();
+        for (max_body_kib, length, answered) in cases {
+            let allowed = rule(&[&host]).allow(&url).unwrap();
+            queue
+                .start_client("mod_a", 1, allowed, max_body_kib)
+                .unwrap();
+            // Lengths only: a failed comparison must not print megabytes.
+            let got = match wait(&mut queue).outcome {
+                HttpOutcome::Response { status: 200, body } => Ok(body.len()),
+                HttpOutcome::Response { status, .. } => panic!("status {status}"),
+                HttpOutcome::Failed(failure) => Err(failure),
+                _ => panic!("another outcome"),
+            };
+            let wanted = if answered {
+                Ok(length)
+            } else {
+                Err(HttpFailure::TooLarge)
+            };
+            assert_eq!(got, wanted, "{max_body_kib} KiB, a body of {length}");
+        }
+        server.join().unwrap();
     }
 
     /// A listed name is not a listed address: `localhost` resolves to loopback, which only a literal address or an

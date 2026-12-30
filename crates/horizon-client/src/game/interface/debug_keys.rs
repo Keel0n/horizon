@@ -24,6 +24,21 @@ use winit::keyboard::KeyCode;
 const YELLOW: u32 = 0xFF_FF55;
 const RED: u32 = 0xFF_5555;
 
+fn filtering_fact(settings: &horizon_client::settings::Settings, anisotropic: bool) -> Fact {
+    let mode = settings.file.int("textureFiltering").clamp(0, 2);
+    let caption =
+        Fact::default().value(horizon_client::lang::get(settings.texture_filtering_key()));
+    if mode != 2 {
+        return caption;
+    }
+    let samples = if anisotropic {
+        horizon_client::gfx::sampler_anisotropy(settings.file.int("maxAnisotropyBit"))
+    } else {
+        1
+    };
+    caption.text(" ").value(samples).text("x")
+}
+
 /// The overlay's CPU name. Reading it can start a process (`reg`, `sysctl`), which the render
 /// thread shouldn't wait for, so [`warm_debug_cpu`] reads it ahead.
 static DEBUG_CPU: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -94,7 +109,7 @@ impl Game<'_> {
     }
 
     /// `DebugScreenEntryList.setOverlayVisible`: rebuild on each visibility transition.
-    fn set_debug_overlay(&mut self, visible: bool) {
+    pub(super) fn set_debug_overlay(&mut self, visible: bool) {
         if self.debug != visible {
             self.debug = visible;
             self.debug_entries.invalidate();
@@ -364,7 +379,7 @@ impl Game<'_> {
     /// `DebugScreenOverlay.extractRenderState`: the enabled entries' lines
     /// (`debug-profile.json`), at the debug GUI scale, and the charts while
     /// the overlay is open. F1 hides it unless a screen is open. Horizon paints
-    /// it 20 times a second and copies those vertices in between.
+    /// it 20 times a second and draws that copy in between.
     pub(super) fn draw_debug_overlay_under(&self, batch: &mut HudBatch, size: [u32; 2]) {
         if !self.debug_overlay_visible() {
             self.debug_columns.borrow_mut().clear();
@@ -376,8 +391,7 @@ impl Game<'_> {
         }
         let now = Instant::now();
         let layout = (size, batch.scale.to_bits(), self.gui.atlas.font.epoch());
-        if let Some(vertices) = self.debug_paint.borrow().fresh(now, layout) {
-            batch.vertices.extend_from_slice(vertices);
+        if self.debug_paint.borrow().replay(now, layout, batch) {
             return;
         }
         let first_vertex = batch.vertices.len();
@@ -430,7 +444,7 @@ impl Game<'_> {
         hud_layout::paint(batch, atlas, &draws);
         self.debug_paint
             .borrow_mut()
-            .store(now, layout, &batch.vertices[first_vertex..]);
+            .store(now, layout, batch, first_vertex);
     }
     /// Whether the overlay is listing GPU pass times (its `system_specs` lines), the only reason
     /// it has to time passes.
@@ -442,7 +456,7 @@ impl Game<'_> {
     }
     /// The monitor's refresh rate in millihertz, asked of the OS at most once a second (on
     /// Windows, winit calls `EnumDisplaySettingsExW` each time).
-    fn debug_refresh_rate(&self) -> Option<u32> {
+    pub(super) fn debug_refresh_rate(&self) -> Option<u32> {
         if let Some((at, rate)) = self.debug_refresh.get()
             && at.elapsed() < Duration::from_secs(1)
         {
@@ -477,10 +491,11 @@ impl Game<'_> {
             .renderer
             .as_ref()
             .and_then(|r| r.frame_generation_share())
-            .map_or(String::new(), |share| {
+            .map_or(String::new(), |(share, by_mod)| {
                 format!(
-                    " ({} fps FSR 3.1)",
-                    (self.fps * (1.0 + share)).round() as i32
+                    " ({} fps{})",
+                    (self.fps * (1.0 + share)).round() as i32,
+                    if by_mod { "" } else { " FSR 3.1" }
                 )
             });
         d.priority(format!(
@@ -501,7 +516,15 @@ impl Game<'_> {
         };
         fact("Clouds", Fact::default().value(clouds));
         fact("Biome Blend", Fact::default().value(s.biome_blend));
-        fact("Filtering", Fact::default().value("None"));
+        fact(
+            "Filtering",
+            filtering_fact(
+                s,
+                self.renderer
+                    .as_ref()
+                    .is_some_and(|r| r.anisotropic_filtering),
+            ),
+        );
         fact(
             "Multi-draw",
             on(self.renderer.as_ref().is_some_and(|r| r.multi_draw)),
@@ -541,12 +564,12 @@ impl Game<'_> {
                 d.fact(Group::SystemSpecs, "Window", window);
             }
             if cfg!(windows) {
-                let dxgi = info.backend == wgpu::Backend::Dx12;
-                d.fact(
-                    Group::SystemSpecs,
-                    "DXGI",
-                    Fact::default().value(if dxgi { "On" } else { "Off" }),
-                );
+                let dxgi = match r.swapchain_route() {
+                    Some("DXGI") => "On",
+                    Some(_) => "Off",
+                    None => "Unknown",
+                };
+                d.fact(Group::SystemSpecs, "DXGI", Fact::default().value(dxgi));
             }
             // Horizon's own: Dynamic Resolution's scale, which moves on its own.
             if self.settings.horizon.dynamic_resolution {
@@ -1089,14 +1112,15 @@ impl Game<'_> {
         use horizon_client::clipboard::Clipboard;
         self.clipboard.set(text);
     }
-    /// The debug renderers' gizmos for a frame (`DebugRenderer.emitGizmos`).
+    /// The debug renderers' gizmos for a frame (`DebugRenderer.emitGizmos`), added to `g`:
+    /// the last frame's emptied lists, so hitboxes don't grow new ones every frame.
     pub(super) fn debug_gizmos(
         &self,
         alpha: f32,
         camera: [f64; 3],
         show_entity_hitboxes: bool,
+        mut g: Gizmos,
     ) -> Gizmos {
-        let mut g = Gizmos::default();
         self.bounding_box_gizmos(camera, &mut g);
         self.debug_renderer_gizmos(&mut g);
         if self.debug_entry("chunk_borders")
@@ -1111,6 +1135,7 @@ impl Game<'_> {
             g.chunk_borders(block, min_y, min_y + self.world.layout().height() - 1);
         }
         if show_entity_hitboxes {
+            g.hitboxes = self.hitbox_look();
             let singleplayer_server = self.has_singleplayer_server();
             let show_local_server = show_local_server_entity_hitboxes();
             self.for_each_debug_hitbox(alpha, |_, _, part_of, shape| {
@@ -1186,15 +1211,20 @@ impl Game<'_> {
         }
         let lerp = |a: f64, b: f64| a + f64::from(alpha) * (b - a);
         let lerpf = |a: f32, b: f32| a + alpha * (b - a);
+        let at = |previous: Vec3, now: Vec3| {
+            [
+                lerp(previous.x, now.x),
+                lerp(previous.y, now.y),
+                lerp(previous.z, now.z),
+            ]
+        };
         for m in self.mobs.iter() {
             if m.removed || m.is_invisible() {
                 continue;
             }
-            let pos = [
-                lerp(m.previous.x, m.position.x),
-                lerp(m.previous.y, m.position.y),
-                lerp(m.previous.z, m.position.z),
-            ];
+            let pose = m.presentation_pose();
+            let feet = pose.position(alpha);
+            let pos = feet.components();
             let view = (
                 lerpf(m.previous_head_pitch, m.head_pitch),
                 lerpf(m.previous_head_yaw, m.head_yaw),
@@ -1202,7 +1232,7 @@ impl Game<'_> {
             // `EntityHitboxDebugRenderer.showHitboxes` draws the entity's AABB,
             // not its dimensions: an open shulker's box grows past the 1x1x1
             // that its width and height describe.
-            let b = m.bounds_at(Vec3::new(pos[0], pos[1], pos[2]));
+            let b = m.bounds_at(feet);
             let (min, max) = (b.min_position(), b.max_position());
             // The slab under a rider: `vehicle.getPassengerRidingPosition(this)`
             // plus this entity's trip offset, from the seat `positionRider`
@@ -1214,9 +1244,9 @@ impl Game<'_> {
                     .map(|(_, y_off, vbox)| {
                         let (vmin, vmax) = (vbox.min_position(), vbox.max_position());
                         let riding = [
-                            (vmin.x + vmax.x) / 2.0 + (pos[0] - m.position.x),
+                            (vmin.x + vmax.x) / 2.0 + (pos[0] - pose.current().x),
                             pos[1] + y_off,
-                            (vmin.z + vmax.z) / 2.0 + (pos[2] - m.position.z),
+                            (vmin.z + vmax.z) / 2.0 + (pos[2] - pose.current().z),
                         ];
                         (riding, (vmax.x - vmin.x) as f32, (max.x - min.x) as f32)
                     });
@@ -1241,24 +1271,13 @@ impl Game<'_> {
             ((w, h), e)
         };
         for item in &self.dropped {
-            let pos = [
-                lerp(item.previous.x, item.position.x),
-                lerp(item.previous.y, item.position.y),
-                lerp(item.previous.z, item.position.z),
-            ];
+            let pos = at(item.previous, item.position);
             // EntityType.ITEM: 0.25 by 0.25, eyes at 0.2125.
             let (size, eye) = copy_dims(item.id, [0.25, 0.25, 0.2125]);
             hitbox!(item.id, pos, size, eye, false, (0.0, 0.0));
         }
         // The other entities (EntityTypes sizes; eyes at 0.85 of the height
-        // unless the type sets one). `at` is the interpolated position.
-        let at = |previous: Vec3, now: Vec3| {
-            [
-                lerp(previous.x, now.x),
-                lerp(previous.y, now.y),
-                lerp(previous.z, now.z),
-            ]
-        };
+        // unless the type sets one).
         for p in &self.paintings {
             let (min, max) = p.bounds();
             let centre = std::array::from_fn(|i| (min[i] + max[i]) / 2.0);
@@ -1545,7 +1564,7 @@ fn draw_dragon_part(gizmos: &mut Gizmos, [min, max]: [[f64; 3]; 2]) {
         min,
         max,
         horizon_client::gizmos::DRAGON_PART,
-        horizon_client::gizmos::STROKE_WIDTH,
+        gizmos.hitboxes.line_width(),
     );
 }
 
@@ -1731,6 +1750,40 @@ impl DensityCache {
 mod tests {
     use super::*;
 
+    #[test]
+    fn filtering_shows_the_localized_mode_and_supported_multiplier() {
+        use horizon_client::{lang, options_file::V, settings::Settings};
+
+        let language = lang::Language::of(
+            "de_de",
+            [
+                ("options.textureFiltering.none".into(), "Keine".into()),
+                ("options.textureFiltering.rgss".into(), "RGSS".into()),
+                (
+                    "options.textureFiltering.anisotropic".into(),
+                    "Anisotrop".into(),
+                ),
+            ],
+        );
+        lang::scoped(language, || {
+            let mut settings = Settings::default();
+            for (mode, bit, supported, expected) in [
+                (1, 3, true, "RGSS"),
+                (2, 2, true, "Anisotrop 4x"),
+                (2, 3, true, "Anisotrop 8x"),
+                (2, 3, false, "Anisotrop 1x"),
+                (0, 3, true, "Keine"),
+            ] {
+                settings.file.set("textureFiltering", V::Int(mode));
+                settings.file.set("maxAnisotropyBit", V::Int(bit));
+                assert_eq!(
+                    filtering_fact(&settings, supported).result().plain(),
+                    expected
+                );
+            }
+        });
+    }
+
     fn block(x: i32) -> QueryReply {
         QueryReply::Block {
             pos: [x, 64, 0],
@@ -1746,7 +1799,7 @@ mod tests {
     /// there is no local-server pass and no delta arrow.
     #[test]
     fn a_local_server_mob_gets_a_green_hitbox_with_its_delta_arrow() {
-        use horizon_client::gizmos::{Gizmos, WHITE, YELLOW};
+        use horizon_client::gizmos::{WHITE, YELLOW};
         let slab = Some(([0.5, 64.7, 0.5], 1.4, 0.6));
         let views = |singleplayer_server: bool, show_local_server: bool| {
             mob_hitbox_views(
@@ -1801,7 +1854,7 @@ mod tests {
     /// and with F3 held a number key is a debug key, not the chart's.
     #[test]
     fn f3_1_shows_the_pie_chart_and_number_keys_open_its_sections() {
-        use horizon_client::{debug_keys::KeyAction, spans::Span};
+        use horizon_client::spans::Span;
         if std::env::var_os("HORIZON_TEST_RESOURCES").is_none() {
             return;
         }

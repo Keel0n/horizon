@@ -1,6 +1,6 @@
 # Horizon native client
 
-`horizon-client` is the playable Rust client for Minecraft Java Edition 26.4.
+`horizon-client` is the playable Rust client for Minecraft Java Edition 26.4.1.
 It streams a world around the player on worker threads, renders every vanilla
 block model with smooth lighting and biome tints, and runs the validated player
 physics, health and hunger at 20 ticks per second. You can mine with vanilla
@@ -8,9 +8,8 @@ hardness/tool rules, collect drops from the block loot tables, place blocks,
 craft in the 2x2 inventory grid or on a crafting table, and save and reload worlds
 in vanilla's Anvil format.
 
-**Status:** playable; players get it through [the launcher](../launcher/README.md). The [harness table](status.md#what-the-harnesses-compare)
-scores each subsystem against vanilla and lists what is still
-missing; [Rust rewrite status](rust-parity.md) has the details.
+Get the client through [the launcher](../launcher/README.md). See the [parity workflow](parity-workflow.md)
+for how we compare behaviour against vanilla and [known issues](known-issues.md) for current limitations.
 
 On Windows, the launcher uses a stable executable path for each game home across
 release and native-mod updates. Its private runtime copy lives under the launcher's
@@ -109,12 +108,29 @@ programs. Keep your saves in a separate `HORIZON_HOME` and point each version at
 updating. The bundled `horizon-server` also refuses automatic updates because the server update archives use
 glibc. An absent musl archive is not a reason to install the glibc archive on a musl system.
 
+## FreeBSD
+
+On FreeBSD x86-64, the supported target is FreeBSD 15.1 or newer, where libc
+includes `renameat2`. Horizon resolves that symbol at run time, so builds also
+link and start on older FreeBSD releases: where the symbol is absent, file
+publication falls back to hard links and directory publication to its
+create-dir claim. A filesystem without hard links needs FreeBSD 15.1 for those
+paths. Build the client from a checkout with the native target. The full desktop
+build needs the ALSA and libudev libraries (`pkg install alsa-lib
+libudev-devd`) and a working Vulkan driver; `--no-default-features` builds the
+headless server without them. The launcher has no official FreeBSD binary yet.
+
+FreeBSD sizes the main thread stack from `RLIMIT_STACK`. Horizon raises its
+soft limit and re-executes when needed; if the hard limit is too low, raise it
+with `ulimit -Hs`. Do not set `LIBPTHREAD_SPLITSTACK_MAIN`, which reduces the
+main stack to 4 MiB and prevents guest mods from starting.
+
 ## Run from a checkout
 
-Use current stable Rust (1.90+) and JDK 25 (Python 3.11+ only for the development
+Use current stable Rust (1.95 or newer) and JDK 25 (Python 3.11+ only for the development
 harnesses). A checkout never
-downloads the game: resource preparation imports **your own copy** (the 26.4
-client from your official launcher install, and the 26.4 server jar you
+downloads the game: resource preparation imports **your own copy** (the 26.4.1
+client from your official launcher install, and the 26.4.1 server jar you
 downloaded yourself),
 verifies it against the pinned checksums, runs vanilla's data generator and small
 exporters against those jars, and extracts the jar's assets and data into ignored
@@ -219,21 +235,40 @@ listening; `HORIZON_AUDIO=1` opens it there anyway, so send it to a null sink
 (`PIPEWIRE_PROPS='{ target.object=<sink> node.dont-fallback=true }'`). Don't
 mute a test run's stream in the mixer: PipeWire remembers the mute for every
 later `horizon-client`. The launcher starts the game as "Horizon" for that
-reason. On Linux, Horizon requests a 1024-frame fixed buffer for lower latency;
+reason. On Linux and FreeBSD, Horizon requests a 1024-frame fixed buffer for lower latency;
 if your audio server underruns (e.g. PipeWire with `min-quantum` ≥ 1024), set
 `HORIZON_AUDIO_BUFFER=2048` or `HORIZON_AUDIO_BUFFER=default` to use the backend's
 default buffer size.
 
 ### Older servers
 
-The native Rust adapter recognizes 26.2, 26.1.x, 1.21.11, 1.21.9/1.21.10,
+To join a **26.3** server, launch Horizon with its **26.4.1** client and resources.
+Open **Multiplayer → Direct Connection**, enter the server address and join.
+Horizon translates the protocol automatically. You don't need to install the
+26.3 client or a protocol translation mod.
+
+Horizon recognizes 26.4, 26.3, 26.2, 26.1.x, 1.21.11, 1.21.9/1.21.10,
 1.21.7/1.21.8, 1.21.6, 1.21.5, 1.21.4, 1.21.2/1.21.3, 1.21/1.21.1,
-1.20.5/1.20.6, 1.20.3/1.20.4 and 1.20.2. It is on by default: the server's status ping selects the adapter. Set
-`HORIZON_OLDER_SERVERS=0` before starting the game to turn it off. The client still needs its prepared **26.4** resources.
+1.20.5/1.20.6, 1.20.3/1.20.4 and 1.20.2.
 
-Behind a proxy such as Velocity the status ping reports the client's own protocol, so no adapter is selected. Set `HORIZON_SERVER_PROTOCOL` to the server's protocol number (for example `776` for 26.2) to pin it; the status ping is then skipped.
+**Troubleshooting proxies.** Horizon selects an adapter from the server's
+status reply. If a proxy echoes the client's protocol, Horizon can still
+recognize an exact release name like `26.3` in the reply, or a range like
+`Velocity 1.21-26.3`, which it joins as the newest release named. A log entry like
+`Joining <address> as a 26.3 server` confirms which adapter Horizon selected.
 
-To turn it off for one run:
+If detection fails and you know the server runs 26.3, open the launch
+options for your instance in the launcher.
+
+- **Glass** — Open **Instance settings → Launch commands**.
+- **Blocks** (including Nord) — On **Home**, select **Launch…** in the **Instance** row.
+
+Add `HORIZON_SERVER_PROTOCOL=777` to **Environment variables**, save and restart the game.
+This overrides detection for other servers in that instance too. Remove the
+variable and restart to restore automatic detection.
+
+To disable older-server support entirely, including the override, set
+`HORIZON_OLDER_SERVERS=0` before starting the game. For one run from a checkout:
 
 ```sh
 HORIZON_OLDER_SERVERS=0 cargo run --profile fast -p horizon-game -- --server 127.0.0.1:25565
@@ -313,8 +348,9 @@ For a protocol-only development check, append `--server-protocol 772` to
 `cargo run -p horizon-protocol --example protocol_probe -- 127.0.0.1:25565 20`.
 The probe fails if it encounters packet or chunk decode errors.
 Use `--server-protocol 764` for 1.20.2, `765` for 1.20.3/1.20.4, `766` for 1.20.5/1.20.6,
-`767` for 1.21/1.21.1, `768` for 1.21.2/1.21.3, `769` for 1.21.4, `770` for 1.21.5, or `771` for 1.21.6;
-1.21.7 and 1.21.8 both use `772`.
+`767` for 1.21/1.21.1, `768` for 1.21.2/1.21.3, `769` for 1.21.4, `770` for 1.21.5,
+`771` for 1.21.6, `772` for 1.21.7/1.21.8, `773` for 1.21.9/1.21.10, `774` for 1.21.11,
+`775` for 26.1.x, `776` for 26.2, `777` for 26.3, or `778` for 26.4.
 
 The registry mappings and named pinned IDs are generated from official vanilla
 reports. `tools/regenerate_registry_id_adapters.py` records each release's exact
@@ -519,7 +555,7 @@ the large one; there are no game-mode images yet.
 
 ### Play on another of your machines
 
-Horizon targets desktop Linux, macOS and Windows (see [Windows ARM64](windows-arm64.md)).
+Horizon targets desktop Linux, macOS, Windows and FreeBSD x86-64 (see [Windows ARM64](windows-arm64.md)).
 To play on another machine without Rust, JDK or prepared resources,
 package a release build where they exist:
 

@@ -592,7 +592,8 @@ pub fn nibble(layer: &[u8], i: usize) -> u8 {
 }
 
 // Generated retained-allocation traversals; regenerate with protocol-retained-gen.
-impl crate::retained::OwnedHeap for Strategy {
+use crate::retained::OwnedHeap;
+impl OwnedHeap for Strategy {
     fn owned_heap_bytes(&self) -> usize {
         match self {
             Self::Blocks => 0usize,
@@ -601,20 +602,19 @@ impl crate::retained::OwnedHeap for Strategy {
         }
     }
 }
-impl crate::retained::OwnedHeap for Paletted {
+impl OwnedHeap for Paletted {
     fn owned_heap_bytes(&self) -> usize {
         let Self {
             bits,
             palette,
             data,
         } = self;
-        0usize
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(bits))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(palette))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(data))
+        OwnedHeap::owned_heap_bytes(bits)
+            .saturating_add(OwnedHeap::owned_heap_bytes(palette))
+            .saturating_add(OwnedHeap::owned_heap_bytes(data))
     }
 }
-impl crate::retained::OwnedHeap for Section {
+impl OwnedHeap for Section {
     fn owned_heap_bytes(&self) -> usize {
         let Self {
             non_empty,
@@ -622,20 +622,19 @@ impl crate::retained::OwnedHeap for Section {
             states,
             biomes,
         } = self;
-        0usize
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(non_empty))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(fluids))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(states))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(biomes))
+        OwnedHeap::owned_heap_bytes(non_empty)
+            .saturating_add(OwnedHeap::owned_heap_bytes(fluids))
+            .saturating_add(OwnedHeap::owned_heap_bytes(states))
+            .saturating_add(OwnedHeap::owned_heap_bytes(biomes))
     }
 }
-impl crate::retained::OwnedHeap for Heightmaps {
+impl OwnedHeap for Heightmaps {
     fn owned_heap_bytes(&self) -> usize {
         let Self = self;
         0usize
     }
 }
-impl crate::retained::OwnedHeap for Layers {
+impl OwnedHeap for Layers {
     fn owned_heap_bytes(&self) -> usize {
         let Self = self;
         0usize

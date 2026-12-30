@@ -167,6 +167,14 @@ pub enum NativeSettingValue {
     },
     /// A colour, `0xRRGGBB`: a click moves to the next of the sixteen dye colours.
     Color(u32),
+    /// One line of text of at most `max_len` UTF-16 units, in a text field.
+    Text { value: String, max_len: usize },
+    /// At most `most` lines of text, each in a field of its own.
+    TextList {
+        values: Vec<String>,
+        max_len: usize,
+        most: usize,
+    },
 }
 
 /// The sixteen dye colours (`DyeColor.getTextureDiffuseColor`, white to black), a colour
@@ -190,7 +198,7 @@ impl NativeSettingValue {
                     .map_or(0, |i| i + 1);
                 *rgb = DYE_COLORS[next % DYE_COLORS.len()];
             }
-            Self::Range { .. } => {}
+            Self::Range { .. } | Self::Text { .. } | Self::TextList { .. } => {}
         }
     }
     /// A range's value as the slider's handle place, 0 to 1; 0 for the other kinds.
@@ -494,7 +502,7 @@ impl ModList {
         {
             return;
         }
-        let _ = fs::write(path, self.serialize());
+        let _ = horizon_core::settings_file::write(&path, &self.serialize());
     }
     /// Whether a native/built-in code mod is currently off.
     pub fn is_native_disabled(&self, id: &str) -> bool {

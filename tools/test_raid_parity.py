@@ -331,9 +331,30 @@ def horn_cases():
     return out
 
 
+def workstation_cases():
+    """Feed the oracle occupied POIs only, as PoiStub expects.
+
+    The guest tests exercise the block changes that produce these inputs.
+    At conversion the second site is just outside the 64-block sphere.
+    Once the bottom site moves, the next held site lets the raid climb.
+    A site that moved back without a new ticket cannot bridge the gap.
+    """
+    out = []
+    for name, held in [('claimed', [64, 119, 128, 160]), ('returned', [64, 128, 160])]:
+        w = {'mode': 'raid', 'rseed': 27, 'difficulty': 'normal', 'biome': 'minecraft:plains',
+             'p0': '3.5,54,5.5', 'ticks': 6,
+             'vil': ';'.join(f'0,{y >> 4},0' for y in held),
+             'poi': ';'.join(f'3,{y},5' for y in held),
+             'ev0': '0:omen:0:3,54,5'}
+        for i, y in enumerate(held[:-1], 1):
+            w[f'ev{i}'] = f'{i}:unvil:0,{y >> 4},0'
+        out.append(tokens(f'raid_workstation_{name}', w))
+    return out
+
+
 def corpus(seed=26_3):
     rng = random.Random(seed)
-    return patrol_cases(rng, 1000) + raid_cases(rng, 400) + codec_cases(rng, 500) + horn_cases()
+    return patrol_cases(rng, 1000) + raid_cases(rng, 400) + codec_cases(rng, 500) + horn_cases() + workstation_cases()
 
 
 def main():

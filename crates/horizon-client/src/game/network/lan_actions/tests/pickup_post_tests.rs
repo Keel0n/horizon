@@ -3,8 +3,10 @@
 //! with literal counts.
 use crate::game::Game;
 use horizon_client::items::ItemStack;
+use horizon_client::lan::{Out, PlayerSender};
 use horizon_client::motion::PlayerMotion;
 use horizon_core::geometry::Vec3;
+use horizon_protocol::packets::play::Clientbound as C;
 use mod_api::{
     Hooks, ItemPickedUpEvent, ItemPickedUpPartialEvent, ItemPickedUpPostEvent, ModEntry,
     ServerHost, TriState,
@@ -244,8 +246,8 @@ fn host_pickup_tells_whole_and_partial_pickups_apart_and_keeps_listener_changes(
                 host_case(game, &probe, &partial),
                 (vec![("partial", 7, 8, Some(3))], Some(3), 64)
             );
-            assert_eq!(host_animations(game), animations + 1);
-            assert_eq!(host_stat(game), stat + 8);
+            assert_eq!(host_animations(game), animations);
+            assert_eq!(host_stat(game), stat);
 
             // The partial listener raises the remainder to 6: the entity keeps 6, the
             // statistic is still the whole offered stack.
@@ -258,8 +260,8 @@ fn host_pickup_tells_whole_and_partial_pickups_apart_and_keeps_listener_changes(
                 host_case(game, &probe, &raised),
                 (vec![("partial", 7, 8, Some(3))], Some(6), 64)
             );
-            assert_eq!(host_animations(game), animations + 1);
-            assert_eq!(host_stat(game), stat + 8);
+            assert_eq!(host_animations(game), animations);
+            assert_eq!(host_stat(game), stat);
 
             // The partial listener empties the remainder: the entity goes, the pickup counts 8.
             let (animations, stat) = (host_animations(game), host_stat(game));
@@ -271,8 +273,8 @@ fn host_pickup_tells_whole_and_partial_pickups_apart_and_keeps_listener_changes(
                 host_case(game, &probe, &emptied),
                 (vec![("partial", 7, 8, Some(3))], None, 64)
             );
-            assert_eq!(host_animations(game), animations + 1);
-            assert_eq!(host_stat(game), stat + 8);
+            assert_eq!(host_animations(game), animations);
+            assert_eq!(host_stat(game), stat);
 
             // The partial listener kills the item, lent back to the level while it hears:
             // it stays gone, with no take animation, and the pickup counts 8.
@@ -286,7 +288,7 @@ fn host_pickup_tells_whole_and_partial_pickups_apart_and_keeps_listener_changes(
                 (vec![("partial", 7, 8, Some(3))], None, 64)
             );
             assert_eq!(host_animations(game), animations);
-            assert_eq!(host_stat(game), stat + 8);
+            assert_eq!(host_stat(game), stat);
 
             // Refused by `item_picked_up`: nothing is told.
             let refused = Case {
@@ -514,6 +516,70 @@ fn guest_pickup_hooks_name_the_ground_item_entity() {
             );
             assert_eq!(state.posted, vec![id]);
             assert_eq!(ground(game, id), None, "the pickaxe was taken");
+        });
+    });
+}
+
+/// A partial pickup sends no `TakeItemEntity`, as vanilla's does; a whole one
+/// sends the count taken.
+#[test]
+#[ignore = "daily"]
+fn a_guest_is_sent_the_take_packet_only_for_a_whole_pickup() {
+    let probe = Probe::default();
+    with_probe(&probe, || {
+        crate::game::native_guest_turn_tests::with_guests(|game| {
+            let (tx, received) = std::sync::mpsc::channel();
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .update_guest(12, |guest| {
+                    guest.sender = PlayerSender::new(tx, Default::default());
+                })
+                .unwrap();
+            let mut takes = |case: Case| {
+                arm(&probe, &case);
+                clear_ground(game);
+                game.lan
+                    .as_mut()
+                    .unwrap()
+                    .hub
+                    .update_guest(12, |guest| {
+                        guest
+                            .inventory
+                            .fill(Some(ItemStack::new("minecraft:stone", 64)));
+                        guest.offhand = Some(ItemStack::new("minecraft:stone", 64));
+                        guest.inventory[0] = apples(case.room);
+                    })
+                    .unwrap();
+                spawn(game, [3.0, 64.0, 5.0], &case);
+                while received.try_recv().is_ok() {}
+                let gi = game.guest_index(12).unwrap();
+                game.guest_pickups(gi);
+                std::iter::from_fn(|| received.try_recv().ok())
+                    .flat_map(|out| match out {
+                        Out::Packet(body) => vec![body],
+                        Out::Packets(bodies) => bodies,
+                        Out::Disconnect(reason) => panic!("the guest was disconnected: {reason:?}"),
+                    })
+                    .filter_map(|body| {
+                        let mut reader = horizon_protocol::buf::Reader::new(&body);
+                        let id = reader.varint().unwrap();
+                        match C::decode(id, reader.rest()).unwrap() {
+                            C::TakeItemEntity(take) => Some(take.amount),
+                            _ => None,
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let partial = Case { room: 5, ..CASE };
+            assert_eq!(takes(partial), Vec::<i32>::new(), "5 of 8 fit");
+            assert_eq!(takes(CASE), [8], "all 8 fit");
+            let left = Case {
+                raise: Some(3),
+                ..CASE
+            };
+            assert_eq!(takes(left), [5], "all 8 fit and a mod leaves 3");
         });
     });
 }

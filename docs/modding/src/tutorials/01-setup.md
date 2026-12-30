@@ -5,6 +5,11 @@ and you map out the places on your computer where mods live. Every later lesson 
 
 ## 1. Install the tool
 
+Use Rust 1.95 or newer with Cargo. **Build from source for now.** There is no separate mod tool
+release yet, and the [Nightly and SDK releases](../reference/sdk/01-release.md) don't include it.
+
+Install from Git:
+
 ```sh
 cargo install --locked --git https://github.com/horizon-rust/horizon cargo-horizon-mod
 ```
@@ -15,7 +20,19 @@ If you have a Horizon checkout on your machine, you can install from its root in
 cargo install --locked --path crates/cargo-horizon-mod
 ```
 
-Check that the command works:
+**Prebuilt option, once released:** If you have [cargo-binstall](https://github.com/cargo-bins/cargo-binstall),
+you can skip compilation once a `cargo-horizon-mod-v<version>` release includes an archive for your
+platform. For the current tool version, that tag would be `cargo-horizon-mod-v0.1.0`.
+
+```sh
+cargo binstall --git https://github.com/horizon-rust/horizon --strategies crate-meta-data cargo-horizon-mod
+```
+
+`--git` reads the tool's manifest from the Horizon repository instead of crates.io.
+`--strategies crate-meta-data` uses only the download instructions in that manifest. If the matching
+release or platform archive is missing, the command won't compile the tool. Use either source install above.
+
+After installing, check that Cargo lists the mod commands, including `new`, `build` and `run`:
 
 ```sh
 cargo horizon-mod --help

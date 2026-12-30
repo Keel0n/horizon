@@ -14,6 +14,9 @@ use crate::gfx::entity_skin::{SkinFrame, SkinJob, SkinPart, SkinVertex};
 use horizon_assets::item_bake::BakedItemModel;
 use std::sync::Arc;
 
+mod creeper;
+mod models;
+
 /// Unique ID for each [`Stored`] model's precomputed pose table.
 static NEXT_STORED_TABLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -21,8 +24,11 @@ static NEXT_STORED_TABLE: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 /// own vertices and the end of its subtree, for the walk.
 struct Stored {
     first: u32,
+    creeper: Option<Box<creeper::Rig>>,
     table_id: u64,
     parts: Vec<StoredPart>,
+    /// First right and left arms in draw order and their parent parts.
+    arms: [Option<(u32, u32)>; 2],
     /// Deduplicated `putIfAbsent` pose table for `Poses::reset_from_table`.
     default_keys: Vec<u64>,
     default_poses: Vec<[f32; 9]>,
@@ -65,6 +71,8 @@ pub struct SkinModels {
     /// render type's (spiders', endermen's...) as [`SkinJob::FLAT_MODEL`] draws, and
     /// `entityTranslucent` layers (a horse's markings, a slime's outer cube).
     pub tagged: bool,
+    /// Plain world frames without hooks or retained poses.
+    pub creeper_poses: bool,
     /// Counts the store's restarts: draws kept from before one point at
     /// vertices that are gone.
     generation: u32,
@@ -143,320 +151,6 @@ impl Rotations {
     }
 }
 
-impl SkinModels {
-    /// Select the original per-part rotation arithmetic when reuse is disabled.
-    /// The caller can change this between frames without rebuilding the model store.
-    pub fn set_rotation_cache_enabled(&mut self, enabled: bool) {
-        self.rotation_cache_disabled = !enabled;
-    }
-
-    /// Starts a frame: drops the models nothing else holds (their vertices
-    /// stay in the store until it restarts), restarts the store when it grew
-    /// too large or the renderer's (`stored`, its size) is out of step.
-    pub fn begin(&mut self, frame: &mut SkinFrame, stored: u32) {
-        if self.vertices > STORE_LIMIT || stored + frame.new_model.len() as u32 != self.vertices {
-            self.restart(frame);
-        }
-        self.stored
-            .retain(|_, (model, _)| Arc::strong_count(model) > 1);
-        self.items
-            .retain(|_, (model, _)| Arc::strong_count(model) > 1);
-        frame.clear_draws();
-    }
-
-    pub fn restart(&mut self, frame: &mut SkinFrame) {
-        self.stored.clear();
-        self.items.clear();
-        self.vertices = 0;
-        self.generation += 1;
-        frame.new_model.clear();
-        frame.base = 0;
-        frame.reset = true;
-    }
-
-    /// Stores a fixed mesh (an item frame's model): its first vertex and count, good until
-    /// [`Self::generation`] changes.
-    pub fn append(
-        &mut self,
-        frame: &mut SkinFrame,
-        vertices: impl IntoIterator<Item = SkinVertex>,
-    ) -> (u32, u32) {
-        let (first, before) = (self.vertices, frame.new_model.len());
-        frame.new_model.extend(vertices);
-        let count = (frame.new_model.len() - before) as u32;
-        self.vertices += count;
-        (first, count)
-    }
-
-    /// Changes when the store restarts, which [`Retained`] draws don't outlive.
-    pub fn generation(&self) -> u32 {
-        self.generation
-    }
-
-    /// Returns the precomputed `Poses` reset table for `model` when it is
-    /// already stored on the GPU, avoiding tree traversal and part-name hashing.
-    #[inline]
-    pub(crate) fn cached_default_poses(
-        &self,
-        model: &Arc<Part>,
-    ) -> Option<(u64, &[u64], &[[f32; 9]])> {
-        let key = Arc::as_ptr(model) as usize;
-        let (_, stored) = self.stored.get(&key)?;
-        let stored = stored.as_ref()?;
-        Some((stored.table_id, &stored.default_keys, &stored.default_poses))
-    }
-
-    fn entry(
-        &mut self,
-        model: &Arc<Part>,
-        frame: &mut SkinFrame,
-    ) -> Option<(&Stored, &mut Rotations)> {
-        let key = Arc::as_ptr(model) as usize;
-        let vertices = &mut self.vertices;
-        let (_, stored) = self.stored.entry(key).or_insert_with(|| {
-            // The renderer appends `new_model` to its store in order, so a
-            // model's first vertex is the store's size when it is added.
-            let before = frame.new_model.len();
-            let stored = flatten(model, *vertices, &mut frame.new_model);
-            *vertices += (frame.new_model.len() - before) as u32;
-            (model.clone(), stored)
-        });
-        Some((stored.as_ref()?, &mut self.rotations))
-    }
-
-    /// An item model's runs, stored on first sight; `None` when it has no
-    /// quads, or one that glows (`light_emission`) or is forced translucent.
-    pub fn item(
-        &mut self,
-        model: &Arc<BakedItemModel>,
-        frame: &mut SkinFrame,
-    ) -> Option<&StoredItem> {
-        let key = Arc::as_ptr(model) as usize;
-        let vertices = &mut self.vertices;
-        let (_, stored) = self.items.entry(key).or_insert_with(|| {
-            let before = frame.new_model.len();
-            let stored = flatten_item(model, *vertices, &mut frame.new_model).map(|s| (s, None));
-            *vertices += (frame.new_model.len() - before) as u32;
-            (model.clone(), stored)
-        });
-        stored.as_ref().map(|(s, _)| s)
-    }
-
-    /// [`Self::item`], also rejecting models whose sprites have translucent pixels
-    /// and caching that answer once per stored model so repeated copies skip the
-    /// sprite-table mutex.
-    pub fn item_opaque(
-        &mut self,
-        model: &Arc<BakedItemModel>,
-        frame: &mut SkinFrame,
-        is_translucent: impl Fn(&str) -> bool,
-    ) -> Option<&StoredItem> {
-        let key = Arc::as_ptr(model) as usize;
-        let vertices = &mut self.vertices;
-        let (_, stored) = self.items.entry(key).or_insert_with(|| {
-            let before = frame.new_model.len();
-            let stored = flatten_item(model, *vertices, &mut frame.new_model).map(|s| (s, None));
-            *vertices += (frame.new_model.len() - before) as u32;
-            (model.clone(), stored)
-        });
-        let (stored, translucent) = stored.as_mut()?;
-        let has_translucent = *translucent.get_or_insert_with(|| {
-            stored
-                .runs
-                .iter()
-                .any(|run| is_translucent(&model.quads[run.quad].material.sprite))
-        });
-        (!has_translucent).then_some(&*stored)
-    }
-}
-
-/// The model's quads as `item_render::submit_quads` reads them, appended to
-/// `out` (part 0, the layer's pose); `None` when a quad glows or is forced
-/// translucent (another material).
-fn flatten_item(
-    model: &BakedItemModel,
-    first: u32,
-    out: &mut Vec<SkinVertex>,
-) -> Option<StoredItem> {
-    use horizon_assets::model::Direction as D;
-    let other =
-        |q: &horizon_assets::bake::ModelQuad| q.light_emission != 0 || q.material.force_translucent;
-    if model.quads.is_empty() || model.quads.iter().any(other) {
-        return None;
-    }
-    let mut runs: Vec<ItemRun> = Vec::new();
-    let mut lo = glam::Vec3::INFINITY;
-    let mut hi = glam::Vec3::NEG_INFINITY;
-    for (i, q) in model.quads.iter().enumerate() {
-        let vertex = first + 4 * i as u32;
-        match runs.last_mut() {
-            Some(run)
-                if model.quads[run.quad].material.sprite == q.material.sprite
-                    && run.tint_index == q.tint_index =>
-            {
-                run.count += 4;
-            }
-            _ => runs.push(ItemRun {
-                first: vertex,
-                count: 4,
-                quad: i,
-                tint_index: q.tint_index,
-            }),
-        }
-        let axis = match q.facing {
-            D::East => 0,
-            D::Up => 1,
-            D::South => 2,
-            D::West => 3,
-            D::Down => 4,
-            D::North => 5,
-        };
-        for (pos, uv) in q.positions.iter().zip(q.uv) {
-            lo = lo.min(glam::Vec3::from_array(*pos));
-            hi = hi.max(glam::Vec3::from_array(*pos));
-            out.push(SkinVertex {
-                pos: *pos,
-                uv,
-                axis,
-                part: 0,
-            });
-        }
-    }
-    Some(StoredItem {
-        runs,
-        bounds: (lo, hi),
-    })
-}
-
-/// The model's vertices in pre-order (a part's polygons, then its children),
-/// appended to `out`; `None` when a polygon does not face an axis.
-fn flatten(model: &Part, first: u32, out: &mut Vec<SkinVertex>) -> Option<Stored> {
-    let start = out.len();
-    let mut parts = Vec::new();
-    let mut bounds = Vec::new();
-    let mut default_keys = Vec::new();
-    let mut default_poses = Vec::new();
-    fn walk(
-        part: &Part,
-        start: usize,
-        out: &mut Vec<SkinVertex>,
-        parts: &mut Vec<StoredPart>,
-        bounds: &mut Vec<Option<(glam::Vec3, glam::Vec3)>>,
-        default_keys: &mut Vec<u64>,
-        default_poses: &mut Vec<[f32; 9]>,
-    ) -> bool {
-        let index = parts.len();
-        let own = (out.len() - start) as u32;
-        let k = super::anim::key(&part.name);
-        let slot = match default_keys.iter().position(|&x| x == k) {
-            Some(pos) => pos,
-            None => {
-                let pos = default_keys.len();
-                default_keys.push(k);
-                default_poses.push(part.pose);
-                pos
-            }
-        };
-        parts.push(StoredPart {
-            first: own,
-            count: 0,
-            end: 0,
-            key: k,
-            slot: u16::try_from(slot).unwrap_or(u16::MAX),
-            pose: part.pose,
-        });
-        bounds.push(None);
-        let mut lo = [f32::INFINITY; 3];
-        let mut hi = [f32::NEG_INFINITY; 3];
-        for poly in &part.polygons {
-            let Some(axis) = axis(poly.normal) else {
-                return false;
-            };
-            for v in poly.vertices {
-                let pos = (glam::Vec3::new(v[0], v[1], v[2]) / 16.0).to_array();
-                for a in 0..3 {
-                    lo[a] = lo[a].min(pos[a]);
-                    hi[a] = hi[a].max(pos[a]);
-                }
-                out.push(SkinVertex {
-                    pos,
-                    uv: [v[3], v[4]],
-                    axis,
-                    part: index as u32,
-                });
-            }
-        }
-        parts[index].count = (out.len() - start) as u32 - own;
-        if !part.polygons.is_empty() {
-            let lo = glam::Vec3::from_array(lo);
-            let hi = glam::Vec3::from_array(hi);
-            bounds[index] = Some(((lo + hi) * 0.5, (hi - lo) * 0.5));
-        }
-        for child in &part.children {
-            if !walk(
-                child,
-                start,
-                out,
-                parts,
-                bounds,
-                default_keys,
-                default_poses,
-            ) {
-                return false;
-            }
-        }
-        parts[index].end = parts.len() as u32;
-        true
-    }
-    if !walk(
-        model,
-        start,
-        out,
-        &mut parts,
-        &mut bounds,
-        &mut default_keys,
-        &mut default_poses,
-    ) {
-        out.truncate(start);
-        return None;
-    }
-    let table_id = if default_keys.len() <= u16::MAX as usize {
-        NEXT_STORED_TABLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    } else {
-        0
-    };
-    Some(Stored {
-        first,
-        table_id,
-        parts,
-        default_keys,
-        default_poses,
-        bounds,
-        cull: has_cull(model),
-    })
-}
-
-/// Whether the model's polygons cull back faces (all or none, set per model).
-fn has_cull(part: &Part) -> bool {
-    part.polygons.iter().any(|p| p.cull_back) || part.children.iter().any(has_cull)
-}
-
-/// 0..2 for +x, +y, +z, 3..5 for -x, -y, -z; `None` for any other normal.
-fn axis(n: [f32; 3]) -> Option<u32> {
-    let mut found = None;
-    for (a, &c) in n.iter().enumerate() {
-        if c == 1.0 || c == -1.0 {
-            if found.is_some() {
-                return None;
-            }
-            found = Some(a as u32 + if c < 0.0 { 3 } else { 0 });
-        } else if c != 0.0 {
-            return None;
-        }
-    }
-    found
-}
-
 /// One draw's parameters (`render::draw_scrolled`'s).
 #[derive(Clone, Copy)]
 pub struct Paint {
@@ -476,6 +170,7 @@ pub struct Skin<'a> {
     pub frame: &'a mut SkinFrame,
     /// Camera-relative bounds of what this mob drew here (for culling).
     pub bounds: Option<(glam::Vec3, glam::Vec3)>,
+    collect_bounds: bool,
     /// The last walk, for a draw that repeats it.
     last: Option<Walked>,
 }
@@ -551,6 +246,17 @@ impl Retained {
         frame: &mut SkinFrame,
         base: glam::Mat4,
     ) -> Option<(glam::Vec3, glam::Vec3)> {
+        self.push_with_bounds(frame, base, true)
+    }
+
+    /// Pushes the kept pose, collecting its bounds only if mesh culling uses them.
+    pub fn push_with_bounds(
+        &self,
+        frame: &mut SkinFrame,
+        base: glam::Mat4,
+        collect_bounds: bool,
+    ) -> Option<(glam::Vec3, glam::Vec3)> {
+        let bounds = self.bounds.filter(|_| collect_bounds);
         let part = frame.parts.len() as u32;
         let dst = frame.vertices;
         frame.jobs.extend(self.jobs.iter().map(|job| SkinJob {
@@ -562,14 +268,10 @@ impl Retained {
         // Most frames only the place changes: add it, and multiply only for a turn.
         if glam::Mat3::from_mat4(base) == glam::Mat3::from_mat4(self.base) {
             let by = (base.w_axis - self.base.w_axis).truncate();
-            frame.parts.extend(self.parts.iter().map(|p| {
-                let mut p = *p;
-                p.matrix[12] += by.x;
-                p.matrix[13] += by.y;
-                p.matrix[14] += by.z;
-                p
-            }));
-            return self.bounds.map(|(lo, hi)| (lo + by, hi + by));
+            frame
+                .parts
+                .extend(self.parts.iter().map(|p| p.translated(by)));
+            return bounds.map(|(lo, hi)| (lo + by, hi + by));
         }
         let moved = base * self.base.inverse();
         // Normals only turn: a change of size (a slime's squish) keeps them unit.
@@ -583,11 +285,13 @@ impl Retained {
         };
         let turn = unit(base) * unit(self.base).transpose();
         let turned = glam::Mat3::from_mat4(moved);
-        frame.parts.extend(self.parts.iter().map(|p| SkinPart {
-            matrix: (moved * glam::Mat4::from_cols_array(&p.matrix)).to_cols_array(),
-            normal: (turn * glam::Mat3::from_cols_array(&p.normal)).to_cols_array(),
+        frame.parts.extend(self.parts.iter().map(|p| {
+            SkinPart::new(
+                moved * p.transform(),
+                turn * glam::Mat3::from_cols_array(&p.normal),
+            )
         }));
-        self.bounds.map(|(lo, hi)| {
+        bounds.map(|(lo, hi)| {
             let center = moved.transform_point3((lo + hi) * 0.5);
             let half = (hi - lo) * 0.5;
             let extent = turned.x_axis.abs() * half.x
@@ -603,6 +307,7 @@ struct Walked {
     model: usize,
     base: glam::Mat4,
     poses: u64,
+    first_part: u32,
     jobs: std::ops::Range<usize>,
 }
 
@@ -627,12 +332,23 @@ impl<'a> Skin<'a> {
             missed: false,
             frame,
             bounds: None,
+            collect_bounds: true,
             last: None,
         }
     }
 
+    /// Controls whether these draws accumulate a camera-relative culling box.
+    pub fn with_bounds(mut self, collect_bounds: bool) -> Self {
+        self.collect_bounds = collect_bounds;
+        self
+    }
+
     /// Grows the bounds of what this entity drew here by `lo..hi` posed by `m`.
+    #[inline]
     pub fn grow_bounds(&mut self, m: glam::Mat4, (lo, hi): (glam::Vec3, glam::Vec3)) {
+        if !self.collect_bounds {
+            return;
+        }
         let center = m.transform_point3((lo + hi) * 0.5);
         let half = (hi - lo) * 0.5;
         let r = glam::Mat3::from_mat4(m);
@@ -656,7 +372,10 @@ impl<'a> Skin<'a> {
     pub fn record(&mut self, draw: impl FnOnce(&mut Self)) -> Retained {
         let mark = self.frame.mark();
         let bounds = self.bounds.take();
+        // These draws can be replayed in a frame that does need their bounds.
+        let collect_bounds = std::mem::replace(&mut self.collect_bounds, true);
         draw(self);
+        self.collect_bounds = collect_bounds;
         let (jobs, parts, vertices) = mark;
         let retained = Retained {
             parts: self.frame.parts[parts..].to_vec(),
@@ -682,13 +401,9 @@ impl<'a> Skin<'a> {
     pub fn replay(&mut self, retained: &Retained, at: glam::Vec3) {
         let part = self.frame.parts.len() as u32;
         let dst = self.frame.vertices;
-        self.frame.parts.extend(retained.parts.iter().map(|p| {
-            let mut p = *p;
-            p.matrix[12] += at.x;
-            p.matrix[13] += at.y;
-            p.matrix[14] += at.z;
-            p
-        }));
+        self.frame
+            .parts
+            .extend(retained.parts.iter().map(|p| p.translated(at)));
         self.frame
             .jobs
             .extend(retained.jobs.iter().map(|job| SkinJob {
@@ -697,7 +412,9 @@ impl<'a> Skin<'a> {
                 ..*job
             }));
         self.frame.vertices += retained.vertices;
-        if let Some((lo, hi)) = retained.bounds {
+        if self.collect_bounds
+            && let Some((lo, hi)) = retained.bounds
+        {
             let (lo, hi) = (lo + at, hi + at);
             self.bounds = Some(match self.bounds {
                 Some((l, h)) => (l.min(lo), h.max(hi)),
@@ -718,6 +435,12 @@ impl<'a> Skin<'a> {
                 }
             },
         }
+    }
+
+    /// The last draw's jobs have changed since: a layer over the same model walks it again
+    /// instead of repeating them.
+    pub(super) fn forget_walk(&mut self) {
+        self.last = None;
     }
 
     /// `render::draw_scrolled` on the GPU: false (nothing done) when the
@@ -749,6 +472,7 @@ impl<'a> Skin<'a> {
             }
             return true;
         }
+        let compact = self.models().creeper_poses;
         let cache_enabled = !self.models().rotation_cache_disabled;
         let entry = match &mut self.store {
             Store::Own(models) => models.entry(model, self.frame),
@@ -765,40 +489,52 @@ impl<'a> Skin<'a> {
         };
         let jobs = self.frame.jobs.len();
         let first_part = self.frame.parts.len() as u32;
+        let direct = stored.table_id != 0 && poses.table_id() == stored.table_id;
+        if compact
+            && let Some(rig) = &stored.creeper
+            && let Some((pose, normal)) = rig.pose(stored, poses, direct, base)
+        {
+            let mut job = paint.job(
+                stored.first,
+                rig.vertices,
+                first_part,
+                u32::from(stored.cull),
+            );
+            job.mode = SkinJob::CREEPER;
+            job.dst = self.frame.vertices;
+            self.frame.parts.push(SkinPart::new(base, normal));
+            self.frame
+                .parts
+                .extend(bytemuck::cast::<_, [SkinPart; 2]>(pose));
+            self.frame.jobs.push(job);
+            self.frame.vertices += job.count;
+            self.last = None;
+            let bounds = rig.bounds;
+            self.grow_bounds(base, bounds);
+            return true;
+        }
         self.frame.parts.resize(
             self.frame.parts.len() + stored.parts.len(),
             bytemuck::Zeroable::zeroed(),
         );
-        let direct = stored.table_id != 0 && poses.table_id() == stored.table_id;
+        let mut walk = Walk {
+            rotations,
+            stored,
+            poses,
+            direct,
+            parts: &mut self.frame.parts[first_part as usize..],
+            jobs: &mut self.frame.jobs,
+            vertices: &mut self.frame.vertices,
+            bounds: self.collect_bounds.then_some(&mut self.bounds),
+            first_part,
+            paint,
+            index: 0,
+        };
+        let normals = ModelNormals::new(base);
         if cache_enabled {
-            let mut walk = CachedWalk {
-                rotations,
-                stored,
-                poses,
-                direct,
-                parts: &mut self.frame.parts[first_part as usize..],
-                jobs: &mut self.frame.jobs,
-                vertices: &mut self.frame.vertices,
-                bounds: &mut self.bounds,
-                first_part,
-                paint,
-                index: 0,
-            };
-            walk.part(model, base, ModelNormals::new(base));
+            walk.part::<true>(model, base, normals);
         } else {
-            let mut walk = Walk {
-                stored,
-                poses,
-                direct,
-                parts: &mut self.frame.parts[first_part as usize..],
-                jobs: &mut self.frame.jobs,
-                vertices: &mut self.frame.vertices,
-                bounds: &mut self.bounds,
-                first_part,
-                paint,
-                index: 0,
-            };
-            walk.part(model, base, ModelNormals::new(base));
+            walk.part::<false>(model, base, normals);
         }
         // The walk's first job never extends an earlier draw's: those have
         // other parts.
@@ -806,9 +542,47 @@ impl<'a> Skin<'a> {
             model: key,
             base,
             poses: poses.version(),
+            first_part,
             jobs: jobs..self.frame.jobs.len(),
         });
         true
+    }
+
+    /// Read the arm already posed for this body, before its armour layers draw.
+    /// A different walk (including parts hidden by a mod) uses the normal lookup.
+    pub(super) fn arm_matrix(
+        &self,
+        model: &Part,
+        base: glam::Mat4,
+        poses: &Poses,
+        left: bool,
+        offset: f32,
+    ) -> Option<glam::Mat4> {
+        let last = self.last.as_ref()?;
+        if last.model != std::ptr::from_ref(model) as usize
+            || last.base != base
+            || last.poses != poses.version()
+        {
+            return None;
+        }
+        let stored = self.models().stored.get(&last.model)?.1.as_ref()?;
+        let (arm, parent) = stored.arms[usize::from(left)]?;
+        let parts = &self.frame.parts[last.first_part as usize..];
+        let part = parts[arm as usize];
+        // Hidden and zero-scale subtrees leave their slots zeroed.
+        if part.matrix == [0.0; 12] {
+            return None;
+        }
+        let mut matrix = part.transform();
+        if offset != 0.0 {
+            // SkeletonModel shifts the pivot before rotating. Keep the same
+            // rounding as translateAndRotate, even under a scaled parent.
+            let arm = stored.parts[arm as usize];
+            let p = poses.pose_by_key(arm.key, arm.pose);
+            let pivot = glam::Vec3::new(p[0] + offset, p[1], p[2]) / 16.0;
+            matrix.w_axis = parts[parent as usize].transform() * pivot.extend(1.0);
+        }
+        Some(matrix)
     }
 }
 
@@ -839,12 +613,13 @@ impl Paint {
 
 struct Walk<'a> {
     stored: &'a Stored,
+    rotations: &'a mut Rotations,
     poses: &'a Poses,
     direct: bool,
     parts: &'a mut [SkinPart],
     jobs: &'a mut Vec<SkinJob>,
     vertices: &'a mut u32,
-    bounds: &'a mut Option<(glam::Vec3, glam::Vec3)>,
+    bounds: Option<&'a mut Option<(glam::Vec3, glam::Vec3)>>,
     first_part: u32,
     paint: Paint,
     /// The pre-order index of the part being walked.
@@ -854,110 +629,7 @@ struct Walk<'a> {
 impl Walk<'_> {
     /// `render::draw_normals` without the vertices: the part's matrices, and
     /// its polygons as (part of) a job.
-    fn part(&mut self, part: &Part, base: glam::Mat4, normals: ModelNormals) {
-        let index = self.index;
-        let stored = self.stored.parts[index as usize];
-        let (p, hidden) = if self.direct {
-            let slot = stored.slot as usize;
-            (
-                self.poses.value_at(slot),
-                self.poses.is_hidden_slot(slot, stored.key),
-            )
-        } else {
-            (
-                self.poses.pose_by_key(stored.key, stored.pose),
-                self.poses.is_hidden_key(stored.key),
-            )
-        };
-        let m = super::render::posed(base, p);
-        if hidden || p[6] == 0.0 && p[7] == 0.0 && p[8] == 0.0 {
-            // The whole subtree is left out.
-            self.index = stored.end;
-            return;
-        }
-        let normals = normals.part(p);
-        let n = if normals.trusted {
-            normals.matrix
-        } else {
-            glam::Mat3::from_cols(
-                normals.matrix.x_axis.normalize_or_zero(),
-                normals.matrix.y_axis.normalize_or_zero(),
-                normals.matrix.z_axis.normalize_or_zero(),
-            )
-        };
-        self.parts[index as usize] = SkinPart {
-            matrix: m.to_cols_array(),
-            normal: n.to_cols_array(),
-        };
-        let skipped = if self.direct {
-            self.poses.is_skipped_slot(stored.slot as usize, stored.key)
-        } else {
-            self.poses.is_skipped_key(stored.key)
-        };
-        if !skipped && stored.count > 0 {
-            self.emit(stored);
-            if let Some((center_local, half)) = self.stored.bounds[index as usize] {
-                let center = m.transform_point3(center_local);
-                let r = glam::Mat3::from_mat4(m);
-                let extent =
-                    r.x_axis.abs() * half.x + r.y_axis.abs() * half.y + r.z_axis.abs() * half.z;
-                let (a, b) = (center - extent, center + extent);
-                *self.bounds = Some(match *self.bounds {
-                    Some((l, h)) => (l.min(a), h.max(b)),
-                    None => (a, b),
-                });
-            }
-        }
-        self.index += 1;
-        for child in &part.children {
-            self.part(child, m, normals);
-        }
-    }
-
-    /// The part's vertices: extends the last job when they follow its own.
-    fn emit(&mut self, stored: StoredPart) {
-        let first = self.stored.first + stored.first;
-        let paint = self.paint;
-        if let Some(job) = self.jobs.last_mut()
-            && job.first + job.count == first
-            && job.part == self.first_part
-            && job.dst + job.count == *self.vertices
-        {
-            job.count += stored.count;
-        } else {
-            self.jobs.push(SkinJob {
-                dst: *self.vertices,
-                ..paint.job(
-                    first,
-                    stored.count,
-                    self.first_part,
-                    u32::from(self.stored.cull),
-                )
-            });
-        }
-        *self.vertices += stored.count;
-    }
-}
-
-struct CachedWalk<'a> {
-    stored: &'a Stored,
-    rotations: &'a mut Rotations,
-    poses: &'a Poses,
-    direct: bool,
-    parts: &'a mut [SkinPart],
-    jobs: &'a mut Vec<SkinJob>,
-    vertices: &'a mut u32,
-    bounds: &'a mut Option<(glam::Vec3, glam::Vec3)>,
-    first_part: u32,
-    paint: Paint,
-    /// The pre-order index of the part being walked.
-    index: u32,
-}
-
-impl CachedWalk<'_> {
-    /// `render::draw_normals` without the vertices: the part's matrices, and
-    /// its polygons as (part of) a job.
-    fn part(&mut self, part: &Part, base: glam::Mat4, normals: ModelNormals) {
+    fn part<const CACHED: bool>(&mut self, part: &Part, base: glam::Mat4, normals: ModelNormals) {
         let index = self.index;
         let stored = self.stored.parts[index as usize];
         let (p, hidden) = if self.direct {
@@ -977,8 +649,9 @@ impl CachedWalk<'_> {
             self.index = stored.end;
             return;
         }
-        let identity_rot = (p[3].to_bits() | p[4].to_bits() | p[5].to_bits()) == 0;
-        let (m, normals) = if identity_rot {
+        let (m, normals) = if !CACHED {
+            (super::render::posed(base, p), normals.part(p))
+        } else if (p[3].to_bits() | p[4].to_bits() | p[5].to_bits()) == 0 {
             (
                 super::render::posed_rotated(base, p, glam::Mat4::IDENTITY, true),
                 normals.part_rotated(p, glam::Mat3::IDENTITY, true),
@@ -999,10 +672,7 @@ impl CachedWalk<'_> {
                 normals.matrix.z_axis.normalize_or_zero(),
             )
         };
-        self.parts[index as usize] = SkinPart {
-            matrix: m.to_cols_array(),
-            normal: n.to_cols_array(),
-        };
+        self.parts[index as usize] = SkinPart::new(m, n);
         let skipped = if self.direct {
             self.poses.is_skipped_slot(stored.slot as usize, stored.key)
         } else {
@@ -1010,13 +680,15 @@ impl CachedWalk<'_> {
         };
         if !skipped && stored.count > 0 {
             self.emit(stored);
-            if let Some((center_local, half)) = self.stored.bounds[index as usize] {
+            if let Some(bounds) = self.bounds.as_deref_mut()
+                && let Some((center_local, half)) = self.stored.bounds[index as usize]
+            {
                 let center = m.transform_point3(center_local);
                 let r = glam::Mat3::from_mat4(m);
                 let extent =
                     r.x_axis.abs() * half.x + r.y_axis.abs() * half.y + r.z_axis.abs() * half.z;
                 let (a, b) = (center - extent, center + extent);
-                *self.bounds = Some(match *self.bounds {
+                *bounds = Some(match *bounds {
                     Some((l, h)) => (l.min(a), h.max(b)),
                     None => (a, b),
                 });
@@ -1024,7 +696,7 @@ impl CachedWalk<'_> {
         }
         self.index += 1;
         for child in &part.children {
-            self.part(child, m, normals);
+            self.part::<CACHED>(child, m, normals);
         }
     }
 
@@ -1058,6 +730,73 @@ mod tests {
     use super::*;
     use crate::gfx::entity_skin::expand;
     use crate::mobs::{Mob, MobData, MobTypes, render};
+
+    /// A layer over the body's own model repeats the body's jobs, but not the culling a
+    /// see-through body got after it was drawn.
+    #[test]
+    fn a_layer_does_not_take_a_see_through_bodys_culling() {
+        let face = [
+            [0, 0, 0, 0, 0],
+            [1, 0, 0, 1, 0],
+            [1, 1, 0, 1, 1],
+            [0, 1, 0, 0, 1],
+        ];
+        let model = Arc::new(Part::parse(
+            "root",
+            &serde_json::json!({"children": {"body": {"pose": [0, 0, 0], "polygons": [face]}}}),
+        ));
+        let poses = Poses::new(&model);
+        let (mut models, mut frame) = (SkinModels::default(), SkinFrame::default());
+        let mut skin = Skin::new(&mut models, &mut frame);
+        let paint = Paint {
+            uv: [0.0, 0.0, 1.0, 1.0],
+            scroll: 0.0,
+            color: 0x26FF_FFFF,
+            light: 0,
+            overlay: 0,
+        };
+        assert!(skin.draw(&model, glam::Mat4::IDENTITY, &poses, paint));
+        skin.frame.jobs[0].cull = 1;
+        skin.forget_walk();
+        assert!(skin.draw(&model, glam::Mat4::IDENTITY, &poses, paint));
+        assert_eq!([frame.jobs[0].cull, frame.jobs[1].cull], [1, 0]);
+    }
+
+    #[test]
+    fn an_arm_belongs_to_the_last_visible_body_pose() {
+        let model = Arc::new(Part::parse(
+            "root",
+            &serde_json::json!({"children": {"body": {
+                "pose": [2, 3, 0, 0.4, -0.1, 0, 1, 0.75, 1],
+                "children": {"left_arm": {"pose": [5, 2, -1, 0, 0.7, -0.3]}}
+            }}}),
+        ));
+        let mut poses = Poses::new(&model);
+        let mut models = SkinModels::default();
+        let mut frame = SkinFrame::default();
+        let mut skin = Skin::new(&mut models, &mut frame);
+        let base = glam::Mat4::from_rotation_y(0.33);
+        let paint = Paint {
+            uv: [0.0, 0.0, 1.0, 1.0],
+            scroll: 0.0,
+            color: !0,
+            light: 0,
+            overlay: 0,
+        };
+        assert!(skin.draw(&model, base, &poses, paint));
+        for offset in [0.0, -1.0] {
+            let expected = render::part_matrix(&model, base, &poses, "left_arm", offset).unwrap();
+            let arm = skin.arm_matrix(&model, base, &poses, true, offset).unwrap();
+            assert_eq!(
+                arm.to_cols_array().map(f32::to_bits),
+                expected.to_cols_array().map(f32::to_bits)
+            );
+        }
+        poses.visible("body", false);
+        assert!(skin.arm_matrix(&model, base, &poses, true, 0.0).is_none());
+        assert!(skin.draw(&model, base, &poses, paint));
+        assert!(skin.arm_matrix(&model, base, &poses, true, 0.0).is_none());
+    }
 
     #[test]
     fn a_kept_pose_moves_and_turns_with_its_entity() {
@@ -1117,7 +856,7 @@ mod tests {
         // Squashed: the normals keep their length.
         let squashed = stands(3.0, 0.4) * glam::Mat4::from_scale(glam::Vec3::new(1.3, 0.7, 1.3));
         let mut frame = SkinFrame::default();
-        kept.push(&mut frame, squashed);
+        assert!(kept.push_with_bounds(&mut frame, squashed, false).is_none());
         for part in &frame.parts {
             for column in glam::Mat3::from_cols_array(&part.normal).to_cols_array_2d() {
                 assert!((glam::Vec3::from_array(column).length() - 1.0).abs() < 1.0e-5);
@@ -1180,6 +919,91 @@ mod tests {
                 bytemuck::cast_slice::<_, u8>(&expand(&store, &frame)),
                 bytemuck::cast_slice::<_, u8>(&expected),
             );
+        }
+    }
+
+    #[test]
+    fn a_rigid_creeper_uses_the_same_vertices_and_falls_back_when_edited() {
+        let mut root = Part::parse(
+            "root",
+            &serde_json::json!({
+                "pose": [0,0,0,0,0,0,1,1,1]
+            }),
+        );
+        for (i, name) in [
+            "left_front_leg",
+            "body",
+            "head",
+            "right_front_leg",
+            "left_hind_leg",
+            "right_hind_leg",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            root.children.push(Part::parse(
+                name,
+                &serde_json::json!({
+                    "pose": [i,6,2,0,0,0,1,1,1],
+                    "polygons": [[[0,0,0,0,0], [0,16,0,0,1], [0,16,16,1,1], [0,0,16,1,0]]],
+                    "normals": [[1,0,0]]
+                }),
+            ));
+        }
+        let model = Arc::new(root);
+        let paint = Paint {
+            uv: [0., 0., 0.5, 0.5],
+            scroll: 0.,
+            color: 0xfffedcba,
+            light: 0x70a0,
+            overlay: 0,
+        };
+        for case in 0..5 {
+            let mut poses = Poses::new(&model);
+            poses.xrot("head", -0.19);
+            poses.yrot("head", 0.83);
+            poses.xrot("left_hind_leg", 0.91);
+            poses.xrot("right_front_leg", 0.91);
+            let mut base = glam::Mat4::from_rotation_y(-1.13);
+            match case {
+                1 => poses.visible("head", false),
+                2 => poses.xrot("left_front_leg", -0.75),
+                3 => base *= glam::Mat4::from_scale(glam::Vec3::new(1., 1.1, 1.)),
+                4 => poses.get("body")[1] += 2.0,
+                _ => {}
+            }
+            let mut frame = SkinFrame::default();
+            let mut models = SkinModels {
+                creeper_poses: true,
+                ..Default::default()
+            };
+            let mut skin = Skin::new(&mut models, &mut frame);
+            assert!(skin.draw(&model, base, &poses, paint));
+            let (lo, hi) = skin.bounds.unwrap();
+            assert_eq!(frame.parts.len(), if case == 0 { 3 } else { 7 });
+            let mut expected = Vec::new();
+            render::draw(
+                &model,
+                base,
+                &poses,
+                paint.uv,
+                paint.color,
+                paint.light,
+                paint.overlay,
+                &mut expected,
+            );
+            let actual = expand(&frame.new_model, &frame);
+            assert_eq!(
+                bytemuck::cast_slice::<_, u8>(&actual),
+                bytemuck::cast_slice::<_, u8>(&expected)
+            );
+            for v in actual {
+                let p = glam::Vec3::from_array(v.pos);
+                assert!(
+                    p.cmpge(lo - glam::Vec3::splat(1e-5)).all()
+                        && p.cmple(hi + glam::Vec3::splat(1e-5)).all()
+                );
+            }
         }
     }
 
@@ -1318,10 +1142,9 @@ mod tests {
         let mut models = SkinModels::default();
         let mut frame = SkinFrame::default();
         frame.jobs.push(Default::default());
-        frame.parts.push(SkinPart {
-            matrix: [0.0; 16],
-            normal: [0.0; 9],
-        });
+        frame
+            .parts
+            .push(SkinPart::new(glam::Mat4::ZERO, glam::Mat3::ZERO));
         frame.vertices = 4;
         frame.outline_jobs.push(Default::default());
         frame.outline_vertices = 4;

@@ -47,6 +47,25 @@ pub(crate) const DEFAULT_GROUP_MEMORY_MIB: u32 = 1024;
 /// rest is dropped, so a guest cannot make the host copy and log its whole memory.
 const MAX_LOG_INPUT: usize = 5 + 4096;
 
+/// The guest's reason for a refusal, from its reply at the start of `reply` (a length and the
+/// text). Cut like a log line: the length is the guest's, so it could name its whole memory. A
+/// cut reason ends at a whole character and says so with `…`.
+fn refusal_reason(reply: &[u8]) -> String {
+    const MOST: usize = MAX_LOG_INPUT - 5;
+    let Some((length, text)) = reply.split_first_chunk::<4>() else {
+        return "refused".into();
+    };
+    let length = u32::from_le_bytes(*length) as usize;
+    let length = length.min(text.len());
+    // Malformed bytes grow into longer replacement characters: the limit is on the text they make.
+    let mut said = String::from_utf8_lossy(&text[..length.min(MOST + 1)]).into_owned();
+    if said.len() > MOST {
+        said.truncate(said.floor_char_boundary(MOST - '…'.len_utf8()));
+        said.push('…');
+    }
+    said
+}
+
 /// Decodes a `HOST_LOG` payload into its level and text: a leading level byte (1..=5) marks
 /// this game's guests'; a bare string is what they sent before it, logged at error. A length
 /// field matching the payload confirms the level byte, so a legacy string whose length low
@@ -686,6 +705,16 @@ pub struct WasmMod {
     hook: TypedFunc<u32, u64>,
     pub subscribed: &'static [Option<HookId>],
     pub(crate) listeners: &'static [mod_api::Listener],
+    resources: ModuleResources,
+}
+
+#[derive(Clone)]
+struct ModuleResources {
+    /// Load-time subscription metadata for this member, shared with its proxies.
+    client_packets: Option<Arc<[String]>>,
+    /// Also available to a proxy before it borrows the group's store so it
+    /// can lend only the host that this revision received.
+    revision: u32,
     released: Arc<Releases<Id>>,
     prepared_releases: Arc<Releases<(u32, u32)>>,
     prepared: Arc<Mutex<crate::prepared::Slots>>,
@@ -697,6 +726,13 @@ pub struct WasmMod {
     /// The mod's exports the game has since changed: never called.
     changed: Arc<ChangedExports>,
 }
+
+impl ModuleResources {
+    fn slots(&self) -> std::sync::MutexGuard<'_, crate::prepared::Slots> {
+        self.prepared.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
 /// The exports of a mod built against an earlier API that the game has since changed.
 #[derive(Default)]
 struct ChangedExports {
@@ -712,17 +748,15 @@ pub(crate) struct WeakWasmMod {
     hook: TypedFunc<u32, u64>,
     subscribed: &'static [Option<HookId>],
     pub(crate) listeners: &'static [mod_api::Listener],
-    released: Arc<Releases<Id>>,
-    prepared_releases: Arc<Releases<(u32, u32)>>,
-    prepared: Arc<Mutex<crate::prepared::Slots>>,
-    prepared_entries: Arc<std::collections::HashMap<u32, TypedFunc<(), u64>>>,
-    subscriptions: Arc<Mutex<std::collections::HashMap<(Id, u32), &'static [Option<HookId>]>>>,
-    missing: Arc<[u32]>,
-    changed: Arc<ChangedExports>,
+    resources: ModuleResources,
 }
 impl WeakWasmMod {
+    pub(crate) fn wire_revision(&self) -> u32 {
+        self.resources.revision
+    }
+
     pub(crate) fn equip_instance(&self) -> usize {
-        Arc::as_ptr(&self.prepared) as usize
+        Arc::as_ptr(&self.resources.prepared) as usize
     }
     pub(crate) fn prepare(&self, bytes: &[u8]) -> Option<(u32, u32)> {
         if self
@@ -733,18 +767,14 @@ impl WeakWasmMod {
             note("its group has stopped or was unloaded".into());
             return None;
         }
-        if self.prepared_entries.len() != 3 {
+        if self.resources.prepared_entries.len() != 3 {
             note(
                 "can_equip requires prepare_can_equip, ask_can_equip and release_can_equip exports"
                     .into(),
             );
             return None;
         }
-        let token = self
-            .prepared
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .prepare()?;
+        let token = self.resources.slots().prepare()?;
         struct Pending<'a> {
             module: &'a WeakWasmMod,
             token: (u32, u32),
@@ -785,7 +815,7 @@ impl WeakWasmMod {
             Ok(CallOutcome::Answered(())) => {}
             Err(_) => {
                 // The guest never received the preparation.
-                let mut slots = self.prepared.lock().unwrap_or_else(|e| e.into_inner());
+                let mut slots = self.resources.slots();
                 slots.release(token.0, token.1);
                 slots.finish_release(token.0);
                 pending.committed = true;
@@ -800,18 +830,10 @@ impl WeakWasmMod {
         self.running
             .upgrade()
             .is_some_and(|r| !r.poisoned.load(Ordering::Relaxed))
-            && self
-                .prepared
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .check(slot, generation)
+            && self.resources.slots().check(slot, generation)
     }
     pub(crate) fn release(&self, slot: u32, generation: u32) {
-        let released = self
-            .prepared
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .release(slot, generation);
+        let released = self.resources.slots().release(slot, generation);
         if !released {
             return;
         }
@@ -833,8 +855,8 @@ impl WeakWasmMod {
             },
             |r| r.take::<()>(),
         ) {
-            Ok(CallOutcome::Answered(())) => module.finish_prepared_release(slot),
-            Err(_) => self.prepared_releases.push((slot, generation)),
+            Ok(CallOutcome::Answered(())) => module.resources.slots().finish_release(slot),
+            Err(_) => self.resources.prepared_releases.push((slot, generation)),
             Ok(CallOutcome::Failed(_) | CallOutcome::Undecodable(_)) => module.disable(),
         }
     }
@@ -881,13 +903,7 @@ impl WeakWasmMod {
             hook: self.hook.clone(),
             subscribed: self.subscribed,
             listeners: self.listeners,
-            released: self.released.clone(),
-            prepared_releases: self.prepared_releases.clone(),
-            prepared: self.prepared.clone(),
-            prepared_entries: self.prepared_entries.clone(),
-            subscriptions: self.subscriptions.clone(),
-            missing: self.missing.clone(),
-            changed: self.changed.clone(),
+            resources: self.resources.clone(),
         })
     }
 }
@@ -915,6 +931,7 @@ impl WasmHandler {
     pub fn subscriptions(&self, owner: &'static str, export_id: u32) -> &'static [Option<HookId>] {
         if let Some(value) = self
             .module
+            .resources
             .subscriptions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -941,8 +958,10 @@ impl WasmHandler {
             note(call);
             return &[];
         }
-        let value = crate::boundary::subscriptions_of(owner, names);
+        let value =
+            crate::published_hooks::subscriptions(owner, names, self.module.wire_revision());
         self.module
+            .resources
             .subscriptions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -953,11 +972,12 @@ impl WasmHandler {
 impl Drop for WasmHandler {
     fn drop(&mut self) {
         self.module
+            .resources
             .subscriptions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|(id, _), _| *id != self.index);
-        self.module.released.push(self.index);
+        self.module.resources.released.push(self.index);
     }
 }
 
@@ -1036,8 +1056,9 @@ fn calls_of(
     let len = answer as u32;
     let data = memory.data(&*store);
     if len == mod_api::wire::REFUSED {
-        let reason: String = Reader::new(data.get(ptr..).unwrap_or_default()).take()?;
-        return Err(wasmtime::Error::msg(reason));
+        return Err(wasmtime::Error::msg(refusal_reason(
+            data.get(ptr..).unwrap_or_default(),
+        )));
     }
     let bytes = ptr
         .checked_add(len as usize)
@@ -1169,6 +1190,18 @@ fn host_reply(mut caller: Caller<'_, State>, ptr: u32) -> wasmtime::Result<()> {
 }
 
 impl WasmMod {
+    pub(crate) fn wire_revision(&self) -> u32 {
+        self.resources.revision
+    }
+
+    pub(crate) fn selected_client_packets(&self) -> Option<&[String]> {
+        self.resources.client_packets.as_deref()
+    }
+
+    pub(crate) fn set_client_packets(&mut self, packets: Option<Arc<[String]>>) {
+        self.resources.client_packets = packets;
+    }
+
     pub(crate) fn check_prepared_hooks(&self, hooks: &[Option<HookId>]) -> Result<(), String> {
         // Asking a handler for its subscriptions can stop the mod (`refuse_changed`).
         if self.is_stopped() {
@@ -1184,7 +1217,7 @@ impl WasmMod {
                 continue;
             }
             for (name, id) in entries {
-                if !self.prepared_entries.contains_key(id) {
+                if !self.resources.prepared_entries.contains_key(id) {
                     return Err(format!(
                         "{hook} requires prepared wasm export {name}; no fallback is available"
                     ));
@@ -1201,13 +1234,7 @@ impl WasmMod {
             hook: self.hook.clone(),
             subscribed: self.subscribed,
             listeners: self.listeners,
-            released: self.released.clone(),
-            prepared_releases: self.prepared_releases.clone(),
-            prepared: self.prepared.clone(),
-            prepared_entries: self.prepared_entries.clone(),
-            subscriptions: self.subscriptions.clone(),
-            missing: self.missing.clone(),
-            changed: self.changed.clone(),
+            resources: self.resources.clone(),
         }
     }
     /// Why the game does not call export `id`, which it changed since the mod was built. A trait
@@ -1234,7 +1261,7 @@ impl WasmMod {
         names
             .iter()
             .map(|name| format!("{owner}::{name}"))
-            .find(|key| self.changed.keys.contains(key))
+            .find(|key| self.resources.changed.keys.contains(key))
     }
     /// Stops the mod when a handler of its subscribes to a method the game has changed, and says
     /// which: skipping the method instead would run the rest of the handler without it.
@@ -1415,7 +1442,7 @@ impl WasmMod {
                 .map_err(load)?
                 .call(&mut group.store, ())
                 .map_err(load)?;
-            let hashing = crate::calls::of_core(layout).ok_or(Refusal::Layout {
+            let (hashing, newest) = crate::calls::of_core(layout).ok_or(Refusal::Layout {
                 built: layout,
                 game: *mod_api::wire::LAYOUT,
             })?;
@@ -1428,7 +1455,7 @@ impl WasmMod {
             let mut table = calls_of(&mut group.store, group.memory, &input, &hook)
                 .map_err(|e| Refusal::Runtime(format!("{name}: its calls: {e:#}")))?;
             table.sort();
-            let (revision, game) = hashing.revision_of(&table);
+            let (revision, game) = hashing.revision_of(&table, newest);
             group.store.data_mut().revision = revision;
             let older = crate::calls::check(game, &table, &calls, &unlinked, uses)?;
             for call in &older.stale {
@@ -1454,6 +1481,7 @@ impl WasmMod {
             }
             exports.push((name, input, hook, Arc::new(prepared_entries), older));
         }
+        let revision = group.store.data().revision;
         let lending = group.store.data().lending.clone();
         let running = Arc::new(Running {
             lending,
@@ -1477,16 +1505,20 @@ impl WasmMod {
                 hook,
                 subscribed: &[],
                 listeners: &[],
-                released: Arc::default(),
-                prepared_releases: Arc::default(),
-                prepared: Arc::default(),
-                prepared_entries,
-                subscriptions: Arc::default(),
-                missing: older.missing.into(),
-                changed: Arc::new(ChangedExports {
-                    ids: older.changed,
-                    keys: older.changed_keys,
-                }),
+                resources: ModuleResources {
+                    client_packets: None,
+                    revision,
+                    released: Arc::default(),
+                    prepared_releases: Arc::default(),
+                    prepared: Arc::default(),
+                    prepared_entries,
+                    subscriptions: Arc::default(),
+                    missing: older.missing.into(),
+                    changed: Arc::new(ChangedExports {
+                        ids: older.changed,
+                        keys: older.changed_keys,
+                    }),
+                },
             })
             .collect())
     }
@@ -1565,7 +1597,7 @@ impl WasmMod {
             note(why.clone());
             return Ok(CallOutcome::Failed(why));
         }
-        if self.changed.ids.binary_search(&id).is_ok() {
+        if self.resources.changed.ids.binary_search(&id).is_ok() {
             return Ok(CallOutcome::Failed(self.changed_export(id)));
         }
         let key = Arc::as_ptr(&self.running) as usize;
@@ -1713,7 +1745,7 @@ impl WasmMod {
         let epoch_guard = EPOCH_TICKER.enter();
         let result = (|| -> Result<R, CallError> {
             if top {
-                for (slot, generation) in self.prepared_releases.take() {
+                for (slot, generation) in self.resources.prepared_releases.take() {
                     w.clear();
                     w.put(&slot);
                     w.put(&generation);
@@ -1729,13 +1761,13 @@ impl WasmMod {
                                 .context("deferred prepared release"),
                         ));
                     }
-                    self.finish_prepared_release(slot);
+                    self.resources.slots().finish_release(slot);
                 }
             }
             // Deferred releases have the same empty frame as a direct release.
             let frame = frame.for_revision(store.data().revision);
             *store.data_mut().cx.frames.last_mut().unwrap() = frame;
-            let released = self.released.take();
+            let released = self.resources.released.take();
             if !released.is_empty() {
                 w.clear();
                 w.put(&released);
@@ -1749,7 +1781,11 @@ impl WasmMod {
                 w.put(&handler);
             }
             args(&mut w);
-            if let Some(what) = w.take_left_out() {
+            // A call that can't be encoded never reaches the mod, so it gets no list at all.
+            let dropped = w.take_left_out();
+            if let Some(what) = dropped
+                && w.error().is_none()
+            {
                 left_out(store.data_mut(), &self.id, what);
             }
             self.invoke(&mut store, id, &w, &mut output)?;
@@ -1779,14 +1815,25 @@ impl WasmMod {
             }
             _ => None,
         };
-        // An export added after the mod was built: the mod has none, which is no failure.
-        let absent =
-            matches!(result, Err(CallError::Refused(_))) && self.missing.binary_search(&id).is_ok();
-        if absent {
+        // An export added after the mod was built: the mod has none. An argument holding a case
+        // added after it was built (`WireError::Newer`): the mod can't be told of this call,
+        // which never reaches it. Neither is a failure.
+        let skipped = match &result {
+            Err(CallError::Refused(_)) if self.resources.missing.binary_search(&id).is_ok() => {
+                Some(format!("{} was built before export {id}", self.id))
+            }
+            Err(CallError::Refused(error)) => match error.downcast_ref::<WireError>() {
+                Some(newer @ WireError::Newer(_)) => {
+                    Some(format!("{} hook {id}: {newer}", self.id))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(why) = skipped {
             drop(panic_stop);
             drop(resources);
             drop(scope);
-            let why = format!("{} was built before export {id}", self.id);
             note(why.clone());
             return Ok(CallOutcome::Failed(why));
         }
@@ -1837,12 +1884,6 @@ impl WasmMod {
             }
         }
     }
-    fn finish_prepared_release(&self, slot: u32) {
-        self.prepared
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .finish_release(slot);
-    }
 
     fn invoke(
         &self,
@@ -1868,7 +1909,7 @@ impl WasmMod {
             .map_err(|e| CallError::Fault(e.into()))?;
         #[cfg(feature = "test-copy-probe")]
         crate::copy_probe::record(true, input.bytes().len());
-        let result = if let Some(entry) = self.prepared_entries.get(&id) {
+        let result = if let Some(entry) = self.resources.prepared_entries.get(&id) {
             entry.call(&mut *store, ()).map_err(CallError::Fault)?
         } else {
             self.hook.call(&mut *store, id).map_err(CallError::Fault)?
@@ -1879,8 +1920,9 @@ impl WasmMod {
             let bytes = memory.data(&*store).get(ptr..).ok_or_else(|| {
                 CallError::Refused(wasmtime::Error::msg("error reply outside memory"))
             })?;
-            let message: String = Reader::new(bytes).take()?;
-            return Err(CallError::Refused(wasmtime::Error::msg(message)));
+            return Err(CallError::Refused(wasmtime::Error::msg(refusal_reason(
+                bytes,
+            ))));
         }
         let end = ptr
             .checked_add(len as usize)
@@ -1895,5 +1937,27 @@ impl WasmMod {
         #[cfg(feature = "test-copy-probe")]
         crate::copy_probe::record(false, output.len());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+
+    fn reply(text: &str) -> Vec<u8> {
+        [&(text.len() as u32).to_le_bytes()[..], text.as_bytes()].concat()
+    }
+
+    #[test]
+    fn a_long_refusal_is_cut_at_a_whole_character() {
+        assert_eq!(refusal_reason(&reply("no room")), "no room");
+        let most = "a".repeat(4096);
+        assert_eq!(refusal_reason(&reply(&most)), most);
+        // Three-byte characters across the limit.
+        let long = "€".repeat(1400);
+        assert_eq!(
+            refusal_reason(&reply(&long)),
+            format!("{}…", "€".repeat(1364))
+        );
     }
 }

@@ -7,9 +7,8 @@ use mod_api::PlayerRef;
 impl Game<'_> {
     /// Points `player`'s compasses at the block `pos` in the level they are in, until the world's
     /// spawn is sent to them again (a respawn, a change of level, `/setworldspawn`). Their
-    /// recovery and lodestone compasses are not changed. False for a stale or offline player, a
-    /// player outside the Overworld (Horizon's client keeps a spawn position only there, so the
-    /// packet would be dropped) and a client.
+    /// recovery and lodestone compasses are not changed. False for a stale or offline player and
+    /// for a client.
     pub(super) fn player_set_compass_target(&mut self, player: PlayerRef, pos: [i32; 3]) -> bool {
         if self.remote.is_some() {
             return false;
@@ -22,7 +21,6 @@ impl Game<'_> {
             .as_ref()
             .and_then(|host| host.hub.online_players().find(|g| g.uuid == uuid))
             .map(|g| g.dimension.to_string())
-            .filter(|dimension| dimension == "minecraft:overworld")
         else {
             return false;
         };
@@ -66,11 +64,10 @@ mod tests {
         });
     }
 
-    /// The client keeps a spawn position only in the Overworld, so a compass target for a player
-    /// in another level is refused and nothing is sent.
+    /// A compass target for a player in another level names that level.
     #[test]
     #[ignore = "daily"]
-    fn a_compass_target_outside_the_overworld_is_refused() {
+    fn a_compass_target_outside_the_overworld_names_its_level() {
         with_guests(|game| {
             let a = game.player(12).unwrap();
             game.lan
@@ -81,15 +78,19 @@ mod tests {
                 .update(0, |g| g.dimension = "minecraft:the_nether".into());
             let sent: Vec<_> = game
                 .as_guest(12, |game| {
-                    assert!(!game.player_set_compass_target(a, [5, 70, -9]));
+                    assert!(game.player_set_compass_target(a, [5, 70, -9]));
                     game.guest_packets
                         .iter()
-                        .filter(|packet| matches!(packet, C::SetDefaultSpawnPosition(_)))
-                        .count()
+                        .filter_map(|packet| match packet {
+                            C::SetDefaultSpawnPosition(p) => {
+                                Some((p.pos.dimension.clone(), p.pos.pos))
+                            }
+                            _ => None,
+                        })
+                        .collect()
                 })
-                .into_iter()
-                .collect();
-            assert_eq!(sent, [0]);
+                .unwrap();
+            assert_eq!(sent, [("minecraft:the_nether".to_owned(), [5, 70, -9])]);
         });
     }
 }

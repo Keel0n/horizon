@@ -42,6 +42,9 @@ Sessions, each a fresh game and world (seed 7) with its own log directory per bu
   entities (tools/fixtures/shaderpacks/entity_traced), frames drawn flat: the entities over water. Where the device
   has ray queries, the material's pipelines read the frame's group joined with the ray scene and the entity stage's
   the frame's own: the water drawn after the entities must find the material's group again (#13780).
+- features, features_oit: a block being broken (one of concrete and one of stained glass), and a world
+  border, in SDR without a pack, and with Improved Transparency; each beside the same view without it. Lightning
+  isn't among them: a bolt takes its shape from the process's random seeds, another in each run.
 - horizon_hdr, and float_dim and horizon_hdr_dim: Horizon's HDR look drawn by its pack
   (crates/horizon-shader-api/packs/horizon_hdr) with HDR output on, against float_hdr, the look itself; and both
   on a 300-nit display, where the tone curve bends.
@@ -67,8 +70,8 @@ either.
 In each build the fixture's entity stage must draw the entities and items as the pack without it does, within the
 rounding of the decode and encode around the stage (entity_gates).
 And in each build Horizon's HDR look drawn by its pack must be the look the game draws without a pack, within the
-rounding of the pack's route, where the pack reaches (look_gates). --sessions doesn't draw the pack's sessions
-without the ones they are held to.
+rounding of the pack's route, where the pack reaches (look_gates). --sessions doesn't draw the pack's sessions, or
+those with Improved Transparency, without the ones they are held to.
 --build-base builds it anyway. The base builds in a worktree and target folder of its own under .local/frame-identity/,
 kept between runs so that a later base rebuilds only what changed.
 
@@ -377,8 +380,8 @@ def prepare(game):
         game.command(f'execute in minecraft:the_nether run {c}')
     # 🤖 Agent: the player still ticks in a frozen world and falls: each viewpoint stands on a block, the End's once
     # prepare_end has loaded it.
-    for where, _, (x, y, z), _, _ in SCENES.values():
-        if where != 'the_end':
+    for scene, (where, _, (x, y, z), _, _) in SCENES.items():
+        if where != 'the_end' and scene not in (*FEATURES, *FEATURES.values()):
             game.command(f'execute in minecraft:{where} run setblock {int(x // 1)} {y - 1} {int(z // 1)} minecraft:stone')
     game.command('kill @e[type=!player]')
     # 🤖 Agent: Entities, after the sweep: the world is frozen (HORIZON_STILL), so they stay as summoned. A cow
@@ -442,8 +445,26 @@ def prepare_end(game):
 # with the others there is no such place inside the forceloaded square: the viewpoints looking south see every spot
 # not behind a wall, and from behind a wall it is the wall that shows.
 RELIEF_AT = (X + 16, Y + 12, Z - 30)
+# 🤖 Agent: Where the player stands in the features' corner, looking north, built only for the sessions that shoot it.
+FX, FZ = X + 8, Z + 34
+
+
+def prepare_features(game):
+    """A floor over the sea and, two blocks north of the player, a wall one block high with concrete on its left and
+    stained glass on its right. In survival, breaking so slowly that a block stays in its first crack."""
+    game.command(f'fill {FX - 4} {Y - 1} {FZ - 4} {FX + 4} {Y - 1} {FZ + 2} minecraft:stone')
+    game.command(f'fill {FX - 2} {Y + 1} {FZ - 2} {FX - 1} {Y + 1} {FZ - 2} minecraft:white_concrete')
+    game.command(f'fill {FX + 1} {Y + 1} {FZ - 2} {FX + 2} {Y + 1} {FZ - 2} minecraft:lime_stained_glass')
+    game.command('attribute @s minecraft:block_break_speed base set 0.001')
+    game.command('gamemode survival')
+    # 🤖 Agent: No HUD and no hand, which swings while a block is broken.
+    game.ctl('key', 'f1', 'tap')
+
+
 SCENES = {
-    # 🤖 Agent: name: (where, time of day, the player's feet, yaw, pitch)
+    # 🤖 Agent: name: (where, time of day, the player's feet, yaw, pitch). Yaw is wrapped to -180..180, north being
+    # -180: with 180 there, or 210 for -150, a scene's picture had two forms, some hundred pixels at edges apart, and
+    # one build drew now one, now the other.
     'day_water': ('overworld', 6000, (X + 0.5, Y + 3, Z - 9.5), 0, 25),
     'night_lights': ('overworld', 18000, (X + 24.5, Y, Z - 4.5), 0, 20),
     'glass': ('overworld', 6000, (X - 23.5, Y, Z - 3.5), 0, 5),
@@ -455,11 +476,11 @@ SCENES = {
     'hud_sun': ('overworld', 4000, (X + 0.5, Y + 3, Z - 9.5), -70, -85),
     'sun': ('overworld', 4000, (X + 0.5, Y + 3, Z - 9.5), -70, -85),
     # 🤖 Agent: Chat and the crosshair over the lava pool at night, and the pause menu over both.
-    'hud_lava': ('overworld', 18000, (X + 0.5, Y + 3, Z - 27.5), 180, 45),
-    'menu': ('overworld', 18000, (X + 0.5, Y + 3, Z - 27.5), 180, 45),
+    'hud_lava': ('overworld', 18000, (X + 0.5, Y + 3, Z - 27.5), -180, 45),
+    'menu': ('overworld', 18000, (X + 0.5, Y + 3, Z - 27.5), -180, 45),
     # 🤖 Agent: The relief floor from its south edge, looking north and down, the sun low in the east: displaced
     # stone and sand within [displacement]'s distance, the pillars' shadows over them.
-    'relief': ('overworld', 2500, (RELIEF_AT[0] + 0.5, RELIEF_AT[1], RELIEF_AT[2] + 6.5), 180, 35),
+    'relief': ('overworld', 2500, (RELIEF_AT[0] + 0.5, RELIEF_AT[1], RELIEF_AT[2] + 6.5), -180, 35),
     # 🤖 Agent: From day_water's place: rain (RAIN) over the pool and the sky by day and by night, and the night sky
     # high in the south-west, the moon at its top edge.
     'rain_day': ('overworld', 6000, (X + 0.5, Y + 3, Z - 9.5), 0, 10),
@@ -468,7 +489,20 @@ SCENES = {
     # 🤖 Agent: The End's sky, far out over the void and looking up: the outer islands load in some runs and not
     # in others, and must not show.
     'end_sky': ('the_end', 6000, (1000.5, 100, 1000.5), 0, -50),
+    # 🤖 Agent: The features' corner (prepare_features): over the wall to the sky, with a world border there; and
+    # at the wall's concrete and its glass, the block under the crosshair being broken. Each has the same view without
+    # the feature (FEATURES).
+    'corner': ('overworld', 6000, (FX + 0.5, Y, FZ + 0.5), -180, 0),
+    'border': ('overworld', 6000, (FX + 0.5, Y, FZ + 0.5), -180, 0),
+    'wall': ('overworld', 6000, (FX + 0.5, Y, FZ + 0.5), 150, 0),
+    'crack': ('overworld', 6000, (FX + 0.5, Y, FZ + 0.5), 150, 0),
+    'glass_wall': ('overworld', 6000, (FX + 0.5, Y, FZ + 0.5), -150, 0),
+    'crack_glass': ('overworld', 6000, (FX + 0.5, Y, FZ + 0.5), -150, 0),
 }
+# 🤖 Agent: What each of these scenes shows, by the scene that is the same view without it: session_checks asks that
+# the two pictures differ, so that a feature neither build draws can't pass as identical.
+FEATURES = {'crack': 'wall', 'crack_glass': 'glass_wall', 'border': 'corner'}
+FEATURE_SCENES = [*dict.fromkeys(FEATURES.values()), *FEATURES]
 # 🤖 Agent: The scenes shot in rain, which stops again after the shot.
 RAIN = ('rain_day', 'rain_night')
 WORLD = ['day_water', 'night_lights', 'glass', 'nether', 'entities']
@@ -494,6 +528,12 @@ def shoot(game, out, scene):
         game.ctl('options-set', option, 'false')
     if scene in RAIN:
         game.command('weather rain 1000000')
+    if scene == 'border':
+        # 🤖 Agent: Its north side eight blocks behind the wall.
+        game.command(f'worldborder center {FX} {FZ + 20}')
+        game.command('worldborder set 60')
+    if scene in ('crack', 'crack_glass'):
+        game.ctl('mouse', 'left', 'down')
     if 'chat' in shows:
         # 🤖 Agent: Chat lines over a see-through background, sent now: they fade on the client's ticks.
         game.ctl('options-set', 'chatVisibility', '0')
@@ -507,6 +547,11 @@ def shoot(game, out, scene):
     game.ctl('screenshot', out / f'{scene}.png')
     if scene in RAIN:
         game.command('weather clear 1000000')
+    if scene == 'border':
+        game.command('worldborder center 0 0')
+        game.command('worldborder set 59999968')
+    if scene in ('crack', 'crack_glass'):
+        game.ctl('mouse', 'left', 'up')
     if 'pause' in shows:
         game.ctl('close')
     for option in off:
@@ -574,9 +619,9 @@ SESSIONS = {
     # pipeline of their own.
     'entity_off': ('', {'HORIZON_SHADER_PACK': 'entity_off'}, ['entities', 'items'], False),
     'entity_stage': ('', {'HORIZON_SHADER_PACK': 'entity_stage'}, ['entities', 'items'], False),
-    'entity_off_hdr': ('hdr:true\nblockEntityCache:true\n',
+    'entity_off_hdr': ('hdr:true\n',
                        {'HORIZON_SHADER_PACK': 'entity_off', 'HORIZON_HDR_OUTPUT': 'pq'}, ['entities', 'items'], False),
-    'entity_stage_hdr': ('hdr:true\nblockEntityCache:true\n', {'HORIZON_SHADER_PACK': 'entity_stage',
+    'entity_stage_hdr': ('hdr:true\n', {'HORIZON_SHADER_PACK': 'entity_stage',
                                                                'HORIZON_HDR_OUTPUT': 'pq'}, ['entities', 'items'], False),
     # 🤖 Agent: Horizon's HDR look drawn by its pack, at float_hdr's settings (look_gates); and the look and the pack
     # on a display below the scene's peak, where the tone curve, the pack's [tonemap], bends what shines.
@@ -587,9 +632,14 @@ SESSIONS = {
     # 🤖 Agent: Flat frames on any GPU: drawn per section, translucent terrain gets a pass of its own, which binds the
     # material's group anyway.
     'entity_traced': ('', {'HORIZON_SHADER_PACK': 'entity_traced', 'HORIZON_FLAT_DRAWS': '1'}, ['entities'], False),
+    'features': ('', {}, FEATURE_SCENES, False),
+    'features_oit': ('', {}, FEATURE_SCENES, False),
 }
 # 🤖 Agent: The sessions whose entities stand over water, translucent terrain drawn after them.
 OVER_WATER = ('entity_traced',)
+# 🤖 Agent: The sessions drawn with Improved Transparency, each with the one that draws the same without it: the two
+# must differ (session_checks), since a device that can't run it draws without it.
+OIT = {'oit': 'vanilla', 'float_oit': 'float_hdr', 'features_oit': 'features'}
 # 🤖 Agent: The sessions drawn with GPU pass timing on, which draws the sky in a timed pass of its own.
 TIMED = ('world_pack_timed',)
 # 🤖 Agent: The session a pack's pictures are held against in scenes the usual one (session_checks) doesn't shoot.
@@ -678,6 +728,9 @@ def run_session(name, label, bin_dir, out, env_base, args):
     if name.startswith('entity_'):
         # 🤖 Agent: The items scene's light.
         (folder / 'horizon-extras.txt').write_text('dynamicLights:true\n')
+    if 'crack' in scenes:
+        # 🤖 Agent: The dust a block being broken sheds each tick, somewhere else on it in each run.
+        (folder / 'horizon-extras.txt').write_text('hideBlockParticles:true\n')
     if pack:
         _, cut, unused = SAMPLE_PACKS.get(pack) or (None, None, None)
         shutil.copytree(pack_dir(pack, label), folder / 'shaderpacks' / pack)
@@ -691,7 +744,7 @@ def run_session(name, label, bin_dir, out, env_base, args):
     started = time.monotonic()
     try:
         game.launch()
-        if name in ('oit', 'float_oit'):
+        if name in OIT:
             # 🤖 Agent: Old unversioned options run through the graphics-mode migration, which resets this switch.
             game.ctl('options-set', 'improvedTransparency', 'true')
             option = game.ctl('options-get', 'improvedTransparency')
@@ -703,6 +756,8 @@ def run_session(name, label, bin_dir, out, env_base, args):
             game.command(f'fill {EX - 5} {Y - 1} {EZ - 1} {EX + 5} {Y - 1} {EZ + 1} minecraft:water')
         if 'end_sky' in scenes:
             prepare_end(game)
+        if 'crack' in scenes:
+            prepare_features(game)
         if name in TIMED:
             game.ctl('gpu-passes', 'on')
         for scene in scenes:
@@ -752,7 +807,7 @@ def session_checks(shots, sessions, label='change'):
                     problems.append(f'{prefix}.{scene}: HDR output was {"off" if on else "on"}')
         # 🤖 Agent: the pack's pictures against the same scenes without it: vanilla's, or with HDR on hdr_toggle's
         # first shots (the same settings), sidecars included; PLAIN's where that session doesn't shoot the scene.
-        without = 'float_hdr' if name == 'float_oit' else ('hdr_toggle' if hdr else 'vanilla')
+        without = OIT.get(name, 'hdr_toggle' if hdr else 'vanilla')
         # 🤖 Agent: Not the look's pack, whose pictures are meant to be the ones without it (look_gates); the load
         # line below says it ran.
         if 'HORIZON_SHADER_PACK' in extra and name not in LOOK_PAIRS:
@@ -789,9 +844,14 @@ def session_checks(shots, sessions, label='change'):
         pairs = [(shots / f'{without}.{s}{x}', shots / f'{name}.{s}{x}')
                  for s in scenes for x in ('.png', '-hdr.png')]
         pairs = [(a, b) for a, b in pairs if a.exists() and b.exists()]
-        if name in ('oit', 'float_oit') and without in sessions and pairs and all(
+        if name in OIT and without in sessions and pairs and all(
                 compare(a, b, None) is None for a, b in pairs):
             problems.append(f'{name}: the same as without Improved Transparency: it didn\'t run')
+        # 🤖 Agent: and each of FEATURES is in its picture. A missing shot is reported above.
+        for scene in (s for s in scenes if s in FEATURES):
+            plain, shown = shots / f'{name}.{FEATURES[scene]}.png', shots / f'{name}.{scene}.png'
+            if plain.exists() and shown.exists() and compare(plain, shown, None) is None:
+                problems.append(f'{name}.{scene}: the same as {FEATURES[scene]}: it wasn\'t drawn')
     return problems
 
 
@@ -1143,8 +1203,10 @@ def main():
     unknown = [s for s in sessions if s not in SESSIONS]
     if unknown:
         sys.exit(f'unknown sessions: {unknown}')
-    # 🤖 Agent: Without the session it is held to, look_gates would skip the pack's.
-    alone = [f'{p} needs {LOOK_PAIRS[p]}' for p in sessions if p in LOOK_PAIRS and LOOK_PAIRS[p] not in sessions]
+    # 🤖 Agent: Without the session it is held to, look_gates would skip the pack's, and session_checks whether
+    # Improved Transparency ran.
+    needs = LOOK_PAIRS | OIT
+    alone = [f'{s} needs {needs[s]}' for s in sessions if s in needs and needs[s] not in sessions]
     if alone:
         sys.exit(f'--sessions leaves out a session another is held to: {", ".join(alone)}')
     base = base_revision(args.base)

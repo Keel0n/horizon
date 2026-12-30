@@ -66,6 +66,113 @@ fn item_replace_jukebox_accepts_music_disc_cat() {
     });
 }
 
+/// `SetItemCountFunction` takes any `ContextIntProvider`, and `Registry.byNameCodec` reads a type
+/// without a namespace as `minecraft`'s.
+#[test]
+#[ignore = "daily"]
+fn item_modify_reads_binomial_counts_and_types_without_a_namespace() {
+    with_game(|game| {
+        assert!(game.run_command("setblock 4 200 4 chest"));
+        for (modifier, count) in [
+            (r#"{type:"set_count",count:5}"#, 5),
+            (
+                r#"{type:"minecraft:set_count",count:{type:"minecraft:binomial",n:10,p:1.0}}"#,
+                10,
+            ),
+            (
+                r#"{type:"set_count",count:{type:"uniform",min:{type:"binomial",n:7,p:1.0},max:7}}"#,
+                7,
+            ),
+            (
+                r#"{type:"set_count",count:{type:"conditional",condition:{type:"all_of",terms:[]},on_true:7,on_false:3}}"#,
+                7,
+            ),
+            (
+                r#"{type:"set_count",count:{type:"number_dispatcher",cases:[{condition:{type:"any_of",terms:[]},value:7}],default:3}}"#,
+                3,
+            ),
+            (
+                r#"{type:"set_count",count:{type:"weighted_list",distribution:[{data:7,weight:1}]}}"#,
+                7,
+            ),
+            (r#"{type:"set_count",count:{type:"constant",value:3}}"#, 3),
+        ] {
+            assert!(
+                game.run_command("item replace block 4 200 4 container.0 with minecraft:stone")
+            );
+            assert!(game.run_command(&format!("item modify block 4 200 4 container.0 {modifier}")));
+            assert_eq!(
+                game.slot_get(&Slot::Block([4, 200, 4], 0)).map(|s| s.count),
+                Some(count),
+                "{modifier}"
+            );
+        }
+    });
+}
+
+/// `LimitCount` and `SetItemDamageFunction` take any number provider, and one that divides by zero
+/// reads as 0. A bound Horizon can't evaluate keeps the stack.
+#[test]
+#[ignore = "daily"]
+fn item_modify_limits_and_damages_by_number_providers() {
+    let three = r#"{type:"minecraft:constant",value:3}"#;
+    let twenty = r#"{type:"minecraft:constant",value:20}"#;
+    let half = r#"{type:"minecraft:constant",value:0.5}"#;
+    let zero = r#"{type:"minecraft:div",left:1,right:0}"#;
+    let stored = r#"{type:"minecraft:storage",storage:"test:numbers",path:"a"}"#;
+    let picked = format!(
+        r#"{{type:"conditional",condition:{{type:"any_of",terms:[]}},on_true:5,on_false:{three}}}"#
+    );
+    let limit = |limit: &str| format!(r#"{{type:"minecraft:limit_count",limit:{limit}}}"#);
+    let damage = |damage: &str| format!(r#"{{type:"minecraft:set_damage",damage:{damage}}}"#);
+    with_game(|game| {
+        assert!(game.run_command("setblock 4 200 4 chest"));
+        for (item, modifier, expected) in [
+            ("stone 10", limit("{max:3}"), (3, 0)),
+            ("stone 10", limit("{min:20}"), (20, 0)),
+            ("stone 10", limit("{min:4,max:16}"), (10, 0)),
+            ("stone 10", limit("{min:20,max:5}"), (20, 0)),
+            ("stone 10", limit(&format!("{{max:{three}}}")), (3, 0)),
+            ("stone 10", limit(&format!("{{min:{twenty}}}")), (20, 0)),
+            ("stone 10", limit(&format!("{{max:{picked}}}")), (3, 0)),
+            (
+                "stone 10",
+                limit(&format!(r#"{{max:{{type:"add",inputs:[{picked}]}}}}"#)),
+                (3, 0),
+            ),
+            ("stone 10", limit(&format!("{{max:{zero}}}")), (0, 0)),
+            ("stone 10", limit(&format!("{{max:{stored}}}")), (10, 0)),
+            ("iron_sword", damage("0.5"), (1, 125)),
+            ("iron_sword", damage("{min:0.5,max:0.5}"), (1, 125)),
+            ("iron_sword", damage(half), (1, 125)),
+            (
+                "iron_sword",
+                damage(&format!(r#"{{type:"uniform",min:{half},max:{half}}}"#)),
+                (1, 125),
+            ),
+            (
+                "iron_sword",
+                damage(r#"{type:"minecraft:mul",inputs:[0.5,1.0]}"#),
+                (1, 125),
+            ),
+            (
+                "iron_sword",
+                damage(r#"{type:"minecraft:div",left:1.0,right:0.0}"#),
+                (1, 250),
+            ),
+        ] {
+            assert!(game.run_command(&format!(
+                "item replace block 4 200 4 container.0 with minecraft:{item}"
+            )));
+            assert!(game.run_command(&format!("item modify block 4 200 4 container.0 {modifier}")));
+            let found = game
+                .slot_get(&Slot::Block([4, 200, 4], 0))
+                .map(|s| (s.count, s.damage));
+            assert_eq!(found.unwrap_or_default(), expected, "{modifier}");
+        }
+    });
+}
+
 #[test]
 #[ignore = "daily"]
 fn loot_empty_replace_jukebox_preserves_music_disc_13() {
@@ -582,6 +689,75 @@ fn block_container_takes_hotbar_and_inventory_slot_names() {
     });
 }
 
+/// `AbstractChestBoat.getSlot` and `AbstractMinecartContainer.getSlot` are both
+/// `getChestVehicleSlot`: any slot id below the container's size.
+#[test]
+#[ignore = "daily"]
+fn chest_boats_and_container_carts_take_commands_by_slot_id() {
+    with_game(|game| {
+        for kind in ["oak_chest_boat", "chest_minecart"] {
+            assert!(game.run_command(&format!(
+                "summon {kind} 4.5 200 4.5 {{NoGravity:1b,Tags:[\"{kind}\"]}}"
+            )));
+            let target = format!("@e[tag={kind},limit=1]");
+            for (slot, item) in [
+                ("contents", "stone"),
+                ("hotbar.1", "dirt"),
+                ("inventory.0", "sand"),
+                ("container.26", "gravel"),
+            ] {
+                assert!(
+                    game.run_command(&format!("item replace entity {target} {slot} with {item}")),
+                    "{kind} {slot}"
+                );
+            }
+            for (slot, item) in [(0, "stone"), (1, "dirt"), (9, "sand"), (26, "gravel")] {
+                assert!(
+                    game.run_command(&format!(
+                        "execute if items entity {target} container.{slot} {item}"
+                    )),
+                    "{kind} {slot}"
+                );
+            }
+            assert!(
+                !game.run_command(&format!(
+                    "item replace entity {target} container.27 with stone"
+                )),
+                "{kind}"
+            );
+            // LootCommand.setSlots counts on from slot id 0: stone and dirt go.
+            assert!(game.run_command(&format!(
+                "loot replace entity {target} contents 2 loot {{\"pools\":[]}}"
+            )));
+            for slot in [0, 1] {
+                assert!(
+                    !game.run_command(&format!(
+                        "execute if items entity {target} container.{slot} *"
+                    )),
+                    "{kind} {slot}"
+                );
+            }
+        }
+        // An edit under an open menu reaches the boat a save reads.
+        let boat = game.boats.iter().position(|b| b.chest).unwrap();
+        game.open_chest_boat_container(boat);
+        assert!(game.run_command(
+            "item replace entity @e[tag=oak_chest_boat,limit=1] contents with diamond"
+        ));
+        assert_eq!(
+            game.boats[boat].items[0]
+                .as_ref()
+                .map(|s| s.item.to_string()),
+            Some("minecraft:diamond".into())
+        );
+        // A plain boat holds nothing.
+        assert!(game.run_command("summon oak_boat 8.5 200 8.5 {NoGravity:1b,Tags:[\"plain\"]}"));
+        assert!(
+            !game.run_command("item replace entity @e[tag=plain,limit=1] container.0 with stone")
+        );
+    });
+}
+
 #[test]
 #[ignore = "daily"]
 fn decorated_pot_is_a_one_slot_container_for_commands() {
@@ -617,4 +793,340 @@ fn item_replace_into_a_stands_armor_star_reaches_the_head() {
             Some("minecraft:stone_brick_wall".into())
         );
     });
+}
+
+fn comparator_pending(game: &Game<'_>) -> bool {
+    use horizon_core::{position::BlockPos, ticks::TickTypeId};
+    let state = game.world.block(5, 200, 4);
+    let kind = TickTypeId(u32::from(game.res.behaviours().block(state).0));
+    game.block_ticks
+        .blocks
+        .has_scheduled(BlockPos::new(5, 200, 4), kind)
+}
+
+fn beside_comparator(game: &mut Game<'_>, block: &str) {
+    assert!(game.run_command("setblock 5 199 4 stone"));
+    assert!(game.run_command(&format!("setblock 4 200 4 {block}")));
+    assert!(game.run_command("setblock 5 200 4 comparator[facing=west]"));
+    assert!(!comparator_pending(game));
+}
+
+#[test]
+#[ignore = "daily"]
+fn block_command_hopper_replacement_leaves_comparator_asleep() {
+    with_game(|game| {
+        beside_comparator(game, "hopper");
+        assert!(game.run_command(
+            r#"setblock 8 200 4 chest{Items:[{Slot:0b,id:"minecraft:stone",count:99}]}"#
+        ));
+        assert_eq!(
+            game.slot_get(&Slot::Block([8, 200, 4], 0)).unwrap().count,
+            99
+        );
+        assert!(
+            game.run_command(
+                "item replace block 4 200 4 container.0 from block 8 200 4 container.0"
+            )
+        );
+        assert_eq!(
+            game.slot_get(&Slot::Block([4, 200, 4], 0)).unwrap().count,
+            64
+        );
+        assert!(!comparator_pending(game));
+    });
+}
+
+const LOADED_FURNACE: &str = r#"furnace{Items:[{Slot:0b,id:"minecraft:stone",count:1}]}"#;
+
+#[test]
+#[ignore = "daily"]
+fn block_command_same_furnace_input_leaves_comparator_asleep() {
+    with_game(|game| {
+        beside_comparator(game, LOADED_FURNACE);
+        assert!(game.run_command("item replace block 4 200 4 container.0 with stone 64"));
+        assert_eq!(
+            game.slot_get(&Slot::Block([4, 200, 4], 0)).unwrap().count,
+            64
+        );
+        assert!(!comparator_pending(game));
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn block_command_loot_insert_wakes_furnace_comparator() {
+    with_game(|game| {
+        beside_comparator(game, LOADED_FURNACE);
+        assert!(game.run_command(r#"loot insert 4 200 4 loot {"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:coal"}]}]}"#));
+        let fuel = game.slot_get(&Slot::Block([4, 200, 4], 1)).unwrap();
+        assert_eq!(fuel.item.as_ref(), "minecraft:coal");
+        assert!(comparator_pending(game));
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn block_command_furnace_output_wakes_the_hopper_below() {
+    with_game(|game| {
+        let below = (4, 199, 4);
+        assert!(game.run_command("setblock 4 199 4 hopper"));
+        beside_comparator(game, "furnace");
+        game.world.block_entities.sleep(below);
+        assert!(game.run_command("item replace block 4 200 4 container.2 with stone"));
+        assert!(!game.world.block_entities.is_asleep(&below));
+        assert!(!comparator_pending(game));
+        game.tick_hopper(below);
+        let taken = game.slot_get(&Slot::Block([4, 199, 4], 0)).unwrap();
+        assert_eq!(taken.item.as_ref(), "minecraft:stone");
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn block_command_full_matching_hopper_tracks_loot_and_signals() {
+    with_game(|game| {
+        beside_comparator(game, "hopper");
+        for slot in 0..5 {
+            assert!(game.run_command(&format!(
+                "item replace block 4 200 4 container.{slot} with stone 64"
+            )));
+        }
+        assert!(!comparator_pending(game));
+        assert!(game.run_command("scoreboard objectives add drops dummy"));
+        game.run_command(r#"execute store result score #r drops run loot insert 4 200 4 loot {"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:stone"}]}]}"#);
+        assert_eq!(game.score.board.score("#r", "drops").unwrap().value, 1);
+        for slot in 0..5 {
+            assert_eq!(
+                game.slot_get(&Slot::Block([4, 200, 4], slot))
+                    .unwrap()
+                    .count,
+                64
+            );
+        }
+        assert!(comparator_pending(game));
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn block_command_only_signals_the_addressed_chest_half() {
+    with_game(|game| {
+        assert!(game.run_command("setblock 4 200 5 chest[facing=east,type=right]"));
+        beside_comparator(game, "chest[facing=east,type=left]");
+        assert_eq!(game.chest_other_half((4, 200, 4)), Some((4, 200, 5)));
+        assert!(game.run_command("item replace block 4 200 5 container.0 with stone 64"));
+        assert!(!comparator_pending(game));
+        assert!(game.run_command(r#"loot insert 4 200 5 loot {"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:coal"}]}]}"#));
+        assert!(!comparator_pending(game));
+        assert!(game.run_command("item replace block 4 200 4 container.0 with stone 64"));
+        assert!(comparator_pending(game));
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn block_command_loads_only_the_name_and_lock_the_entity_supports() {
+    with_game(|game| {
+        assert!(game.run_command("setblock 4 199 4 stone"));
+        for (block, name, lock) in [
+            ("campfire", false, false),
+            ("jukebox", false, false),
+            ("bell", false, false),
+            ("chiseled_bookshelf", false, false),
+            ("player_head", false, false),
+            ("white_banner", true, false),
+            ("enchanting_table", true, false),
+            ("command_block", true, false),
+            ("beacon", true, true),
+            ("chest", true, true),
+        ] {
+            assert!(
+                game.run_command(&format!("setblock 4 200 4 {block}")),
+                "{block}"
+            );
+            assert!(
+                game.run_command(
+                    r#"data merge block 4 200 4 {CustomName:"Test",lock:{items:"minecraft:stick"}}"#
+                ),
+                "{block}"
+            );
+            let tag = game.block_entity_nbt([4, 200, 4]).unwrap();
+            assert_eq!(tag.get("CustomName").is_some(), name, "{block} name");
+            assert_eq!(tag.get("lock").is_some(), lock, "{block} lock");
+        }
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn command_copy_limits_base_containers_and_shelves() {
+    with_game(|game| {
+        assert!(game.run_command(
+            r#"setblock 8 200 4 chest{Items:[{Slot:0b,id:"minecraft:stone",count:99}]}"#
+        ));
+        for block in [
+            "chest",
+            "trapped_chest",
+            "barrel",
+            "shulker_box",
+            "dispenser",
+            "dropper",
+            "crafter",
+            "brewing_stand",
+            "oak_shelf",
+        ] {
+            assert!(game.run_command(&format!("setblock 4 200 4 {block}")));
+            assert!(game.run_command(
+                "item replace block 4 200 4 container.0 from block 8 200 4 container.0"
+            ));
+            let stored = game.slot_get(&Slot::Block([4, 200, 4], 0)).unwrap();
+            assert_eq!(stored.count, 64, "{block}");
+        }
+        assert_eq!(
+            game.slot_get(&Slot::Block([8, 200, 4], 0)).unwrap().count,
+            99
+        );
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn shelf_command_writes_post_an_activation_per_set_changed() {
+    use crate::game::sculk::TEST_POSTED_EVENTS;
+    with_game(|game| {
+        assert!(game.run_command("setblock 4 200 4 oak_shelf"));
+        let insert = r#"loot insert 4 200 4 loot {"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:stone"}]}]}"#;
+        // An empty slot calls setItem then blockDistribute's setChanged.
+        // Merging grows the existing stack and only calls the latter.
+        for (command, expected) in [
+            (insert, 2),
+            (insert, 1),
+            ("item replace block 4 200 4 container.0 with coal", 1),
+        ] {
+            TEST_POSTED_EVENTS.with(|events| *events.borrow_mut() = Some(Vec::new()));
+            assert!(game.run_command(command));
+            let events = TEST_POSTED_EVENTS.with(|events| events.borrow_mut().take().unwrap());
+            let activations = events
+                .iter()
+                .filter(|(event, pos, _)| {
+                    *event == "minecraft:block_activate" && *pos == [4.5, 200.5, 4.5]
+                })
+                .count();
+            assert_eq!(activations, expected, "{command}");
+        }
+    });
+}
+
+const INNER: &str = r#"{type:"contents",component:"container",slot_source:{type:"slot_range",slots:"container.0"}}"#;
+
+#[test]
+#[ignore = "daily"]
+fn empty_contents_selection_leaves_the_parent_untouched() {
+    with_game(|game| {
+        beside_comparator(
+            game,
+            r#"chest{Items:[{Slot:0b,id:"minecraft:stone",count:99}]}"#,
+        );
+        let slot = Slot::Block([4, 200, 4], 0);
+        let before = game.slot_get(&slot).unwrap();
+        assert_eq!(before.count, 99);
+        assert!(!game.run_command(&format!(
+            r#"item modify block 4 200 4 {INNER} {{type:"minecraft:set_count",count:7}}"#
+        )));
+        assert_eq!(game.slot_get(&slot).unwrap(), before);
+        assert!(!comparator_pending(game));
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn nested_edits_preserve_oversized_parents_without_signalling() {
+    use crate::game::sculk::TEST_POSTED_EVENTS;
+    with_game(|game| {
+        assert!(game.run_command("setblock 5 199 4 stone"));
+        for block in ["chest", "hopper", "furnace", "oak_shelf"] {
+            assert!(game.run_command(&format!(
+                r#"setblock 4 200 4 {block}{{Items:[{{Slot:0b,id:"minecraft:stone",count:99}}]}}"#
+            )));
+            assert!(game.run_command("setblock 5 200 4 comparator[facing=west]"));
+            assert!(!comparator_pending(game));
+            let slot = Slot::Block([4, 200, 4], 0);
+            assert_eq!(game.slot_get(&slot).unwrap().count, 99, "{block}");
+            TEST_POSTED_EVENTS.with(|events| *events.borrow_mut() = Some(Vec::new()));
+            for (command, expected) in [
+                (
+                    format!("item replace block 4 200 4 {INNER} with diamond"),
+                    1,
+                ),
+                (
+                    format!(
+                        r#"item modify block 4 200 4 {INNER} {{type:"minecraft:set_count",count:7}}"#
+                    ),
+                    7,
+                ),
+            ] {
+                assert!(game.run_command(&command), "{block}: {command}");
+                let parent = game.slot_get(&slot).unwrap();
+                assert_eq!(parent.count, 99, "{block}");
+                let inner = &parent.data().unwrap().container[0].1;
+                assert_eq!(inner.item.as_ref(), "minecraft:diamond");
+                assert_eq!(inner.count, expected);
+                assert!(!comparator_pending(game), "{block}");
+            }
+            let events = TEST_POSTED_EVENTS.with(|events| events.borrow_mut().take().unwrap());
+            assert!(
+                !events
+                    .iter()
+                    .any(|(event, _, _)| *event == "minecraft:block_activate")
+            );
+            assert!(game.run_command("setblock 5 200 4 air"));
+        }
+
+        game.player = Some(
+            horizon_client::motion::PlayerMotion::new(
+                game.motion,
+                horizon_core::geometry::Vec3::new(4.5, 200.0, 4.5),
+            )
+            .unwrap(),
+        );
+        game.ender_items = vec![None; 27];
+        game.ender_items[0] = Some(horizon_client::items::ItemStack::new("minecraft:stone", 99));
+        let ender = INNER.replace("container.0", "enderchest.0");
+        assert!(game.run_command(&format!("item replace entity @s {ender} with diamond")));
+        let parent = game.slot_get(&Slot::Ender(0)).unwrap();
+        assert_eq!(parent.count, 99);
+        assert_eq!(
+            parent.data().unwrap().container[0].1.item.as_ref(),
+            "minecraft:diamond"
+        );
+    });
+}
+
+/// `AbstractFurnaceBlockEntity.setItem` calls `setChanged` only for the input
+/// slot, so writing the fuel or result slot leaves a comparator asleep.
+#[test]
+#[ignore = "daily"]
+fn item_replace_furnace_fuel_and_result_leave_the_comparator() {
+    for kind in ["furnace", "blast_furnace", "smoker"] {
+        with_game(|game| {
+            beside_comparator(game, kind);
+            for (slot, item) in [(1, "lava_bucket 1"), (2, "raw_iron 9")] {
+                assert!(game.run_command(&format!(
+                    "item replace block 4 200 4 container.{slot} with minecraft:{item}"
+                )));
+                assert!(!comparator_pending(game), "{kind} slot {slot}: the write");
+                for tick in 0..4 {
+                    game.tick_furnace((4, 200, 4)).unwrap();
+                    assert!(!comparator_pending(game), "{kind} slot {slot}: tick {tick}");
+                }
+            }
+            // The input slot does call `setChanged`.
+            assert!(
+                game.run_command(
+                    "item replace block 4 200 4 container.0 with minecraft:raw_iron 1"
+                )
+            );
+            assert!(comparator_pending(game), "{kind}: input");
+        });
+    }
 }

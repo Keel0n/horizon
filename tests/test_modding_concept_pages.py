@@ -155,6 +155,49 @@ class ConceptPages(unittest.TestCase):
         text = "```markdown\n[example](missing.md)\n```\n\nInline `[x](gone.md)` code.\n"
         pages.validate(text, "concepts/parts/a-item.md", self.src, {})
 
+    def test_existing_targets_outside_the_book_are_not_linked_or_included(self):
+        src = self.src / "book"
+        src.mkdir()
+        (self.src / "outside.md").write_text("# Outside\n")
+        for text in ("[page](%2e%2e/outside.md)", "[ref]: <../outside.md>", "{{#include ../outside.md}}",
+                     "{{#rustdoc_include  ../outside.md}}", "{{#playground ../outside.md editable no_run}}",
+                     "{{#playpen ../outside.md}}", "{{#include ../outside.md extra}}"):
+            with self.subTest(text=text), self.assertRaisesRegex(AssertionError, "outside the book"):
+                pages.validate(text, "chapter.md", src, {})
+
+    def test_file_directives_use_the_first_argument_and_the_original_path(self):
+        (self.src / "example.rs").write_text("// ANCHOR: demo\n// ANCHOR_END: demo\n")
+        (self.src / "folder").mkdir()
+        pages.validate("{{#include folder/../example.rs:demo}}", "chapter.md", self.src, {})
+        for prefix in ("example.rs/..", "folder/missing/../..", "missing/../folder/.."):
+            with self.subTest(prefix=prefix), self.assertRaisesRegex(AssertionError, "missing include"):
+                pages.validate("{{#include " + prefix + "/example.rs}}", "chapter.md", self.src, {})
+        for directive in ("include example.rs:demo extra", "rustdoc_include example.rs:1:2 extra",
+                          "playground example.rs editable no_run", "playpen example.rs ignore"):
+            with self.subTest(directive=directive):
+                pages.validate("{{#" + directive + "}}", "chapter.md", self.src, {})
+                missing = directive.replace("example.rs", "missing/../example.rs")
+                with self.assertRaisesRegex(AssertionError, "missing include"):
+                    pages.validate("{{#" + missing + "}}", "chapter.md", self.src, {})
+        (self.src / "absent.rs extra").touch()
+        with self.assertRaisesRegex(AssertionError, "missing include"):
+            pages.validate("{{#include absent.rs extra}}", "chapter.md", self.src, {})
+        with self.assertRaisesRegex(AssertionError, "unquoted filename"):
+            pages.validate('{{#include "example.rs"}}', "chapter.md", self.src, {})
+
+    def test_targets_are_checked_after_following_symlinks(self):
+        src = self.src / "book"
+        src.mkdir()
+        outside = self.src / "outside.md"
+        outside.write_text("# Outside\n")
+        try:
+            (src / "alias.md").symlink_to(outside)
+        except OSError as error:
+            self.skipTest(str(error))
+        for text in ("[link](alias.md)", "{{#include alias.md}}"):
+            with self.subTest(text=text), self.assertRaisesRegex(AssertionError, "outside the book"):
+                pages.validate(text, "chapter.md", src, {})
+
     def test_list_indented_fences_hide_code_and_expose_following_prose(self):
         text = (
             "# Real title\n\n"
@@ -267,6 +310,23 @@ class ConceptPages(unittest.TestCase):
     def test_explicit_heading_ids_are_untouched(self):
         self.assertEqual(list(pages.headings("# Café guide {#custom-id}\n")),
                          [("Café guide", "custom-id")])
+
+    def test_atx_closing_hashes_and_indentation_match_mdbook(self):
+        for line in ("## Landing", "## Landing ##", "  ## Landing", "   ## Landing   ###   "):
+            with self.subTest(line=line):
+                self.assertEqual(list(pages.headings(line + "\n")), [("Landing", "landing")])
+        # Four spaces is an indented code block, not a heading.
+        self.assertEqual(list(pages.headings("    ## Landing\n")), [])
+        # A hash inside the title is not a closing sequence; one after whitespace is.
+        self.assertEqual(list(pages.headings("## C# notes ##\n## Landing #tag\n## Café ##\n")),
+                         [("C# notes", "c-notes"), ("Landing #tag", "landing-tag"), ("Café", "café")])
+        # Explicit IDs survive a closing sequence on either side of them.
+        self.assertEqual(list(pages.headings("## Landing ## {#custom}\n## Dock {#dock} ##\n")),
+                         [("Landing", "custom"), ("Dock", "dock")])
+        # Duplicates count across the equivalent forms, and fenced examples stay hidden.
+        text = "# Duplicate\n# Duplicate ##\n  # Duplicate\n\n```\n## Fenced ##\n```\n"
+        self.assertEqual([slug for _, slug in pages.headings(text)],
+                         ["duplicate", "duplicate-1", "duplicate-2"])
 
     def test_existing_ascii_slugs_are_byte_identical(self):
         text = "# Hello, World!\n\n## foo_bar-baz 42\n\n# Duplicate\n\n# Duplicate\n"

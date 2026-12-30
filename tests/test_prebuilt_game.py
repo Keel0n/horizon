@@ -60,7 +60,50 @@ def write_build_data(root: Path, identity: dict | None = None, commit: str = COM
     (root / prebuilt_game.IDENTITY).write_text(json.dumps({"slices": slices, **(identity or {}), "commit": commit}))
 
 
+class SdkReleaseNotesTests(unittest.TestCase):
+    def test_release_notes_cli_keeps_distinct_guidance_in_inventory_order_as_literal_text(self):
+        previous = "b" * 40
+        one = {"ids": ["hook:z", "hook:a"], "why": "First\n```\n# heading", "migrate": "$(touch unsafe)"}
+        two = {"ids": ["hook:z"], "why": "Second", "migrate": "Use `last`."}
+        surface = {"previous": previous, "notes": [one, one, two, {"ids": ["hook:b"], "why": "Only why"}]}
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "sdk.json").write_text(json.dumps({"build": {"commit": COMMIT}, "surface": surface}))
+            body = subprocess.check_output([sys.executable, prebuilt_game.__file__, "release-notes", root, COMMIT],
+                                           cwd=root, text=True)
+            self.assertIn(f"signed for sdk-{COMMIT}", body)
+            self.assertIn(f"since `sdk-{previous}`", body)
+            self.assertIn("    Items: hook:z, hook:a\n    Why: First\n    ```\n    # heading\n"
+                          "    Migrate: $(touch unsafe)\n", body)
+            self.assertEqual(body.count("First"), 1)
+            self.assertLess(body.index("First"), body.index("Second"))
+            self.assertLess(body.index("Use `last`."), body.index("Only why"))
+            self.assertEqual(body.count("Migrate:"), 2)
+            with self.assertRaisesRegex(SystemExit, "commit"):
+                prebuilt_game.release_notes(root, previous)
+
+    def test_first_sdk_and_body_limit(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            index = {"build": {"commit": COMMIT}, "surface": {}}
+            (root / "sdk.json").write_text(json.dumps(index))
+            self.assertNotIn("since", prebuilt_game.release_notes(root, COMMIT))
+            index["surface"] = {"previous": "b" * 40, "notes": [{"ids": ["hook:x"], "why": "界" * 60_000}]}
+            (root / "sdk.json").write_text(json.dumps(index))
+            body = prebuilt_game.release_notes(root, COMMIT)
+            self.assertIn("surface.notes", body)
+            self.assertLess(len(body.encode()), 125_000)
+
+
 class StageToolTests(unittest.TestCase):
+    def test_native_toolchain_only_applies_to_the_requested_source_pass(self):
+        tool = Path("explicit")
+        with sdk_environment(HORIZON_SDK_STAGE_TOOLCHAIN="stable-aarch64-apple-darwin"):
+            self.assertEqual(prebuilt_game.stage_command(None)[:3], ["cargo", "+stable-aarch64-apple-darwin", "run"])
+            self.assertEqual(prebuilt_game.stage_command(tool), [str(tool.resolve())])
+        with sdk_environment(HORIZON_SDK_STAGE_TOOLCHAIN=""):
+            self.assertEqual(prebuilt_game.stage_command(None)[:2], ["cargo", "run"])
+
     def test_tracked_blobs_drains_tar_padding_before_waiting_for_git(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -594,6 +637,19 @@ class AllocatorSelectionTests(unittest.TestCase):
         self.assertEqual(prebuilt_game.cargo_features(False, "linux"), [])
         self.assertEqual(prebuilt_game.cargo_features(True, "linux"), ["--no-default-features"])
 
+    def test_the_sdk_builds_split_crates_as_one_unit(self):
+        manifest = """
+            [profile.release]
+            codegen-units = 1
+            [profile.release.package.big-game]
+            codegen-units = 16
+            [profile.release.package.tool]
+            opt-level = 3
+            [profile.fast.package.other]
+            codegen-units = 16
+        """
+        self.assertEqual(prebuilt_game.one_unit(manifest), ["--config", "profile.release.package.big-game.codegen-units=1"])
+
     def test_build_uses_explicit_host_target_and_target_dynamic_flags(self):
         class Captured(Exception):
             pass
@@ -611,9 +667,11 @@ class AllocatorSelectionTests(unittest.TestCase):
             raise Captured
 
         commands, lto = [], []
+        staged = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (staged / "Cargo.toml").write_text("[profile.release.package.only-in-the-staged-copy]\ncodegen-units = 16\n")
         # The timing report only when the workflow asks for one (dry runs): writing it can fail a build that compiled.
         for timings, server in ((None, False), ("1", False), (None, True)):
-            with patch.object(prebuilt_game, "stage", return_value=Path("staged")), \
+            with patch.object(prebuilt_game, "stage", return_value=staged), \
                  patch.object(prebuilt_game, "head", return_value="fixture-commit"), \
                  patch.object(prebuilt_game, "rustc_host", return_value="fixture-host"), \
                  patch.object(prebuilt_game, "run", side_effect=capture), \
@@ -635,6 +693,8 @@ class AllocatorSelectionTests(unittest.TestCase):
         self.assertNotIn(prebuilt_game.OFFICIAL, server)
         for command in (client, server):
             self.assertIn("horizon-mod-wasm/sdk-render", command)
+            # The settings come from the copy Cargo builds, not from uncommitted edits in the checkout.
+            self.assertIn("profile.release.package.only-in-the-staged-copy.codegen-units=1", command)
         # An rlib root would make the parts' own crates bitcode only (`-C linker-plugin-lto`), which rustc refuses with
         # prefer-dynamic on Windows; the server's dylib-only build keeps the profile as it is.
         self.assertEqual(lto, ["false", "false", "fat-sentinel"])
@@ -1230,6 +1290,11 @@ class PublicationInventoryTests(unittest.TestCase):
                     with self.subTest(field=field), self.assertRaisesRegex(SystemExit, "wrong build"):
                         prebuilt_game.validate_release(dist, commit)
                 (out / prebuilt_game.IDENTITY).write_bytes(original)
+                repack(target, suffix)
+                # A failure in the last leg must still reject an otherwise valid release.
+                target, suffix = SDK_LEGS[-1]
+                out = packages[target, suffix]
+                original = (out / prebuilt_game.IDENTITY).read_bytes()
                 changed = out / "patches/fix/src/lib.rs"
                 changed.write_text("pub fn changed() {}\n")
                 identity = json.loads(original)

@@ -66,11 +66,11 @@ fn documented_switches_do_not_consume_the_following_option() {
             "{switch}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        if switch == "--launch-api" {
-            let reply: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-            assert!(reply["launch_api"].is_string());
-        } else {
-            assert_eq!(String::from_utf8(output.stdout).unwrap(), help, "{switch}");
+        let json = || serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap();
+        match switch {
+            "--launch-api" => assert!(json()["launch_api"].is_string()),
+            "--gpu-diag" => assert!(json()["adapters"].is_array()),
+            _ => assert_eq!(String::from_utf8_lossy(&output.stdout), help, "{switch}"),
         }
     }
     std::fs::remove_dir_all(dir).unwrap();

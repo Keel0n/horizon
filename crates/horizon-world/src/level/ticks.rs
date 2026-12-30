@@ -70,11 +70,14 @@ pub struct Ticks {
 /// A tick scheduled while `Ticks::capture` is set.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CapturedTick {
-    pub fluid: bool,
-    /// `BlockId` for block ticks, `FluidKind` for fluid ticks.
-    pub kind: u32,
+    pub kind: CapturedTickKind,
     pub pos: BlockPos,
     pub delay: i32,
+}
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum CapturedTickKind {
+    Block(BlockId),
+    Fluid(FluidKind),
 }
 impl Default for Ticks {
     fn default() -> Self {
@@ -110,6 +113,11 @@ impl Ticks {
     pub fn shrink_to_fit(&mut self) {
         self.blocks.shrink_to_fit();
         self.fluids.shrink_to_fit();
+    }
+    /// Gives back room far above what the chunks here now call for.
+    pub fn trim(&mut self) {
+        self.blocks.trim();
+        self.fluids.trim();
     }
     /// Wake parked deferred block and fluid ticks across all loaded chunks.
     pub fn wake_deferred(&mut self) {
@@ -401,8 +409,7 @@ impl Ticks {
         let pos = self.stored(pos);
         if let Some(captured) = &mut self.capture {
             captured.push(CapturedTick {
-                fluid: false,
-                kind: u32::from(block.0),
+                kind: CapturedTickKind::Block(block),
                 pos,
                 delay,
             });
@@ -424,11 +431,21 @@ impl Ticks {
         fluid: FluidKind,
         delay: i32,
     ) -> ScheduleResult {
+        self.schedule_fluid_priority(game_time, pos, fluid, delay, TickPriority::Normal)
+    }
+    /// [`Self::schedule_fluid`] at a saved tick's own priority.
+    pub fn schedule_fluid_priority(
+        &mut self,
+        game_time: i64,
+        pos: BlockPos,
+        fluid: FluidKind,
+        delay: i32,
+        priority: TickPriority,
+    ) -> ScheduleResult {
         let pos = self.stored(pos);
         if let Some(captured) = &mut self.capture {
             captured.push(CapturedTick {
-                fluid: true,
-                kind: fluid.tick_type_id(),
+                kind: CapturedTickKind::Fluid(fluid),
                 pos,
                 delay,
             });
@@ -438,7 +455,7 @@ impl Ticks {
             kind: TickTypeId(fluid.tick_type_id()),
             pos,
             trigger_tick: game_time.wrapping_add(i64::from(delay)),
-            priority: TickPriority::Normal,
+            priority,
             sub_tick_order: self.next_sub_tick(),
         };
         self.fluids.schedule(tick)

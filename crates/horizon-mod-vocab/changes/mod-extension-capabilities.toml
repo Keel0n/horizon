@@ -1,0 +1,19 @@
+ids = [
+    "type:BlockProviderOf",
+    "type:ItemProviderOf",
+    "type:EntityProviderOf",
+    "type:BlockExtension",
+    "type:ItemExtension",
+    "type:EntityExtension",
+    "type:BlockProviderOf.Extension",
+    "type:ItemProviderOf.Extension",
+    "type:EntityProviderOf.Extension",
+    "trait:Extension",
+    "trait:ExtensionHandler",
+    "trait:BlockExtensionProvider",
+    "trait:ItemExtensionProvider",
+    "trait:EntityExtensionProvider",
+    "macro:extension",
+]
+why = "Additive (#27537, second part): a capability whose handler trait a mod defines (Mekanism's chemical handler) is answered across native and wasm mods. The trait is marked #[mod_api::extension] and its key made with CapabilityKey::extension (or the item or entity form); the macro writes the trait's Extension form (an identity from its name, methods and Wire layouts, a proxy encoding each call, and a server making it). A provider registered with such a key is kept as itself, for its own target and wasm group, and in a crossing form (BlockExtensionProvider, ItemExtensionProvider, EntityExtensionProvider giving ExtensionHandler), carried by a new Extension case of BlockProviderOf, ItemProviderOf and EntityProviderOf. The case is marked #[wire(since = 5)]: a mod of an earlier SDK, which is every published one (revision 4 shipped in fe2aeab558, 4d72ee1512 and ee172b7b26), gets such a provider as an OwnProvider of an unknown type, which its lookups pass over, and the provider calls keep revision 4's codecs. So no wasm mod built with a published SDK is refused, and none has to be rebuilt. Keys made with new, and every mod_api key, answer exactly as before."
+migrate = "Additive. A library whose capability other mods should reach from the other target marks its handler trait #[mod_api::extension] (each method takes &self, then host: &mut dyn ServerHost, then Wire values, and answers a Wire value that is Default) and makes its key with extension instead of new; its add-ons rebuild against the trait. Nothing else changes."

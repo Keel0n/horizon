@@ -13,7 +13,7 @@ use {
     crate::{
         fluid::FluidKind,
         heightmap::HeightmapType,
-        registry::BlockStateId,
+        registry::{BlockStateId, StateSet},
         worldgen::{
             DecodeError,
             block_feature::FeatureBlockBindings,
@@ -294,7 +294,7 @@ pub enum Processor {
     Nop,
     BlockIgnore(BTreeSet<String>),
     BlockRot {
-        rottable: Option<Arc<BTreeSet<BlockStateId>>>,
+        rottable: Option<Arc<StateSet>>,
         integrity: f32,
     },
     Gravity {
@@ -302,7 +302,7 @@ pub enum Processor {
         offset: i32,
     },
     Rule(Vec<Rule>),
-    Protected(Arc<BTreeSet<BlockStateId>>),
+    Protected(Arc<StateSet>),
     Capped {
         delegate: Box<Processor>,
         limit: IntProvider,
@@ -468,7 +468,7 @@ impl Pick {
         Ok(Self {
             block: value["block"]
                 .as_str()
-                .map(|b| super::super::tags::identifier(b).map(|i| i.to_string()))
+                .map(super::super::tags::identifier)
                 .ok_or(DecodeError::Field("pick block"))??,
             picks: value["picks"]
                 .as_array()
@@ -519,7 +519,7 @@ impl Pick {
                     Tag::String(v.as_str().into())
                 })
                 .collect();
-            nbt.get_or_insert_with(Default::default)
+            nbt.get_or_insert_default()
                 .insert(list.key.as_str().into(), Tag::List(values));
         }
         BlockInfo {
@@ -563,7 +563,7 @@ impl CountCap {
                 .iter()
                 .map(|b| {
                     let b = b.as_str().ok_or(DecodeError::Field("blocks"))?;
-                    Ok(super::super::tags::identifier(b)?.to_string())
+                    super::super::tags::identifier(b)
                 })
                 .collect::<Result<_, DecodeError>>()?,
             min: count("min")?,
@@ -680,8 +680,8 @@ impl SpawnerMobs {
 /// defines holds no blocks.
 fn holder_set(
     value: &Value,
-    bindings: &FeatureBlockBindings<'_>,
-) -> Result<Arc<BTreeSet<BlockStateId>>, DecodeError> {
+    bindings: &FeatureBlockBindings,
+) -> Result<Arc<StateSet>, DecodeError> {
     let lookup = super::super::block_feature::BlockSetLookup {
         bindings,
         unknown_tags_empty: true,
@@ -737,7 +737,7 @@ impl Processor {
     fn decode(
         value: &Value,
         resources: &StructureResources,
-        bindings: &FeatureBlockBindings<'_>,
+        bindings: &FeatureBlockBindings,
     ) -> Result<Self, DecodeError> {
         let kind = value["processor_type"]
             .as_str()
@@ -826,8 +826,8 @@ impl Processor {
                     .map(|(from, to)| {
                         let to = to.as_str().ok_or(DecodeError::Field("blocks"))?;
                         Ok((
-                            super::super::tags::identifier(from)?.to_string(),
-                            super::super::tags::identifier(to)?.to_string(),
+                            super::super::tags::identifier(from)?,
+                            super::super::tags::identifier(to)?,
                         ))
                     })
                     .collect::<Result<_, DecodeError>>()?,
@@ -862,7 +862,7 @@ impl Processor {
                 value, resources, bindings,
             )?)),
             "horizon:flood_air" => {
-                Self::FloodAir(Box::new(sea_level::FloodAir::decode(resources.registry)?))
+                Self::FloodAir(Box::new(sea_level::FloodAir::decode(&resources.registry)?))
             }
             "horizon:waterlog" => Self::Waterlog,
             "horizon:waterlog_in_world_water" => Self::WaterlogInWorldWater,
@@ -885,7 +885,7 @@ impl ProcessorList {
     pub fn decode(
         json: &str,
         resources: &StructureResources,
-        bindings: &FeatureBlockBindings<'_>,
+        bindings: &FeatureBlockBindings,
     ) -> Result<Self, DecodeError> {
         // Lists name lists (a pillar's, Lithostitched's): a cycle of names
         // is refused rather than followed.
@@ -902,7 +902,7 @@ impl ProcessorList {
     fn decode_at(
         json: &str,
         resources: &StructureResources,
-        bindings: &FeatureBlockBindings<'_>,
+        bindings: &FeatureBlockBindings,
     ) -> Result<Self, DecodeError> {
         let value: Value = serde_json::from_str(json)?;
         let value = match &value {
@@ -1060,7 +1060,7 @@ fn process_block<W: PlacementContext>(
     info: BlockInfo,
     settings: &mut PlaceSettings<'_>,
 ) -> ProcessResult {
-    let registry = resources.registry;
+    let registry = &resources.registry;
     let name = |id: BlockStateId| registry.state(id).map(|s| s.name.as_str()).unwrap_or("");
     Ok(match processor {
         Processor::Nop => Some(info),
@@ -1248,21 +1248,21 @@ fn process_block<W: PlacementContext>(
         Processor::StairPillar(p) => return p.process(world, resources, info, settings),
         Processor::FloodAir(p) => return p.process(world, info),
         Processor::Waterlog => {
-            return sea_level::Waterlog::process(world, resources.registry, info, settings);
+            return sea_level::Waterlog::process(world, &resources.registry, info, settings);
         }
         Processor::KeepWorldBlock(p) => {
-            return p.process(world, resources.registry, info, settings);
+            return p.process(world, &resources.registry, info, settings);
         }
         Processor::WaterlogInWorldWater => {
             return sea_level::WaterlogInWorldWater::process(
                 world,
-                resources.registry,
+                &resources.registry,
                 info,
                 settings,
             );
         }
         Processor::MineshaftSkyView => {
-            return sea_level::MineshaftSkyView::process(world, resources.registry, info);
+            return sea_level::MineshaftSkyView::process(world, &resources.registry, info);
         }
         Processor::Pick(pick) => match name(info.state) == pick.block {
             true => {
@@ -1304,7 +1304,7 @@ fn block_age(
     settings: &mut PlaceSettings<'_>,
     resources: &StructureResources,
 ) -> Option<BlockInfo> {
-    let registry = resources.registry;
+    let registry = &resources.registry;
     let state = registry.state(info.state)?.clone();
     let default = |n: &str| registry.default_state(n).unwrap();
     let with_props = |n: &str| {
@@ -1750,12 +1750,11 @@ fn rotation_steps(rotation: Rotation) -> usize {
 
 /// A 3D data value (2 north, 3 south, 4 west, 5 east) rotated then mirrored.
 fn turn_facing_3d(f: i8, mirror: Mirror, rotation: Rotation) -> i8 {
-    if !(2..=5).contains(&f) {
-        return f;
-    }
     // Clockwise order: north (2), east (5), south (3), west (4).
     let cw = [2, 5, 3, 4];
-    let idx = cw.iter().position(|&d| d == f).unwrap_or(0);
+    let Some(idx) = cw.iter().position(|&d| d == f) else {
+        return f;
+    };
     let rotated = cw[(idx + rotation_steps(rotation)) % 4];
 
     match (mirror, rotated) {
@@ -1772,10 +1771,8 @@ fn turn_facing_2d(f: i8, mirror: Mirror, rotation: Rotation) -> i8 {
     if !(0..=3).contains(&f) {
         return f;
     }
-    // Clockwise order for 2D values: south (0), west (1), north (2), east (3).
-    let cw = [0, 1, 2, 3];
-    let idx = cw.iter().position(|&d| d == f).unwrap_or(0);
-    let rotated = cw[(idx + rotation_steps(rotation)) % 4];
+    // The 2D values are already in clockwise order.
+    let rotated = ((f as usize + rotation_steps(rotation)) % 4) as i8;
 
     match (mirror, rotated) {
         (Mirror::LeftRight, 0) => 2,
@@ -1877,7 +1874,7 @@ mod tests {
         let bindings = FeatureBlockBindings::with_tags(&registry, BTreeSet::new(), &tags).unwrap();
         assert_eq!(
             *holder_set(&json!(["#minecraft:logs", 19, false, {}]), &bindings).unwrap(),
-            BTreeSet::from([BlockStateId(3)])
+            StateSet::from([BlockStateId(3)])
         );
         assert!(
             holder_set(&json!(["#minecraft:missing", null]), &bindings)

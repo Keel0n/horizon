@@ -81,6 +81,21 @@ pub fn flips_by_hand(data: &BlockData) -> bool {
     flippable(data).is_some_and(Flippable::by_hand)
 }
 
+/// Whether using the block plays its sound with the player
+/// (`level.playSound(player, ...)`): the user's own client plays it and the
+/// server tells the others only. A door, trapdoor or fence gate a hand opens, a
+/// button (`ButtonBlock.press`) and a comparator (`ComparatorBlock.useWithoutItem`)
+/// do. `LeverBlock.useWithoutItem` pulls with a null player and
+/// `CauldronInteractions` play with none, so the server tells the user too.
+pub fn use_sound_is_the_users(data: &BlockData) -> bool {
+    data.is(Class::Comparator)
+        || match flippable(data) {
+            Some(Flippable::Door { by_hand, .. }) => by_hand,
+            Some(Flippable::FenceGate | Flippable::Button) => true,
+            Some(Flippable::Lever | Flippable::Bell | Flippable::Cauldron) | None => false,
+        }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

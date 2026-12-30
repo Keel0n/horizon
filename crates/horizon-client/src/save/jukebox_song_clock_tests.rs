@@ -114,3 +114,35 @@ fn model_save_preserves_song_clock_presence_without_raw() {
         "modeled song clock presence mismatches: {failures:?}"
     );
 }
+
+/// `JukeboxBlockEntity.saveAdditional` and `loadAdditional`: the optional
+/// `playlist_position`, with or without a disc. A save without it loads none.
+#[test]
+fn model_save_keeps_the_playlist_position() {
+    for (text, expected) in [
+        ("playlist_position:4", Some(Tag::Int(4))),
+        ("playlist_position:-3b", Some(Tag::Int(-3))),
+        ("", None),
+    ] {
+        let raw = nbt::parse_snbt(&format!(
+            "{{id:\"minecraft:jukebox\",x:4,y:200,z:4,{text}}}"
+        ))
+        .unwrap()
+        .0;
+        let (pos, model) = decode_block_entity(&raw).unwrap();
+        let saved = block_entity_encode::encode(pos, &model, "minecraft:jukebox");
+        let command = block_entity_data(pos, &model, "minecraft:jukebox", None);
+        assert_eq!(saved.get("playlist_position"), expected.as_ref(), "{text}");
+        assert_eq!(
+            command.get("playlist_position"),
+            expected.as_ref(),
+            "{text}"
+        );
+        let canonical = crate::block_entity_nbt::canonical(&raw).unwrap();
+        assert_eq!(
+            canonical.get("playlist_position"),
+            expected.as_ref(),
+            "{text}"
+        );
+    }
+}

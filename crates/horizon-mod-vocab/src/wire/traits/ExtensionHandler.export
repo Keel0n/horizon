@@ -1,0 +1,1 @@
+A handler of a mod's own `#[mod_api::extension]` capability trait as it crosses between native and wasm mods: each call is a method index and its encoded arguments.

@@ -269,6 +269,14 @@ impl Journal {
         *self = next;
     }
 
+    /// Gives back the room a burst of operations left in the queues.
+    pub fn trim(&self) {
+        let mut events = self.0.events.lock().unwrap();
+        let (structural, saved) = (events.structural.len(), events.saved_uuids.len());
+        horizon_core::room::vec(&mut events.structural, structural);
+        horizon_core::room::vec(&mut events.saved_uuids, saved);
+    }
+
     /// Forget queued operations without retiring connected producers.
     /// This is a queue clear, not a table/epoch reset barrier.
     pub fn clear(&self) {

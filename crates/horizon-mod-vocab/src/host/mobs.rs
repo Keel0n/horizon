@@ -1,5 +1,4 @@
 //! Host method declarations; access defaults and game forwarders are generated.
-#![allow(unused_variables)]
 use crate::*;
 /// The host's methods both sides share of the `mobs` area, implemented by the game and reached through [`Host`].
 #[horizon_mod_api_macros::host_area]
@@ -57,6 +56,32 @@ pub trait MobsBackend {
     /// selector's.
     #[access(WorldOnly)]
     fn mob_target_goals(&self, mob: MobRef) -> Option<Vec<MobGoalEntry>>;
+    /// Side: server.
+    /// Search for a fresh path to a block without starting movement. Uses
+    /// the mob's navigation, including its surface adjustment, door flags,
+    /// maluses and follow range. `reach` is the accepted Manhattan distance
+    /// from the adjusted target. The mob's path, timers and random stream
+    /// stay unchanged. No chunks are loaded.
+    ///
+    /// `Ok(None)` means navigation could not produce a path. A partial path
+    /// has `can_reach == false`. Use `move_to_path` with the returned nodes
+    /// to follow your choice. Each server tick allows 16 searches shared
+    /// across mods and regions, each with at most 4,096 visited nodes.
+    /// See [`PathQueryError`] for invalid targets, stale handles and limits.
+    #[access(WorldOnly)]
+    fn mob_find_path(
+        &self,
+        mob: MobRef,
+        target: [i32; 3],
+        reach: i32,
+    ) -> Result<Option<MobPath>, PathQueryError>;
+    /// Side: server.
+    /// `PathNavigation.getPath`. Copy the current path with its next-node
+    /// index, even if the path has finished. `Ok(None)` after a stop or
+    /// before the first path. Reads do not spend the search allowance.
+    /// A client, stale handle or mob without navigation is unavailable.
+    #[access(WorldOnly)]
+    fn mob_current_path(&self, mob: MobRef) -> Result<Option<MobPath>, PathQueryError>;
     /// Side: server.
     /// `PathNavigation.isDone`; None for a stale or unavailable mob, or on a
     /// client, and for the dragon (no navigation).
@@ -122,7 +147,8 @@ pub trait MobsBackend {
     fn mob_target(&self, mob: MobRef) -> Option<LivingRef>;
     /// Side: server.
     /// `Mob.isAggressive`, the synced mob flag (the dragon's reaches its
-    /// clients as `DATA_MOB_FLAGS_ID`).
+    /// clients as `DATA_MOB_FLAGS_ID`). A panda answers from its gene instead,
+    /// whatever its flag says.
     #[access(WorldOnly)]
     fn mob_is_aggressive(&self, mob: MobRef) -> Option<bool>;
     /// Side: server.

@@ -1,0 +1,2 @@
+# What mods' blocks hear of the entities on them (a landing, a minecart's pass) in a region's own tick.
+horizon-client game::regions::block_contact_tests::a_mods_block_hears_the_item_the_mob_and_the_cart_on_it_in_a_region lib daily resources

@@ -1,9 +1,9 @@
 //! Compiled material rule composition, sharing the condition worker's context.
 use super::{
-    CachedNoise, Compiled, Context, Facts, MaterialCondition, MaterialConditions,
-    MaterialSurfaceQueries, PossibleBiomes, density::MaterialDensitySources,
+    CachedNoise, Compiled, Context, DepthRange, Facts, Kind, MaterialCondition, MaterialConditions,
+    MaterialSurfaceQueries, PossibleBiomes, density::MaterialDensitySources, gradient,
 };
-use crate::{registry::BlockStateId, worldgen::DecodeError};
+use crate::{chunk::replace::SectionRows, registry::BlockStateId, worldgen::DecodeError};
 use horizon_core::{
     density::{DensitySampler, SamplerContext},
     noise::Noise,
@@ -134,14 +134,20 @@ impl<R: RandomSource> CompiledRule<R> {
                         context.block_revision
                     }
                 };
-                let density =
-                    context
-                        .surface
-                        .bind_density_rows(density, true, two_d[0], revision(0))?;
-                let richness =
-                    context
-                        .surface
-                        .bind_density_rows(richness, true, two_d[1], revision(1))?;
+                let density = context.surface.bind_vein_density(
+                    density,
+                    true,
+                    two_d[0],
+                    revision(0),
+                    positive_y,
+                )?;
+                let richness = context.surface.bind_vein_density(
+                    richness,
+                    false,
+                    two_d[1],
+                    revision(1),
+                    positive_y,
+                )?;
                 let gap =
                     context
                         .surface
@@ -201,9 +207,14 @@ impl<R: RandomSource> CompiledRule<R> {
                 raw_ore_chance,
                 densities,
                 random,
+                positive_y: [low, high],
                 two_d,
-                ..
             } => {
+                // The density is never positive there, and the chunk's volume
+                // need not hold it (`MaterialRule::ore_vein_top`).
+                if context.position.y < *low || context.position.y > *high {
+                    return Ok(None);
+                }
                 // Densities use the context; randomness uses application coordinates.
                 let revision = |i: usize| {
                     if two_d[i] {
@@ -285,17 +296,17 @@ impl<R: RandomSource> CompiledRule<R> {
         }
     }
     /// The first y of each band in which this rule specialises differently
-    /// from the band below, unordered, and whether the preliminary surface is
-    /// asked for.
-    fn inputs(&self, starts: &mut Vec<i32>, surface: &mut bool) {
+    /// from the band below, unordered, whether the preliminary surface is
+    /// asked for, and the distinct floor `StoneDepth` ranges.
+    fn inputs(&self, starts: &mut Vec<i32>, surface: &mut bool, floors: &mut Vec<DepthRange>) {
         match self {
             Self::Condition { condition, rule } => {
-                condition.inputs(starts, surface);
-                rule.inputs(starts, surface);
+                condition.inputs(starts, surface, floors);
+                rule.inputs(starts, surface, floors);
             }
             Self::Sequence(children) => {
                 for child in children {
-                    child.inputs(starts, surface);
+                    child.inputs(starts, surface, floors);
                 }
             }
             Self::OreVein {
@@ -321,7 +332,7 @@ where
     /// with what can no longer produce a block, and a sequence stops at its
     /// first child that always produces one. For every position the facts
     /// cover it gives the block the whole rule gives.
-    fn specialize(&self, facts: Facts) -> Self {
+    fn specialize(&self, facts: Facts, below_floors: bool) -> Self {
         match self {
             Self::Empty => Self::Empty,
             Self::Block(block) => Self::Block(*block),
@@ -348,11 +359,19 @@ where
                     two_d: *two_d,
                 }
             }
-            Self::Condition { condition, rule } => match condition.decided(facts) {
+            Self::Condition { condition, rule } => match condition.decided(facts, below_floors) {
                 Some(false) => Self::Empty,
-                Some(true) => rule.specialize(facts),
-                None => match rule.specialize(facts) {
-                    Self::Empty => Self::Empty,
+                Some(true) => rule.specialize(facts, below_floors),
+                None => match rule.specialize(facts, below_floors) {
+                    // Preserve the outer query when only the new floor shortcut
+                    // eliminated its child. A failed provider must still stop generation.
+                    Self::Empty
+                        if !below_floors
+                            || !condition.queries_provider()
+                            || matches!(rule.specialize(facts, false), Self::Empty) =>
+                    {
+                        Self::Empty
+                    }
                     rule => Self::Condition {
                         condition: condition.clone(),
                         rule: Box::new(rule),
@@ -362,7 +381,7 @@ where
             Self::Sequence(children) => {
                 let mut result = Vec::new();
                 for child in children {
-                    let child = child.specialize(facts);
+                    let child = child.specialize(facts, below_floors);
                     if matches!(child, Self::Empty) {
                         continue;
                     }
@@ -437,7 +456,8 @@ where
     /// veins and then it. Each vein begins with its first density, and a
     /// density that is not positive returns `None` before any random is drawn
     /// or another density is read, so a position every vein misses there gives
-    /// exactly `block`.
+    /// exactly `block`. Vertical gradients that place a block each may come before it too
+    /// (`SurfaceFill::edges`).
     fn fill(&self) -> Option<SurfaceFill> {
         let (block, veins) = match self {
             Self::Block(block) => (*block, &[][..]),
@@ -450,21 +470,36 @@ where
             }
             _ => return None,
         };
-        if veins.len() > SurfaceFill::MAX_VEINS {
-            return None;
-        }
         let mut fill = SurfaceFill {
             block,
             veins: [0; SurfaceFill::MAX_VEINS],
-            vein_count: veins.len(),
+            vein_count: 0,
+            edges: false,
         };
-        for (slot, vein) in fill.veins.iter_mut().zip(veins) {
-            let Self::OreVein { densities, .. } = vein else {
-                return None;
-            };
-            *slot = densities[0];
+        for child in veins {
+            match child {
+                Self::OreVein { densities, .. } => {
+                    *fill.veins.get_mut(fill.vein_count)? = densities[0];
+                    fill.vein_count += 1;
+                }
+                _ if child.edge().is_some() => fill.edges = true,
+                _ => return None,
+            }
         }
         Some(fill)
+    }
+    /// The vertical gradient and the block it places, when this rule is only those: how bedrock
+    /// and deepslate begin.
+    fn edge(&self) -> Option<(i32, i32, &R::Positional, BlockStateId)> {
+        match self {
+            Self::Condition { condition, rule } => match (&condition.kind, &**rule) {
+                (Kind::Gradient { low, high, random }, Self::Block(block)) => {
+                    Some((*low, *high, random, *block))
+                }
+                _ => None,
+            },
+            _ => None,
+        }
     }
     /// Whether applying this rule never gives `None` (only an error).
     fn always_produces(&self) -> bool {
@@ -516,15 +551,23 @@ impl MaterialRule {
 /// its vertical gradients' bounds and its ore veins' `positive_y` bounds, and
 /// below and at or above the preliminary surface when the rule asks for it:
 /// most blocks of a column, deep stone, then evaluate only the few rules that
-/// can apply there. Each variant is made when first asked for.
+/// can apply there. Above the preliminary surface each band has one more
+/// variant for blocks deeper into their solid run than every floor `StoneDepth`
+/// condition reaches. Each variant is made when first asked for.
 pub struct SurfaceVariants {
     /// The rule the variants specialise.
     base: usize,
     /// The first y of each band after the first, ascending.
     starts: Box<[i32]>,
+    /// The band of each y from the first of `starts` up to the last, when those are close.
+    near: Box<[u8]>,
     /// Per band (two per band, below then above the surface, when
     /// `surface`): the variant once made, `Some(None)` when it gives no block.
+    /// With `floors`, one more per band follows, below all of them.
     rules: Box<[Option<Option<BandRule>>]>,
+    /// The rule's floor `StoneDepth` ranges, those that read the secondary
+    /// surface noise last.
+    floors: Box<[DepthRange]>,
     /// The run fills the variants' `BandRule::Fill` refer to.
     fills: Vec<SurfaceFill>,
     /// Retained budget units across `base` and every materialized band variant
@@ -541,12 +584,14 @@ pub enum BandRule {
     /// gives one block wherever none of its ore veins places one may be
     /// written at once (`MaterialConditions::veins_miss`).
     Fill(usize, usize),
+    /// As `Fill`, but some positions then get the block `MaterialConditions::edge_rows` gives.
+    Edge(usize, usize),
 }
 impl BandRule {
     /// The rule to apply at one position.
     pub fn rule(self) -> usize {
         match self {
-            Self::Rule(rule) | Self::Fill(rule, _) => rule,
+            Self::Rule(rule) | Self::Fill(rule, _) | Self::Edge(rule, _) => rule,
         }
     }
 }
@@ -555,11 +600,13 @@ impl BandRule {
 /// `MaterialConditions::veins_miss`.
 #[derive(Clone, Copy, Debug)]
 pub struct SurfaceFill {
-    /// The block of every position no vein places one at.
+    /// The block of every position no vein places one at, nor an edge.
     pub block: BlockStateId,
     /// The veins' first density bindings, in application order.
     pub veins: [usize; Self::MAX_VEINS],
     pub vein_count: usize,
+    /// Whether vertical gradients choose other blocks at some positions.
+    pub edges: bool,
 }
 impl SurfaceFill {
     /// Most veins one run fill tests.
@@ -572,17 +619,35 @@ impl SurfaceFill {
 }
 impl SurfaceVariants {
     fn from_rule<R: RandomSource>(base: usize, rule: &CompiledRule<R>) -> Self {
-        let (mut starts, mut surface) = (Vec::new(), false);
-        rule.inputs(&mut starts, &mut surface);
+        let (mut starts, mut surface, mut floors) = (Vec::new(), false, Vec::new());
+        rule.inputs(&mut starts, &mut surface, &mut floors);
         starts.sort_unstable();
         starts.dedup();
+        floors.sort_unstable_by_key(|r| {
+            (
+                r.secondary_depth_range != 0,
+                r.secondary_depth_range,
+                r.add_surface_depth,
+                r.offset,
+            )
+        });
+        floors.dedup();
         let starts = starts.into_boxed_slice();
-        let sides = if surface { 2 } else { 1 };
+        let near = match (starts.first(), starts.last()) {
+            (Some(&first), Some(&last)) if starts.len() < 256 && last.abs_diff(first) < 1024 => {
+                let band = |y| starts.partition_point(|&start| start <= y) as u8;
+                (first..=last).map(band).collect()
+            }
+            _ => Box::default(),
+        };
+        let sides = if surface { 2 } else { 1 } + usize::from(!floors.is_empty());
         Self {
             base,
             rules: vec![None; (starts.len() + 1) * sides].into_boxed_slice(),
+            floors: floors.into_boxed_slice(),
             fills: Vec::new(),
             starts,
+            near,
             retained_units: rule.retained_cost(),
             surface,
         }
@@ -593,20 +658,29 @@ impl SurfaceVariants {
     fn retained_cost(&self, key_words: usize) -> usize {
         self.retained_units
             .saturating_add(self.starts.len())
+            .saturating_add(self.near.len() / 8)
             .saturating_add(self.rules.len())
+            .saturating_add(self.floors.len())
             .saturating_add(self.fills.len())
             .saturating_add(key_words)
     }
     /// The band holding `y`.
     #[inline]
     pub fn band(&self, y: i32) -> usize {
-        self.starts.partition_point(|&start| start <= y)
+        match self.starts.first() {
+            Some(&first) if y >= first && !self.near.is_empty() => {
+                let near = self.near.get(y.abs_diff(first) as usize);
+                near.map_or(self.starts.len(), |&band| usize::from(band))
+            }
+            _ => self.starts.partition_point(|&start| start <= y),
+        }
     }
     /// The run fill `BandRule::Fill` index refers to.
     pub fn fill(&self, index: usize) -> &SurfaceFill {
         &self.fills[index]
     }
     /// The inclusive y bounds of `band`.
+    #[inline]
     pub fn band_bounds(&self, band: usize) -> [i32; 2] {
         let low = if band == 0 {
             i32::MIN
@@ -648,7 +722,31 @@ where
         if let Some(rule) = variants.rules[slot] {
             return rule;
         }
-        self.make_surface_variant(variants, band, above, slot)
+        self.make_surface_variant(variants, band, above, false, slot)
+    }
+    /// The variant for `band` below every floor range (`below_floors`), above
+    /// the preliminary surface where the rule asks for it.
+    fn below_floors_variant(
+        &mut self,
+        variants: &mut SurfaceVariants,
+        band: usize,
+    ) -> Option<BandRule> {
+        let sides = if variants.surface { 2 } else { 1 };
+        let slot = (variants.starts.len() + 1) * sides + band;
+        if let Some(rule) = variants.rules[slot] {
+            return rule;
+        }
+        self.make_surface_variant(variants, band, true, true, slot)
+    }
+    /// Whether the rule has floor `StoneDepth` conditions and none of them
+    /// holds `stone_above` blocks into a solid run of the current column. Then
+    /// none holds further down the run either.
+    pub(crate) fn below_floors(&mut self, variants: &SurfaceVariants, stone_above: i32) -> bool {
+        !variants.floors.is_empty()
+            && variants
+                .floors
+                .iter()
+                .all(|range| stone_above > range.limit(&mut self.context))
     }
     #[cold]
     fn make_surface_variant(
@@ -656,6 +754,7 @@ where
         variants: &mut SurfaceVariants,
         band: usize,
         above: bool,
+        below_floors: bool,
         slot: usize,
     ) -> Option<BandRule> {
         let [low, high] = variants.band_bounds(band);
@@ -664,19 +763,19 @@ where
             high,
             above_surface: variants.surface.then_some(above),
         };
-        let rule = match self.rules[variants.base].specialize(facts) {
+        let rule = match self.rules[variants.base].specialize(facts, below_floors) {
             CompiledRule::Empty => None,
             rule => {
                 variants.retained_units =
                     variants.retained_units.saturating_add(rule.retained_cost());
                 let index = self.rules.len();
-                let fill = rule.fill().map(|fill| {
-                    variants.fills.push(fill);
-                    variants.fills.len() - 1
-                });
+                let fill = rule.fill();
                 self.rules.push(rule);
+                let slot = variants.fills.len();
+                variants.fills.extend(fill);
                 Some(match fill {
-                    Some(fill) => BandRule::Fill(index, fill),
+                    Some(fill) if fill.edges => BandRule::Edge(index, slot),
+                    Some(_) => BandRule::Fill(index, slot),
                     None => BandRule::Rule(index),
                 })
             }
@@ -687,10 +786,13 @@ where
     /// A descending column can use this rule down to the returned inclusive
     /// Y. Keep the general rule until it actually asks for the preliminary
     /// surface: unreachable branches must not cause a new sampler call.
+    /// `below_floors` must hold (`Self::below_floors`) for every block the
+    /// rule is then applied to, with the depth it is applied with.
     pub(crate) fn descending_band(
         &mut self,
         variants: &mut SurfaceVariants,
         y: i32,
+        below_floors: bool,
     ) -> (i32, Option<BandRule>) {
         if variants.surface && self.context.minimum_revision != self.context.column_revision {
             return (y, Some(BandRule::Rule(variants.base)));
@@ -701,7 +803,56 @@ where
         if above {
             low = low.max(self.context.minimum);
         }
-        (low, self.surface_variant(variants, band, above))
+        let rule = if below_floors && (above || !variants.surface) {
+            self.below_floors_variant(variants, band)
+        } else {
+            self.surface_variant(variants, band, above)
+        };
+        (low, rule)
+    }
+    /// The blocks a `BandRule::Edge` gives instead of its fill's.
+    pub(crate) fn edge_states(&self, rule: usize) -> impl Iterator<Item = BlockStateId> + '_ {
+        let children = match &self.rules[rule] {
+            CompiledRule::Sequence(children) => children.as_slice(),
+            _ => &[],
+        };
+        children.iter().filter_map(|child| Some(child.edge()?.3))
+    }
+    /// Takes from `rows`, positions of the section whose first block is `minimum`, those that get
+    /// another block than its fill's from a `BandRule::Edge` where its veins all miss, and calls
+    /// `place` with them.
+    pub(crate) fn edge_rows(
+        &self,
+        rule: usize,
+        minimum: BlockPos,
+        rows: &mut SectionRows,
+        mut place: impl FnMut(&SectionRows, BlockStateId),
+    ) {
+        let CompiledRule::Sequence(children) = &self.rules[rule] else {
+            return;
+        };
+        for child in children {
+            if matches!(child, CompiledRule::Block(_)) {
+                break;
+            }
+            let Some((low, high, random, block)) = child.edge() else {
+                continue;
+            };
+            let mut hits: SectionRows = [[0; 16]; 16];
+            for (y, (rows, hits)) in (minimum.y..).zip(rows.iter_mut().zip(&mut hits)) {
+                for (z, (row, hits)) in (minimum.z..).zip(rows.iter_mut().zip(hits)) {
+                    let mut left = *row;
+                    while left != 0 {
+                        let x = left.trailing_zeros();
+                        left &= left - 1;
+                        let position = BlockPos::new(minimum.x + x as i32, y, z);
+                        *hits |= u16::from(gradient([low, high], random, position)) << x;
+                    }
+                    *row &= !*hits;
+                }
+            }
+            place(&hits, block);
+        }
     }
     /// Whether every ore vein of `fill` places nothing at `position`: each
     /// begins with a density test, and a density that is not positive returns
@@ -755,6 +906,8 @@ fn trim_words(words: &[u64]) -> &[u64] {
 /// bound, and the densities (ore veins) it binds to each chunk's volume, in
 /// the order it bound them.
 pub struct CompiledSurfaceRule<R: RandomSource> {
+    /// `MaterialRule::ore_vein_top`.
+    pub(crate) ore_vein_top: i32,
     generation: super::WorldGenerationContext,
     rule: CompiledRule<R>,
     noises: Vec<((Arc<str>, bool), Arc<dyn Noise>)>,
@@ -768,12 +921,12 @@ impl<R: RandomSource> CompiledSurfaceRule<R> {
     /// Whether binding this compiled rule to a worker samples any density
     /// eagerly.
     pub(crate) fn has_eager_density_bindings(&self) -> bool {
-        self.densities.iter().any(|(_, eager, _)| *eager)
+        self.densities.iter().any(|(_, eager, ..)| *eager)
     }
 }
 /// A density a rule binds: its root, whether it is sampled over the volume,
-/// and whether it ignores Y.
-type DensityBinding = (Arc<dyn DensitySampler>, bool, bool);
+/// whether it ignores Y, and the rows its vein reads when it is sampled so.
+type DensityBinding = (Arc<dyn DensitySampler>, bool, bool, Option<[i32; 2]>);
 /// The densities `CompiledRule::compile` binds for `rule`, in its order,
 /// with whether it samples each over the volume and whether it ignores Y.
 fn density_bindings(rule: &MaterialRule, out: &mut Vec<DensityBinding>) {
@@ -784,11 +937,12 @@ fn density_bindings(rule: &MaterialRule, out: &mut Vec<DensityBinding>) {
             richness,
             filler_gap,
             two_d,
+            positive_y,
             ..
         } => out.extend([
-            (Arc::clone(density), true, two_d[0]),
-            (Arc::clone(richness), true, two_d[1]),
-            (Arc::clone(filler_gap), false, two_d[2]),
+            (Arc::clone(density), true, two_d[0], Some(*positive_y)),
+            (Arc::clone(richness), false, two_d[1], Some(*positive_y)),
+            (Arc::clone(filler_gap), false, two_d[2], None),
         ]),
         MaterialRule::Condition { then_run, .. } => density_bindings(then_run, out),
         MaterialRule::Sequence(children) => {
@@ -833,6 +987,7 @@ where
         let mut densities = Vec::new();
         density_bindings(rule, &mut densities);
         Ok(CompiledSurfaceRule {
+            ore_vein_top: rule.ore_vein_top(),
             generation: self.context.generation,
             rule: compiled,
             noises,
@@ -861,18 +1016,17 @@ where
             });
         }
         self.context.noises_indexed = false;
-        for (sampler, eager, two_d) in &cached.densities {
+        for (sampler, eager, two_d, rows) in &cached.densities {
             let revision = if *two_d {
                 self.context.column_revision
             } else {
                 self.context.block_revision
             };
-            self.context.surface.bind_density_rows(
-                Arc::clone(sampler),
-                *eager,
-                *two_d,
-                revision,
-            )?;
+            let (sampler, surface) = (Arc::clone(sampler), &mut self.context.surface);
+            match rows {
+                Some(rows) => surface.bind_vein_density(sampler, *eager, *two_d, revision, *rows),
+                None => surface.bind_density_rows(sampler, *eager, *two_d, revision),
+            }?;
         }
         Ok(())
     }

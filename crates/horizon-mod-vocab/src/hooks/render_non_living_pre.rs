@@ -5,9 +5,9 @@ pub trait Hooks {
     /// orb, projectile, thrown item, trident, firework, fishing bobber, boat, minecart, item frame,
     /// painting, cushion, falling block, primed TNT, end crystal, eye of ender, evoker fangs,
     /// ominous item spawner, display, leash knot, lightning bolt and mod's own general entity type
-    /// the frame draws. One the frame culls is not asked. Mobs and players have
-    /// `render_player_pre` and `render_living_pre` instead and are not asked here; armour stands and
-    /// the ender dragon have neither. Area effect clouds (only particles), interactions and markers
+    /// the frame draws. One the frame culls is not asked. Mobs, players and armour stands have
+    /// `render_living_pre` (a player `render_player_pre` too) instead and are not asked here; the
+    /// ender dragon has neither. Area effect clouds (only particles), interactions and markers
     /// have nothing to draw and are not asked either.
     ///
     /// `kind` is its type (`minecraft:oak_boat`) and `entity` its render state, with the values of

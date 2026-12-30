@@ -19,12 +19,12 @@ impl ModelRef {
     }
 }
 
-/// Why a standalone model could not be resolved or drawn. Errors append no geometry.
+/// Why a model could not be resolved or drawn. Errors append no geometry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 #[derive(horizon_mod_api_macros::Wire)]
 pub enum ModelError {
-    /// The name is not a registered, successfully baked standalone model, or its slot is absent.
+    /// The requested block state, model binding or successfully baked model is absent.
     UnknownModel,
     /// A successful resource replacement superseded the handle's generation.
     StaleModel,
@@ -429,9 +429,24 @@ pub struct NamedSlotGroup {
 /// [`NamedSlotGroup`] as it crosses the wire: its name plus covered slots.
 /// Decoding validates the name.
 #[derive(horizon_mod_api_macros::Wire)]
+#[wire(before = 3, previous = String)]
 struct NamedSlotGroupWire {
     name: String,
     slots: Option<BTreeSet<EquipmentSlot>>,
+}
+
+// Before revision 3 a named slot group meant every slot. The outer
+// NamedSlotGroup conversion validates the name in both forms.
+impl From<&NamedSlotGroupWire> for String {
+    fn from(group: &NamedSlotGroupWire) -> Self {
+        group.name.clone()
+    }
+}
+
+impl From<String> for NamedSlotGroupWire {
+    fn from(name: String) -> Self {
+        Self { name, slots: None }
+    }
 }
 
 impl NamedSlotGroup {

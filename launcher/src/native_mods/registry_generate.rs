@@ -38,6 +38,19 @@ pub(super) fn stage(bundle: &Bundle, output: &Path, tests: bool) -> Result<(), S
                 ))
             })?;
         super::Refusal::check_sections(&bundle.manifest.id, &manifest_path, &manifest)?;
+        // A local crate's build script would run as much as the root's, which `prebuilt` refuses.
+        if !relative.as_os_str().is_empty() && super::prebuilt::has_build_script(&input, &manifest)
+        {
+            let refusal = super::Refusal::BuildScript {
+                mod_id: bundle.manifest.id.clone(),
+            };
+            let text = format!("{refusal} ({})", shown_path(&manifest_path));
+            return Err(Stopped::explained(
+                &bundle.manifest.id,
+                text,
+                refusal.left_out(),
+            ));
+        }
         manifest.remove("workspace");
         if !tests {
             super::prebuilt::leave_out_unused(&mut manifest);
@@ -149,10 +162,7 @@ pub(super) fn rewrite_dependencies(
                     return Err(refused(crate::i18n::trf(
                         "{manifest}: {key} can't be optional; the build always supplies the mod API",
                         &[
-                            (
-                                "manifest",
-                                &shown_path(&relative.join("Cargo.toml")),
-                            ),
+                            ("manifest", &shown_path(&relative.join("Cargo.toml"))),
                             ("key", &shown(key)),
                         ],
                     )));
@@ -493,6 +503,17 @@ mod tests {
             .contains_key("horizon-mod-api"));
         stage(&bundle, output.path(), true).unwrap();
         fs::write(input.path().join("Cargo.toml"), root).unwrap();
+
+        // A local crate's build script runs on the host: refused before anything is compiled.
+        fs::write(
+            helper.join("Cargo.toml"),
+            "[package]\nname='helper'\nversion='0.1.0'\n",
+        )
+        .unwrap();
+        fs::write(helper.join("build.rs"), "fn main() {}").unwrap();
+        let error = stage(&bundle, output.path(), true).unwrap_err();
+        assert!(error.contains("E_NATIVE_BUILD_SCRIPT"), "{error}");
+        fs::remove_file(helper.join("build.rs")).unwrap();
 
         // A proc macro runs on the host, where the SDK's libraries don't link: refused before
         // the build, naming the crate. One that doesn't name the SDK is fine.

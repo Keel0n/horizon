@@ -46,7 +46,11 @@ impl FakeRegistries {
         crate::content::registry_keys::resolve_fluids(&ids, &[])
     }
     pub(super) fn resolved_item_id(key: crate::ItemKey) -> Option<&'static str> {
-        crate::parts::installed()?.resolved_items.get()?.id(key.0)
+        crate::parts::installed()?
+            .resolved_items
+            .get()?
+            .id(key.0)
+            .map(crate::parts::static_name)
     }
 
     /// Gives item `item` the default `component` `value`, as its item report would.
@@ -178,6 +182,24 @@ impl crate::Tags for FakeRegistries {
     fn is_in_tag(&self, item: crate::ItemKey, _: crate::TagKey) -> Option<bool> {
         Self::resolved_item_id(item)?;
         Some(false)
+    }
+    fn lookup_items(&self, tag: crate::TagKey) -> crate::ItemTagLookup {
+        match self.items(tag) {
+            Some(_) => crate::ItemTagLookup::Missing,
+            None => crate::ItemTagLookup::Unavailable,
+        }
+    }
+    fn lookup_blocks(&self, tag: crate::TagKey) -> crate::BlockTagLookup {
+        match self.blocks(tag) {
+            Some(_) => crate::BlockTagLookup::Missing,
+            None => crate::BlockTagLookup::Unavailable,
+        }
+    }
+    fn lookup_fluids(&self, tag: crate::TagKey) -> crate::FluidTagLookup {
+        match self.fluids(tag) {
+            Some(_) => crate::FluidTagLookup::Missing,
+            None => crate::FluidTagLookup::Unavailable,
+        }
     }
     fn items(&self, _: crate::TagKey) -> Option<Vec<crate::ItemKey>> {
         crate::parts::installed()?.resolved_items.get()?;

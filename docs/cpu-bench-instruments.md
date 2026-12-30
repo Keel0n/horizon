@@ -74,7 +74,7 @@ schema:
 
 | option | meaning |
 |---|---|
-| `--metric-json-key a.b.0.c` | dotted path into the bench's JSON stdout (last JSON line wins) or its `--json out.json` file |
+| `--metric-json-key a.b.0.c` | dotted path into the bench's JSON stdout (last complete JSON object in mixed output wins) or its `--json out.json` file |
 | `--metric-regex '(?P<value>[0-9.]+)'` | first match with a `value` group in stdout |
 | *(neither)* | per-run wall seconds from the `.timing` sidecar |
 | `--checksum-json-key` / `--checksum-regex` | oracle value collected from every valid run; agreement is reported only when every valid run produced one (either option alone works) |

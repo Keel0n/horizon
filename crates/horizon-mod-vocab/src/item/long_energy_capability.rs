@@ -35,6 +35,7 @@ pub const ENERGY_LONG: CapabilityKey<dyn LongEnergyHandler> = CapabilityKey {
     name: "horizon:energy_long",
     default: None,
     fallback: Some(widened_block),
+    crossing: None,
     handler: PhantomData,
 };
 
@@ -45,6 +46,7 @@ pub const ITEM_ENERGY_LONG: ItemCapabilityKey<dyn LongEnergyHandler> = ItemCapab
     name: "horizon:item_energy_long",
     default: None,
     fallback: Some(widened_item),
+    crossing: None,
     handler: PhantomData,
 };
 
@@ -280,7 +282,9 @@ pub fn move_long_energy(
     max: u64,
     tx: &Transaction,
 ) -> Result<u64, Overanswered> {
-    let _ = tx;
+    if host.transaction_current().as_ref() != Some(tx) {
+        return Ok(0);
+    }
     let want = max.min(from.amount(host));
     if want == 0 {
         return Ok(0);

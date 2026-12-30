@@ -136,7 +136,8 @@ impl Codec<Empty> for Empty {
 }
 
 // Generated retained-allocation traversals; regenerate with protocol-retained-gen.
-impl crate::retained::OwnedHeap for Empty {
+use crate::retained::OwnedHeap;
+impl OwnedHeap for Empty {
     fn owned_heap_bytes(&self) -> usize {
         let Self = self;
         0usize

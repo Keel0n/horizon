@@ -1,0 +1,2 @@
+# A region's own tick kicks the players it holds for idling.
+horizon-client game::regions::idle_kick_tests::a_region_kicks_its_own_idle_players lib daily resources

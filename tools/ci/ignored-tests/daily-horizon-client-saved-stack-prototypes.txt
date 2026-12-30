@@ -1,0 +1,6 @@
+# Saved stacks of projectiles and decorated pots drop prototype components (#14972), using prepared vanilla resources.
+# PACKAGE TEST TARGET daily REASON, sorted.
+horizon-client game::decorated_pot::saved_stack_tests::a_chunk_saved_again_writes_its_pots_stack_without_those_components lib daily resources
+horizon-client game::decorated_pot::saved_stack_tests::a_pot_drops_empty_book_content_even_without_another_default lib daily resources
+horizon-client game::decorated_pot::saved_stack_tests::a_pots_loaded_stack_drops_the_components_its_items_prototype_has lib daily resources
+horizon-client game::persist::object_memory::saved_stack_tests::a_loaded_projectile_drops_the_components_its_items_prototype_has lib daily resources

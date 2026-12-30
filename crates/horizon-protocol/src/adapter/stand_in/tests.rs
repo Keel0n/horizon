@@ -126,3 +126,19 @@ fn a_name_the_stack_already_had_comes_back_as_it_was() {
         assert_eq!(back, real);
     }
 }
+
+/// 26.4's chiseled packed ice has its bricks' friction, so an older client is shown what it is shown
+/// for those, not slippery packed ice, on which it slides where the server has it stop.
+#[test]
+fn chiseled_packed_ice_is_not_slippery_for_an_older_client() {
+    let ids = ServerVersion::V26_3.ids().unwrap();
+    let block = |name: &str| {
+        LACKED_NAMES
+            .iter()
+            .find(|n| n.1 == format!("block.minecraft.{name}"))
+            .unwrap()
+            .0
+    };
+    let shown = |name| ids::down_or_substitute(ids.item, ids.substitutes.item, block(name));
+    assert_eq!(shown("chiseled_packed_ice"), shown("packed_ice_bricks"));
+}

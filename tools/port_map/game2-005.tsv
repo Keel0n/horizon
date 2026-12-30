@@ -5,7 +5,7 @@ ZombieVillager.finalizeSpawn	port	crates/horizon-client/src/mobs/finalize.rs::Ct
 ZombieVillager.initializeZombieVillagerData	port	crates/horizon-client/src/mobs/finalize.rs::Ctx::finalize	profession drawn in the same arm, from a seeded fresh RNG rather than the mob random
 ZombieVillager.handleEntityEvent	port	crates/horizon-client/src/mobs/zombie_villager.rs::start_converting	cure sound (event 16) is queued when the cure starts
 ZombieVillager.setVillagerData	inline	crates/horizon-client/src/game/mobs/zombie_villagers.rs::carry_over	gap: minor: the cure path copies type and profession there; no setter for the implicit component path
-ZombieVillager.get	skip:other		DataComponents getter for the villager variant; Horizon has no entity component map
+ZombieVillager.get	port	crates/horizon-client/src/mobs/entity_components.rs::reported	villager/variant, for entity predicates
 ZombieVillager.applyImplicitComponent	missing		an implicit component is applied only to a mob coming out of a bucket (`entity_nbt::bucket_components`), so a zombie villager spawned from an item carrying a villager variant component keeps a random type
 ZombifiedPiglin.createAttributes	skip:data		attribute defaults are entity-type data read in Mob::new (mobs.rs)
 ZombifiedPiglin.maybePlayFirstAngerSound	port	crates/horizon-client/src/mobs/undead.rs::zombified_piglin_step	first-anger counter and sound run in the step
@@ -21,7 +21,7 @@ InventoryCarrier.pickUpItem	port	crates/horizon-gameplay/src/villagers.rs::villa
 AbstractVillager.finalizeSpawn	port	crates/horizon-client/src/mobs/finalize.rs::Ctx::finalize	villager arm: type, then the baby group
 AbstractVillager.addAdditionalSaveData	port	crates/horizon-client/src/entity_nbt.rs::mob_to_nbt	Offers; Villager inventory via villager::write_nbt, WanderingTrader inventory via extra.inventory, including empty
 AbstractVillager.readAdditionalSaveData	port	crates/horizon-client/src/entity_nbt/mob_load.rs::mob_from_nbt	Offers, Xp and LastRestock via read_villager; Villager inventory via villager::read_nbt, WanderingTrader inventory via the eight-slot carrier read; aggregation gap retained
-AbstractVillager.getSlot	missing		minor: commands cannot address a villager inventory slot (container.N); mob slot names cover weapon, armour and saddle only
+AbstractVillager.getSlot	port	crates/horizon-client/src/game/administration/commands/items.rs::Game::slots_named	mob.inventory.N is id 300 + N, below the eight slots villager::inventory_size gives it
 AbstractVillager.addOffersFromItemListings	port	crates/horizon-client/src/merchant.rs::Trades::offers_from_set	the allow_duplicates path: a picked trade stays in the pool
 AbstractVillager.addOffersFromItemListingsWithoutDuplicates	port	crates/horizon-client/src/merchant.rs::Trades::offers_from_set	the no-duplicates path: a picked trade leaves the pool
 AbstractVillager.getRopeHoldPosition	skip:ui		lead rope drawing point only; the lead is drawn by leash_geometry in game.rs
@@ -53,7 +53,7 @@ Villager.countFoodPointsInInventory	port	crates/horizon-client/src/mobs/villager
 Villager.updateTrades	port	crates/horizon-client/src/game/items/trading.rs::Game::ensure_offers	generates the trade set for profession and level; the level-up reroll is in merchant.rs notify_trade
 Villager.maybeDecayGossip	port	crates/horizon-client/src/mobs/villager.rs::Ext::maybe_decay
 Villager.golemSpawnConditionsMet	port	crates/horizon-client/src/mobs/villager.rs::Ext::wants_golem	sleep memory check; the golem cooldown is an extra check here
-Villager.get	skip:other		DataComponents getter for the villager variant; Horizon has no entity component map
+Villager.get	port	crates/horizon-client/src/mobs/entity_components.rs::reported	villager/variant, for entity predicates
 Villager.applyImplicitComponent	missing		the same bucket-only path (`entity_nbt::bucket_components`), so a villager spawned from an item keeps the type its biome gives it
 VillagerData.withType	skip:java		immutable record copy; Horizon keeps type and profession as Mob fields
 VillagerData.withProfession	skip:java		immutable record copy; the profession change is villager::set_profession
@@ -114,7 +114,7 @@ Player.hasEnoughFoodToDoExhaustiveManoeuvres	inline	crates/horizon-client/src/sp
 Player.mayUseItemAt	port	crates/horizon-client/src/game/interface/game_mode.rs::Game::may_use_item_at	may_build, or the stack's can_place_on matches the block opposite the face; use_hand inlines the same test as may_use_on and can_place_on_in_adventure
 Player.isSwimming	port	crates/horizon-client/src/motion.rs::MotionWorld::swimming
 Player.decorateDisplayNameComponent	port	crates/horizon-client/src/game/administration/commands/mod.rs::player_display_name	click suggests /tell, hover shows the player entity, plus the insertion
-Player.getSlot	port	crates/horizon-client/src/game/administration/commands/items.rs::Game::slots_named	gap: minor: numeric slots 499 (carried item) and 500-503 (crafting grid) are not addressed
+Player.getSlot	port	crates/horizon-client/src/game/administration/commands/items.rs::Game::slots_named	id 499 is the cursor (Slot::Cursor) and 500-503 the inventory menu's 2x2 (Slot::Crafting), also under the horse names
 Player.extractParrotVariant	port	crates/horizon-client/src/game/mobs/shoulders.rs::shoulder_variants	the saved Variant of the shoulder parrot, clamped by Parrot.Variant.byId
 Player.convertParrotVariant	skip:java		Optional and OptionalInt conversion of the synched parrot variant; Horizon stores the id directly
 Player.getItemSwapScale	port	crates/horizon-client/src/attack_strength.rs::AttackStrength::swap_scale

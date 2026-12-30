@@ -4,10 +4,10 @@ Interaction.addAdditionalSaveData	port	crates/horizon-client/src/game/items/inte
 Interaction.onSyncedDataUpdated	port	crates/horizon-client/src/game/items/interactions.rs::RemoteInteraction::metadata	DATA_WIDTH 8, DATA_HEIGHT 9, DATA_RESPONSE 10
 Interaction.skipAttackInteraction	inline	crates/horizon-client/src/game/network/remote_vehicles.rs::Game::remote_object_hit	false: an attack click picks the box like any entity, and the box ignores the hurt on the server
 Interaction.interact	port	crates/horizon-client/src/game/network/remote/interaction_prediction.rs::Game::remote_use_entity	SUCCESS when the response is set (the arm swings), CONSUME otherwise; both end the click and nothing behind the box is used
-Interaction.getLastAttacker	missing		client copy only: the server keeps the attack targets; a client's copy answers only the click
-Interaction.getTarget	missing		client copy only: the server keeps the attack targets; a client's copy answers only the click
+Interaction.getLastAttacker	inline	crates/horizon-client/src/game/administration/commands/execute.rs::Game::relation	the saved attack record's player, when they are in the interaction's level
+Interaction.getTarget	inline	crates/horizon-client/src/game/administration/commands/execute.rs::Game::relation	the saved interaction record's player, when they are in the interaction's level
 Leashable.isLeashed	inline	crates/horizon-client/src/mobs/leash.rs::tick	the mob's extra.leash being set
-Leashable.setDelayedLeashHolderId	inline	crates/horizon-client/src/game/network/remote/apply_packet.rs::Game::apply_packet_body	SetEntityLink arm: a holder id not known yet waits as Holder::Mob until the knot arrives (remote_objects.rs)
+Leashable.setDelayedLeashHolderId	inline	crates/horizon-client/src/game/network/remote/apply_packet/entities.rs::Game::apply_set_entity_link_packet	SetEntityLink arm: a holder id not known yet waits as Holder::Mob until the knot arrives (remote_objects.rs)
 Leashable.readLeashData	port	crates/horizon-client/src/mobs/leash.rs::pending_from_nbt	holder UUID or fence knot block; kept pending until the holder exists
 Leashable.restoreLeashFromSave	port	crates/horizon-client/src/game/entities/leads.rs::Game::tick_leads	holder found by UUID or knot block; a lead whose holder never shows up drops as an item after 100 ticks
 Leashable.angularFriction	inline	crates/horizon-client/src/mobs/leash.rs::tick	ground friction is the friction of the block under the mob (0.989 on blue ice, 0.6 default) times 0.91; 0.8 in a liquid, 0.91 in the air
@@ -62,7 +62,7 @@ LivingEntity.dropExperience	inline	crates/horizon-client/src/mobs/drops.rs::die	
 LivingEntity.getKnockback	port	crates/horizon-client/src/game/items/enchant_effects.rs::Game::extra_knockback	gap: minor: the Knockback enchant halved (player and gear::knockback for mobs); the attack_knockback attribute counts only for the hoglin shove
 LivingEntity.dropFromLootTable	port	crates/horizon-client/src/mobs/drops.rs::roll	the entity table from its random sequence
 LivingEntity.dropFromEntityInteractLootTable	port	crates/horizon-client/src/game/mobs/creatures/mod.rs::Game::interact_armadillo	brush/armadillo is the only table that uses it
-LivingEntity.dropFromShearingLootTable	port	crates/horizon-client/src/game/mobs/creatures/mod.rs::Game::interact_mob	sheep by colour; snow golem and bogged in interact_shear_mob; gap: minor: a mooshroom's five mushrooms are hardcoded, not read from the table
+LivingEntity.dropFromShearingLootTable	port	crates/horizon-client/src/game/mobs/creatures/interaction.rs::Game::interact_species	sheep by colour; snow golem and bogged in interact_shear_mob; gap: minor: a mooshroom's five mushrooms are hardcoded, not read from the table
 LivingEntity.getFallDamageSound	inline	crates/horizon-client/src/mobs/landing.rs::MobLanding::living_fall_sound	a monster gets entity.hostile.big_fall and entity.hostile.small_fall, anything else the generic pair; a player's comes from landing.rs
 LivingEntity.getHitbox	port	crates/horizon-client/src/mobs.rs::Mob::hitbox	a rider box starts no lower than its seat (getPassengerRidingPosition), and the box is what entity tracking and targeting read (mobs/seen.rs)
 LivingEntity.postPiercingAttack	port	crates/horizon-client/src/game/items/enchant_effects.rs::Game::post_piercing_attack	Lunge's dash after a jab
@@ -72,7 +72,7 @@ LivingEntity.setIgnoreFallDamageFromCurrentImpulse	port	crates/horizon-world/src
 LivingEntity.getDamageAfterArmorAbsorb	inline	crates/horizon-client/src/mobs.rs::Mob::damage_with	the player's armor wear is health.rs hurt_armor; the mob path also scales armor effectiveness (breach)
 LivingEntity.getKillCredit	port	crates/horizon-client/src/game/mobs/creatures/mod.rs::Game::mob_died	the last player to hit it, else the last mob
 LivingEntity.getTicksSinceLastKineticHitFeedback	port	crates/horizon-client/src/game/items/spear.rs::Game::kinetic_hit_ticks
-LivingEntity.swapHandItems	inline	crates/horizon-client/src/game/network/remote/apply_packet.rs::Game::apply_packet_body	entity event 55 swaps another player's hands; the arm is in `handle_packet`
+LivingEntity.swapHandItems	inline	crates/horizon-client/src/game/network/remote/apply_packet/combat.rs::Game::apply_entity_event_packet	entity event 55 swaps another player's hands; the arm is in `handle_packet`
 LivingEntity.getAttackRangeWith	inline	crates/horizon-client/src/game.rs::Game::reach	gap: minor: the spear's stabs read the held stack's attack_range (spear.rs stab_targets, over hand.rs attack_range_component, spear REACH when unpatched); other items use the default reach
 LivingEntity.SwingState.getAnimation	port	crates/horizon-client/src/first_person.rs::SwingState::animation	partial-tick interpolation wraps a restarted animation forward through one
 LivingEntity.getActiveItem	inline	crates/horizon-client/src/game/items/held_items.rs::Game::held	the selected slot; the item in use is the `using` slot

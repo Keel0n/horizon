@@ -224,8 +224,27 @@ impl Game<'_> {
                 }
             }
         }
+        let (mut position_sent, mut position_canceled) = (false, false);
         for packet in out {
-            self.send(packet);
+            if matches!(packet, S::MovePlayerPos(_) | S::MovePlayerPosRot(_)) {
+                // A mod's `client_packet_send` may cancel the report.
+                if self.send_play(packet) {
+                    position_sent = true;
+                } else {
+                    position_canceled = true;
+                }
+            } else {
+                self.send(packet);
+            }
+        }
+        if let Some(r) = self.remote.as_mut() {
+            if position_sent {
+                r.local_position_base = None;
+            } else if position_canceled && r.local_position_base.is_some() {
+                // The server has not heard of a client mod's move: keep what it still has
+                // and report again next tick. Other cancelled reports stay dropped.
+                r.position_sender.request_position();
+            }
         }
         for (slot, stack) in creative_slots {
             self.send_creative_slot(slot, stack);

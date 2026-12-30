@@ -13,7 +13,7 @@ mod atlases;
 mod section;
 pub(super) use section::{Face, TerrainInput};
 #[path = "pack_atlas/stitch.rs"]
-mod stitch;
+pub(crate) mod stitch;
 
 pub(super) use atlases::{Atlases, Sprites};
 
@@ -557,13 +557,18 @@ impl PackAtlas {
 
 /// GLSL: terrain.wgsl's `section_corner` over the arena page (`hz_vertices`), by quad: a
 /// vertex's words as `TerrainVertex` holds them (position, then UV, layer with light, colour),
-/// from vertices below `PACKED_BASE` or a compact record (`mesher/packed.rs`) past it. Records
+/// from vertices below `PACKED_BASE` or a compact record past it. Records
 /// give back their quad's vertices bit for bit, so packs read either layout alike.
 /// `hz_arena_corner`: a vertex's position and UV words; `hz_record_corner`: corner `k`'s of the
 /// record `lo`, `hi`; `hz_record_rest`: its layer-with-light and colour words.
 const CORNER_FN: &str = "void hz_arena_corner(uint hz_av, out uvec3 hz_p, out uint hz_uv) {\n    \
     uint hz_w = hz_av * 6u;\n    \
     hz_p = uvec3(hz_vertices[hz_w], hz_vertices[hz_w + 1u], hz_vertices[hz_w + 2u]);\n    \
+    hz_uv = hz_vertices[hz_w + 3u];\n\
+}\n\
+void hz_fluid_corner(uint hz_w, vec3 hz_block, out uvec3 hz_p, out uint hz_uv) {\n    \
+    uvec3 hz_delta = uvec3(hz_vertices[hz_w], hz_vertices[hz_w + 1u], hz_vertices[hz_w + 2u]);\n    \
+    hz_p = floatBitsToUint(hz_block + uintBitsToFloat(hz_delta));\n    \
     hz_uv = hz_vertices[hz_w + 3u];\n\
 }\n\
 uint hz_corner_offset(uint hz_rel, uint hz_side, uint hz_du, uint hz_dw) {\n    \
@@ -656,7 +661,10 @@ void hz_far_corner(uvec3 hz_lo, uvec3 hz_hi, uint hz_k, out uvec3 hz_p, out uint
     } else if (hz_axis == 2u) {\n        \
         hz_pos = vec3(hz_plane, hz_fv, hz_fu);\n    \
     }\n    \
-    uvec2 hz_fuv = uvec2(vec2(hz_fu - hz_u0, hz_v1 - hz_fv) * 32.0);\n    \
+    bool hz_mirror = (hz_hi.z & 0x02000000u) != 0u;\n    \
+    float hz_tex_u = hz_mirror && hz_axis != 0u ? hz_u1 - hz_fu : hz_fu - hz_u0;\n    \
+    float hz_tex_v = hz_mirror && hz_axis == 0u ? hz_fv - hz_v0 : hz_v1 - hz_fv;\n    \
+    uvec2 hz_fuv = uvec2(vec2(hz_tex_u, hz_tex_v) * 32.0);\n    \
     hz_p = floatBitsToUint(hz_pos);\n    \
     hz_uv = hz_fuv.x | (hz_fuv.y << 16u);\n\
 }\n\
@@ -664,7 +672,8 @@ void hz_far_narrow_expand(uvec3 hz_nw, out uvec3 hz_lo, out uvec3 hz_hi) {\n    
     uint hz_tag = hz_nw.y >> 29u;\n    \
     uint hz_axis = hz_tag >> 1u;\n    \
     uint hz_rev = hz_tag & 1u;\n    \
-    uint hz_shift = (hz_nw.y >> 24u) & 0x1fu;\n    \
+    uint hz_shift = (hz_nw.y >> 24u) & 0xfu;\n    \
+    uint hz_mirror = (hz_nw.y >> 3u) & 0x02000000u;\n    \
     uint hz_light = ((hz_nw.y >> 12u) & 0x00f0u) | ((hz_nw.y >> 8u) & 0xf000u);\n    \
     uint hz_loy = (hz_nw.y & 0xffffu) | (hz_light << 16u);\n    \
     uint hz_pl; uint hz_u0; uint hz_v0; uint hz_du; uint hz_dv;\n    \
@@ -682,7 +691,7 @@ void hz_far_narrow_expand(uvec3 hz_nw, out uvec3 hz_lo, out uvec3 hz_hi) {\n    
         hz_dv = ((hz_nw.z >> 23u) & 0x1ffu) + 1u;\n    \
     }\n    \
     hz_lo = uvec3(hz_nw.x, hz_loy, hz_pl);\n    \
-    hz_hi = uvec3(hz_u0, hz_v0, hz_axis | (hz_rev << 2u) | (hz_du << 3u) | (hz_dv << 14u));\n\
+    hz_hi = uvec3(hz_u0, hz_v0, hz_axis | (hz_rev << 2u) | (hz_du << 3u) | (hz_dv << 14u) | hz_mirror);\n\
 }\n";
 
 /// GLSL: a flat-drawn vertex's inputs, and its quad's four corners' positions (`hz_cp0`..) and
@@ -699,10 +708,20 @@ const PULL_FLAT: &str = "    uint hz_qv = uint(gl_VertexIndex);\n    \
     bool hz_box = false;\n    \
     uvec3 hz_lo = uvec3(0u);\n    \
     uvec3 hz_hi = uvec3(0u);\n    \
-    bool hz_narrow = false;\n    \
+    bool hz_fluid = hz_av >= 0x60000000u;\n    \
+    bool hz_sourced = hz_av >= 0x40000000u;\n    \
     uvec2 hz_inline = uvec2(0u);\n    \
-    if (hz_av >= 0x40000000u) {\n        \
-        hz_narrow = true;\n        \
+    if (hz_fluid) {\n        \
+        uint hz_r = (hz_av - 0x60000000u) >> 2u;\n        \
+        hz_slot = hz_r / 3u;\n        \
+        hz_lo = uvec3(hz_vertices[2u * hz_r], hz_vertices[2u * hz_r + 1u], 0u);\n        \
+        hz_rec = (hz_lo.y & 0x80000000u) == 0u;\n        \
+        if (!hz_rec) {\n            \
+            uint hz_s = 2u * (hz_r + (hz_lo.y & 0x7fffffffu));\n            \
+            hz_inline = uvec2(hz_vertices[hz_s], hz_vertices[hz_s + 1u]);\n            \
+            hz_av = hz_slot + hz_lo.x;\n        \
+        }\n    \
+    } else if (hz_sourced) {\n        \
         uint hz_r = (hz_av - 0x40000000u) >> 2u;\n        \
         uint hz_nw = hz_r * 3u;\n        \
         uvec3 hz_n = uvec3(hz_vertices[hz_nw], hz_vertices[hz_nw + 1u], hz_vertices[hz_nw + 2u]);\n        \
@@ -765,7 +784,21 @@ const PULL_FLAT: &str = "    uint hz_qv = uint(gl_VertexIndex);\n    \
     uvec3 hz_cp0; uvec3 hz_cp1; uvec3 hz_cp2; uvec3 hz_cp3;\n    \
     uint hz_uv0; uint hz_uv1; uint hz_uv2; uint hz_uv3;\n    \
     uvec2 hz_rest;\n    \
-    if (hz_rec && hz_far) {\n        \
+    if (hz_rec && hz_fluid) {\n        \
+        uint hz_base = 6u * ((hz_slot & ~3u) + 4u * ((hz_lo.y >> 12u) & 0xfffu));\n        \
+        uint hz_m = 2u * (hz_lo.x >> 24u);\n        \
+        uint hz_s = hz_base + hz_m;\n        \
+        hz_inline = uvec2(hz_vertices[hz_s], hz_vertices[hz_s + 1u] | (hz_lo.x & 0xfffu));\n        \
+        uint hz_w = hz_base + 16u * (hz_lo.y & 0xfffu);\n        \
+        vec3 hz_block = vec3(uvec3(hz_lo.x & 15u, (hz_lo.x >> 4u) & 15u, (hz_lo.x >> 8u) & 15u));\n        \
+        hz_fluid_corner(hz_w, hz_block, hz_cp0, hz_uv0);\n        \
+        hz_fluid_corner(hz_w + 4u, hz_block, hz_cp1, hz_uv1);\n        \
+        hz_fluid_corner(hz_w + 8u, hz_block, hz_cp2, hz_uv2);\n        \
+        hz_fluid_corner(hz_w + 12u, hz_block, hz_cp3, hz_uv3);\n        \
+        uint hz_l = hz_lo.x >> 12u;\n        \
+        uint hz_pl = ((hz_l & 63u) << 2u) | (((hz_l >> 6u) & 63u) << 10u);\n        \
+        hz_rest = uvec2(hz_vertices[hz_base - hz_m - 1u] | (hz_pl << 16u), hz_vertices[hz_base - hz_m - 2u]);\n    \
+    } else if (hz_rec && hz_far) {\n        \
         hz_far_corner(hz_lo, hz_hi, 0u, hz_cp0, hz_uv0);\n        \
         hz_far_corner(hz_lo, hz_hi, 1u, hz_cp1, hz_uv1);\n        \
         hz_far_corner(hz_lo, hz_hi, 2u, hz_cp2, hz_uv2);\n        \
@@ -990,7 +1023,7 @@ impl PackAtlas {
             body.push_str(FACE);
             body.push_str(
                 "    uvec2 hz_source = hz_inline;\n    \
-                 if (!hz_narrow && !hz_rec && (hz_av >> 2u) < uint(hz_sources.length())) hz_source = hz_sources[hz_av >> 2u];\n    \
+                 if (!hz_sourced && !hz_rec && (hz_av >> 2u) < uint(hz_sources.length())) hz_source = hz_sources[hz_av >> 2u];\n    \
                  bool hz_known_source = (hz_source.y & 8192u) != 0u;\n    \
                  int hz_material = -1;\n    \
                  if (hz_known_source && hz_source.x < uint(hz_tables[1])) hz_material = hz_tables[2u + uint(hz_tables[0]) + 2u * hz_source.x + ((hz_source.y >> 12u) & 1u)];\n",
@@ -1014,12 +1047,12 @@ impl PackAtlas {
         let mid_block = "(hz_known_source ? vec4((vec3(float(hz_source.y & 15u), float((hz_source.y >> 4u) & 15u), float((hz_source.y >> 8u) & 15u)) + 0.5 - hz_v_pos) * 64.0, float((hz_source.y >> 14u) & 15u)) : vec4(0.0))";
         let attributes = vec![
             // section_instance stores 1 - visibility in a positive origin's mantissa.
-            // Negative origins encode a distant-terrain handover, fully visible here
-            // just as terrain.wgsl's instance_visibility treats them.
+            // Tile steps (>= 1/32) carry a level instead. Tiles and negative
+            // origins stay fully visible, as in terrain.wgsl's instance_visibility.
             (
                 "mc_chunkFade",
                 "float",
-                "(hz_origin.w > 0.0 ? 1.0 - float(floatBitsToUint(hz_origin.w) & 0x7fffffu) / 8388608.0 : 1.0)",
+                "(hz_origin.w > 0.0 && hz_origin.w < 0.001 ? 1.0 - float(floatBitsToUint(hz_origin.w) & 0x7fffffu) / 8388608.0 : 1.0)",
             ),
             ("mc_Entity", "vec4", entity),
             ("at_midBlock", "vec4", mid_block),

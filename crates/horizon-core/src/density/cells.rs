@@ -97,7 +97,132 @@ impl SamplerContext {
             self.tiles = None;
             return result;
         }
+        for (w, h) in [(4, 8), (8, 4)] {
+            if self.splits_into_slabs(sampler, volume, [w, h, w]) {
+                return self.sample_slabs(sampler, output, volume, [w, h, w]);
+            }
+        }
         sampler.sample_volume(self, output, volume)
+    }
+
+    /// How many of `volume`'s rows, from the bottom, can hold a value that is not negative: `bound`
+    /// is a [`super::graph::SkyBound`] with cells of `cell`, and this context has no world fields.
+    /// Rows at or below `keep` always count.
+    pub fn rows_below_sky(
+        &mut self,
+        bound: &dyn DensitySampler,
+        cell: [i32; 3],
+        volume: DensityVolume,
+        keep: i32,
+    ) -> Result<usize, SampleError> {
+        let ([sx, sy, sz], [x, y, z]) = (volume.sizes(), volume.minimum());
+        let aligned = volume.steps() == [1; 3]
+            && cell.iter().all(|size| *size > 0)
+            && (0..3).all(|axis| {
+                volume.sizes()[axis].is_multiple_of(cell[axis] as usize)
+                    && volume.minimum()[axis].rem_euclid(cell[axis]) == 0
+            });
+        if !aligned {
+            return Ok(sy);
+        }
+        let height = cell[1] as usize;
+        let kept = (i64::from(keep) - i64::from(y) + 1).clamp(0, sy as i64) as usize;
+        let first = kept.div_ceil(height);
+        if first * height >= sy {
+            return Ok(sy);
+        }
+        let corners = DensityVolume::new(
+            [
+                sx as i32 / cell[0] + 1,
+                (sy / height - first) as i32 + 1,
+                sz as i32 / cell[2] + 1,
+            ],
+            [x, y.wrapping_add((first * height) as i32), z],
+            cell,
+        )?;
+        let rows = corners.sizes()[1];
+        self.with_buffer(corners.size(), |context, values| {
+            bound.sample_volume(context, values, corners)?;
+            // The highest corner that is not surely negative keeps the cells it touches.
+            // NaN keeps its cells too.
+            let top = values
+                .chunks_exact(rows)
+                .filter_map(|column| {
+                    column
+                        .iter()
+                        .rposition(|value| *value >= -1e-3 || value.is_nan())
+                })
+                .max();
+            let cells = top.map_or(0, |row| row + 1);
+            Ok(((first + cells) * height).min(sy))
+        })
+    }
+
+    /// Whether [`Self::sample_slabs`] of `cell` gives `volume` the bits `sample_volume` gives it.
+    fn splits_into_slabs(
+        &self,
+        sampler: &dyn DensitySampler,
+        volume: DensityVolume,
+        cell: [i32; 3],
+    ) -> bool {
+        let aligned = (0..3).all(|axis| {
+            volume.sizes()[axis].is_multiple_of(cell[axis] as usize)
+                && volume.minimum()[axis].rem_euclid(cell[axis]) == 0
+        });
+        if !aligned {
+            return false;
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut stack = vec![sampler];
+        while let Some(sampler) = stack.pop() {
+            if !seen.insert(std::ptr::from_ref(sampler).cast::<()>()) {
+                continue;
+            }
+            match sampler.slab_inputs(self, cell) {
+                Some(inputs) => stack.extend(inputs),
+                None => return false,
+            }
+        }
+        true
+    }
+
+    /// [`DensitySampler::sample_volume`] one slab of cells along X at a time, so that the graph's
+    /// scratch buffers are a slab and not the whole chunk. The interpolations still sample their
+    /// corners over the whole chunk at once, and each block's value comes from the same
+    /// operations in the same order.
+    fn sample_slabs(
+        &mut self,
+        sampler: &dyn DensitySampler,
+        output: &mut [f32],
+        volume: DensityVolume,
+        cell: [i32; 3],
+    ) -> Result<(), SampleError> {
+        let sizes = volume.sizes().map(|size| size as i32);
+        let [x, y, z] = volume.minimum();
+        let coarse = DensityVolume::new(
+            std::array::from_fn(|axis| sizes[axis] / cell[axis] + 1),
+            volume.minimum(),
+            cell,
+        )?;
+        self.tiles = Some(Tiles {
+            coarse,
+            corners: Vec::new(),
+        });
+        // X is the buffer's outermost axis: a slab is one run of it.
+        let slab_size = volume.size() / (sizes[0] / cell[0]) as usize;
+        let result = (0..)
+            .step_by(cell[0] as usize)
+            .zip(output.chunks_exact_mut(slab_size))
+            .try_for_each(|(dx, output)| {
+                let slab = DensityVolume::new(
+                    [cell[0], sizes[1], sizes[2]],
+                    [x.wrapping_add(dx), y, z],
+                    [1; 3],
+                )?;
+                sampler.sample_volume(self, output, slab)
+            });
+        self.tiles = None;
+        result
     }
 
     fn sample_tiles(
@@ -174,3 +299,6 @@ impl SamplerContext {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;

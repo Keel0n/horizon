@@ -7,12 +7,12 @@ use super::{
     required,
     value_provider::IntProvider,
 };
-use crate::registry::BlockStateId;
+use crate::registry::{BlockStateId, StateSet};
 use horizon_core::random::{InvalidBound, RandomSource};
-use std::{collections::BTreeSet, sync::Arc};
+use std::sync::Arc;
 #[derive(Clone, Debug)]
 pub struct ReplaceBlobsFeature {
-    targets: Arc<BTreeSet<BlockStateId>>,
+    targets: Arc<StateSet>,
     state: BlockStateId,
     radius: IntProvider,
 }
@@ -35,12 +35,12 @@ impl<E: std::fmt::Display> std::fmt::Display for ReplaceBlobsError<E> {
 }
 impl<E: std::error::Error + 'static> std::error::Error for ReplaceBlobsError<E> {}
 impl ReplaceBlobsFeature {
-    pub fn from_json(json: &str, bindings: &FeatureBlockBindings<'_>) -> Result<Self, DecodeError> {
+    pub fn from_json(json: &str, bindings: &FeatureBlockBindings) -> Result<Self, DecodeError> {
         Self::decode(json, bindings, 0, &mut 65536)
     }
     pub(crate) fn decode(
         json: &str,
-        bindings: &FeatureBlockBindings<'_>,
+        bindings: &FeatureBlockBindings,
         depth: usize,
         remaining: &mut usize,
     ) -> Result<Self, DecodeError> {

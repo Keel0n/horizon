@@ -8,6 +8,11 @@ use horizon_client::{
 use std::sync::{Arc, mpsc};
 
 fn run(distance: f64, expected: usize) {
+    run_held(distance, false, expected);
+}
+
+/// `run`, with a mod holding the landing guest up (`PlayerRef::hold_up`) or not.
+fn run_held(distance: f64, held: bool, expected: usize) {
     mod_platform::testing::with_mods(Vec::new().into(), || {
         with_game(|game| {
             open_to_lan(game);
@@ -62,7 +67,21 @@ fn run(distance: f64, expected: usize) {
                 C::Sound(s) => s.sound,
                 _ => unreachable!(),
             };
+            let uuid = game.lan.as_ref().unwrap().hub.guest(1).unwrap().uuid;
+            let fall = |game: &crate::game::Game<'_>| {
+                let guest = game.lan.as_ref().unwrap().hub.guest(1).unwrap();
+                guest.motion.as_ref().unwrap().fall_distance
+            };
+            if held {
+                game.lan.as_mut().unwrap().hub.guests.update(0, |g| {
+                    g.motion.as_mut().unwrap().fall_distance = 7.0;
+                });
+                let player = game.player(uuid).unwrap();
+                assert!(game.player_hold_up(player));
+                assert_eq!(fall(game), 0.0, "the fall so far is forgotten");
+            }
             game.guest_server_tick(1);
+            assert_eq!(fall(game), 0.0);
             let sounds = |rx: mpsc::Receiver<Out>| {
                 rx.try_iter()
                     .flat_map(|out| match out {
@@ -186,4 +205,12 @@ fn a_fall_touching_an_unloaded_chunk_is_not_checked() {
             );
         })
     });
+}
+
+/// A mod holds the guest up: the fall so far is forgotten, and the five-block landing, whose sound
+/// comes with its damage, is none.
+#[test]
+#[ignore = "daily"]
+fn a_guest_a_mod_holds_up_does_not_fall() {
+    run_held(5.0, true, 0);
 }

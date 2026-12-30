@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, PoisonError,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
 };
 use {
@@ -26,7 +26,11 @@ const SECTOR: usize = 4096;
 /// Zero padding for a chunk's last sector: streamed from this instead of a resized Vec.
 const ZERO_PAD: [u8; SECTOR] = [0; SECTOR];
 const HEADER: usize = SECTOR * 2;
-const MAX_COMPRESSED: usize = 64 * 1024 * 1024;
+/// The most stored bytes of one chunk. Vanilla has no cap; this is [`Limits::chunks`]'s byte cap.
+const MAX_COMPRESSED: usize = 1 << 30;
+/// The `.mcc` removals one handle tries before it lists its folder to learn
+/// which of them have a file: a few cost less than a listing.
+const REMOVALS_BEFORE_LISTING: u32 = 16;
 /// Chunk size for a positioned payload read below.
 const READ_CHUNK_BYTES: usize = 64 * 1024;
 
@@ -39,24 +43,27 @@ thread_local! {
         RefCell::new(vec![0u8; READ_CHUNK_BYTES]);
 }
 
-/// Whether `sync_data()` calls are skipped in `RegionFile::sync()`.
-/// Set once at server startup from `ServerProperties.sync_chunk_writes`.
-/// When false, `sync_data()` is skipped: writes occur in order but without
-/// durability guarantees (crash may lose recent chunks without header
-/// corruption). When true or unset, keep current two-sync behaviour.
+/// Whether a world's chunk writes are each synced ([`RegionFile::sync_shared`]).
+/// Set from `ServerProperties.sync_chunk_writes` as a dedicated server starts, and from the
+/// player's `syncChunkWrites` option as a single-player world opens. When false, they reach the
+/// disk when the system writes them or at the next flush of the world, as in vanilla: a power
+/// cut before that may lose or damage them.
 static SYNC_CHUNK_WRITES: AtomicBool = AtomicBool::new(true);
 
-/// Set the `sync_chunk_writes` value from server properties.
-/// Must be called once before any `RegionFile::sync()` calls.
+/// Set whether chunk writes are synced; before the world's first write.
 pub fn set_sync_chunk_writes(writes: bool) {
     SYNC_CHUNK_WRITES.store(writes, Ordering::SeqCst);
 }
 
+pub fn sync_chunk_writes() -> bool {
+    SYNC_CHUNK_WRITES.load(Ordering::SeqCst)
+}
+
 /// The most decode buffer a region-reading worker retains between chunks: a
 /// normal chunk decodes to well under this, and a crafted one that expands
-/// toward [`Limits::saved`]'s byte cap must not pin that much per thread for
+/// toward [`Limits::chunks`]'s byte cap must not pin that much per thread for
 /// the thread's life.
-const RETAINED_DECODE_BYTES: usize = 1 << 20;
+pub const RETAINED_DECODE_BYTES: usize = 1 << 20;
 
 #[derive(Clone, Debug)]
 pub struct ChunkRecord {
@@ -72,22 +79,95 @@ impl ChunkRecord {
         limits: Limits,
     ) -> io::Result<Self> {
         let bytes = nbt::write_named(root, limits).map_err(|e| invalid(e.to_string()))?;
+        Self::from_bytes(&bytes, compression, timestamp)
+    }
+    /// The record of a root already written as NBT.
+    pub fn from_bytes(bytes: &[u8], compression: Compression, timestamp: u32) -> io::Result<Self> {
         Ok(Self {
             compression,
-            compressed: compression.encode(&bytes)?,
+            compressed: compression.encode(bytes)?,
             timestamp,
         })
     }
     /// `RegionFileStorage.read`: the root read straight off the decompressing
     /// stream, so bytes after it, and a damaged stream past it, are never read.
     pub fn nbt(&self, limits: Limits) -> io::Result<NamedTag> {
+        self.decoded(limits, |bytes| {
+            nbt::read_named(bytes, limits).map(|(root, _)| root)
+        })
+    }
+    /// [`nbt`](Self::nbt) with only the root's entries named in `keys`; the others are read past
+    /// with the same checks, not built. It reads and refuses the same records.
+    pub fn nbt_entries(&self, limits: Limits, keys: &[&str]) -> io::Result<NamedTag> {
+        self.selected_entries(limits, keys, None)
+    }
+    /// Read the old-chunk fields and, in the same pass, the names under
+    /// `structures.starts`. A missing or ambiguous list is not proof of absence.
+    pub fn structure_probe(&self, limits: Limits) -> io::Result<(NamedTag, Option<Box<[String]>>)> {
+        let mut starts = None;
+        let root =
+            self.selected_entries(limits, &["DataVersion", "blending_data"], Some(&mut starts))?;
+        Ok((root, starts))
+    }
+    fn selected_entries(
+        &self,
+        limits: Limits,
+        keys: &[&str],
+        mut starts: Option<&mut Option<Box<[String]>>>,
+    ) -> io::Result<NamedTag> {
+        self.decoded(limits, |bytes| {
+            let Some(mut file) = nbt::Cursor::file(bytes, limits)? else {
+                return nbt::read_named(bytes, limits).map(|(root, _)| root);
+            };
+            let mut root = nbt::Compound::new();
+            while let Some((key, id)) = file.next_key()? {
+                if let Some(out) = starts.as_deref_mut()
+                    && key.is("structures")
+                {
+                    *out = if id == 10 {
+                        start_names(&mut file)?
+                    } else {
+                        file.skip(id, 1)?;
+                        None
+                    };
+                    continue;
+                }
+                match keys.iter().find(|name| key.is(name)) {
+                    Some(&name) => {
+                        root.insert(name.into(), file.tag(id, 1)?);
+                    }
+                    None => file.skip(id, 1)?,
+                }
+            }
+            Ok(NamedTag {
+                name: Default::default(),
+                tag: nbt::Tag::Compound(root),
+            })
+        })
+    }
+    /// Like `nbt`, retaining Java table order below the named field.
+    pub fn nbt_with_field_order(
+        &self,
+        limits: Limits,
+        field: &[u16],
+    ) -> io::Result<(NamedTag, nbt::SavedOrder)> {
+        self.decoded(limits, |bytes| {
+            nbt::read_named_with_field_order(bytes, limits, field)
+                .map(|(root, order, _)| (root, order))
+        })
+    }
+    fn decoded<T>(
+        &self,
+        limits: Limits,
+        read: impl FnOnce(&[u8]) -> Result<T, nbt::Error>,
+    ) -> io::Result<T> {
         NBT_DECODE_BUFFER.with_borrow_mut(|bytes| {
             bytes.clear();
             let decoded = self
                 .compression
                 .decode_into(&self.compressed, limits.max_bytes, bytes);
-            let result = match nbt::read_named(bytes, limits) {
-                Ok((root, _)) => Ok(root),
+            let result = match read(bytes) {
+                Ok(root) => Ok(root),
                 Err(e) => Err(decoded.err().unwrap_or_else(|| invalid(e.to_string()))),
             };
             // The decoded bytes are no longer needed; do not retain a large
@@ -98,6 +178,45 @@ impl ChunkRecord {
             result
         })
     }
+}
+
+/// Skip the pieces, even for a potential match. Bound retained names per
+/// chunk and fall back to the full reader for unusual or oversized keys.
+fn start_names(file: &mut nbt::Cursor<'_>) -> Result<Option<Box<[String]>>, nbt::Error> {
+    file.compound(1)?;
+    let mut starts = None;
+    while let Some((key, id)) = file.next_key()? {
+        if !key.is("starts") {
+            file.skip(id, 2)?;
+            continue;
+        }
+        if id != 10 {
+            file.skip(id, 2)?;
+            starts = None;
+            continue;
+        }
+        file.compound(2)?;
+        let mut names = Some(Vec::new());
+        let mut budget = 256;
+        while let Some((name, id)) = file.next_key()? {
+            if let Some(keys) = &mut names {
+                if let Some(key) = name.as_ascii()
+                    && key.contains(':')
+                    && !key.starts_with(':')
+                    && keys.len() < 8
+                    && key.len() <= budget
+                {
+                    budget -= key.len();
+                    keys.push(key.to_owned());
+                } else {
+                    names = None;
+                }
+            }
+            file.skip(id, 3)?;
+        }
+        starts = names.map(Vec::into_boxed_slice);
+    }
+    Ok(starts)
 }
 
 /// What a region file's bytes are kept in: the file, or in tests a disk that
@@ -208,12 +327,44 @@ impl Seek for Disk {
     }
 }
 
+/// Which chunks a [`RegionFile`] holds, for a reader that must not wait for
+/// the file: the writer keeps that locked through a whole batch and its syncs.
+/// Each slot follows the header in memory, but a cleared one counts as held
+/// until the file's header has it cleared too: until then the clear can still
+/// be dropped ([`RegionFile::discard`]), and a reader must wait to know.
+#[derive(Default)]
+pub struct HeldChunks([AtomicU64; 16]);
+impl HeldChunks {
+    /// Whether the region has a place for `chunk`, which must be one of its own.
+    pub fn holds(&self, chunk: ChunkPos) -> bool {
+        let (x, z) = chunk.region_local();
+        let i = usize::from(x) + usize::from(z) * 32;
+        self.0[i / 64].load(Ordering::Acquire) & (1 << (i % 64)) != 0
+    }
+    fn set(&self, i: usize, held: bool) {
+        let bit = 1 << (i % 64);
+        if held {
+            self.0[i / 64].fetch_or(bit, Ordering::Release);
+        } else {
+            self.0[i / 64].fetch_and(!bit, Ordering::Release);
+        }
+    }
+    fn set_all(&self, offsets: &[u32; 1024]) {
+        for (i, &offset) in offsets.iter().enumerate() {
+            self.set(i, offset != 0);
+        }
+    }
+}
+
 pub struct RegionFile {
     file: Disk,
     path: PathBuf,
     position: ChunkPos,
     offsets: [u32; 1024],
     timestamps: [u32; 1024],
+    /// The slots `offsets` gives a place, and those cleared since the header
+    /// was last written.
+    held: Arc<HeldChunks>,
     /// The sectors in use (`RegionBitmap`): the header's two and every
     /// chunk's, and the old sectors of the chunks written or cleared since
     /// the last `sync` (`pending_free`).
@@ -260,6 +411,12 @@ pub struct RegionFile {
     /// written inline or cleared since the last `sync`, and any whose removal
     /// failed after a header that no longer names it was written.
     pending_removals: Vec<usize>,
+    /// The slots known to have no `c.X.Z.mcc` in the folder, one bit each:
+    /// their removal is done already.
+    without_external: [u64; 16],
+    /// How many removals this handle has tried, its one listing of the folder
+    /// counted too ([`REMOVALS_BEFORE_LISTING`]).
+    removals_tried: u32,
 }
 
 /// The region files and folders `open_writable` created whose names their
@@ -327,6 +484,37 @@ fn position(region: ChunkPos, index: usize) -> ChunkPos {
 }
 fn external_path(directory: &Path, chunk: ChunkPos) -> PathBuf {
     directory.join(format!("c.{}.{}.mcc", chunk.x, chunk.z))
+}
+
+/// The slots of `region` with no `c.X.Z.mcc` in `directory`, one bit each. A
+/// name counts whatever its case and whatever it names (a folder too).
+fn slots_without_external(directory: &Path, region: ChunkPos) -> io::Result<[u64; 16]> {
+    let directory = if directory.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        directory
+    };
+    let mut absent = [u64::MAX; 16];
+    for entry in fs::read_dir(directory)? {
+        let name = entry?.file_name();
+        let Some(chunk) = name.to_str().and_then(position_from_external_name) else {
+            continue;
+        };
+        if let Ok(i) = slot(region, chunk) {
+            absent[i / 64] &= !(1u64 << (i % 64));
+        }
+    }
+    Ok(absent)
+}
+/// The chunk of a `c.X.Z.mcc` file name.
+fn position_from_external_name(name: &str) -> Option<ChunkPos> {
+    let mut parts = name.split('.');
+    let mut next = || parts.next();
+    let (c, x, z, mcc) = (next()?, next()?, next()?, next()?);
+    if next().is_some() || !c.eq_ignore_ascii_case("c") || !mcc.eq_ignore_ascii_case("mcc") {
+        return None;
+    }
+    Some(ChunkPos::new(x.parse().ok()?, z.parse().ok()?))
 }
 
 fn write_region_header(
@@ -486,8 +674,15 @@ fn read_record(
         // data only warns; and a stub whose file is gone is a chunk that is
         // not there (`null`), not a damaged one.
         let path = external_path(directory, chunk);
-        if !path.is_file() {
-            return Ok(None);
+        match fs::metadata(&path) {
+            Ok(meta) if !meta.is_file() => return Ok(None),
+            // Refused by its size, before any of it is read into memory.
+            Ok(meta) if meta.len() > MAX_COMPRESSED as u64 => {
+                return Err(invalid("external chunk compressed limit exceeded"));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+            Ok(_) => {}
         }
         let file = File::open(path)?;
         let mut data = Vec::new();
@@ -600,6 +795,10 @@ impl RegionFile {
     pub fn position(&self) -> ChunkPos {
         self.position
     }
+    /// The chunks this handle holds, readable while the handle is in use.
+    pub fn held_chunks(&self) -> Arc<HeldChunks> {
+        Arc::clone(&self.held)
+    }
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         let path = path.as_ref().to_owned();
         let file = File::open(&path)?;
@@ -665,6 +864,7 @@ impl RegionFile {
             position,
             offsets,
             timestamps,
+            held: Arc::default(),
             used: Vec::new(),
             first_free: 0,
             header_staged: false,
@@ -679,6 +879,8 @@ impl RegionFile {
             pending_free: Vec::new(),
             overlaps: false,
             pending_removals: Vec::new(),
+            without_external: [0; 16],
+            removals_tried: 0,
         };
         region.mark_used();
         let left = uncommitted().get(&region.path).cloned();
@@ -696,6 +898,7 @@ impl RegionFile {
                 region.inherited_commit = true;
             }
         }
+        region.held.set_all(&region.offsets);
         Ok(region)
     }
 
@@ -789,7 +992,7 @@ impl RegionFile {
             Some(codec) if codec != record.compression => {
                 let bytes = record
                     .compression
-                    .decode(&record.compressed, Limits::saved().max_bytes)?;
+                    .decode(&record.compressed, Limits::chunks().max_bytes)?;
                 converted = ChunkRecord {
                     compression: codec,
                     compressed: codec.encode(&bytes)?,
@@ -826,6 +1029,7 @@ impl RegionFile {
                 return Err(e);
             }
             temporary = Some(path);
+            self.without_external[i / 64] &= !(1u64 << (i % 64));
         }
         // The sectors first, then the `.mcc`: until the rename the chunk's
         // stub in memory still names the `.mcc` it had, so a step that fails
@@ -874,6 +1078,7 @@ impl RegionFile {
         }
         let old = self.offsets[i];
         self.offsets[i] = (start as u32) << 8 | sectors as u32;
+        self.held.set(i, true);
         self.timestamps[i] = record.timestamp;
         self.stage_old_sectors(old);
         Ok(())
@@ -944,10 +1149,6 @@ impl RegionFile {
     /// chunks. Sectors that could not be synced drop the batch
     /// ([`discard_staged`](Self::discard_staged)) rather than being synced
     /// again.
-    ///
-    /// When `sync_chunk_writes` is false, `sync_data()` calls are skipped
-    /// so writes go through the page cache: order is kept but a crash can
-    /// lose recent chunks without corrupting the header's view.
     pub fn sync(&mut self) -> io::Result<()> {
         Self::commit(self, |region| {
             let synced = region.file.sync_data();
@@ -962,11 +1163,22 @@ impl RegionFile {
     /// its region first whether it was saved.
     ///
     /// A reader that comes in between finds the chunks just written, as it
-    /// would after the sync. For the region's one writer only: a write, clear
-    /// or sync by anyone else fails until this returns (`syncing`).
-    pub fn sync_shared(region: &Mutex<Self>) -> io::Result<()> {
+    /// would after the sync. If the disk then refuses their sectors, the
+    /// region drops them and answers with the last ones it has on the disk
+    /// again; if it refuses only the header, they stay. Either way whoever
+    /// wrote them keeps them until a sync succeeds, and answers with them
+    /// first (`SaveDir`'s pending records). For the region's one writer only:
+    /// a write, clear or sync by anyone else fails until this returns
+    /// (`syncing`).
+    ///
+    /// Without `durable` the steps are the same, but nothing waits for the
+    /// disk: the caller syncs the file later.
+    pub fn sync_shared(region: &Mutex<Self>, durable: bool) -> io::Result<()> {
         let lock = || region.lock().unwrap_or_else(PoisonError::into_inner);
         Self::commit(lock(), |mut held| {
+            if !durable {
+                return (held, Ok(()));
+            }
             held.syncing = true;
             let file = held.file.share();
             drop(held);
@@ -984,18 +1196,11 @@ impl RegionFile {
         sync_data: impl Fn(R) -> (R, io::Result<()>),
     ) -> io::Result<()> {
         region.check_not_syncing()?;
-        let writes = SYNC_CHUNK_WRITES.load(Ordering::SeqCst);
-        let sync_data = |region: R| {
-            if writes {
-                sync_data(region)
-            } else {
-                (region, Ok(()))
-            }
-        };
         let mut synced;
         if !region.header_staged {
             (region, synced) = sync_data(region);
             synced?;
+            region.sectors_written = false;
             region.sync_folder()?;
             return region.remove_unused_externals();
         }
@@ -1028,6 +1233,14 @@ impl RegionFile {
         Ok(())
     }
 
+    /// The writes and clears that are staged dropped, for a caller that
+    /// wants all of them or none. A header commit that began stays.
+    pub fn discard(&mut self) {
+        if self.commit_unfinished.is_none() {
+            self.discard_staged();
+        }
+    }
+
     /// The writes and clears since the last commit dropped, after their
     /// sectors could not be synced: the header in memory is the last one
     /// written to the file again (kept in memory, so this can't fail
@@ -1038,6 +1251,7 @@ impl RegionFile {
     fn discard_staged(&mut self) {
         let staged = self.offsets;
         self.offsets = self.durable;
+        self.held.set_all(&self.offsets);
         self.timestamps = self.durable_timestamps;
         self.mark_used();
         self.pending_free.clear();
@@ -1073,6 +1287,17 @@ impl RegionFile {
     /// put in the file yet, a failed one included.
     pub fn has_staged_changes(&self) -> bool {
         self.header_staged
+    }
+
+    /// Whether anything is left for the next `sync`, after one that failed: a
+    /// header, sectors or `.mcc` names not on the disk yet, or old `.mcc`
+    /// files to remove. Another handle on the file would not know.
+    pub fn needs_sync(&self) -> bool {
+        self.header_staged
+            || self.sectors_written
+            || self.externals_written
+            || self.commit_unfinished.is_some()
+            || !self.pending_removals.is_empty()
     }
 
     /// A header commit that failed partway finished the way it started,
@@ -1136,6 +1361,7 @@ impl RegionFile {
         self.commit_unfinished = None;
         self.header_staged = false;
         self.durable = self.offsets;
+        self.held.set_all(&self.offsets);
         self.durable_timestamps = self.timestamps;
         let old = std::mem::take(&mut self.pending_free);
         if self.overlaps {
@@ -1151,10 +1377,28 @@ impl RegionFile {
     /// The `.mcc` files that no chunk the file's header names uses any more
     /// removed. One that can't be removed stays queued, with those after it,
     /// for the next `sync` or `flush` to retry.
+    ///
+    /// Vanilla tries the removal at every inline write, as the last stub can't
+    /// tell: a crash between a `.mcc`'s rename and the header, or between the
+    /// header and the removal, leaves a file no stub names. So the folder is
+    /// asked: once it is listed, a slot with no file there needs no removal
+    /// until this handle writes one.
     fn remove_unused_externals(&mut self) -> io::Result<()> {
         let directory = self.path.parent().unwrap_or(Path::new(".")).to_owned();
         while let Some(&i) = self.pending_removals.first() {
-            remove_if_exists(&external_path(&directory, position(self.position, i)))?;
+            let (word, bit) = (i / 64, 1u64 << (i % 64));
+            if self.without_external[word] & bit == 0
+                && self.removals_tried == REMOVALS_BEFORE_LISTING
+                && let Ok(absent) = slots_without_external(&directory, self.position)
+            {
+                self.without_external = absent;
+                self.removals_tried += 1;
+            }
+            if self.without_external[word] & bit == 0 {
+                self.removals_tried = self.removals_tried.saturating_add(1);
+                remove_if_exists(&external_path(&directory, position(self.position, i)))?;
+                self.without_external[word] |= bit;
+            }
             self.pending_removals.remove(0);
         }
         Ok(())
@@ -1232,6 +1476,9 @@ impl RegionFile {
                     external.display()
                 )));
             }
+            Ok(meta) if meta.len() > MAX_COMPRESSED as u64 => {
+                return Err(invalid("external chunk compressed limit exceeded"));
+            }
             Ok(_) => {
                 bytes.truncate(5);
                 let limit = MAX_COMPRESSED + 1;
@@ -1246,7 +1493,7 @@ impl RegionFile {
 
     pub fn read_nbt(&mut self, chunk: ChunkPos) -> io::Result<Option<NamedTag>> {
         self.read(chunk)?
-            .map(|record| record.nbt(Limits::saved()))
+            .map(|record| record.nbt(Limits::chunks()))
             .transpose()
     }
 

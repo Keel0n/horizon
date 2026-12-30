@@ -53,6 +53,15 @@ pub(super) fn clientbound(
     explode: bool,
 ) -> Result<Option<Vec<u8>>> {
     use packet_ids::play::clientbound as cb;
+    if (state, id)
+        == (
+            State::Configuration,
+            packet_ids::configuration::clientbound::TRANSFER,
+        )
+        || (state, id) == (State::Play, cb::TRANSFER)
+    {
+        return Ok(Some(transfer_down(payload)?));
+    }
     if state != State::Play {
         return Ok(None);
     }
@@ -63,6 +72,17 @@ pub(super) fn clientbound(
         cb::EXPLODE if explode => Some(explode_down(payload)?),
         _ => None,
     })
+}
+
+/// Through 26.3 a transfer is the host and port alone.
+fn transfer_down(payload: &[u8]) -> Result<Vec<u8>> {
+    let mut r = Reader::new(payload);
+    let host = r.string(32767)?;
+    let port = r.varint()?;
+    let mut w = Writer::new();
+    w.string(&host);
+    w.varint(port);
+    Ok(w.data)
 }
 
 /// 26.4's explode in 26.3's layout and ids (it arrives in the pinned ones): the knockback is

@@ -59,7 +59,7 @@ enum View {
     Restrictions,
     GameRules,
 }
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Default, PartialEq)]
 struct Snapshot {
     default_mode: i32,
     personal_mode: i32,
@@ -850,15 +850,8 @@ impl Game<'_> {
             focused_button: None,
             popup_focus: None,
             initial: Snapshot {
-                default_mode: 0,
-                personal_mode: 0,
-                cheats: false,
-                difficulty: 0,
-                locked: false,
-                lan: false,
                 port: state.port.unwrap_or(0),
-                guest_commands: false,
-                force: false,
+                ..Snapshot::default()
             },
         };
         options.initial = options.snapshot();
@@ -2047,17 +2040,7 @@ mod tests {
             rules: None,
             focused_button: None,
             popup_focus: None,
-            initial: Snapshot {
-                default_mode: 0,
-                personal_mode: 0,
-                cheats: false,
-                difficulty: 0,
-                locked: false,
-                lan: false,
-                port: 0,
-                guest_commands: false,
-                force: false,
-            },
+            initial: Snapshot::default(),
         };
         // As open_world_options: nothing focused, and not editable (LAN off).
         o.port.focused = false;

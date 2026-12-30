@@ -87,6 +87,15 @@ fn slug(id: &str) -> String {
 /// A Linux `.desktop` entry that plays the instance.
 pub fn desktop_entry(exe: &Path, id: &str, name: &str) -> String {
     let field = |s: &str| s.replace(['\n', '\r'], " ");
+    let executable = desktop::quote_exec(exe);
+    // GLib checks argv[0] before expanding %% field codes. As with the
+    // main launcher entry, use sh for a percent path, but forward every
+    // positional argument so the specific instance is still played.
+    let executable = if exe.to_string_lossy().contains('%') {
+        format!("sh -c 'exec \"$@\"' _ {executable}")
+    } else {
+        executable
+    };
     format!(
         "[Desktop Entry]\n\
          Type=Application\n\
@@ -99,9 +108,9 @@ pub fn desktop_entry(exe: &Path, id: &str, name: &str) -> String {
          Categories=Game;\n\
          StartupWMClass=horizon\n\
          {INSTANCE_KEY}={id}\n",
-        desktop::quote(exe),
-        desktop::quote(Path::new(id)),
-        exe.display(),
+        executable,
+        desktop::quote_exec(Path::new(id)),
+        desktop::escape_key_backslashes(&exe.to_string_lossy()),
         name = field(name),
         id = field(id),
     )
@@ -328,9 +337,74 @@ fn write(path: &Path, bytes: &[u8], program: bool) -> Result<(), String> {
 /// Moves a file or folder out of the way, where the player can get it back.
 pub type Trash<'a> = &'a dyn Fn(&Path) -> Result<(), String>;
 
+fn check_shortcut_destination(path: &Path, id: &str) -> Result<(), String> {
+    if path.exists() && !plays(path, id) {
+        return Err(format!(
+            "{} is already on the desktop, and isn't this instance's shortcut.",
+            path.file_name().unwrap().to_string_lossy()
+        ));
+    }
+    Ok(())
+}
+
+/// Build the whole bundle before touching the desktop entry, including on an
+/// insensitive volume where the old and requested spellings address one directory.
+fn write_mac_bundle(
+    path: &Path,
+    previous: &[PathBuf],
+    exe: &Path,
+    id: &str,
+    name: &str,
+    trash: Trash<'_>,
+) -> Result<(), String> {
+    let fail = |error: std::io::Error| format!("{}: {error}", path.display());
+    let desktop = path.parent().expect("a shortcut is inside the desktop");
+    fs::create_dir_all(desktop).map_err(fail)?;
+    let staging = tempfile::tempdir_in(desktop).map_err(fail)?;
+    let bundle = staging.path().join(path.file_name().unwrap());
+    for (inside, bytes, program) in mac_app(exe, id, name) {
+        write(&bundle.join(inside), &bytes, program)?;
+    }
+    if !path.exists() {
+        return fs::rename(bundle, path).map_err(fail);
+    }
+
+    check_shortcut_destination(path, id)?;
+    let original = previous
+        .iter()
+        .find(|old| old.as_path() == path)
+        .or_else(|| {
+            previous.iter().find(|old| {
+                fs::symlink_metadata(old).is_ok_and(|entry| !entry.is_symlink())
+                    && same_file::is_same_file(old, path).unwrap_or(false)
+            })
+        })
+        .map_or(path, PathBuf::as_path);
+    let backup_dir = staging.path().join("previous");
+    fs::create_dir(&backup_dir).map_err(fail)?;
+    let backup = backup_dir.join(original.file_name().unwrap());
+    fs::rename(original, &backup).map_err(fail)?;
+    if let Err(error) = fs::rename(bundle, path) {
+        if let Err(restore) = fs::rename(&backup, original) {
+            let _retained = staging.keep();
+            return Err(format!("{}; {}: {restore}", fail(error), backup.display()));
+        }
+        return Err(fail(error));
+    }
+    // Rewriting the same name replaces the generated bundle without making a Trash copy.
+    if original == path {
+        return Ok(());
+    }
+    if let Err(error) = trash(&backup) {
+        let _retained = staging.keep();
+        eprintln!("{}: {error}", backup.display());
+    }
+    Ok(())
+}
+
 /// Makes the shortcut for `system` in `desktop` (and, for Linux, the menu entry under
 /// `menu`, an `applications` folder). The instance's shortcut of the same name is rewritten;
-/// one under an older name goes to `trash`. Returns what it wrote.
+/// one under an older name goes to `trash` once the replacement is written. Returns what it wrote.
 pub fn make_in(
     system: System,
     desktop: &Path,
@@ -342,17 +416,9 @@ pub fn make_in(
 ) -> Result<Vec<PathBuf>, String> {
     let path = desktop.join(file_name(name, system));
     let item = menu.map(|m| m.join(format!("horizon-instance-{}.desktop", slug(id))));
-    for old in find_in(desktop, menu, id) {
-        if old != path && Some(&old) != item.as_ref() {
-            trash(&old)?;
-        }
-    }
-    if path.exists() && !plays(&path, id) {
-        return Err(format!(
-            "{} is already on the desktop, and isn't this instance's shortcut.",
-            path.file_name().unwrap().to_string_lossy()
-        ));
-    }
+    check_shortcut_destination(&path, id)?;
+    let mut previous = find_in(desktop, menu, id);
+    previous.retain(|old| Some(old) != item.as_ref());
     let mut made = vec![path.clone()];
     match system {
         System::Linux => {
@@ -363,11 +429,7 @@ pub fn make_in(
                 made.push(item);
             }
         }
-        System::Mac => {
-            for (inside, bytes, program) in mac_app(exe, id, name) {
-                write(&path.join(inside), &bytes, program)?;
-            }
-        }
+        System::Mac => write_mac_bundle(&path, &previous, exe, id, name, trash)?,
         System::Windows => {
             let args = windows_args(id);
             let comment = format!("Play {name} in Horizon");
@@ -377,6 +439,25 @@ pub fn make_in(
             write_windows_link(&path, exe, &args, &comment)?;
             #[cfg(not(windows))]
             write(&path, &lnk(&exe.to_string_lossy(), &args, &comment), false)?;
+        }
+    }
+
+    for old in previous {
+        if old == path {
+            continue;
+        }
+        // An older spelling may still address the replacement on a case-insensitive desktop.
+        match same_file::is_same_file(&old, &path) {
+            Ok(false) => {
+                if let Err(error) = trash(&old) {
+                    eprintln!("{}: {error}", old.display());
+                }
+            }
+            Ok(true) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                eprintln!("{}: {error}", old.display());
+            }
         }
     }
     Ok(made)

@@ -205,6 +205,52 @@ class SourceMtimesTests(unittest.TestCase):
         self.assertGreater((self.root / "src").stat().st_mtime_ns, built["src"][1])
         self.assertEqual(self.git("ls-files", "--stage"), index)
 
+    def test_two_build_folders_get_back_only_the_dates_both_can_keep(self):
+        # A testbox builds tests and clippy in folders saved at different times, with one checkout between them.
+        other = self.root / "src/other.txt"
+        other.write_text("first\n")
+        self.commit()
+        older = self.root / "target/older.json"
+        restore_and_snapshot(self.root, older)
+        other.write_text("second\n")
+        self.commit()
+        source = self.root / "src/value.txt"
+        os.utime(source, ns=(source.stat().st_atime_ns, source.stat().st_mtime_ns + 10_000_000_000))
+        restore_and_snapshot(self.root, self.snapshot)
+        oldest = json.loads(older.read_text())
+        newer = json.loads(self.snapshot.read_text())
+        restore_and_snapshot(self.root, self.snapshot, also=[older])
+        # Never older than either folder recorded, or a build it made from other content in between would pass.
+        self.assertGreater(newer["src/value.txt"][1], oldest["src/value.txt"][1])
+        self.assertEqual(source.stat().st_mtime_ns, newer["src/value.txt"][1])
+        self.assertGreater(other.stat().st_mtime_ns, newer["src/other.txt"][1])
+
+    @unittest.skipIf(os.name == "nt", "the testbox's wrapper is a Unix shell script")
+    def test_the_testbox_cargo_wrapper_changes_only_the_builds_that_can_reuse_main(self):
+        steps = yaml.safe_load((ROOT / ".github/workflows/testbox.yml").read_text())["jobs"]["testbox"]["steps"]
+        script = next(step["run"] for step in steps if ".local/bin/cargo" in step.get("run", ""))
+        wrapper = script.split("<<'EOF' > \"$HOME/.local/bin/cargo\"\n", 1)[1].split("\nEOF\n", 1)[0]
+        home = self.root / "target/home"
+        (home / ".cargo/bin").mkdir(parents=True)
+        (home / ".testbox-start").touch()
+        stand_in = home / ".cargo/bin/cargo"
+        stand_in.write_text('#!/bin/sh\necho "$CARGO_RESOLVER_FEATURE_UNIFICATION|$CARGO_TARGET_DIR|$RUSTFLAGS"\n')
+        stand_in.chmod(0o755)
+        (home / "cargo").write_text(wrapper.replace("@WORKSPACE@", str(self.root.resolve())))
+        clean = {name: value for name, value in os.environ.items()
+                 if not name.startswith("CARGO_") and name != "RUSTFLAGS"}
+
+        def cargo(*arguments, **env):
+            return subprocess.check_output(["bash", str(home / "cargo"), *arguments], cwd=self.root, text=True,
+                                           env={**clean, "HOME": str(home), **env}).strip()
+
+        lint = f"{home}/horizon-lint-target"
+        self.assertEqual(cargo("+stable", "-v", "--config", "x", "clippy"), f"workspace|{lint}|-Zthreads=8")
+        self.assertEqual(cargo("clippy", RUSTFLAGS="-D warnings"), f"workspace|{lint}|-D warnings -Zthreads=8")
+        self.assertEqual(cargo("clippy", "--no-default-features"), f"|{lint}|-Zthreads=8")
+        self.assertEqual(cargo("test", "-p", "x"), "workspace||")
+        self.assertEqual(cargo("build", "--release"), "||")
+
     def test_a_damaged_snapshot_is_ignored_with_a_warning(self):
         # A cache entry cut short: nothing is restored, every input dated now, and the job goes on.
         restore_and_snapshot(self.root, self.snapshot)
@@ -219,6 +265,34 @@ class SourceMtimesTests(unittest.TestCase):
                 self.assertIn("::warning::ci-source-mtimes.json is damaged", output.getvalue())
                 self.assertGreater((self.root / "src/value.txt").stat().st_mtime_ns, 1)
                 self.assertIn("src/value.txt", json.loads(self.snapshot.read_text()))
+
+    def test_cli_refreshes_unusable_cached_timestamps(self):
+        tool = ROOT / "tools/ci/source_mtimes.py"
+        source = self.root / "src/value.txt"
+
+        def run():
+            return subprocess.run([sys.executable, tool, self.snapshot], cwd=self.root,
+                                  capture_output=True, encoding="utf-8", timeout=20)
+
+        result = run()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        original = json.loads(self.snapshot.read_text())
+        result = run()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"Restored mtimes for {len(original)} unchanged", result.stdout)
+
+        for timestamp, restored in ((False, 0), (2**100, len(original) - 1), (-2**100, len(original) - 1)):
+            with self.subTest(timestamp=timestamp):
+                damaged = {**original, "src/value.txt": [original["src/value.txt"][0], timestamp]}
+                self.snapshot.write_text(json.dumps(damaged), encoding="utf-8")
+                os.utime(source, ns=(1, 1))
+                result = run()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("::warning::", result.stdout)
+                self.assertIn(f"Restored mtimes for {restored} unchanged", result.stdout)
+                self.assertGreater(source.stat().st_mtime_ns, 1)
+                saved = json.loads(self.snapshot.read_text(encoding="utf-8"))["src/value.txt"][1]
+                self.assertGreater(saved, 1)
 
     def test_clippy_reuses_both_feature_graphs_and_rechecks_changed_source(self):
         # verify runs Python tests before installing its Rust components. The
@@ -304,6 +378,13 @@ class BlacksmithBuildFolderTests(unittest.TestCase):
                 self.assertLess(restore, builds[0])
                 self.assertEqual(steps[restore]["run"], f"tools/ci/build_folder.sh {steps[mount]['with']['path']}")
                 self.assertEqual(steps[mount]["if"], steps[restore]["if"])
+                # Mutually exclusive queue and non-queue jobs must use the
+                # same test disk. All concurrently runnable keys stay distinct.
+                if name == "verify-queue-test":
+                    self.assertEqual(job["if"], "github.event_name == 'merge_group'")
+                    self.assertTrue(jobs["verify-test"]["if"].startswith("github.event_name != 'merge_group' && "))
+                    self.assertEqual(steps, jobs["verify-test"]["steps"])
+                    continue
                 keys.append(steps[mount]["with"]["key"])
                 commits.append(steps[mount]["with"].get("commit"))
         self.assertGreaterEqual(len(keys), 4)
@@ -312,7 +393,21 @@ class BlacksmithBuildFolderTests(unittest.TestCase):
             # Forks' pull requests mount main's disks too: a disk of their own was never saved (pull_request jobs
             # cannot), so they built from scratch.
             self.assertTrue(key.endswith("-own"), key)
-        self.assertEqual(commits, ["${{ env.SAVE_BUILD_DISK }}"] * len(keys))
+        # The queue only reads the launcher's disk, which main restores.
+        launcher = next(at for at, key in enumerate(keys) if "-verify-launcher-" in key)
+        self.assertEqual(commits.pop(launcher),
+                         "${{ github.event_name == 'merge_group' && 'false' || env.SAVE_BUILD_DISK }}")
+        self.assertEqual(commits, ["${{ env.SAVE_BUILD_DISK }}"] * (len(keys) - 1))
+
+    def test_the_testbox_accepts_the_same_disk_as_verify_test_without_saving_it(self):
+        workflows = ROOT / ".github/workflows"
+        checks = yaml.safe_load((workflows / "ci.yml").read_text())["jobs"]["verify-test"]["steps"]
+        box = yaml.safe_load((workflows / "testbox.yml").read_text())["jobs"]["testbox"]["steps"]
+        for steps in (checks, box):
+            restore = next(step for step in steps if "tools/ci/build_folder.sh" in step.get("run", ""))
+            self.assertEqual(restore["env"]["TRIM_TEST_DISK"], "1")
+        mount = next(step for step in box if step.get("uses", "").startswith("useblacksmith/stickydisk@"))
+        self.assertIs(mount["with"]["commit"], False)
 
     def test_the_testbox_builds_with_verify_tests_incremental_setting(self):
         # The testbox mounts verify-test's disk, and the setting is part of every workspace crate's build hash.

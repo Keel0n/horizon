@@ -102,6 +102,10 @@ public final class VanillaDensityOracle {
     public static void main(String[] paths) throws Exception {
         net.minecraft.SharedConstants.tryDetectVersion();
         net.minecraft.server.Bootstrap.bootStrap();
+        if (paths.length > 2) {
+            var types = net.minecraft.core.registries.BuiltInRegistries.DENSITY_FUNCTION_TYPE.keySet();
+            java.nio.file.Files.write(java.nio.file.Path.of(paths[2]), types.stream().map(Object::toString).sorted().toList());
+        }
         var samplers=new ArrayList<DensitySampler>();
         var noises=new ArrayList<NoiseFunction.Sampler>();
         var splines=new ArrayList<CubicSpline<SplineFunction.Coordinate>>();

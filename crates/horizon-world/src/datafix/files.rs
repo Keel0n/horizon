@@ -767,8 +767,9 @@ fn fix_world_files_deferred(
             .cloned()
             .unwrap_or_else(|| Tag::Compound(Compound::new()));
         from = data_version(&data, -1);
+        // `applyFileFixers` also deletes `session.lock`, from the copy it works on. This is the
+        // world itself: without the name, the next process would lock a file of its own.
         let _ = fs::remove_file(base.join("level.dat_old"));
-        let _ = fs::remove_file(base.join("session.lock"));
     }
     update(Ty::Level, &mut data, from, CURRENT);
     add_versions(&mut data);
@@ -1183,7 +1184,7 @@ fn may_install(
     let Ok(Some(record)) = region.read_external_from(chunk, staging) else {
         return Ok(false);
     };
-    let Ok(root) = record.nbt(Limits::saved()) else {
+    let Ok(root) = record.nbt(Limits::chunks()) else {
         return Ok(false);
     };
     let version = data_version(&root.tag, -1);
@@ -1214,7 +1215,7 @@ fn holds_inline_chunk_at(region: &mut RegionFile, target: i32) -> bool {
             && matches!(
                 region.read(pos),
                 Ok(Some(record)) if record
-                    .nbt(Limits::saved())
+                    .nbt(Limits::chunks())
                     .is_ok_and(|root| data_version(&root.tag, -1) == target)
             )
     })
@@ -1909,6 +1910,27 @@ mod upgrade_tests {
         assert_eq!(error.kind(), io::ErrorKind::Interrupted);
         assert_eq!(progress.total_file_fix_stats().finished_operations(), 0);
         assert_eq!(level_version(&base), 4899);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_world_stays_locked_through_its_file_fixes() {
+        use crate::session_lock::SessionLock;
+        let base = std::env::temp_dir().join(format!("horizon-fix-locked-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        // Older than the last file fix.
+        let level = Tag::compound([("Data", Tag::compound([("DataVersion", Tag::Int(4790))]))]);
+        write_dat(&base.join("level.dat"), &level).unwrap();
+        let lock = SessionLock::acquire(&base).unwrap();
+        let progress = UpgradeProgress::new();
+        upgrade_world_with(&base, &progress).unwrap();
+        assert!(progress.is_file_fixing());
+        assert!(SessionLock::acquire(&base).is_err());
+        let rollback = lock.clone();
+        drop(lock);
+        assert!(SessionLock::acquire(&base).is_err());
+        drop(rollback);
+        assert!(SessionLock::acquire(&base).is_ok());
         let _ = fs::remove_dir_all(&base);
     }
 

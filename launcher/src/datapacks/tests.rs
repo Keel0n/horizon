@@ -92,6 +92,13 @@ fn lists_adds_and_removes_as_the_game_reads_them() {
     let folder = find(&world, "folder pack").unwrap();
     let trash = root.join("trash");
     std::env::set_var(crate::desktop_seams::TRASH_ENV, &trash);
+    // A world that can't be locked keeps its pack: no folder opens as a lock file.
+    let lock = world.join("session.lock");
+    fs::remove_file(&lock).unwrap();
+    fs::create_dir(&lock).unwrap();
+    remove(&world, &folder).unwrap_err();
+    assert!(folder.path.is_dir());
+    fs::remove_dir(&lock).unwrap();
     remove(&world, &folder).unwrap();
     std::env::remove_var(crate::desktop_seams::TRASH_ENV);
     assert!(trash.join("folder pack/pack.mcmeta").is_file());
@@ -99,6 +106,25 @@ fn lists_adds_and_removes_as_the_game_reads_them() {
         .unwrap()
         .contains("folder pack"));
     assert_eq!(find(&world, "Trades").unwrap().file, "Trades.zip");
+    fs::remove_dir_all(&root).unwrap();
+}
+
+/// The game keeps the lists of a world it has open, so a name they have turned off stays off.
+#[test]
+fn a_pack_added_to_an_open_world_takes_no_name_that_is_off() {
+    let root = scratch("open");
+    let world = root.join("saves/My World");
+    fs::create_dir_all(&world).unwrap();
+    let saved = r#"{"enabled":[],"disabled":["file/Gone.zip"]}"#;
+    fs::write(world.join("datapacks.json"), saved).unwrap();
+    let zip = root.join("Gone.zip");
+    zip_file(&zip, &[("pack.mcmeta", META), ("data/g/tags/x.json", "{}")]);
+    let open = worlds::lock_world(&world).unwrap();
+    let added = add(&world, &zip).unwrap();
+    drop(open);
+    assert_eq!((added.file.as_str(), added.enabled), ("Gone (2).zip", true));
+    let kept = fs::read_to_string(world.join("datapacks.json")).unwrap();
+    assert_eq!(kept, saved);
     fs::remove_dir_all(&root).unwrap();
 }
 
@@ -142,10 +168,10 @@ fn a_failed_add_takes_the_pack_back_out() {
             ("data/g/function/a.mcfunction", "say hi"),
         ],
     );
-    let settings = world.join("datapacks.json");
-    fs::set_permissions(&settings, fs::Permissions::from_mode(0o444)).unwrap();
+    fs::write(world.join("session.lock"), "").unwrap();
+    fs::set_permissions(&world, fs::Permissions::from_mode(0o555)).unwrap();
     let result = add(&world, &drops.join("Gone.zip"));
-    fs::set_permissions(&settings, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::set_permissions(&world, fs::Permissions::from_mode(0o755)).unwrap();
     assert!(
         result.is_err(),
         "the selection cannot be written: {result:?}"
@@ -192,10 +218,26 @@ fn a_pack_disabled_in_level_dat_lists_as_off_and_forget_clears_it() {
     .unwrap();
     let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     gz.write_all(&bytes).unwrap();
-    fs::write(world.join("level.dat"), gz.finish().unwrap()).unwrap();
+    let saved = gz.finish().unwrap();
+    fs::write(world.join("level.dat"), &saved).unwrap();
     assert!(!list(&world)[0].enabled);
-    forget(&world, "folder pack").unwrap();
+    // An open world's level.dat is the game's to write.
+    let forget = || forget(&world, "folder pack", worlds::try_lock_world(&world)?);
+    let open = worlds::lock_world(&world).unwrap();
+    forget().unwrap();
+    assert_eq!(fs::read(world.join("level.dat")).unwrap(), saved);
+    drop(open);
+    // Whoever has the old file open still reads all of it: it is replaced, never emptied.
+    #[cfg(unix)]
+    let mut before = fs::File::open(world.join("level.dat")).unwrap();
+    forget().unwrap();
     assert!(list(&world)[0].enabled);
+    #[cfg(unix)]
+    {
+        let mut read = Vec::new();
+        before.read_to_end(&mut read).unwrap();
+        assert_eq!(read, saved);
+    }
     assert!(!world.join("datapacks.json").exists());
     fs::remove_dir_all(&root).unwrap();
 }

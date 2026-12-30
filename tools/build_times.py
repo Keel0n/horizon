@@ -479,7 +479,13 @@ def recover_pending(root):
             raise BuildTimesError(f"{path} was changed since a run was interrupted with an edit in it, so it is left "
                                   f"as it is; remove its `// build-times probe` line if it has one, then delete {note}")
         path.write_bytes(original)
-        os.utime(path, ns=(saved["atime_ns"], saved["mtime_ns"]))
+    # A touch probe changes only times, and a killed run may have already put back the original bytes.
+    times = (saved["atime_ns"], saved["mtime_ns"])
+    stat = path.stat()
+    if (stat.st_atime_ns, stat.st_mtime_ns) != times:
+        os.utime(path, ns=times)
+        restored = True
+    if restored:
         print(f"restored {path} from an interrupted run", file=sys.stderr)
     note.unlink()
     return path if restored else None

@@ -171,3 +171,148 @@ fn removing_a_fake_player_drops_its_menu_owners() {
         ));
     });
 }
+
+/// `BaseContainerBlockEntity.canOpen` asks `Player.getMainHandItem`, also when a mod opens the
+/// menu from the player's own click.
+#[test]
+#[ignore = "daily"]
+fn a_lock_reads_the_acting_guests_hand() {
+    use crate::game::lan_actions::MenuOpen;
+    use horizon_client::containers::BlockEntity;
+    use horizon_core::nbt::Tag;
+    with_guests(|game| {
+        let conn = game.lan.as_ref().unwrap().hub.guests[0].conn;
+        let pos = (1, 200, 1);
+        let barrel = game.pack.assets.registry.default_state("minecraft:barrel");
+        let mut chunk = horizon_client::chunk::Chunk::empty(0, 0);
+        chunk.set(1, 200, 1, barrel.unwrap().0);
+        game.world.chunks.insert((0, 0), std::sync::Arc::new(chunk));
+        let items = BlockEntity::Chest(vec![None; 27]);
+        game.world.block_entities.insert(pos, items);
+        let stick = Tag::compound([("items", Tag::String("minecraft:stick".into()))]);
+        let lock = Tag::compound([("lock", stick)]);
+        game.world.set_block_lock(pos, &lock);
+        for (held, opens) in [("minecraft:stone", false), ("minecraft:stick", true)] {
+            let mut opened = None;
+            game.as_guest(conn, |game| {
+                let selected = game.selected;
+                game.inventory[selected] = Some(horizon_client::items::ItemStack::new(held, 1));
+                opened = Some(game.open_block_menu(conn, pos) == MenuOpen::Opened);
+            });
+            assert_eq!(opened, Some(opens), "{held}");
+        }
+    });
+}
+
+/// The stacks of an inventory, then of a cursor, as `(item, count)`.
+fn held(
+    inventory: &[Option<horizon_client::items::ItemStack>],
+    carried: &Option<horizon_client::items::ItemStack>,
+) -> Vec<(String, u32)> {
+    inventory
+        .iter()
+        .chain([carried])
+        .flatten()
+        .map(|stack| (stack.item.to_string(), stack.count))
+        .collect()
+}
+
+/// `AbstractContainerMenu.removed` gives the cursor stack, and `removed` of a crafting table, a
+/// workstation and a trade their inputs, back to the player whose menu it is, also when it closes
+/// in their own turn (a mod opening another menu from their click). Their items are in the game's
+/// fields then, and their record has the outer player's. A lectern, a mount's menu and a trade are
+/// in the play state the turn lifts, so in the turn they are closed only when opened in it.
+#[test]
+#[ignore = "daily"]
+fn a_menu_closed_in_the_guests_turn_gives_back_their_own_items() {
+    use crate::game::stations::Kind as StationKind;
+    use crate::game::{
+        lan_mount_menu::GuestMount, lan_stations::GuestLectern, lan_trading::GuestMerchant,
+    };
+    use horizon_client::items::ItemStack;
+    let menus = ["table", "grindstone", "lectern", "mount", "trade"];
+    for (which, in_turn) in menus
+        .iter()
+        .flat_map(|menu| [(*menu, false), (*menu, true)])
+    {
+        with_guests(|game| {
+            let conn = game.lan.as_ref().unwrap().hub.guests[0].conn;
+            game.inventory.fill(None);
+            game.inventory[5] = Some(ItemStack::new("minecraft:dirt", 4));
+            game.carried = Some(ItemStack::new("minecraft:dirt", 1));
+            game.lan.as_mut().unwrap().hub.guests.update(0, |guest| {
+                guest.inventory.fill(None);
+                guest.inventory[5] = Some(ItemStack::new("minecraft:stone", 9));
+            });
+            let sticks = Some(ItemStack::new("minecraft:stick", 3));
+            match which {
+                "table" => game.lan_open_crafting(conn, [1, 64, 1]),
+                "grindstone" => {
+                    let kind = StationKind::Grindstone;
+                    let opened = game.lan_open_station_at(conn, kind, [1, 64, 1], Vec::new());
+                    assert!(matches!(opened, Some(Some(_))));
+                }
+                _ => {}
+            }
+            let host = game.lan.as_mut().unwrap();
+            host.hub.guests.update(0, |guest| {
+                guest.carried = Some(ItemStack::new("minecraft:stone", 2));
+            });
+            if matches!(which, "table" | "grindstone") {
+                let menus = host.menus.get_mut(&conn).unwrap();
+                let mut station = menus.station.take();
+                let mut table = menus.crafting.table.take();
+                let menu = match (&mut station, &mut table) {
+                    (Some(station), _) => &mut station.menu,
+                    (_, Some(table)) => &mut table.2,
+                    _ => unreachable!("a menu was opened"),
+                };
+                menu.set_slot(&game.menu_env(), 1, sticks.clone());
+                let menus = game.lan.as_mut().unwrap().menus.get_mut(&conn).unwrap();
+                *menus.station = station;
+                *menus.crafting.table = table;
+            }
+            let close = |game: &mut Game<'_>| {
+                let play = game.lan.as_mut().unwrap().play.entry(conn).or_default();
+                match which {
+                    "lectern" => play.lectern = Some(GuestLectern::open_for_test(6)),
+                    "mount" => play.mount_window = Some(GuestMount::open_for_test(8, 40)),
+                    "trade" => {
+                        let mut trade = GuestMerchant::open_for_test(9);
+                        trade.pay_for_test(sticks.clone());
+                        play.merchant = Some(trade);
+                    }
+                    _ => {}
+                }
+                game.guest_close_all(conn);
+                let play = &game.lan.as_ref().unwrap().play[&conn];
+                assert!(play.lectern.is_none() && play.mount_window.is_none());
+                assert!(play.merchant.is_none(), "{which}");
+            };
+            if in_turn {
+                assert!(game.as_guest(conn, close).is_some());
+            } else {
+                close(game);
+            }
+            let guest = &game.lan.as_ref().unwrap().hub.guests[0];
+            let mut theirs = held(&guest.inventory, &guest.carried);
+            theirs.sort();
+            let mut expected = vec![("minecraft:stone".into(), 11)];
+            if !matches!(which, "lectern" | "mount") {
+                expected.insert(0, ("minecraft:stick".into(), 3));
+            }
+            assert_eq!(theirs, expected, "{which}, in the guest's turn: {in_turn}");
+            assert!(guest.carried.is_none(), "{which}, in their turn: {in_turn}");
+            assert_eq!(
+                held(&game.inventory, &None),
+                [("minecraft:dirt".into(), 4)],
+                "the host's inventory: {which}, in the guest's turn: {in_turn}"
+            );
+            assert_eq!(
+                game.carried.as_ref().map(|stack| stack.count),
+                Some(1),
+                "the host's cursor: {which}, in the guest's turn: {in_turn}"
+            );
+        });
+    }
+}

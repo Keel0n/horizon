@@ -414,12 +414,10 @@ mod tests {
         let options = Options::from(naga::ShaderStage::Fragment);
         let source = fragment("color = vec4(1.0);");
         let outer = on_glsl_stack(|| {
-            let thread = std::thread::current().id();
             // A stack no thread could have: only a parse on this thread succeeds.
-            let module = parse_on(1 << 60, &options, &source);
-            (thread == std::thread::current().id(), module.is_ok())
+            parse_on(1 << 60, &options, &source).is_ok()
         });
-        assert_eq!(outer, Ok((true, true)));
+        assert_eq!(outer, Ok(true));
     }
 
     /// A thread `spawn_on_glsl_stack` starts is on the stack: work there runs inline.

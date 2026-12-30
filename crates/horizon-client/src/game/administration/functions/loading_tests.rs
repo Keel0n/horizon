@@ -187,6 +187,17 @@ mod recipes {
         in_world: Files,
         below_vanilla: bool,
     ) -> (Vec<String>, Vec<String>, horizon_client::Result<Recipes>) {
+        load_over("world", vanilla, in_mod, in_world, below_vanilla)
+    }
+
+    /// [`load`] with `id` as the id of the pack that holds `in_world`.
+    fn load_over(
+        id: &str,
+        vanilla: Files,
+        in_mod: Files,
+        in_world: Files,
+        below_vanilla: bool,
+    ) -> (Vec<String>, Vec<String>, horizon_client::Result<Recipes>) {
         let scratch = tempfile::tempdir().unwrap();
         let root = scratch.path();
         let folder = root.join("data/minecraft/recipe");
@@ -196,9 +207,9 @@ mod recipes {
         }
         let none = ResourceSource::default();
         let mut stack = pack_stack(root, root, &none, &source(in_mod), true, &[], &[]);
-        let world = DataPack::from_source("world".into(), source(in_world));
+        let world = DataPack::from_source(id.into(), source(in_world));
         stack.packs = vec![Arc::new(world)];
-        stack.enabled = vec!["world".into()];
+        stack.enabled = vec![id.into()];
         stack.below_vanilla = usize::from(below_vanilla);
 
         let mut items = Items::empty();
@@ -260,6 +271,35 @@ mod recipes {
         }
     }
 
+    #[test]
+    fn an_invalid_recipe_of_a_pack_a_mod_registered_is_skipped() {
+        let pack = [("bad", UNUSED_KEY), ("good", GOOD)];
+        let (errors, files, recipes) = load_over("mod/voltz:datapack", &[], &[], &pack, false);
+        assert_eq!(errors, [""; 0]);
+        assert_eq!(files, ["recipe/voltz:good"]);
+        assert!(recipes.unwrap().recipe("voltz:good").is_some());
+    }
+
+    #[test]
+    fn two_invalid_mod_versions_leave_the_vanilla_recipe() {
+        let bad = [("minecraft:gear", UNUSED_KEY)];
+        let (errors, files, recipes) =
+            load_over("mod/voltz:datapack", &[("gear", GOOD)], &bad, &bad, false);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(files.is_empty());
+        assert!(recipes.unwrap().recipe("gear").is_some());
+    }
+
+    #[test]
+    fn an_invalid_recipe_of_a_mods_own_pack_leaves_the_good_one_under_it() {
+        let over = [("gear", UNUSED_KEY)];
+        let (errors, files, recipes) =
+            load_over("mod/voltz:datapack", &[], &[("gear", GOOD)], &over, false);
+        assert_eq!(errors, [""; 0]);
+        assert_eq!(files, ["recipe/voltz:gear"]);
+        assert!(recipes.unwrap().recipe("voltz:gear").is_some());
+    }
+
     /// A recipe a mod replaces is never read, so it can't refuse the load.
     #[test]
     fn a_vanilla_recipe_a_mod_replaces_is_not_checked() {
@@ -291,7 +331,11 @@ mod broken_mod_files {
 
     /// The mods' data comes from the built-in pack and as content of its own; a pack below them
     /// brings the built-in one's shared files once more.
-    fn stack(root: &std::path::Path, files: &[(&str, &str)], in_world: &[(&str, &str)]) -> PackStack {
+    fn stack(
+        root: &std::path::Path,
+        files: &[(&str, &str)],
+        in_world: &[(&str, &str)],
+    ) -> PackStack {
         let source = |files: &[(&str, &str)]| {
             let files = files.iter().map(|(name, text)| {
                 let file = Resource::bytes((*text).into()).owned_by("voltz".into());
@@ -301,7 +345,10 @@ mod broken_mod_files {
         };
         let mods = source(files);
         let mut stack = pack_stack(root, root, &mods, &mods, false, &[], &[]);
-        stack.packs = vec![Arc::new(DataPack::from_source("world".into(), source(in_world)))];
+        stack.packs = vec![Arc::new(DataPack::from_source(
+            "world".into(),
+            source(in_world),
+        ))];
         stack.enabled = vec!["world".into()];
         stack
     }
@@ -318,9 +365,11 @@ mod broken_mod_files {
         let mod_data = registry_graph::ModData {
             source: stack.content.source(),
             root: root.path(),
+            items: None,
         };
         let (_, skipped) = registry_graph::check(
             &stack.selected_packs(),
+            None,
             Default::default(),
             &LoadConditions::new([]),
             &mod_data,
@@ -328,8 +377,53 @@ mod broken_mod_files {
         )
         .unwrap();
         assert!(stack.skipped_files.set(skipped).is_ok());
-        let files: Vec<_> = content_overlay(&stack).into_iter().map(|(key, _)| key).collect();
+        let files: Vec<_> = content_overlay(&stack)
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect();
         assert_eq!(files, ["loot_table/voltz:good"]);
+    }
+
+    /// A mod's own pack above the built-in one gives way to the good file under it, also with
+    /// what mods contribute merged between the two.
+    #[test]
+    fn a_skipped_file_of_a_mods_own_pack_leaves_the_one_under_it() {
+        let root = tempfile::tempdir().unwrap();
+        let good = r#"{"pools":[]}"#;
+        let id = "mod/voltz:datapack";
+        let path = "data/voltz/loot_table/x.json";
+        let missing = Resource::file(ResourceSource::default(), path.to_owned());
+        let bad = Resource::bytes(br#"{"pools":[{"entries":[]}]}"#.to_vec());
+        for file in [bad, missing] {
+            let upper = ResourceSource::indexed([(path.to_owned(), file)].into());
+            let mut stack = stack(root.path(), &[("loot_table/x", good)], &[]);
+            stack.packs = vec![Arc::new(DataPack::from_source(id.into(), upper))];
+            stack.enabled = vec![id.into()];
+            let mod_data = registry_graph::ModData {
+                source: stack.content.source(),
+                root: root.path(),
+                items: None,
+            };
+            let (_, skipped) = registry_graph::check(
+                &stack.selected_packs(),
+                None,
+                Default::default(),
+                &LoadConditions::new([]),
+                &mod_data,
+                &Default::default(),
+            )
+            .unwrap();
+            assert!(stack.skipped_files.set(skipped).is_ok());
+            let other = ("loot_table/voltz:y".to_owned(), good.as_bytes().to_vec());
+            for contributed in [Vec::new(), vec![other]] {
+                let files = overlay_files(&stack, contributed);
+                let (_, versions) = files
+                    .iter()
+                    .find(|(key, _)| key == "loot_table/voltz:x")
+                    .unwrap();
+                assert_eq!(versions.last().unwrap(), good.as_bytes());
+            }
+        }
     }
 
     /// A slot source only its codec refuses goes, with the one that needs it. A world pack's same
@@ -340,10 +434,19 @@ mod broken_mod_files {
         crate::game::native_entity_refs::tests::with_game(|game| {
             let bad = r#"{"type":"slot_range","slots":"no_such_slot"}"#;
             let files = [
-                ("slot_source/good", r#"{"type":"slot_range","slots":"container.0"}"#),
+                (
+                    "slot_source/good",
+                    r#"{"type":"slot_range","slots":"container.0"}"#,
+                ),
                 ("slot_source/bad", bad),
-                ("slot_source/user", r#"{"type":"group","terms":["voltz:bad"]}"#),
-                ("tags/slot_source/all", r#"{"values":["voltz:good","voltz:bad"]}"#),
+                (
+                    "slot_source/user",
+                    r#"{"type":"group","terms":["voltz:bad"]}"#,
+                ),
+                (
+                    "tags/slot_source/all",
+                    r#"{"values":["voltz:good","voltz:bad"]}"#,
+                ),
             ];
             let root = game.options.resources.clone();
             let conditions = LoadConditions::new([]);
@@ -356,7 +459,10 @@ mod broken_mod_files {
             };
             let (store, result) = load(&files, &[]);
             assert_eq!(result, Ok(()));
-            assert_eq!(store.slot_sources.into_keys().collect::<Vec<_>>(), ["voltz:good"]);
+            assert_eq!(
+                store.slot_sources.into_keys().collect::<Vec<_>>(),
+                ["voltz:good"]
+            );
             assert_eq!(store.slot_source_tags["voltz:all"].len(), 1);
 
             let (_, result) = load(&files[..1], &[("slot_source/bad", bad)]);

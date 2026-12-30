@@ -1,0 +1,1 @@
+horizon-client game::lan_menus_tests::a_menu_closed_in_the_guests_turn_gives_back_their_own_items lib daily resources

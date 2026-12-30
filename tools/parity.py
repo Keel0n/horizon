@@ -75,6 +75,7 @@ import sys
 import tempfile
 import threading
 import time
+import tomllib
 
 try:
     from . import parity_differences
@@ -105,6 +106,9 @@ PROFILE = {
     # Probes built in the dev profile keep its overflow checks and debug
     # assertions, but run optimised.
     "CARGO_PROFILE_DEV_OPT_LEVEL": "3",
+    # As the test profile (Cargo.toml): the debug information is part of what Cargo tells builds apart by, so with
+    # dev's line tables the dev probes compiled every dependency the harnesses' `cargo test` builds had just compiled.
+    "CARGO_PROFILE_DEV_DEBUG": "0",
 }
 SHIM = STATE_DIR / "shim"
 # One line per Java call the shim handled in this run (tools/parity_shim.py's decide), summed up at its end.
@@ -119,6 +123,7 @@ DEFAULT_MEMORY = 3 << 30  # assumed peak for a harness that never ran here
 FAILURE_TAILS, FAILURE_TAIL_LINES = 10, 30  # the summary prints the end of the first failures' logs
 
 
+ALIASES = {}  # names for a phase checked by another driver, e.g. text_display -> text_display_transform
 SHARDS = {}  # "datafix#2" -> "2/8": the share of a sharded harness each entry runs (PARITY_SHARD)
 MANUAL = {}  # "guest_close_event" -> how to run it: a proof script that needs arguments, which no run starts
 TIERS = {}  # "deep_tick" -> "deep": a harness too slow for the per-pull-request gate (PARITY_TIER)
@@ -126,12 +131,17 @@ TIERS = {}  # "deep_tick" -> "deep": a harness too slow for the per-pull-request
 
 def harnesses():
     """Harness names and scripts. A harness declaring PARITY_SHARDS = N runs as N entries, NAME#1 to NAME#N.
+    PARITY_ALIAS names the driver that runs this script's cases, including when requested by name.
     A script declaring PARITY_MANUAL = "<how to run it>" is a proof run by hand with arguments: left out (MANUAL).
     A harness declaring PARITY_TIER = "deep" is recorded in TIERS: it runs only when named, with --deep or with --all."""
+    ALIASES.clear()
     found = {}
     for path in sorted((ROOT / "tools").glob("test_*_parity.py")):
         name = path.name[len("test_"):-len("_parity.py")]
         settings = harness_settings(path)
+        if settings.get("PARITY_ALIAS"):
+            ALIASES[name] = settings["PARITY_ALIAS"]
+            continue
         if settings.get("PARITY_MANUAL"):
             MANUAL[name] = settings["PARITY_MANUAL"]
             continue
@@ -144,6 +154,9 @@ def harnesses():
                 SHARDS[f"{name}#{index}"] = f"{index}/{count}"
         else:
             found[name] = path
+    for alias, target in ALIASES.items():
+        if target not in found:
+            raise ValueError(f"{alias} names a missing parity harness: {target}")
     return found
 
 
@@ -152,22 +165,141 @@ def base_name(name):
     return name.split("#")[0]
 
 
+def checkpoint_generation(info):
+    return (info.st_ino, info.st_mtime_ns, info.st_size) if info else None
+
+
+class Checkpoint(dict):
+    """Keep the last observed generation and its records out of the on-disk format."""
+
+    def remember(self, info):
+        self.generation = checkpoint_generation(info)
+        # The runner replaces records and hash entries. Diagnostic retries edit top-level fields in place.
+        self.original = {"harnesses": {k: v.copy() for k, v in self["harnesses"].items()},
+                         "hashes": self["hashes"].copy()}
+
+    def merge(self, latest):
+        # Keep the dictionaries held by run() and Hasher, including pending local edits and alias removals.
+        for field, before in self.original.items():
+            current = self[field]
+            for name in before.keys() | latest[field].keys():
+                if latest[field].get(name) == before.get(name):
+                    continue
+                # A pass discovered in the shared cache by stale() is never a new local result.
+                shared = field == "harnesses" and current.get(name, {}).get("shared")
+                if not shared and current.get(name) != before.get(name):
+                    continue
+                if name in latest[field]:
+                    current[name] = latest[field][name]
+                else:
+                    current.pop(name, None)
+
+
 def load_state():
-    return json.loads(STATE.read_text(encoding="utf-8")) if STATE.exists() else {"harnesses": {}, "hashes": {}}
+    try:
+        with STATE.open(encoding="utf-8") as stream:
+            data = stream.read()
+            info = os.fstat(stream.fileno())
+        # An open reader can block replacement on Windows.
+        state = Checkpoint(json.loads(data))
+        state.remember(info)
+    except FileNotFoundError:
+        state = Checkpoint(harnesses={}, hashes={})
+        state.remember(None)
+    return state
 
 
-def save_state(state):
+def checkpoint_json(value):
+    return json.dumps(value, separators=(",", ":"), sort_keys=True).encode()
+
+
+def checkpoint_record(record, previous):
+    """Reuse the encoding only while every path and all other fields still match.
+
+    A trace can hold thousands of path strings. Copy the list so in-place edits invalidate it too.
+    Encode the small remainder afresh because even a diagnostic retry can change nested fields.
+    """
+    fields = record.copy()
+    paths = fields.pop("dependencies", None)
+    if not isinstance(paths, list):
+        return None, None, checkpoint_json(record)
+    metadata = checkpoint_json(fields)
+    if previous and previous[0] == paths and previous[1] == metadata:
+        return previous
+    return paths.copy(), metadata, checkpoint_json(record)
+
+
+def save_state(state, encoded=None):
+    """Publish a complete checkpoint, merging concurrent saves only if our snapshot is stale."""
     STATE_DIR.mkdir(parents=True, exist_ok=True)
-    temporary = STATE.with_suffix(".tmp")
-    temporary.write_text(json.dumps(state, indent=1, sort_keys=True))
-    temporary.replace(STATE)
+    # A simultaneous --list or --status can also save. Give each writer a private file
+    # so another writer cannot publish it while we are still streaming records.
+    stream = tempfile.NamedTemporaryFile(dir=STATE_DIR, prefix="state-", suffix=".tmp", delete=False)
+    temporary = Path(stream.name)
+    try:
+        with stream:
+            write_checkpoint(stream, state, encoded)
+        with (STATE_DIR / "state.lock").open("a") as lock:
+            file_lock.lock(lock)
+            if isinstance(state, Checkpoint):
+                info = STATE.stat() if STATE.exists() else None
+                if state.generation != checkpoint_generation(info):
+                    state.merge(load_state())
+                    with temporary.open("wb") as stream:
+                        write_checkpoint(stream, state, encoded)
+            temporary.replace(STATE)
+            if isinstance(state, Checkpoint):
+                state.remember(STATE.stat())
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def write_checkpoint(stream, state, encoded):
+    # Stream one object at a time instead of making another full copy of the state.
+    def write_object(mapping, write_value):
+        stream.write(b"{")
+        for index, key in enumerate(sorted(mapping)):
+            if index:
+                stream.write(b",")
+            stream.write(checkpoint_json(key) + b":")
+            write_value(key, mapping[key])
+        stream.write(b"}")
+    def write_record(name, record):
+        encoded[name] = checkpoint_record(record, encoded.get(name))
+        stream.write(encoded[name][2])
+    def write_field(key, value):
+        if key == "harnesses" and encoded is not None:
+            write_object(value, write_record)
+        else:
+            stream.write(checkpoint_json(value))
+    write_object(state, write_field)
+
+
+# A file changed this recently may be rewritten again within the filesystem's timestamp granularity,
+# leaving every stamp field unchanged (git's "racily clean" case): its hash is not trusted from, or
+# recorded in, the persisted cache until its ctime is older than this.
+RACY_NS = 2_000_000_000
 
 
 class Hasher:
-    """Content hashes, reused while a file's size and mtime stay the same."""
+    """Content hashes, reused while a file's identity stays the same: device, inode, size, mtime and
+    ctime, as in parity_shim's runtime memo. A same-size rewrite that restores the mtime still moves
+    the ctime, and a replacement or retargeted link moves the inode, so either misses; entries recorded
+    with the old size-and-mtime stamp miss too. A digest is recorded only when the identity held while
+    the file was read and its ctime is settled (see RACY_NS); within this process a just-hashed file is
+    still answered from memory, so a fresh checkout is not rehashed for every harness."""
 
     def __init__(self, cache):
         self.cache = cache
+        self.seen = {}
+
+    @staticmethod
+    def stamp(stat):
+        return [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
+
+    @staticmethod
+    def settled(stat):
+        return time.time_ns() - stat.st_ctime_ns > RACY_NS
 
     def __call__(self, path):
         real, _, keep = str(path).partition(KEEP)
@@ -175,16 +307,27 @@ class Hasher:
             stat = os.stat(real)
         except FileNotFoundError:
             return "missing"
-        stamp = [stat.st_size, stat.st_mtime_ns]
+        stamp = self.stamp(stat)
+        seen = self.seen.get(str(path))
+        if seen and seen[0] == stamp:
+            return seen[1]
         cached = self.cache.get(str(path))
-        if cached and cached[0] == stamp:
+        if cached and cached[0] == stamp and self.settled(stat):
+            self.seen[str(path)] = cached
             return cached[1]
         if keep:
             digest = hashlib.sha256(crate_root_without_modules(Path(real).read_text(encoding="utf-8"), set(keep.split(","))).encode()).hexdigest()
         else:
             with open(real, "rb") as stream:
                 digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        self.cache[str(path)] = [stamp, digest]
+        try:
+            after = os.stat(real)
+        except FileNotFoundError:
+            return digest
+        if self.stamp(after) == stamp:
+            self.seen[str(path)] = [stamp, digest]
+            if self.settled(after):
+                self.cache[str(path)] = [stamp, digest]
         return digest
 
 
@@ -385,6 +528,219 @@ RUST_PATH = re.compile(r"(?<![\w:])((?:crate|self|super)(?:::super)*|[a-z_][a-z0
 RUST_TYPE = re.compile(r"\b(?:struct|enum|trait|union|type)\s+([A-Za-z_]\w*)")
 RUST_MACRO_USE = re.compile(r"\b([A-Za-z_]\w*)!\s*[(\[{]")
 RUST_MACRO_DEFINITION = re.compile(r"macro_rules!\s+([A-Za-z_]\w*)")
+RUST_GROUP = re.compile(r"(?<![\w:])((?:crate|self|super)(?:::super)*|[a-z_][a-z0-9_]*)((?:\s*::\s*[A-Za-z_]\w*)*)\s*::\s*\{")
+RUST_ROOT_GROUP = re.compile(r"\buse\s+(?:::)?\{")
+RUST_GLOB = re.compile(r"(?<![\w:])((?:crate|self|super)(?:::super)*|[a-z_][a-z0-9_]*)((?:\s*::\s*[A-Za-z_]\w*)*)\s*::\s*\*")
+PATH_ATTRIBUTE = re.compile(r"#\s*\[\s*path\s*=")  # no trailing \s*: the blanked string is spaces
+CFG_PATH_ATTRIBUTE = re.compile(r"#\s*\[\s*cfg_attr\s*\([^]]*\bpath\s*=")
+MODULE_DECLARATION_ANYWHERE = re.compile(r"\bmod\s+(\w+)\s*(;|\{)")
+MODULE_DECLARATION_AFTER_ATTRIBUTE = re.compile(r"(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+(\w+)\s*(;|\{)")
+
+
+def _split_use_tree(body):
+    """The top-level entries of a grouped use tree's braces."""
+    entries, depth, start = [], 0, 0
+    for index, char in enumerate(body):
+        depth += char == "{"
+        depth -= char == "}"
+        if char == "," and depth == 0:
+            entries.append(body[start:index])
+            start = index + 1
+    entries.append(body[start:])
+    return [entry.strip() for entry in entries if entry.strip()]
+
+
+def _apply_use_segments(head, prefix, segments):
+    """The (head, prefix) a use-tree entry's segments name, relative to (head, prefix)."""
+    segments = [segment.removeprefix("r#") for segment in segments]
+    if head is None and not prefix and segments and segments[0] in ("crate", "self", "super"):
+        # A root group (`use {super::b::h}`) names its relative head in the entry itself.
+        ups = 0
+        while ups < len(segments) and segments[ups] == "super":
+            ups += 1
+        head = "::".join(["super"] * ups) if ups else segments[0]
+        segments = segments[ups or 1:]
+    if segments and segments[0] == "self":
+        return head, prefix + segments[1:]
+    while segments and segments[0] == "super":
+        segments = segments[1:]
+        if prefix:
+            prefix = prefix[:-1]
+        elif head in ("self", "super") or (head and head.startswith("super::")):
+            head = "super" if head == "self" else f"{head}::super"
+        else:  # crate::super or another crate's super: keep it, resolution will reject it
+            prefix = ["super"]
+    if head is None and not prefix and segments:
+        return segments[0], segments[1:]
+    return head, prefix + segments
+
+
+def _expand_use_entry(head, prefix, entry, offset, found):
+    entry = re.sub(r"\s*::\s*", "::", entry.strip())
+    entry = re.sub(r"\s+as\s+(?:r#)?(?:\w+|_)$", "", entry)
+    if not entry:
+        return
+    if entry.startswith("{") and entry.endswith("}"):
+        for nested in _split_use_tree(entry[1:-1]):
+            _expand_use_entry(head, prefix, nested, offset, found)
+        return
+    grouped = entry.find("::{")
+    if grouped >= 0 and entry.endswith("}"):
+        head, prefix = _apply_use_segments(head, prefix, entry[:grouped].split("::"))
+        if prefix:
+            found.append((head, prefix, offset))  # the module the group hangs off
+        for nested in _split_use_tree(entry[grouped + 3:-1]):
+            _expand_use_entry(head, prefix, nested, offset, found)
+        return
+    head, parts = _apply_use_segments(head, prefix, entry.split("::"))
+    found.append((head, parts, offset))
+
+
+def rust_paths(text):
+    """(head, parts, offset) for each path in blanked Rust code, grouped use trees expanded.
+
+    `use crate::{b::h, c::{d}}` gives crate::b::h and crate::c::d (and crate::c, the module
+    the nested group hangs off); a glob keeps its `*` as the last part. Plain paths inside a
+    group are not repeated: the expansion already names them."""
+    found, spans = [], []
+    starts = [(match.start(), match.group(1), [segment.strip() for segment in match.group(2).split("::")[1:]], match.end() - 1)
+              for match in RUST_GROUP.finditer(text)]
+    starts += [(match.start(), None, [], match.end() - 1) for match in RUST_ROOT_GROUP.finditer(text)]
+    for start, head, prefix, brace in sorted(starts):
+        if any(span_start <= start < span_end for span_start, span_end in spans):
+            continue
+        depth, end = 0, brace
+        while end < len(text):
+            depth += text[end] == "{"
+            depth -= text[end] == "}"
+            end += 1
+            if depth == 0:
+                break
+        spans.append((start, end))
+        if prefix:
+            found.append((head, prefix, start))
+        for entry in _split_use_tree(text[brace + 1:end - 1]):
+            _expand_use_entry(head, prefix, entry, start, found)
+    import bisect
+    span_starts = [span_start for span_start, _ in spans]
+    def in_group(offset):
+        index = bisect.bisect_right(span_starts, offset) - 1
+        return index >= 0 and offset < spans[index][1]
+    for match in RUST_GLOB.finditer(text):
+        if not in_group(match.start()):
+            found.append((match.group(1), [segment.strip() for segment in match.group(2).split("::")[1:]] + ["*"], match.start()))
+    for match in RUST_PATH.finditer(text):
+        if not in_group(match.start()):
+            found.append((match.group(1), match.group(2).split("::"), match.start()))
+    return found
+
+
+PATH_LITERAL = re.compile(
+    r'\s*(?:r(?P<hashes>#*)"(?P<raw>.*?)"(?P=hashes)|"(?P<body>(?:\\.|[^"\\])*)")', re.DOTALL)
+
+
+def _path_literal_value(literal):
+    """The string a #[path] literal names, Rust escapes decoded, or None if it can't be read.
+
+    Raw literals keep their backslashes; a plain literal's \\u{62} is the file `b`, so leaving
+    escapes undecoded would let an outside declaration of a scoped file pass unnoticed."""
+    if literal.group("raw") is not None:
+        return literal.group("raw")
+    body, out, index = literal.group("body"), [], 0
+    escapes = {"n": "\n", "r": "\r", "t": "\t", "0": "\0", "\\": "\\", '"': '"', "'": "'"}
+    while index < len(body):
+        char = body[index]
+        if char != "\\":
+            out.append(char)
+            index += 1
+            continue
+        index += 1
+        if index >= len(body):
+            return None
+        escape = body[index]
+        if escape in escapes:
+            out.append(escapes[escape])
+            index += 1
+        elif escape == "x":
+            digits = body[index + 1:index + 3]
+            if len(digits) != 2 or not all(c in "0123456789abcdefABCDEF" for c in digits) \
+                    or int(digits, 16) > 0x7F:  # \x in a string is ASCII only
+                return None
+            out.append(chr(int(digits, 16)))
+            index += 3
+        elif escape == "u":
+            unicode_escape = re.match(r"\{([0-9a-fA-F_]{1,6})\}", body[index + 1:])
+            if not unicode_escape:
+                return None
+            try:
+                out.append(chr(int(unicode_escape.group(1).replace("_", ""), 16)))
+            except (ValueError, OverflowError):
+                return None
+            index += 1 + unicode_escape.end()
+        elif escape in "\r\n":  # a line continuation eats the newline and following whitespace
+            index += 1
+            while index < len(body) and body[index] in " \t\r\n":
+                index += 1
+        else:
+            return None
+    return "".join(out)
+
+
+def module_declarations(path, raw, text, nesting):
+    """The `mod x;` declarations in a file: ([(name, child, offset)], problem).
+
+    child is the file a #[path = "..."] attribute names (relative to ROOT), or None for the
+    conventional <mod>.rs / <mod>/mod.rs lookup. problem is why the declarations can't be
+    trusted (a #[path] this can't resolve), or None. text is raw with literals blanked, so
+    offsets match and the attribute's string is read back from raw."""
+    if CFG_PATH_ATTRIBUTE.search(text):
+        return [], "has a #[cfg_attr(... path = ...)] module path"
+    declarations, problems = {}, []
+    for attribute in PATH_ATTRIBUTE.finditer(text):
+        literal = PATH_LITERAL.match(raw[attribute.end():])
+        target = _path_literal_value(literal) if literal else None
+        closing = text.find("]", attribute.end())
+        if target is None or closing < 0:
+            problems.append("has a #[path] attribute that can't be read")
+            continue
+        rest = text[closing + 1:]
+        while True:  # further attributes between #[path] and the declaration
+            stripped = rest.lstrip()
+            if not stripped.startswith("#["):
+                break
+            depth, index = 0, 1
+            while index < len(stripped):
+                depth += stripped[index] == "["
+                depth -= stripped[index] == "]"
+                index += 1
+                if depth == 0:
+                    break
+            rest = stripped[index:]
+        declared = MODULE_DECLARATION_AFTER_ATTRIBUTE.match(rest.lstrip())
+        if not declared:
+            problems.append("has a #[path] attribute that isn't on a module declaration")
+            continue
+        if declared.group(2) == "{":
+            problems.append(f"has #[path] on inline module {declared.group(1)}")
+            continue
+        offset = len(text) - len(rest.lstrip()) + re.search(r"\bmod\b", declared.group(0)).start()
+        nested = nesting(offset)
+        base = (ROOT / path).parent
+        if nested and Path(path).stem not in ("mod", "lib", "main"):
+            # Inside an inline module of a.rs, Rust resolves under a/; a direct #[path]
+            # in a.rs (no inline nesting) stays relative to a.rs's own directory.
+            base = base / Path(path).stem
+        child = base.joinpath(*nested, target)
+        try:
+            child = child.resolve().relative_to(ROOT.resolve()).as_posix()
+        except (ValueError, OSError):
+            problems.append(f"declares module {declared.group(1)} outside the repository")
+            continue
+        declarations[offset] = (declared.group(1), child, offset)
+    for declared in MODULE_DECLARATION_ANYWHERE.finditer(text):
+        if declared.group(2) == ";" and declared.start() not in declarations:
+            declarations[declared.start()] = (declared.group(1), None, declared.start())
+    return [declarations[offset] for offset in sorted(declarations)], problems[0] if problems else None
 
 
 RUST_LITERAL_START = re.compile(r"//|/\*|(?<![\w])b?r#*\"|\"|'")
@@ -445,7 +801,8 @@ def inline_modules(code):
     marks, stack, depth = [0], [], 0
     states = [()]
     opening = {match.end() - 1: match.group(1) for match in re.finditer(r"\bmod\s+(\w+)\s*\{", code)}
-    for index, c in enumerate(code):
+    for brace in re.finditer(r"[{}]", code):
+        index, c = brace.start(), brace.group()
         if c == "{":
             depth += 1
             if index in opening:
@@ -517,6 +874,12 @@ def narrow_rust_sources(sources, scope):
     crates = {path.parent.name.replace("-", "_"): path.parent for path in (ROOT / "crates").glob("*/Cargo.toml")}
     def scoped(path):
         return any(path == prefix or (prefix.endswith("/") and path.startswith(prefix)) for prefix in scope)
+    declaring_candidates = set()
+    for prefix in scope:
+        parts = prefix.rstrip("/").split("/")
+        for count in range(3, len(parts) + 1):
+            stem = "/".join(parts[:count])
+            declaring_candidates.update((f"{stem}.rs", f"{stem}/mod.rs"))
     rust = [path for path in sources if path.startswith("crates/") and path.endswith(".rs")]
     entry = [path for path in rust if "/examples/" in path or "/src/bin/" in path or path.endswith("/src/main.rs")]
     inner = [path for path in rust if scoped(path)]
@@ -538,49 +901,67 @@ def narrow_rust_sources(sources, scope):
 
     defined_types, used_macros, kept_modules = set(), set(), {}
     for path in inner + entry:
-        text = rust_code((ROOT / path).read_text(encoding="utf-8", errors="replace"))
-        crate_name = PurePosixPath(path).parts[1].replace("-", "_")
+        raw = (ROOT / path).read_text(encoding="utf-8", errors="replace")
+        text = rust_code(raw)
+        own_crate = PurePosixPath(path).parts[1].replace("-", "_")
         nesting = inline_modules(text)
         if re.search(r"\binclude!\s*\(", text):
             return sources, f"{path} includes source"
         used_macros.update(RUST_MACRO_USE.findall(text))
+        declarations, problem = module_declarations(path, raw, text, nesting)
+        if problem:
+            return sources, f"{path} {problem}"
         if path in inner:
             defined_types.update(RUST_TYPE.findall(text))
-            kept_modules.setdefault(crate_name, set()).add(module_path(path)[0] if module_path(path) else "")
-            for line in text.splitlines():
-                declared = MODULE_DECLARATION.match(line)
-                if declared:
-                    child, _ = module_file(crates[crate_name], module_path(path) + [declared.group(1)])
-                    if child and not scoped(child):
-                        return sources, f"{path} declares module {declared.group(1)} outside the scope"
-        for match in RUST_PATH.finditer(text):
-            head, rest = match.groups()
-            parts = rest.split("::")
+            kept_modules.setdefault(own_crate, set()).add(module_path(path)[0] if module_path(path) else "")
+        for name, child, offset in declarations:
+            if path in inner:
+                if child is None:
+                    parts = module_path(path) + nesting(offset) + [name]
+                    child, covered = module_file(crates[own_crate], parts)
+                    if covered != len(parts):  # only the declaring module's own file was found
+                        child = None
+                if child is None or not (ROOT / child).is_file():
+                    return sources, f"{path} declares module {name}, whose file can't be found"
+                if not scoped(child):
+                    return sources, f"{path} declares module {name} outside the scope ({child})"
+            elif child is not None and not scoped(child) and child not in entry:
+                # An entry point's #[path] module is kept only if the scope covers it.
+                return sources, f"{path} declares module {name} outside the scope ({child})"
+        for head, parts, offset in rust_paths(text):
+            rest = "::".join(parts)
+            display = f"{head}::{rest}" if rest else head
             if head in crates:  # a workspace crate
                 base, crate_name = [], head
-            elif head.startswith(("crate", "self", "super")) and path in inner:
-                own, crate_name = module_path(path) + nesting(match.start()), PurePosixPath(path).parts[1].replace("-", "_")
+            elif head and (head in ("crate", "self", "super") or head.startswith("super::")) and path in inner:
+                own, crate_name = module_path(path) + nesting(offset), own_crate
                 ups = head.count("super")
-                if head != "crate" and ups <= len(nesting(match.start())):
+                if head != "crate" and ups <= len(nesting(offset)):
                     continue  # within this file
                 base = [] if head == "crate" else own[:len(own) - ups]
             else:
                 continue  # an external crate, a local name or a probe's own module
-            target, covered = module_file(crates[crate_name], base + parts)
+            full = base + parts
+            glob = bool(full) and full[-1] == "*"
+            if glob:
+                full = full[:-1]
+            if not full:
+                return sources, f"{path} names {display}, the whole crate"
+            target, covered = module_file(crates[crate_name], full)
             if target is None:
                 # An item of the crate root: fine if defined there (the narrowed root keeps it), not if re-exported.
                 root = crates[crate_name] / "src" / "lib.rs"
-                item = (base + parts)[0]
-                defined_in_root = root.is_file() and re.search(
-                    rf"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:const|static|fn|struct|enum|type|trait|union)\s+{item}\b",
+                defined_in_root = not glob and root.is_file() and re.search(
+                    rf"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:const|static|fn|struct|enum|type|trait|union)\s+{full[0]}\b",
                     root.read_text(encoding="utf-8"), re.MULTILINE)
                 if not defined_in_root:
-                    return sources, f"{path} names {head}::{rest}, which the crate root doesn't define itself"
+                    return sources, f"{path} names {display}, which the crate root doesn't define itself"
                 continue
             if not scoped(target):
-                return sources, f"{path} names {head}::{rest} ({target})"
+                return sources, f"{path} names {display} ({target})"
     for path in outside:
-        text = rust_code((ROOT / path).read_text(encoding="utf-8", errors="replace"))
+        raw = (ROOT / path).read_text(encoding="utf-8", errors="replace")
+        text = rust_code(raw)
         defined = set(RUST_MACRO_DEFINITION.findall(text)) & used_macros
         if defined:
             return sources, f"the scope uses macro {sorted(defined)[0]}! defined in {path}"
@@ -588,6 +969,65 @@ def narrow_rust_sources(sources, scope):
             touched = impl_targets(header, text, set(crates)) & defined_types
             if touched:
                 return sources, f"{path} implements something for {sorted(touched)[0]}, defined in the scope"
+        # A module the scope covers but an outside file declares: that file is dropped, so a
+        # change to the declaration (its #[path], cfg or visibility) would go unnoticed. A plain
+        # declaration's child sits under the declaring file's stem, so only an ancestor module
+        # file of a scope prefix (or a #[path] declaration, which can point anywhere) can do it.
+        if path not in declaring_candidates and not PATH_ATTRIBUTE.search(text) \
+                and not CFG_PATH_ATTRIBUTE.search(text):
+            continue
+        nesting = inline_modules(text) if re.search(r"\bmod\s+\w+\s*\{", text) else lambda offset: []
+        declarations, problem = module_declarations(path, raw, text, nesting)
+        if problem and CFG_PATH_ATTRIBUTE.search(text):
+            # module_declarations gives up on a cfg_attr path, but narrowing drops this file,
+            # so reject only if one of its cfg_attr targets is in the scope (or unreadable):
+            # a blanket rejection would disable narrowing whenever such a file exists outside.
+            for attribute in re.finditer(r"#\s*\[\s*cfg_attr\s*\([^]]*?\bpath\s*=", text):
+                literal = PATH_LITERAL.match(raw[attribute.end():])
+                target = _path_literal_value(literal) if literal else None
+                if target is None:
+                    return sources, f"{path} {problem}"
+                nested = nesting(attribute.start())
+                base = (ROOT / path).parent
+                if nested and Path(path).stem not in ("mod", "lib", "main"):
+                    base = base / Path(path).stem
+                try:
+                    child = base.joinpath(*nested, target).resolve() \
+                        .relative_to(ROOT.resolve()).as_posix()
+                except (ValueError, OSError):
+                    continue  # outside the repository, so not in the scope
+                if scoped(child):
+                    return sources, f"{path} declares a module in the scope by cfg_attr ({child})"
+        for name, child, offset in declarations:
+            if child is None:
+                parts = module_path(path) + nesting(offset) + [name]
+                crate_dir = PurePosixPath(path).parts[1]
+                candidates = [f"crates/{crate_dir}/src/{'/'.join(parts)}.rs",
+                              f"crates/{crate_dir}/src/{'/'.join(parts)}/mod.rs"]
+                child = next((candidate for candidate in candidates if scoped(candidate)), None)
+            if child is not None and scoped(child):
+                return sources, f"{path} declares module {name} in the scope ({child})"
+    for path in rust:
+        if not path.endswith("/src/lib.rs"):
+            continue
+        raw = (ROOT / path).read_text(encoding="utf-8", errors="replace")
+        text = rust_code(raw)
+        declarations, problem = module_declarations(path, raw, text, inline_modules(text))
+        if problem:  # the narrowed root drops such a declaration from its hash unseen
+            return sources, f"{path} {problem}"
+        crate_name = PurePosixPath(path).parts[1].replace("-", "_")
+        kept = kept_modules.setdefault(crate_name, set())
+        for name, child, _ in declarations:
+            if child is None:
+                continue
+            if scoped(child):
+                # Keep the declaration (and its #[path]) in the narrowed root: the module's
+                # name need not match the scoped file's first path component.
+                kept.add(name)
+            elif name in kept:
+                # The scope keeps a module of this name, but the root declares it from a
+                # file outside the scope, which narrowing would drop.
+                return sources, f"{path} declares module {name} by #[path] outside the scope ({child})"
     kept = [path for path in sources if path not in outside and not path.endswith("/src/lib.rs")]
     for path in sources:
         if path.endswith("/src/lib.rs"):
@@ -675,12 +1115,29 @@ def dependencies(trace, scope=None):
     for kind, name, profile, *_ in artifacts:
         if name:
             found.update(dep_info(artifact_path(kind, name, profile)))
+    root, local, target = ROOT.parts, LOCAL.parts, (ROOT / "target").parts
     kept = set()
     for path in found:
         path = Path(path) if os.path.isabs(path) else ROOT / path
-        if inside(path, ROOT) and not inside(path, LOCAL) and not inside(path, ROOT / "target") and path.is_file() \
-                and "__pycache__" not in path.parts:  # bytecode caches vary; their sources are dependencies already
-            kept.add(path.resolve().relative_to(ROOT).as_posix())
+        if "__pycache__" in path.parts:  # bytecode caches vary; their sources are dependencies already
+            continue
+        # A probe can name thousands of files. Compare whole components after resolving each path
+        # to avoid walking its ancestors three times. Keep native drive and case rules on Windows.
+        try:
+            resolved = path.resolve()
+            if os.name == "posix":
+                parts = resolved.parts
+                if parts[:len(root)] != root or parts[:len(local)] == local or parts[:len(target)] == target:
+                    continue
+                relative = "/".join(parts[len(root):])
+            else:
+                relative = resolved.relative_to(ROOT).as_posix()
+                if resolved.is_relative_to(LOCAL) or resolved.is_relative_to(ROOT / "target"):
+                    continue
+        except (ValueError, OSError):
+            continue
+        if path.is_file():
+            kept.add(relative)
     unique = []
     for artifact in artifacts:
         if artifact not in unique:
@@ -943,7 +1400,7 @@ def prebuild_lanes(commands):
 def prebuild(artifacts, jobs, tests=()):
     """Build the recorded probes and test selections (prebuild_commands) before the harnesses start, so they don't
     serialise on Cargo's lock or compile within their own time limits. The profile folders' runs go side by side
-    (prebuild_lanes) and share `jobs`.
+    (prebuild_lanes) and share `jobs`. Once only one profile remains, its next build can use all the jobs.
 
     On the self-hosted Mac the Cargo runs go one after another and wait for a turn on the machine (tools/compile_lock.py), as the job's
     HORIZON_COMPILE_LOCK_ROLE says: `main` for parity-main, else `pr`. A `pr` job gives the turn back between its runs
@@ -953,7 +1410,8 @@ def prebuild(artifacts, jobs, tests=()):
     commands = prebuild_commands(artifacts, packages, tests)
     lanes = [list(enumerate(commands, 1))] if compile_lock.active(os.environ, sys.platform) \
         else prebuild_lanes(commands) or [[]]
-    environment["CARGO_BUILD_JOBS"] = str(max(1, math.ceil(jobs / len(lanes))))
+    remaining = len(lanes)
+    environment["CARGO_BUILD_JOBS"] = str(max(1, math.ceil(jobs / remaining)))
     role = os.environ.get("HORIZON_COMPILE_LOCK_ROLE") or "pr"
     timings = PrebuildTimings(environment) if os.environ.get(PREBUILD_TIMINGS) == "1" else None
     expired, stopping = threading.Event(), threading.Event()
@@ -982,7 +1440,8 @@ def prebuild(artifacts, jobs, tests=()):
                 with lock:
                     if stopping.is_set():
                         raise SystemExit(1)
-                    process = subprocess.Popen(command, cwd=ROOT, env=environment, stdout=subprocess.DEVNULL,
+                    env = dict(environment, CARGO_BUILD_JOBS=str(max(1, jobs))) if remaining == 1 else environment
+                    process = subprocess.Popen(command, cwd=ROOT, env=env, stdout=subprocess.DEVNULL,
                                                stderr=subprocess.PIPE, text=True,
                                                encoding=locale.getpreferredencoding(False), errors="replace",
                                                start_new_session=os.name != "nt")
@@ -1061,12 +1520,17 @@ def prebuild(artifacts, jobs, tests=()):
                             timings.after_call(number, len(commands), summary, lines, dated, keep=not retried)
 
             def run_beside(lane, delay):
+                nonlocal remaining
                 try:
                     # Cargo names its timing report after the millisecond it starts in.
                     if not stopping.wait(delay):
                         run_lane(lane)
                 except BaseException as failure:  # raised again in the main thread
                     failures.append(failure)
+                finally:
+                    # A lane between two commands (or about to retry) still needs its share.
+                    with lock:
+                        remaining -= 1
 
             # Python runs signal handlers in the main thread only, and neither a signal that another thread receives
             # nor one that comes just before a wait ends that wait. So the main thread runs no lane, whose reads and
@@ -1483,6 +1947,11 @@ def clear_large_outputs(name, trace):
     oracle outputs under KEPT_ORACLE_OUTPUT are kept, since reusing an oracle
     run needs them in place; everything else large under the harness's .local
     directories (`<name>...` or `rust-<name>-parity`) is rebuilt on its next run."""
+    if base_name(name) == "datafix":
+        # Sources, downloads, runtimes and other shards' live worlds all share one
+        # root. The harness removes its own disposable copies under the source
+        # locks. By now even those paths may belong to a new run.
+        return
     local = LOCAL.resolve()
     keep = {os.path.realpath(line) for line in outputs_listing(name).read_text(encoding="utf-8").splitlines() if line}
     own = name.split("#")[0].replace("_", "-")
@@ -1878,6 +2347,7 @@ def run(selected, state, hasher, environment_digest, executors, reuse_oracles, r
     queue = sorted((name if index == 1 else f"{name}~{index}" for name in selected for index in range(1, rounds.get(name, 1) + 1)),
                    key=lambda label: (-records.get(harness_of(label), {}).get("seconds", 1e9), label))
     results, retried, busy, done = {}, set(), {}, {}
+    encoded = {}
     retry_status, cleared_reuse = {}, set()
     home = {}  # where a harness's first round ran: its later rounds run there too, reusing its oracle results
     started_all = time.monotonic()
@@ -1937,7 +2407,7 @@ def run(selected, state, hasher, environment_digest, executors, reuse_oracles, r
                     results[name]["retry_status"] = retry_status[name]
                     if passed:
                         results[name]["oracle_reuse"] = False
-                    save_state(state)
+                    save_state(state, encoded)
                 continue
             if name in second_chance:
                 # Diagnostic second run for a known flaky harness: never replaces the failure with a pass.
@@ -1946,7 +2416,7 @@ def run(selected, state, hasher, environment_digest, executors, reuse_oracles, r
                 retry_status[name] = "pass" if passed else "fail"
                 results[name]["retried"] = "known flaky"
                 results[name]["retry_status"] = retry_status[name]
-                save_state(state)
+                save_state(state, encoded)
                 continue
             prev_status = records.get(name, {}).get("status")
             flaky_retry = rounds.get(name, 1) == 1 and base_name(name) in known_flaky
@@ -1991,8 +2461,12 @@ def run(selected, state, hasher, environment_digest, executors, reuse_oracles, r
                 record["flaky"] = [run["status"] for run in runs]
                 print(f"FLAKY {name}: {', '.join(record['flaky'])} in {len(runs)} runs", flush=True)
             records[name] = record
+            # A completed run supersedes any standalone failure from before the alias existed.
+            for alias, target in ALIASES.items():
+                if target == name:
+                    records.pop(alias, None)
             results[name] = record
-            save_state(state)
+            save_state(state, encoded)
             publish(name, record)
     return results, time.monotonic() - started_all
 
@@ -2196,6 +2670,16 @@ def manifest_lines(text):
     return lines
 
 
+def manifest_targets(text):
+    """Explicit Cargo target settings keyed by kind and name, with one library per manifest."""
+    manifest = tomllib.loads(text)
+    targets = {("lib", None): manifest["lib"]} if "lib" in manifest else {}
+    for kind in ("bin", "example", "test", "bench"):
+        for target in manifest.get(kind, []):
+            targets[kind, target["name"]] = target
+    return targets
+
+
 def lock_packages(text):
     """Cargo.lock's packages from a registry or git (with their versions and checksums); workspace crates' entries
     only list what their manifests say."""
@@ -2204,18 +2688,45 @@ def lock_packages(text):
 
 def workspace_only_manifests(changed, base):
     """The changed Cargo.lock and Cargo.toml files whose changes only add, remove or move workspace crates (a crate
-    split): no external package, version, feature, or build setting changed across them. Their crates' code counts
-    through its own sources, so these files don't make every harness linking the crates rerun."""
+    split): no external package, version, feature, existing target, or build setting changed across them. Their
+    crates' code counts through its own sources, so these files don't make every harness linking the crates rerun."""
     manifests = sorted(path for path in changed if path == "Cargo.lock" or path.endswith("Cargo.toml"))
     if not manifests or base is None:
         return set()
     if "Cargo.lock" in manifests and \
             lock_packages(git_show(base, "Cargo.lock")) != lock_packages((ROOT / "Cargo.lock").read_text(encoding="utf-8")):
         return set()
-    tomls = [path for path in manifests if path != "Cargo.lock"]
-    before = set().union(*(manifest_lines(git_show(base, path)) for path in tomls)) if tomls else set()
-    after = set().union(*(manifest_lines((ROOT / path).read_text(encoding="utf-8") if (ROOT / path).exists() else None)
-                          for path in tomls)) if tomls else set()
+    before, after = set(), set()
+    added_targets, removed_targets = [], []
+    new_crate_targets, deleted_crate_targets = [], []
+    for path in manifests:
+        if path == "Cargo.lock":
+            continue
+        old = git_show(base, path)
+        manifest = ROOT / path
+        new = manifest.read_text(encoding="utf-8") if manifest.exists() else None
+        try:
+            old_targets, new_targets = manifest_targets(old or ""), manifest_targets(new or "")
+        except (tomllib.TOMLDecodeError, KeyError, TypeError):
+            return set()  # cannot establish that the target definitions are unchanged
+        if old is None:
+            new_crate_targets.extend(new_targets.items())
+        elif new is None:
+            deleted_crate_targets.extend(old_targets.items())
+        else:
+            if any(old_targets[key] != new_targets[key] for key in old_targets.keys() & new_targets.keys()):
+                return set()
+            added_targets.extend((key, new_targets[key]) for key in new_targets.keys() - old_targets.keys())
+            removed_targets.extend((key, old_targets[key]) for key in old_targets.keys() - new_targets.keys())
+        before.update(manifest_lines(old))
+        after.update(manifest_lines(new))
+    # A split can move an unchanged target into a new crate or out of a deleted one.
+    # Match each definition once so unrelated additions or removals still select affected harnesses.
+    for changes, split_targets in ((removed_targets, new_crate_targets), (added_targets, deleted_crate_targets)):
+        for target in changes:
+            if target not in split_targets:
+                return set()
+            split_targets.remove(target)
     # Workspace crates' features that a changed line defines or turns on: they change what compiles of that crate's
     # sources, which is fine only where every source naming them changed too (a split: the crate's files are new).
     gated = set()
@@ -2276,6 +2787,12 @@ def canonical_dependency_path(path: str) -> str:
     return prefix.replace("\\", "/") + separator + suffix
 
 
+def changed_aliases(found, changed):
+    """An imported phase counts as a harness edit even before the first dependency trace."""
+    return {target for alias, target in ALIASES.items()
+            if target in found and f"tools/test_{alias}_parity.py" in changed}
+
+
 def changed_harnesses(found, records, ref):
     """Harnesses new or changed since the merge base of HEAD and ref: their script, or a dependency of theirs that is
     an oracle (Java under mods/horizon/src/test) or a probe (a crate's example or binary), changed or was added."""
@@ -2283,7 +2800,7 @@ def changed_harnesses(found, records, ref):
     if changed is None:
         print(f"note: no merge base with {ref}; the flake check repeats nothing", flush=True)
         return set()
-    found_changed = set()
+    found_changed = changed_aliases(found, changed)
     for name, script in found.items():
         dependencies = map(canonical_dependency_path, records.get(name, {}).get("dependencies", []))
         specific = [path.split(KEEP)[0] for path in dependencies
@@ -2302,7 +2819,7 @@ def affected_harnesses(found, records, changed, reach=True, base=None):
     if changed & SHARED_INPUTS:
         return set(found)
     graph, stop = None, frozenset()
-    # Parses are keyed by content, so every worktree sharing the vanilla data shares them.
+    # Parses are keyed by parser version and content, so every worktree sharing the vanilla data shares them.
     cache_path = (SHARED if SHARED.is_dir() else STATE_DIR) / "reach-cache.json"
     if reach and any(path.startswith("crates/") for path in changed):
         try:
@@ -2315,7 +2832,7 @@ def affected_harnesses(found, records, changed, reach=True, base=None):
         stop = frozenset(path for path in changed if parity_reach.is_workspace_rust(path)
                          and parity_reach.declarations_changed(ROOT, path, (), base, True))
     budget, started, over = float(os.environ.get("PARITY_REACH_BUDGET") or 180), time.monotonic(), False
-    affected = set()
+    affected = changed_aliases(found, changed)
     for name, script in found.items():
         record = records.get(name) or {}
         dependencies = record.get("dependencies")
@@ -2612,6 +3129,8 @@ def main():
     hasher = Hasher(state["hashes"])
     environment = environment_key(hasher)
     records = state["harnesses"]
+    args.names = list(dict.fromkeys(ALIASES.get(name, name) for name in args.names))
+    args.exclude = {ALIASES.get(name, name) for name in args.exclude}
     # A sharded harness's name stands for all its shards.
     args.names = [entry for name in args.names for entry in ([name] if name in found else
                   [shard for shard in found if base_name(shard) == name] or [name])]
@@ -2640,7 +3159,8 @@ def main():
     elif args.all:
         chosen = list(found)
     elif args.failed:
-        chosen = [name for name in found if records.get(name, {}).get("status") == "fail"]
+        failed = {ALIASES.get(name, name) for name, record in records.items() if record.get("status") == "fail"}
+        chosen = [name for name in found if name in failed]
     elif args.changed or args.changed_files:
         if args.changed_files:
             try:

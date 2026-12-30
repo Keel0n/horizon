@@ -187,6 +187,13 @@ impl Game<'_> {
             .keys()
             .copied()
             .chain(self.mobs.iter().filter_map(|m| m.extra.mount))
+            .chain(
+                self.resident_entities
+                    .general
+                    .rows
+                    .iter()
+                    .filter_map(|r| r.mount),
+            )
             .collect();
         vehicles.sort_unstable();
         vehicles.dedup();
@@ -223,13 +230,9 @@ impl Game<'_> {
             return;
         }
         let catalog = crate::game::general::general_type_catalog();
-        for row in self
-            .resident_entities
-            .general
-            .rows
-            .iter()
-            .filter(|r| r.id > after)
-        {
+        for row in self.resident_entities.general.rows.iter().filter(|r| {
+            r.id > after && !self.target_removed(&super::commands::Target::General(r.id))
+        }) {
             let kind = catalog.key(row.type_slot);
             let e = out.add(row.id as i32, ints_uuid(row.uuid), kind);
             e.position = [row.position.x, row.position.y, row.position.z];
@@ -237,6 +240,7 @@ impl Game<'_> {
             e.pitch = row.rotation[1];
             e.head_yaw = row.rotation[0];
             e.velocity = [row.velocity.x, row.velocity.y, row.velocity.z];
+            e.on_ground = row.on_ground;
             e.general = true;
             general_row_meta(row, &mut e.meta, &mut e.defaults);
         }
@@ -305,7 +309,7 @@ impl Game<'_> {
             }
             let p = c.position;
             let shown = c.custom_display.as_ref().and_then(|t| {
-                horizon_client::entity_nbt::state_from_nbt(self.pack.assets.registry, t)
+                horizon_client::entity_nbt::state_from_nbt(&self.pack.assets.registry, t)
             });
             let default = super::minecarts::default_display_offset(c.kind) as i32;
             let e = add_state(
@@ -596,6 +600,9 @@ impl Game<'_> {
                 0.0,
                 false,
             );
+            if crate::game::glowing::tagged_glowing(o.raw.as_deref()) {
+                e.meta.push((0, serializer::BYTE, Value::Byte(0x40)));
+            }
             e.meta.push((
                 8,
                 serializer::ITEM_STACK,
@@ -671,7 +678,7 @@ impl Game<'_> {
         }
         // Block states are read through the pack's registry: a kept build is
         // only the same for the same one.
-        let registry = std::ptr::from_ref(self.pack.assets.registry) as usize;
+        let registry = self.pack.assets.registry.installation_id();
         KEPT_DISPLAYS.with(|kept| {
             let mut kept = kept.borrow_mut();
             let kept = kept.entry(self.dim).or_default();
@@ -829,12 +836,32 @@ impl Game<'_> {
     pub(super) fn lan_entity_uuids(&mut self, states: &mut States) {
         // A bare state is never paired: its UUID is never read.
         states.resolve_uuids(|id| ints_uuid(self.uuid_for(id)));
+        self.lan_entity_glow(states);
         if self.persist.forced_meta.is_empty() {
             return;
         }
         for e in states.as_mut_slice().iter_mut().filter(|e| !e.bare) {
             if let Some(bits) = self.persist.forced_meta.get(&(e.id as u32)) {
                 e.forced_meta = *bits;
+            }
+        }
+    }
+
+    /// `Entity.load` reads `Glowing` for every entity: shared flag 6 for the ones that are
+    /// not mobs, whose own state (`Mob::is_currently_glowing`) already sends it.
+    fn lan_entity_glow(&self, states: &mut States) {
+        for e in states.as_mut_slice().iter_mut().filter(|e| !e.bare) {
+            let id = e.id as u32;
+            // Mobs and whatever else already sends it are done before the search of the mobs.
+            let flagged = e.meta.iter().any(|(index, _, value)| {
+                *index == 0 && matches!(value, Value::Byte(flags) if flags & 0x40 != 0)
+            });
+            if flagged || !self.tracked_entity_glowing(id) || self.mobs.iter().any(|m| m.id == id) {
+                continue;
+            }
+            match e.meta.iter_mut().find(|(index, _, _)| *index == 0) {
+                Some((_, _, Value::Byte(flags))) => *flags |= 0x40,
+                _ => e.meta.insert(0, (0, serializer::BYTE, Value::Byte(0x40))),
             }
         }
     }
@@ -947,6 +974,11 @@ impl Game<'_> {
                 f.on_ground,
             );
             e.velocity = at(f.velocity);
+            // A falling block keeps its saved compound itself, so `lan_entity_glow` can't
+            // read its tag by id.
+            if crate::game::glowing::tagged_glowing(f.saved.as_deref().map(|(_, t)| t)) {
+                e.meta.push((0, serializer::BYTE, Value::Byte(0x40)));
+            }
             // getAddEntityPacket: the block state; DATA_START_POS.
             e.data = f.state.0 as i32;
             if f.no_gravity {
@@ -998,6 +1030,7 @@ impl Game<'_> {
                         a.is_some_and(|a| a.in_ground) || p.stuck,
                     );
                     // Arrow.ID_EFFECT_COLOR, -1 by default.
+                    e.defaults.push((11, serializer::INT, Value::Int(-1)));
                     let color = p.arrow_effect_color();
                     if color != -1 {
                         e.meta.push((11, serializer::INT, Value::Int(color)));
@@ -1047,14 +1080,19 @@ impl Game<'_> {
                 }
                 // Fireball.DATA_ITEM_STACK: the item it is drawn as, which a
                 // guest has no other way of learning. A plain fire charge is
-                // the client's default and is not sent.
-                K::SmallFireball | K::LargeFireball { .. }
-                    if p.item.as_ref().is_some_and(|i| {
-                        &*i.item != "minecraft:fire_charge" || i.count != 1 || i.extra.is_some()
-                    }) =>
-                {
-                    e.meta
-                        .push((8, serializer::ITEM_STACK, Value::Item(hub.stack(&p.item))));
+                // the client's default and is not sent, unless it replaces
+                // another item.
+                K::SmallFireball | K::LargeFireball { .. } => {
+                    let plain = Some(horizon_client::items::ItemStack::new(
+                        "minecraft:fire_charge",
+                        1,
+                    ));
+                    e.defaults
+                        .push((8, serializer::ITEM_STACK, Value::Item(hub.stack(&plain))));
+                    if p.item.is_some() && p.item != plain {
+                        e.meta
+                            .push((8, serializer::ITEM_STACK, Value::Item(hub.stack(&p.item))));
+                    }
                 }
                 _ => {}
             }
@@ -1429,6 +1467,7 @@ mod interaction_meta_tests {
             velocity: Vec3::ZERO,
             rotation: [0.0, 0.0],
             previous_rotation: [0.0, 0.0],
+            on_ground: false,
             age: 0,
             dimensions_override: None,
             render_bounds_override: None,

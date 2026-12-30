@@ -181,3 +181,50 @@ fn a_refused_attack_records_nothing_of_its_target() {
         let _ = std::fs::remove_dir_all(dir);
     });
 }
+
+#[test]
+#[ignore = "daily"]
+fn a_guest_ice_ball_respects_host_friendly_fire() {
+    use horizon_client::command::args::GameMode;
+    use horizon_client::mobs::Who;
+    use horizon_client::projectiles::{Projectile, ProjectileKind};
+    with_guests(|game| {
+        let host = game.acting_player_name().to_owned();
+        game.score.board.add_team("red").allow_friendly_fire = false;
+        assert!(game.score.board.add_to_team(&host, "red"));
+        assert!(game.score.board.add_to_team("guest12", "red"));
+        game.world.chunks.insert(
+            (0, 0),
+            std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+        );
+        game.tickets.add_ender_pearl((0, 0));
+        game.update_chunk_tickets();
+        let mut body = PlayerMotion::new(game.motion, Vec3::new(8.0, 64.0, 5.0)).unwrap();
+        body.entity_id = 99;
+        game.player = Some(body);
+        game.level.player_uuid = Some([0, 0, 0, 99]);
+        game.set_game_mode(GameMode::Creative);
+        game.set_game_mode(GameMode::Survival);
+        for id in [100, 101] {
+            let mut ball = Projectile::new(
+                ProjectileKind::IceBall,
+                Vec3::new(7.0, 65.0, 5.0),
+                Some(Who::Player),
+            );
+            ball.guest = Some(12);
+            ball.id = id;
+            ball.left_owner = true;
+            ball.velocity = Vec3::new(1.5, 0.0, 0.0);
+            game.creatures.projectiles.push(ball);
+            game.tick_projectiles_now().unwrap();
+            assert!(game.creatures.projectiles.is_empty());
+            let health = game.player.as_ref().unwrap().health.health();
+            if id == 100 {
+                assert_eq!(health, 20.0);
+                assert!(game.score.board.remove_from_team("guest12"));
+            } else {
+                assert!(health < 20.0);
+            }
+        }
+    });
+}

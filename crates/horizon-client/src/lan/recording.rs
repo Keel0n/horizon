@@ -25,11 +25,48 @@ impl Hub {
         rot: Option<(f32, f32)>,
         flags: u8,
     ) {
-        if self.recording() {
-            self.guests.update(i, |g| {
+        let tick = self.ticks;
+        let record_ticks = self.recording();
+        self.guests.update(i, |g| {
+            let p = pos.unwrap_or(g.position);
+            let (yaw, pitch) = rot.unwrap_or((g.yaw, g.pitch));
+            let sample = horizon_anticheat::HistorySample {
+                tick,
+                pos: p,
+                vel: [
+                    (p[0] - g.position[0]) as f32,
+                    (p[1] - g.position[1]) as f32,
+                    (p[2] - g.position[2]) as f32,
+                ],
+                yaw,
+                pitch,
+                dyaw: yaw - g.yaw,
+                dpitch: pitch - g.pitch,
+                on_ground: flags & 1 != 0,
+            };
+            g.anticheat.history.push(sample);
+            let carried = g.vehicle.is_some() || g.fall_flying || g.creative() || g.spectator();
+            if carried || g.awaiting_teleport.is_some() {
+                g.anticheat.hop.forget();
+            } else {
+                let tick = g.anticheat.digs.client_ticks();
+                (g.anticheat.hop).moved(pos.map(|p| p[1]), flags & 1 != 0, tick);
+            }
+            if g.awaiting_teleport.is_none() {
+                let dims = g.dimensions();
+                g.anticheat
+                    .target_history
+                    .push(horizon_anticheat::combat::TargetPosSample {
+                        tick,
+                        pos: p,
+                        half_width: f64::from(dims.width) * 0.5,
+                        height: f64::from(dims.height),
+                    });
+            }
+            if record_ticks {
                 g.record.get_or_insert_default().moved(pos, rot, flags);
-            });
-        }
+            }
+        });
     }
 
     /// ServerboundPongPacket: the client has handled every packet of the server tick `id` (the ping

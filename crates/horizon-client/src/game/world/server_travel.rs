@@ -12,7 +12,7 @@ use super::nether_portal::{Exit, ExitSearch, PLAYER_DELAY, Plan};
 use super::persist::OffLevel;
 use super::respawn_anchor::RespawnConfig;
 use super::respawn_position::Respawn;
-use super::{Dim, Game, Mob, boats, lan::LanHost, minecarts};
+use super::{Dim, Game, Mob, boats, minecarts};
 use horizon_client::{lan::hub::TickCtx, world_spawn::PlayerSpawnFinder};
 use horizon_core::{geometry::Vec3, position::BlockPos};
 use horizon_protocol::packets::play::{self, Clientbound as C};
@@ -197,16 +197,6 @@ macro_rules! server_ctx {
 
 /// The vehicle `id` leaves the level it is in, at the point its rider
 /// arrives. It keeps its entity id, so the ride is never broken.
-/// A guest leaving for another level leaves its fishing hook behind in the
-/// old one, where vanilla's hook stays until its distance check ends it. A
-/// guest's hook lives on the guest here, so it ends now: it must not act on
-/// the blocks of the level the guest arrives in.
-fn drop_hook(host: &mut LanHost, conn: u32) {
-    if let Some(play) = host.play.get_mut(&conn) {
-        play.hook.discard();
-    }
-}
-
 fn take_vehicle<
     T: Rideable
         + horizon_client::join_seq::Joined
@@ -763,6 +753,12 @@ impl Game<'_> {
         self.entity_tree_may_travel(id, to, cause, &mut Vec::new())
     }
 
+    /// Whether a mod hears of an entity about to change level.
+    pub(super) fn native_hears_travel(&self) -> bool {
+        self.native_authoritative()
+            && mod_api::__private::listened(mod_api::HookId::EntityTravelToDimension)
+    }
+
     fn entity_tree_may_travel(
         &mut self,
         id: u32,
@@ -770,9 +766,7 @@ impl Game<'_> {
         cause: TravelCause,
         visited: &mut Vec<u32>,
     ) -> bool {
-        if !self.native_authoritative()
-            || !mod_api::__private::listened(mod_api::HookId::EntityTravelToDimension)
-        {
+        if !self.native_hears_travel() {
             return true;
         }
         let Some(epoch) = self.native_lifecycle.epoch() else {
@@ -903,10 +897,11 @@ impl Game<'_> {
                     return;
                 };
                 let _ = (host.hub.guests).update_connection(conn, |g| g.won_game = false);
-                // The new `ServerPlayer` keeps no item cooldown (`restoreFrom` copies none).
+                // The new `ServerPlayer` keeps no item cooldown and no fishing hook (`restoreFrom` copies neither).
                 if let Some(play) = host.play.get_mut(&conn) {
                     play.respawn_requested = false;
                     play.forget_item_cooldowns();
+                    play.hook.discard();
                 }
                 // PlayerList.respawn(keepAllPlayerData = true), CHANGED_DIMENSION:
                 // PlayerEvent.Clone with `wasDeath` false.
@@ -1153,7 +1148,7 @@ impl Game<'_> {
             {
                 host.hub.guests.update(i, |g| {
                     g.vehicle = None;
-                    g.vehicle_good = None;
+                    (g.vehicle_good, g.vehicle_first_good) = (None, None);
                     g.saved_vehicle = Some(mount);
                     g.saved_vehicle_waited = 0;
                 });
@@ -1166,7 +1161,7 @@ impl Game<'_> {
     /// (`portal_sections`, read again only for the chunks written since the last ask): without one,
     /// `portal_blocks_near` finds nothing for any guest.
     pub(in crate::game) fn level_may_hold_travel_portal(&mut self) -> bool {
-        let mut sections = std::mem::take(&mut self.portals.travel_sections);
+        let mut sections = std::mem::take(&mut self.portals.level.travel_sections);
         let facts = self.res.facts();
         let may = sections.any(&self.world.chunks, |v| {
             matches!(
@@ -1174,7 +1169,7 @@ impl Game<'_> {
                 "minecraft:nether_portal" | "minecraft:end_portal" | "minecraft:end_gateway"
             )
         });
-        self.portals.travel_sections = sections;
+        self.portals.level.travel_sections = sections;
         may
     }
 
@@ -1313,9 +1308,6 @@ impl Game<'_> {
         let Some(i) = host.hub.guests.iter().position(|g| g.conn == conn) else {
             return;
         };
-        if target != self.dim {
-            drop_hook(host, conn);
-        }
         let g = &host.hub.guests[i];
         let from = Vec3::new(g.position[0], g.position[1], g.position[2]);
         let yaw = g.yaw;
@@ -1768,9 +1760,9 @@ impl Game<'_> {
         ) {
             if let Some(c) = note.job.source_chunk()
                 && self.foreign_chunk_owner(dim, c).is_none()
-                && !self.end.areas.contains(&c)
+                && !self.end.travel.areas.contains(&c)
             {
-                self.end.areas.push(c);
+                self.end.travel.areas.push(c);
                 self.streaming.extra.push((c, 1));
             }
             // The arrival's own hold for the chunks gives way to this trip.
@@ -2187,7 +2179,8 @@ impl Game<'_> {
             return;
         };
         let left = parked
-            .portal_states
+            .portals
+            .entities
             .remove(&id)
             .map_or(0, |state| state.cooldown);
         // All object-owned metadata moves, including rejected intermediate bodies;
@@ -2210,7 +2203,7 @@ impl Game<'_> {
         }
         self.admit_transferred_object(vehicle);
         // The source may have ticked while the player's destination was loading.
-        self.portals.entities.entry(id).or_default().cooldown = carried.unwrap_or(left);
+        self.portals.level.entities.entry(id).or_default().cooldown = carried.unwrap_or(left);
     }
 
     /// Tells the mods of the teleports a command made inside a level, with
@@ -2342,12 +2335,6 @@ impl Game<'_> {
             // `Hub::wake` sends, so a command into another level wakes them too.
             if host.hub.guests[i].bed.is_some() {
                 self.wake_guest(i, true, true);
-            }
-            let Some(host) = self.lan.as_mut() else {
-                return;
-            };
-            if t.dim != source {
-                drop_hook(host, t.conn);
             }
             if let Err(e) = self.enter_level(t.dim) {
                 log::error!("could not open {}: {e}", t.dim.id());
@@ -2624,7 +2611,12 @@ mod tests {
                     .off_level
                     .insert(base + 10, super::super::persist::OffLevel::Mob(child));
                 // It left with 7; the source level has run it down to 3 since.
-                game.portals.entities.entry(base + 1).or_default().cooldown = 3;
+                game.portals
+                    .level
+                    .entities
+                    .entry(base + 1)
+                    .or_default()
+                    .cooldown = 3;
                 game.portals.carried_cooldown.insert(base + 1, 7);
                 let source = game.dim;
                 game.enter_level(Dim::Nether).unwrap();
@@ -2639,13 +2631,14 @@ mod tests {
                     game.mob_object(base + 10).is_some(),
                     "natural carrier arrival must transfer retained passenger"
                 );
-                assert_eq!(game.portals.entities[&(base + 1)].cooldown, 7);
+                assert_eq!(game.portals.level.entities[&(base + 1)].cooldown, 7);
                 assert!(
                     !game
                         .levels
                         .parked_mut(source)
                         .unwrap()
-                        .portal_states
+                        .portals
+                        .entities
                         .contains_key(&(base + 1))
                 );
                 game.native_joins_flush(false, 0);
@@ -2705,7 +2698,12 @@ mod tests {
                     assert!(game.persist.off_level.contains_key(&sibling));
                     STATE.set(game, Holder::Entity(leaf), 77).unwrap();
                     game.persist.forced_meta.insert(leaf, [5, 6, 7, 8]);
-                    game.portals.entities.entry(leaf).or_default().cooldown = 19;
+                    game.portals
+                        .level
+                        .entities
+                        .entry(leaf)
+                        .or_default()
+                        .cooldown = 19;
                     let source = game.dim;
                     game.enter_level(Dim::Nether).unwrap();
                     let owner = conflict.then(|| {
@@ -2745,7 +2743,7 @@ mod tests {
                         Vec3::new(32.0, 91.0, 48.0)
                     );
                     assert_eq!(game.persist.forced_meta.get(&leaf), Some(&[5, 6, 7, 8]));
-                    assert_eq!(game.portals.entities[&leaf].cooldown, 19);
+                    assert_eq!(game.portals.level.entities[&leaf].cooldown, 19);
                     assert_eq!(STATE.get(game, Holder::Entity(leaf)), Ok(77));
                     if !conflict {
                         assert_eq!(STATE.get(game, Holder::Entity(held)), Ok(41));
@@ -2828,6 +2826,34 @@ mod tests {
         }
     }
 
+    /// `Entity.teleportCrossDimension` copies a mob with its anger, so it goes
+    /// on with the player it fought before the trip.
+    #[test]
+    #[ignore = "daily"]
+    fn a_mob_that_travels_keeps_the_player_it_fights() {
+        super::super::native_entity_refs::tests::with_game(|game| {
+            game.options.dedicated = Some(Vec::new());
+            super::super::native_player_death::tests::add_guest(game);
+            let tag = horizon_core::nbt::parse_snbt(
+                r#"{id:"minecraft:iron_golem",UUID:[I;707,0,0,1],Pos:[1.0d,80.0d,2.0d],NoAI:1b}"#,
+            )
+            .unwrap()
+            .0;
+            let golem = game.load_mob(tag, None).unwrap();
+            let fought = 7;
+            let players = |game: &Game| game.lan.as_ref().unwrap().mob_players.get(&golem).copied();
+            game.lan.as_mut().unwrap().mob_players.insert(golem, fought);
+            let source = game.dim;
+            game.enter_level(Dim::Nether).unwrap();
+            assert_eq!(players(game), None);
+            game.arrive_vehicle(source, golem, Vec3::new(32.0, 90.0, 48.0), 0.0);
+            assert!(game.entity(golem).is_some());
+            assert_eq!(players(game), Some(fought));
+            game.enter_level(source).unwrap();
+            assert_eq!(players(game), None);
+        });
+    }
+
     #[test]
     #[ignore = "daily"]
     fn natural_portal_schedules_a_player_on_a_retained_indirect_vehicle() {
@@ -2860,6 +2886,7 @@ mod tests {
             // entity portal processor, carrier routing and server trip scheduler.
             let delay = horizon_client::nether_portal::ENTITY_DELAY;
             game.portals
+                .level
                 .entities
                 .entry(root)
                 .or_default()
@@ -2937,6 +2964,7 @@ mod tests {
             // the entity portal processor and the carrier path.
             let delay = horizon_client::nether_portal::ENTITY_DELAY;
             game.portals
+                .level
                 .entities
                 .entry(root)
                 .or_default()
@@ -3262,22 +3290,16 @@ pub(super) mod credits_respawn_tests {
     use horizon_protocol::packets::configuration::ClientInformation;
     use std::sync::{Arc, atomic::AtomicI32, mpsc};
 
-    /// `ServerGamePacketListenerImpl.handleClientCommand(PERFORM_RESPAWN)` for a
-    /// player who won the game: `restartClientLoadTimerAfterRespawn`, so the
-    /// respawned player is not loaded (its actions wait, `isInvulnerableTo`
-    /// spares it) until the client says so or 60 ticks pass.
-    #[test]
-    #[ignore = "daily"]
-    fn the_credits_respawn_waits_for_the_client_to_load() {
-        let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
-        let mut resources = None;
-        let mut game = crate::game::game_tests::tests::loaded_game(
-            &mut resources,
-            root,
-            crate::game::execution_role::ExecutionRole::IntegratedServer,
-        );
+    fn credits_guest(
+        game: &mut Game<'_>,
+        case: &str,
+    ) -> (
+        std::path::PathBuf,
+        Guest,
+        mpsc::Receiver<horizon_client::lan::Out>,
+    ) {
         let scratch = std::env::temp_dir().join(format!(
-            "horizon-credits-respawn-{}-{}",
+            "horizon-credits-{case}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -3286,6 +3308,7 @@ pub(super) mod credits_respawn_tests {
         ));
         std::fs::create_dir_all(&scratch).unwrap();
         game.world_root = scratch.clone();
+        // The world spawn a player without a point of its own comes back to.
         game.level.world_spawn = Some([0, 100, 0]);
         game.lan_host(
             super::super::lan::LanSettings {
@@ -3295,7 +3318,7 @@ pub(super) mod credits_respawn_tests {
             },
             NetConfig {
                 announce: false,
-                ..NetConfig::loopback(0, "credits-respawn-test".into(), 2)
+                ..NetConfig::loopback(0, format!("credits-{case}-test"), 2)
             },
             HubConfig {
                 default_game_mode: 0,
@@ -3314,7 +3337,7 @@ pub(super) mod credits_respawn_tests {
             },
         )
         .unwrap();
-        let (tx, _rx) = mpsc::channel();
+        let (tx, rx) = mpsc::channel();
         let mut guest = Guest::new(
             Joined {
                 conn: 2,
@@ -3333,16 +3356,43 @@ pub(super) mod credits_respawn_tests {
             2,
         );
         guest.dimension = "minecraft:overworld".into();
-        guest.saved = Some(horizon_core::nbt::Tag::compound([(
-            "NeoForgeData",
-            horizon_core::nbt::Tag::compound([
-                ("outside", horizon_core::nbt::Tag::Int(1)),
-                (
-                    "PlayerPersisted",
-                    horizon_core::nbt::Tag::compound([("inside", horizon_core::nbt::Tag::Int(2))]),
-                ),
-            ]),
-        )]));
+        (scratch, guest, rx)
+    }
+
+    /// `ServerGamePacketListenerImpl.handleClientCommand(PERFORM_RESPAWN)` for a
+    /// player who won the game: `restartClientLoadTimerAfterRespawn`, so the
+    /// respawned player is not loaded (its actions wait, `isInvulnerableTo`
+    /// spares it) until the client says so or 60 ticks pass.
+    #[test]
+    #[ignore = "daily"]
+    fn the_credits_respawn_waits_for_the_client_to_load() {
+        let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
+        let mut resources = None;
+        let mut game = crate::game::game_tests::tests::loaded_game(
+            &mut resources,
+            root,
+            crate::game::execution_role::ExecutionRole::IntegratedServer,
+        );
+        let (scratch, mut guest, _rx) = credits_guest(&mut game, "respawn");
+        guest.saved = Some(horizon_core::nbt::Tag::compound([
+            (
+                "raid_omen_position",
+                horizon_core::nbt::Tag::IntArray(vec![1, 64, 2]),
+            ),
+            (
+                "NeoForgeData",
+                horizon_core::nbt::Tag::compound([
+                    ("outside", horizon_core::nbt::Tag::Int(1)),
+                    (
+                        "PlayerPersisted",
+                        horizon_core::nbt::Tag::compound([(
+                            "inside",
+                            horizon_core::nbt::Tag::Int(2),
+                        )]),
+                    ),
+                ]),
+            ),
+        ]));
         guest.placed = true;
         guest.won_game = true;
         guest.loaded = true;
@@ -3364,6 +3414,14 @@ pub(super) mod credits_respawn_tests {
             "PlayerList.respawn's new player keeps no item cooldown"
         );
         let guest = &host.hub.guests[0];
+        assert!(
+            guest
+                .saved
+                .as_ref()
+                .unwrap()
+                .get("raid_omen_position")
+                .is_none()
+        );
         assert_eq!(guest.load_timeout, 60);
         assert!(guest.loading);
         assert!(!guest.client_loaded());
@@ -3389,64 +3447,7 @@ pub(super) mod credits_respawn_tests {
         resources: &'a mut Option<Arc<crate::game::Resources>>,
     ) -> (Game<'a>, std::path::PathBuf) {
         let mut game = crate::game::game_tests::tests::server_game(resources);
-        let scratch = std::env::temp_dir().join(format!(
-            "horizon-credits-anchor-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&scratch).unwrap();
-        game.world_root = scratch.clone();
-        // The world spawn a player without a point of its own comes back to.
-        game.level.world_spawn = Some([0, 100, 0]);
-        game.lan_host(
-            super::super::lan::LanSettings {
-                port: 0,
-                guest_commands: true,
-                force_game_mode: false,
-            },
-            NetConfig {
-                announce: false,
-                ..NetConfig::loopback(0, "credits-anchor-test".into(), 2)
-            },
-            HubConfig {
-                default_game_mode: 0,
-                guest_commands: true,
-                force_game_mode: false,
-                hardcore: false,
-                view_distance: 2,
-                simulation_distance: 2,
-                dimension: "minecraft:overworld".into(),
-                allow_flight: false,
-                seed: 0,
-                max_players: 2,
-                integrated: false,
-                levels: Default::default(),
-                level_seeds: Default::default(),
-            },
-        )
-        .unwrap();
-        let (tx, _rx) = mpsc::channel();
-        let mut guest = Guest::new(
-            Joined {
-                conn: 2,
-                uuid: 330,
-                name: "CreditsGuest".into(),
-                properties: Vec::new(),
-                info: ClientInformation::new(2),
-                brand: "test".into(),
-                sender: PlayerSender::new(tx, Arc::default()),
-                latency: Arc::new(AtomicI32::new(0)),
-                address: "127.0.0.1:25565".parse().unwrap(),
-                expected: false,
-            },
-            2,
-            [0.5, 100.0, 0.5],
-            2,
-        );
-        guest.dimension = "minecraft:overworld".into();
+        let (scratch, mut guest, _rx) = credits_guest(&mut game, "anchor");
         guest.placed = true;
         guest.loaded = true;
         guest.loading = false;
@@ -3488,7 +3489,7 @@ pub(super) mod credits_respawn_tests {
             }
         }
         let charged = {
-            let registry = game.pack.assets.registry;
+            let registry = &game.pack.assets.registry;
             let id = registry.default_state("minecraft:respawn_anchor").unwrap();
             let mut value = registry.state(id).unwrap().clone();
             value.properties.insert("charges".into(), "1".into());

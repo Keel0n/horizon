@@ -2,6 +2,17 @@
 
 use super::*;
 
+impl Remote {
+    /// A new play listener counts from zero, including on a bare proxy login.
+    /// Leave the UI's queued lines and display timing alone.
+    pub(super) fn reset_chat_session(&mut self) {
+        self.next_chat_index = 0;
+        self.signatures = Default::default();
+        self.chat_validators.clear();
+        self.chat_sessions.clear();
+    }
+}
+
 impl Game<'_> {
     /// A line in the connection's chat, with its styles, click and hover
     /// events (ChatComponent.addMessage). The lines the Chat option hides
@@ -644,30 +655,8 @@ mod tests {
 
             // The next backend logs in again in the play phase, no
             // reconfiguration, and counts its chat from 0.
-            game.handle_packet(C::Login(play::Login {
-                player_id: 7,
-                hardcore: false,
-                levels: vec!["minecraft:overworld".into()],
-                max_players: 20,
-                chunk_radius: 8,
-                simulation_distance: 8,
-                reduced_debug_info: false,
-                show_death_screen: true,
-                limited_crafting: false,
-                spawn: play::SpawnInfo {
-                    dimension_type: 0,
-                    dimension: "minecraft:overworld".into(),
-                    game_type: 0,
-                    previous_game_type: None,
-                    flat: false,
-                    last_death: None,
-                    portal_cooldown: 0,
-                    sea_level: 63,
-                },
-                online_mode: false,
-                enforces_secure_chat: false,
-            }))
-            .unwrap();
+            game.handle_packet(C::Login(crate::game::login_fixture::overworld(7)))
+                .unwrap();
             list(game);
             queue(game, Event::Packet(Box::new(player_chat(0, "after login"))));
             game.poll_remote().unwrap();

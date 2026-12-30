@@ -34,6 +34,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -71,6 +72,9 @@ CONTENT_VARIABLES = {"HORIZON_ORDER", "HORIZON_DATAPACKS"}
 # bytes the key doesn't hold. While one is set, a call to either goes straight to the real program: a dependency that
 # can't be established is never reused. One list for both, as each may start the other's runtime.
 UNKEYED = ("JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS", "JDK_JAVAC_OPTIONS", "CLASSPATH")
+# Options used to compile plain oracle sources. Anything else (including -J, plugins or @files)
+# leaves javac's VM settings entirely to the caller.
+ORACLE_JAVAC_OPTIONS = {"--release", "-proc:none", "-d", "-cp", "-sourcepath", "-nowarn"}
 # The JVM's native library, one of these under the JDK home on Linux, macOS or Windows.
 VM_LIBRARIES = ("lib/server/libjvm.so", "lib/server/libjvm.dylib", "bin/server/jvm.dll")
 
@@ -109,6 +113,22 @@ INIT_SECONDS = 15
 # Setup's own waits on SQLite are short, so the deadline is checked between them: it runs over by about this at most.
 SETUP_BUSY_SECONDS = 0.1
 TABLE = "select 1 from sqlite_master where type = 'table' and name = 'hashes'"
+# A hash is reused only for the file it was taken from, unchanged since: its device and inode (a replacement or a
+# retargeted link is another file, whatever its size and mtime) and its ctime beside size and mtime (a same-size
+# rewrite that puts mtime back still moves ctime, which utime can't restore, on Linux and macOS, the systems the
+# shim runs on). Rows written before these columns existed hold none of them, so they never match: a miss.
+IDENTITY_COLUMNS = ("dev", "ino", "ctime")
+# Device and inode are unsigned, and on overlayfs an inode can pass 2**63 - 1, past SQLite's signed integers:
+# binding one raises OverflowError, which would fail the harness over an optional memo. They are stored offset by
+# 2**63, which maps every unsigned 64-bit value into the signed range losslessly (a text value in an integer
+# column would come back as a lossy real instead). Rows stored unoffset by an earlier shim then simply miss and
+# are replaced, as rows from before the columns do.
+IDENTITY_OFFSET = 1 << 63
+# Ctime granularity is the filesystem's, and can be coarse: a same-size rewrite that puts mtime back within the
+# same tick as the file's creation leaves the whole identity unchanged, and the recorded hash would answer for
+# other bytes (seen on a CI runner). Like git's racily-clean entries, a file whose ctime is this recent is
+# hashed uncached and never answered from the memo; once it is older than the window it memoizes as usual.
+RACY_CTIME_NS = 2_000_000_000
 
 
 class Uncached(Exception):
@@ -152,7 +172,13 @@ def prepare(path, deadline):
                     # Answers the mode it is in: still another while a connection keeps it from switching.
                     if db.execute("pragma journal_mode=wal").fetchone()[0] == "wal" and in_time():
                         db.execute("create table if not exists hashes (path text primary key, size int, mtime int, "
-                                   "sha text)")
+                                   "dev int, ino int, ctime int, sha text)")
+                        # A database from before the identity columns: add them in place (its rows keep none, so
+                        # they miss and are replaced as their files are hashed again).
+                        columns = {row[1] for row in db.execute("pragma table_info(hashes)")}
+                        for column in IDENTITY_COLUMNS:
+                            if column not in columns:
+                                db.execute(f"alter table hashes add column {column} int")
                         db.commit()
                         return
                 finally:
@@ -164,9 +190,10 @@ def prepare(path, deadline):
 
 
 class Hashes:
-    """Content hashes keyed by path, size and mtime, shared by parallel harnesses. Only a memo: when the database
-    fails in any way, at open or at any later lookup or store (a cache entry restored in part, a damaged page met
-    mid-run), this process hashes every file itself from then on: a miss, never a failure. A shim never removes or
+    """Content hashes keyed by path and the file's identity there (IDENTITY_COLUMNS), shared by parallel
+    harnesses. Only a memo: when the database fails in any way, at open or at any later lookup or store (a cache
+    entry restored in part, a damaged page met mid-run), this process hashes every file itself from then on: a
+    miss, never a failure. A shim never removes or
     makes the database again, since another may still have it open (removing a database and its WAL files under an
     open connection is one of the ways SQLite documents to corrupt it); tools/parity.py removes a damaged one before
     any shim runs (check_oracle_hashes)."""
@@ -183,11 +210,13 @@ class Hashes:
             self.close()
 
     def open(self, deadline):
-        # A warm cache: the header and one schema query, no lock.
+        # A warm cache: the header and one schema query, no lock. A table from before the identity columns goes
+        # through prepare, which adds them under the lock.
         if in_wal_mode(self.path):
             self.db = sqlite3.connect(self.path, timeout=60)
             try:
-                if self.db.execute(TABLE).fetchone():
+                columns = {row[1] for row in self.db.execute("pragma table_info(hashes)")}
+                if self.db.execute(TABLE).fetchone() and set(IDENTITY_COLUMNS) <= columns:
                     return
             except sqlite3.OperationalError as error:
                 if not busy(error):
@@ -205,22 +234,39 @@ class Hashes:
         self.db = None
 
     def file(self, path):
-        stat = os.stat(path)
-        if self.db is not None:
+        def identity(stat):
+            """The identity a hash is stored and matched under, or None when a value won't fit SQLite's signed
+            integers even offset (then the file is hashed uncached: a miss, never a failure)."""
+            if stat.st_ctime_ns > time.time_ns() - RACY_CTIME_NS:
+                return None
+            values = (stat.st_size, stat.st_mtime_ns, stat.st_dev - IDENTITY_OFFSET,
+                      stat.st_ino - IDENTITY_OFFSET, stat.st_ctime_ns)
+            return values if all(-IDENTITY_OFFSET <= value < IDENTITY_OFFSET for value in values) else None
+
+        looked_up = identity(os.stat(path))
+        if self.db is not None and looked_up is not None:
             try:
-                row = self.db.execute("select size, mtime, sha from hashes where path = ?", (path,)).fetchone()
-                if row and row[0] == stat.st_size and row[1] == stat.st_mtime_ns:
-                    return row[2]
+                row = self.db.execute("select size, mtime, dev, ino, ctime, sha from hashes where path = ?",
+                                      (path,)).fetchone()
+                if row and row[:5] == looked_up:
+                    return row[5]
             except sqlite3.Error:
                 self.close()
         with open(path, "rb") as stream:
+            # The identity recorded is the opened descriptor's, not a second stat of the path: the path may be
+            # relinked while hashing (and back), and the descriptor is bound to the bytes actually read.
+            opened = identity(os.fstat(stream.fileno()))
             sha = hashlib.file_digest(stream, "sha256").hexdigest()
-        if self.db is not None:
+            # Recorded only if the opened file held still while it was hashed: a change meanwhile would leave
+            # this hash under an identity the bytes read never had. The hash itself is still returned, as the
+            # file's when read.
+            held_still = opened is not None and identity(os.fstat(stream.fileno())) == opened
+        if self.db is not None and held_still:
             try:
-                self.db.execute("insert or replace into hashes values (?, ?, ?, ?)",
-                                (path, stat.st_size, stat.st_mtime_ns, sha))
+                self.db.execute("insert or replace into hashes (path, size, mtime, dev, ino, ctime, sha) "
+                                "values (?, ?, ?, ?, ?, ?, ?)", (path, *opened, sha))
                 self.db.commit()
-            except sqlite3.Error:
+            except (sqlite3.Error, OverflowError):
                 self.close()
         return sha
 
@@ -598,6 +644,32 @@ def decide(name, reason, seconds=None, key=None, **details):
         pass
 
 
+def hosted_oracle(arguments, home):
+    """The two-jar comparisons that take a side and a folder of fixtures."""
+    if len(arguments) != 6 or arguments[:2] != ["-Xmx512M", "-cp"]:
+        return False
+    classpath, main, side, folder = arguments[2:]
+    if side not in ("client", "server") or not re.fullmatch(r"dev\.horizonlab\.parity\.Vanilla[A-Za-z0-9]+Oracle", main):
+        return False
+    # Leave servers, persistence and player combat fixtures on the stock VM. Families that
+    # feed JVM identity hashes back into Rust can produce different traces on identical runs.
+    if any(word in main for word in ("Server", "Persist", "Storage", "Save", "Load",
+                                     "RegisteredPlayerCombat", "PlayerHurt",
+                                     "Effect", "Attribute", "Stored", "Identity")):
+        return False
+    entries = classpath.split(os.pathsep, 2)
+    if len(entries) != 3 or not os.path.isabs(entries[0]) or Path(entries[0]).name != "classes":
+        return False
+    jar = "client.jar" if side == "client" else "server-game.jar"
+    if Path(entries[1]).name != jar or not os.path.isabs(folder) or not (Path(folder) / "inputs.txt").is_file():
+        return False
+    try:
+        return any(line.startswith(b'IMPLEMENTOR_VERSION="Temurin-')
+                   for line in (Path(home) / "release").read_bytes().splitlines())
+    except OSError:
+        return False
+
+
 def main():
     name = os.path.basename(sys.argv[0])
     arguments = sys.argv[1:]
@@ -646,8 +718,26 @@ def main():
         variables = environment_digests(environment)
     except OSError:
         return relay("passthrough-unreadable")
+    # Hosted parity's Temurin spends more time on higher JIT tiers than these short compiles save.
+    # Key the actual command so a compile with the default tiers can't be mistaken for this one.
+    home = environment.get("JAVA_HOME")
+    if (name == "javac" and environment.get("GITHUB_WORKFLOW") == "parity-hosted" and home
+            and program == os.path.join(home, "bin", "javac")
+            and arguments[:1] == ["--release"] and "-proc:none" in arguments and "-d" in arguments
+            and all(not arg.startswith(("-", "@")) or arg in ORACLE_JAVAC_OPTIONS for arg in arguments)):
+        arguments = ["-J-XX:TieredStopAtLevel=1", *arguments]
+    # Several short oracles start together on 16 vCPUs. Share those cores while keeping
+    # both JIT tiers, and key the effective command before looking for a replay.
+    # JAVA_HOME may be a symlink, but its bin/java must belong to the JDK we fingerprinted.
+    launcher = os.path.realpath(program)
+    if (name == "java" and environment.get("GITHUB_ACTIONS") == "true"
+            and environment.get("GITHUB_WORKFLOW") == "parity-hosted" and home
+            and program == os.path.join(home, "bin", "java")
+            and launcher == os.path.join(os.path.realpath(home), "bin", "java")
+            and hosted_oracle(arguments, home)):
+        arguments = ["-XX:CICompilerCount=2", *arguments]
     paths = named_paths(arguments)
-    command = {"program": os.path.realpath(program), "arguments": arguments, "cwd": os.getcwd(), "stdin": stdin}
+    command = {"program": launcher, "arguments": arguments, "cwd": os.getcwd(), "stdin": stdin}
     key = digest({"command": command, "environment": variables, "runtime": runtime})
     record = CACHE / f"{key}.json"
     # The last key this command line ran under, to say why a call found no record.

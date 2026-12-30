@@ -20,7 +20,7 @@
 //! One exception, the bridge from the stopgap mirror launchers ([`bridge_target`]): their windows
 //! start the staged build itself as the installer, told the file to replace in [`TARGET_ENV`]. It
 //! puts only a copy of itself over an older mirror launcher ([`install_bridge`]).
-use crate::backend::{self, Staged};
+use crate::backend::{self, PendingUpdate, Staged};
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -35,16 +35,18 @@ const SHA256_ENV: &str = "HORIZON_LAUNCHER_UPDATE_SHA256";
 /// (0.2.109-mirror.2 to mirror.4): for a `-mirror` update they start the staged build as its own
 /// installer, from its stage, and the SHA-256 in [`SHA256_ENV`] is the one their mirror key
 /// signed. No launcher from main sets it, and every command its update route starts goes without
-/// both ([`without_handoff_env`]). Read only by [`bridge_target`], and only in a mirror build.
+/// both ([`handoff_env`]). Read only by [`bridge_target`], and only in a mirror build.
 ///
 /// The cost: the bridge stays while a mirror.2-4 launcher may hand over this way. Those take the
 /// newest `-mirror` tag they are offered, so every `-mirror` build published for them must keep
 /// it; it can go once no `-mirror` tag is published for them any more.
 const TARGET_ENV: &str = "HORIZON_LAUNCHER_UPDATE_TARGET";
 
-/// `cmd` without the handoff's variables this process may have been given: a launcher it starts
-/// never takes them for its own ([`TARGET_ENV`]).
-pub(crate) fn without_handoff_env(cmd: &mut Command) -> &mut Command {
+/// Clear inherited installer values and mark restarts for the minimum version.
+pub(crate) fn handoff_env(cmd: &mut Command, for_minimum: bool) -> &mut Command {
+    if for_minimum {
+        cmd.env(MIN_RESTARTED_ENV, "1");
+    }
     cmd.env_remove(TARGET_ENV).env_remove(SHA256_ENV)
 }
 /// On a launcher started by a restart for links.json's `min_launcher` (`min_launcher`): the new
@@ -74,29 +76,20 @@ pub fn min_restarted() -> bool {
 const WAIT: Duration = Duration::from_secs(60);
 
 /// The update Update ([`start_now`]) or a closing window ([`on_close`]) hands over.
-static PENDING: Mutex<Option<Staged>> = Mutex::new(None);
+static PENDING: Mutex<Option<PendingUpdate>> = Mutex::new(None);
 
-pub fn set_pending(staged: Option<Staged>) {
-    *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = staged;
+pub fn set_pending(staged: Option<PendingUpdate>) {
+    let old = std::mem::replace(
+        &mut *PENDING.lock().unwrap_or_else(|e| e.into_inner()),
+        staged,
+    );
+    drop(old);
 }
 
 /// Drops a staged update without installing it, and its stage: the window quits for the data move,
 /// whose worker copies the data folder the stage is in. The launcher it restarts checks again.
 pub fn forget() {
-    let staged = PENDING.lock().unwrap_or_else(|e| e.into_inner()).take();
-    if let Some(staged) = staged {
-        backend::remove_stage(&backend::update_work_dir(), &staged.payload);
-    }
-}
-
-/// What a closing window does with its staged update.
-#[derive(Debug, PartialEq)]
-enum Close {
-    Nothing,
-    /// Drop it with its stage, as [`forget`] does.
-    Drop(Staged),
-    /// Hand it to the installer, which doesn't start the launcher again.
-    Install(Staged),
+    set_pending(None);
 }
 
 /// Whether closing the window installs a staged update: not in a copy that doesn't replace itself
@@ -112,12 +105,8 @@ fn installs_when(self_update_allowed: bool, package_managed: bool) -> bool {
     self_update_allowed && !package_managed
 }
 
-fn close_with(staged: Option<Staged>, installs: bool) -> Close {
-    match staged {
-        None => Close::Nothing,
-        Some(staged) if installs => Close::Install(staged),
-        Some(staged) => Close::Drop(staged),
-    }
+fn close_with(staged: Option<PendingUpdate>, installs: bool) -> Option<PendingUpdate> {
+    staged.filter(|_| installs)
 }
 
 /// The window is closing: a staged update goes in once this process has exited, and the next start
@@ -126,14 +115,10 @@ fn close_with(staged: Option<Staged>, installs: bool) -> Close {
 /// start, as one that fails is ([`take_failure`]).
 pub fn on_close() {
     let staged = PENDING.lock().unwrap_or_else(|e| e.into_inner()).take();
-    match close_with(staged, installs_on_close()) {
-        Close::Nothing => {}
-        Close::Drop(staged) => backend::remove_stage(&backend::update_work_dir(), &staged.payload),
-        Close::Install(staged) => {
-            if let Err(e) = hand_over(&staged, false) {
-                record_failure(&staged.tag, &e);
-            }
-        }
+    if let Some(pending) = close_with(staged, installs_on_close()) {
+        let _ = pending.hand_over(|staged| {
+            spawn_installer(staged, false, false).inspect_err(|e| record_failure(&staged.tag, e))
+        });
     }
 }
 
@@ -144,19 +129,16 @@ pub fn on_close() {
 pub fn start_now(for_minimum: bool) -> Result<bool, String> {
     let staged = PENDING.lock().unwrap_or_else(|e| e.into_inner()).take();
     match staged {
-        Some(staged) => hand_over_with(&staged, true, for_minimum).map(|()| true),
+        Some(pending) => pending
+            .hand_over(|staged| spawn_installer(staged, true, for_minimum))
+            .map(|()| true),
         None => Ok(false),
     }
 }
 
 /// Starts the installer for `staged`; the caller quits right after. With `restart` the installer
 /// starts the new launcher with this one's arguments.
-pub fn hand_over(staged: &Staged, restart: bool) -> Result<(), String> {
-    hand_over_with(staged, restart, false)
-}
-
-fn hand_over_with(staged: &Staged, restart: bool, for_minimum: bool) -> Result<(), String> {
-    backend::mark_handed_over(staged);
+fn spawn_installer(staged: &Staged, restart: bool, for_minimum: bool) -> Result<(), String> {
     let installer = backend::update_target();
     let mut cmd = installer_command(
         &installer,
@@ -174,10 +156,9 @@ fn hand_over_with(staged: &Staged, restart: bool, for_minimum: bool) -> Result<(
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
-    let mut child = cmd.spawn().map_err(|e| {
-        backend::remove_stage(&backend::update_work_dir(), &staged.payload);
-        format!("Could not start {}: {e}", installer.display())
-    })?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Could not start {}: {e}", installer.display()))?;
     // The pipe's other end stays open until this process exits: the installer's sign to go on.
     std::mem::forget(child.stdin.take());
     Ok(())
@@ -191,12 +172,9 @@ fn installer_command(
     window_args: impl IntoIterator<Item = OsString>,
 ) -> Command {
     let mut cmd = crate::process::command(installer);
-    without_handoff_env(&mut cmd)
+    handoff_env(&mut cmd, for_minimum)
         .args(installer_args(staged, restart, window_args))
         .env(SHA256_ENV, &staged.sha256);
-    if for_minimum {
-        cmd.env(MIN_RESTARTED_ENV, "1");
-    }
     cmd
 }
 
@@ -205,12 +183,9 @@ fn installer_command(
 /// for the minimum.
 fn restart_command(target: &Path, args: Vec<OsString>, for_minimum: bool) -> Command {
     let mut cmd = crate::process::command(target);
-    without_handoff_env(&mut cmd)
+    handoff_env(&mut cmd, for_minimum)
         .args(args)
         .stdin(Stdio::null());
-    if for_minimum {
-        cmd.env(MIN_RESTARTED_ENV, "1");
-    }
     cmd
 }
 

@@ -1,5 +1,4 @@
 //! Host method declarations; access defaults and game forwarders are generated.
-#![allow(unused_variables)]
 use crate::*;
 use std::path::PathBuf;
 /// The host's methods both sides share of the `config` area, implemented by the game and reached through [`Host`].
@@ -225,6 +224,18 @@ pub trait ConfigServerHost {
     #[access(WorldOnly)]
     fn world_dir(&self) -> Option<PathBuf>;
     /// Side: server.
+    /// The open world's dimension stems as its creation saved them (`dimensions` of
+    /// `world_gen_settings`): what a mod's preset editor committed to Create World with
+    /// `set_preset_editor_dimensions`, each stem's `generator` with the fields the mod added to
+    /// it. So a choice made before the world exists (a size, a depth, an option) is read back
+    /// here, on every start of the world. A copy; changing it changes nothing.
+    ///
+    /// Read it in `level_load`, which comes before any chunk of the level, to set up a chunk
+    /// generator, which has no host itself. None before the world opens (so in
+    /// `server_about_to_start` and `server_starting`) and on a client.
+    #[access(WorldOnly)]
+    fn world_gen_dimensions(&self) -> Option<Compound>;
+    /// Side: server.
     /// The path of the server log being written now (`logs/latest.log` under the game's home).
     /// Paper has no such call; a plugin builds the path by convention. Whether the file exists
     /// yet is not checked: it is the place to read, not a promise that it is there.
@@ -313,6 +324,16 @@ pub trait ConfigClientHost {
     /// when the mod registered no colour by that key.
     #[access(WorldOnly)]
     fn setting_color(&self, key: &str) -> Option<u32>;
+    /// Side: client.
+    /// The calling mod's text `key`: the player's text, else its default. None when the mod
+    /// registered no text by that key.
+    #[access(WorldOnly)]
+    fn setting_text(&self, key: &str) -> Option<String>;
+    /// Side: client.
+    /// The calling mod's text list `key`: the player's entries in the order the page shows
+    /// them, else its default. None when the mod registered no text list by that key.
+    #[access(WorldOnly)]
+    fn setting_text_list(&self, key: &str) -> Option<Vec<String>>;
     /// Side: client.
     /// The calling mod's old settings from `horizon-extras.txt`, when it is the official mod
     /// that took over a built-in extra (`fps_overlay`, `keystrokes`, `minimap`, `zoom`): each

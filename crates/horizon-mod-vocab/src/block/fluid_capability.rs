@@ -254,6 +254,7 @@ pub const FLUIDS: CapabilityKey<dyn ResourceHandler<FluidResource>> = Capability
             .map(|_| Box::new(GameFluids(at)) as Box<dyn ResourceHandler<FluidResource>>)
     }),
     fallback: None,
+    crossing: None,
     handler: PhantomData,
 };
 
@@ -345,6 +346,7 @@ pub const ITEM_FLUIDS: ItemCapabilityKey<dyn ResourceHandler<FluidResource>> = I
         }) as Box<dyn ResourceHandler<FluidResource>>)
     }),
     fallback: None,
+    crossing: None,
     handler: PhantomData,
 };
 

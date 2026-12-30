@@ -189,4 +189,43 @@ mod tests {
             },
         );
     }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_choice_a_preset_editor_saved_is_read_back_in_the_world() {
+        use horizon_core::nbt::Tag;
+        let settings = Tag::compound([
+            ("seed", Tag::Long(123)),
+            (
+                "dimensions",
+                Tag::compound([(
+                    "minecraft:overworld",
+                    Tag::compound([
+                        ("type", Tag::String("minecraft:overworld".into())),
+                        (
+                            "generator",
+                            Tag::compound([
+                                ("type", Tag::String("minecraft:noise".into())),
+                                ("example:size", Tag::Int(32)),
+                            ]),
+                        ),
+                    ]),
+                )]),
+            ),
+        ]);
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            game.level.world_gen_settings = Some(settings.clone());
+            let host: &dyn mod_api::ServerHost = game;
+            let stems = host.world_gen_dimensions().unwrap();
+            let generator = stems
+                .get(&"minecraft:overworld".into())
+                .and_then(|stem| stem.get("generator"))
+                .unwrap();
+            assert_eq!(generator.get("example:size"), Some(&Tag::Int(32)));
+        });
+        crate::game::native_entity_refs::tests::with_client_game(|game| {
+            game.level.world_gen_settings = Some(settings.clone());
+            assert!(game.world_gen_dimensions().is_none(), "not on a client");
+        });
+    }
 }

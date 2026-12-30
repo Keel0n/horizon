@@ -58,7 +58,8 @@ pub fn load_index(home: &Path, at: Option<&str>) -> Result<Index, String> {
 
 fn fetch_text(at: &str) -> Result<String, String> {
     if !at.starts_with("https://") {
-        return fs::read_to_string(at).map_err(|e| format!("{at}: {e}"));
+        let file = fs::File::open(at).map_err(|e| format!("{at}: {e}"))?;
+        return index::read_index_text(file).map_err(|e| format!("{at}: {e}"));
     }
     let response = ureq::get(at)
         .set("User-Agent", AGENT)
@@ -67,13 +68,7 @@ fn fetch_text(at: &str) -> Result<String, String> {
             ureq::Error::Status(code, _) => format!("the mod registry answered {code}"),
             ureq::Error::Transport(t) => format!("the mod registry can't be reached: {t}"),
         })?;
-    let mut text = String::new();
-    response
-        .into_reader()
-        .take(index::record::MAX_INDEX)
-        .read_to_string(&mut text)
-        .map_err(|e| e.to_string())?;
-    Ok(text)
+    index::read_index_text(response.into_reader())
 }
 
 /// The version of content mod `p` this game installs: the newest for this

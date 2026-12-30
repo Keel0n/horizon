@@ -148,6 +148,6 @@ DataComponentMatchers.isEmpty	inline	crates/horizon-client/src/advancements.rs::
 DataComponentMatchers.Builder.any	skip:data		datagen builder
 EnchantmentPredicate.containedIn	port	crates/horizon-client/src/advancements.rs::item	the enchantments list and level bounds of the item predicate
 EnchantmentPredicate.matchesEnchantment	inline	crates/horizon-client/src/advancements.rs::item	one enchantment and its level
-FluidPredicate.matches	inline	crates/horizon-client/src/advancements.rs::location	fluid arm: the fluid at the position matches the fluids holder set by id or tag; the loot path's evaluate_location_check (loot.rs) refuses a `state` matcher outright; gap: minor: fluid state properties are not checked on either path, and the loot place captures water and lava only
+FluidPredicate.matches	inline	crates/horizon-client/src/advancements.rs::location	the fluid by id or tag, its state properties, and the empty fluid of a dry block; gap: minor: the loot path (loot.rs evaluate_location_check) refuses a `state` matcher
 FluidPredicate.Builder.of	skip:data		datagen builder
 FoodPredicate.matches	inline	crates/horizon-client/src/advancements.rs::player_facts	the food key of a player predicate: the level, then the saturation as a double

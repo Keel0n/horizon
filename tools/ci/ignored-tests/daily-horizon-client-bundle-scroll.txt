@@ -1,0 +1,2 @@
+# A server's bundle tag controls inventory selection packets.
+horizon-client game::bundles::tests::a_servers_bundle_tag_routes_the_wheel_to_the_selected_stack lib daily resources

@@ -184,6 +184,7 @@ impl LoadContext {
     /// settings. Starting a distinct generation uses `loop_context` instead.
     pub fn captured_loop_context(&self, side: LoopSide) -> LoopContext {
         LoopContext {
+            prediction_epoch: None,
             side,
             snapshot: self.snapshot.clone(),
             recipe_properties: Default::default(),
@@ -201,6 +202,7 @@ impl LoadContext {
         mod_ids: impl IntoIterator<Item = &'a str>,
     ) -> LoopContext {
         LoopContext {
+            prediction_epoch: None,
             side,
             snapshot: Snapshot::capture(self.snapshot.inputs.clone(), mod_ids),
             recipe_properties: Default::default(),
@@ -249,6 +251,8 @@ pub enum LoopSide {
 /// or mutable registry access, and is built once per resource generation.
 #[derive(Clone)]
 pub struct LoopContext {
+    /// World epoch for predicted entity hooks when both sides agree on gameplay mods.
+    pub prediction_epoch: Option<u64>,
     side: LoopSide,
     snapshot: Snapshot,
     recipe_properties: Arc<HashMap<String, std::collections::HashSet<String>>>,

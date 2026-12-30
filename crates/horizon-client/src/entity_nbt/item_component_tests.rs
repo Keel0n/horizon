@@ -244,6 +244,38 @@ fn a_villager_spawn_egg_sets_its_villager_type() {
     }
 }
 
+/// `Cat`, `Wolf` and `Shulker.applyImplicitComponent`: `cat/collar`,
+/// `wolf/collar` and `shulker/color` colour the mob the egg spawns. The ids
+/// here are `DyeColor`'s: cyan 9, black 15.
+#[test]
+fn a_cat_wolf_or_shulker_spawn_egg_sets_its_colour() {
+    use crate::mobs::Species;
+    let mobs = [
+        ("cat", Species::Cat, "minecraft:cat/collar"),
+        ("wolf", Species::Wolf, "minecraft:wolf/collar"),
+        ("shulker", Species::Shulker, "minecraft:shulker/color"),
+    ];
+    for (name, species, component) in mobs {
+        let spawn = |component: &str, colour: &str| {
+            let mut kind = crate::mobs::sensor_scan_tests::kind();
+            let data = Arc::make_mut(&mut kind);
+            data.id = format!("minecraft:{name}");
+            data.species = species;
+            let mut m = Mob::new(1, kind, Vec3::new(0.0, 4.0, 0.0), 0.0);
+            let before = m.extra.color;
+            let mut egg = crate::items::ItemStack::new(&format!("minecraft:{name}_spawn_egg"), 1);
+            egg.data_mut().set_other(component, Some(string(colour)));
+            apply_item_components(&mut m, &egg);
+            (before, m.extra.color)
+        };
+        assert_eq!(spawn(component, "cyan").1, 9, "{name}");
+        assert_eq!(spawn(component, "minecraft:black").1, 15, "{name}");
+        // Another mob's colour component does nothing.
+        let (before, after) = spawn("minecraft:sheep/color", "cyan");
+        assert_eq!(after, before, "{name}");
+    }
+}
+
 /// `Rabbit.applyImplicitComponents`: the variant component goes through
 /// `setVariant`, so an evil spawn egg hatches the killer bunny with its
 /// armor, goals, name and transient attack bonus, before any tick.

@@ -305,7 +305,6 @@ impl<'a> Draw<'a> {
             let layout = self
                 .device
                 .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                    label: None,
                     bind_group_layouts: &[Some(&self.bindings), None, Some(&bindings)],
                     ..Default::default()
                 });
@@ -496,7 +495,6 @@ impl<'a> Draw<'a> {
             entries: &entries,
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: None,
             bind_group_layouts: &[Some(&bindings)],
             ..Default::default()
         });
@@ -635,7 +633,6 @@ impl<'a> Draw<'a> {
         self.layout = self
             .device
             .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: None,
                 bind_group_layouts: &[Some(&self.bindings), Some(&counted), None, Some(frame)],
                 ..Default::default()
             });
@@ -681,7 +678,6 @@ impl<'a> Draw<'a> {
         self.layout = self
             .device
             .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: None,
                 bind_group_layouts: &[Some(&self.bindings), None, None, Some(&frame.layout)],
                 ..Default::default()
             });

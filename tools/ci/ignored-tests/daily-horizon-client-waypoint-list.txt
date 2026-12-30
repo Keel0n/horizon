@@ -1,0 +1,1 @@
+horizon-client game::commands::extra::waypoint_list_tests::waypoint_list_is_of_one_level_and_of_every_player_in_it lib daily resources

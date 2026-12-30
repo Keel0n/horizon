@@ -70,6 +70,55 @@ fn classifies_api_and_registry_routes_and_validates_constraints() {
     assert_eq!(reg.route, NativeRoute::Registry);
     assert_eq!(reg.route.inputs(), "engine");
 
+    // So is one of a local crate
+    let sub_dir = tmp.path().join("sub_mod");
+    write_native_project(&sub_dir, "helper = { path = \"src/helper\" }\n", "");
+    let helper = sub_dir.join("src/helper");
+    fs::create_dir_all(&helper).unwrap();
+    fs::write(helper.join("Cargo.toml"), "[package]\nname = \"helper\"\n").unwrap();
+    fs::write(helper.join("build.rs"), "fn main() {}").unwrap();
+    assert!(
+        NativeProject::read(&sub_dir)
+            .unwrap_err()
+            .contains("E_NATIVE_BUILD_SCRIPT")
+    );
+
+    // Nor one inherited from the workspace, or in a folder only named like the SDK's
+    for (name, dependencies) in [
+        (
+            "ws_mod",
+            "[dependencies]\nhelper = { workspace = true }\n[workspace.dependencies]\nhelper = { path = \"src/helper.horizon\" }\n",
+        ),
+        (
+            "named_mod",
+            "[dependencies]\nhelper = { path = \"src/helper.horizon\" }\n",
+        ),
+    ] {
+        let mod_dir = tmp.path().join(name);
+        write_native_project(&mod_dir, "", "");
+        let cargo = mod_dir.join("Cargo.toml");
+        let mut text: toml::Table = fs::read_to_string(&cargo).unwrap().parse().unwrap();
+        for (key, value) in dependencies.parse::<toml::Table>().unwrap() {
+            match (
+                text.get_mut(&key).and_then(toml::Value::as_table_mut),
+                value,
+            ) {
+                (Some(into), toml::Value::Table(from)) => into.extend(from),
+                (_, value) => drop(text.insert(key, value)),
+            }
+        }
+        fs::write(&cargo, text.to_string()).unwrap();
+        let helper = mod_dir.join("src/helper.horizon");
+        fs::create_dir_all(&helper).unwrap();
+        fs::write(helper.join("Cargo.toml"), "[package]\nname = \"helper\"\n").unwrap();
+        fs::write(helper.join("build.rs"), "fn main() {}").unwrap();
+        let refused = NativeProject::read(&mod_dir).unwrap_err();
+        assert!(
+            refused.contains("E_NATIVE_BUILD_SCRIPT"),
+            "{name}: {refused}"
+        );
+    }
+
     // Build script is refused
     let bs_dir = tmp.path().join("bs_mod");
     write_native_project(&bs_dir, "", "");
@@ -88,6 +137,80 @@ fn classifies_api_and_registry_routes_and_validates_constraints() {
             .unwrap_err()
             .contains("E_NATIVE_FEATURES")
     );
+}
+
+#[test]
+fn overlapping_native_stages_publish_only_their_own_library_and_fingerprint() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    write_native_project(dir, "", "");
+    let project = NativeProject::read(dir).unwrap();
+    let out = dir.join("target/out");
+    fs::create_dir_all(&out).unwrap();
+    let first = NativeStage::new(&project, &out, "first entry").unwrap();
+    fs::write(dir.join("src/lib.rs"), "// edited\n").unwrap();
+    let second = NativeStage::new(&project, &out, "second entry").unwrap();
+    for (stage, root, entry) in [
+        (&first, "// mod root\n", "first entry"),
+        (&second, "// edited\n", "second entry"),
+    ] {
+        let source = fs::read_to_string(&stage.source).unwrap();
+        assert!(source.starts_with(root));
+        assert_eq!(source.matches("mod __horizon_entry;").count(), 1);
+        assert_eq!(
+            fs::read_to_string(stage.source.with_file_name("__horizon_entry.rs")).unwrap(),
+            entry
+        );
+    }
+
+    let name = dylib_name(&project.crate_name);
+    let library = out.join(&name);
+    let fp = library.with_extension("fingerprint");
+    let lock = native_lock(&out, "build.lock").unwrap();
+    let contender = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(out.join("build.lock"))
+        .unwrap();
+    assert!(matches!(
+        contender.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    fs::write(first.work.path().join(&name), b"first").unwrap();
+    first.publish(&library, Some("first hash")).unwrap();
+    assert_eq!(fs::read(&library).unwrap(), b"first");
+    assert_eq!(fs::read_to_string(&fp).unwrap(), "first hash");
+    drop(first);
+    drop(lock);
+
+    contender.try_lock().unwrap();
+    // A registry build replaces the API library, not just its bytes under a stale key.
+    fs::copy(
+        second.source.with_file_name("__horizon_entry.rs"),
+        second.work.path().join(name),
+    )
+    .unwrap();
+    second.publish(&library, None).unwrap();
+    assert_eq!(fs::read(&library).unwrap(), b"second entry");
+    assert!(!fp.exists());
+    assert_eq!(
+        fs::read_to_string(dir.join("src/lib.rs")).unwrap(),
+        "// edited\n"
+    );
+}
+
+#[test]
+fn native_entry_injection_cannot_modify_an_unstaged_library() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_native_project(tmp.path(), "", "");
+    let mut project = NativeProject::read(tmp.path()).unwrap();
+    let original = tmp.path().join("src/lib.rs");
+    project.lib_path = original.to_string_lossy().into_owned();
+    let out = tmp.path().join("target");
+    fs::create_dir(&out).unwrap();
+    assert!(NativeStage::new(&project, &out, "entry").is_err());
+    assert_eq!(fs::read_to_string(&original).unwrap(), "// mod root\n");
+    assert!(!original.with_file_name("__horizon_entry.rs").exists());
 }
 
 #[test]
@@ -186,6 +309,7 @@ fn assemble_run_plan_stages_native_mods_json_and_scratch_dirs() {
         log_path: out_dir.join("build.log"),
         runtime_libraries: vec![fake_runtime_lib],
         game_binary: fake_game,
+        _publication: native_lock(&out_dir, "build.lock").unwrap().into(),
     };
 
     let extra = vec!["--offscreen".into()];
@@ -203,6 +327,7 @@ fn assemble_run_plan_stages_native_mods_json_and_scratch_dirs() {
         "// mod root\n"
     );
     assert!(package.path.join("assets/greeter/test.txt").is_file());
+    assert!(package.icon.is_none());
     assert!(!package.path.join("target").exists());
 
     let record: serde_json::Value =
@@ -234,7 +359,13 @@ fn assemble_run_plan_stages_native_mods_json_and_scratch_dirs() {
         "--home".into(),
         "/my/home".into(),
     ];
+    // The smallest valid icon, one pixel, is staged too.
+    let icon = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\0\0\0\0:~\x9bU\0\0\0\nIDATx\xdac`\0\0\0\x02\0\x01\xe5'\xde\xfc\0\0\0\0IEND\xaeB`\x82";
+    fs::write(mod_dir.join("icon.png"), icon).unwrap();
     let custom = assemble_run_plan(&built, &mod_dir, None, &custom_extra).unwrap();
+    let packages = horizon_mod_package::packages::adjacent_manifests(&custom.program).unwrap();
+    let staged = packages[0].icon.as_ref();
+    assert_eq!(staged.map(|i| i.bytes()), Some(&icon[..]));
     let custom_args: Vec<String> = custom
         .args
         .iter()

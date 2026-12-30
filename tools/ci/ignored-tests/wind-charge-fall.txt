@@ -1,1 +1,3 @@
+horizon-client game::lan_actions::guest_body::tests::fall_reset::a_guest_that_tramples_a_field_stands_on_the_dirt lib daily resources
+horizon-client game::lan_actions::guest_body::tests::fall_reset::a_wind_charge_bursting_at_a_landing_spares_only_the_next_fall lib daily resources
 horizon-client-lib motion::tests::a_wind_charge_burst_at_jump_touchdown_spares_the_landing lib daily resources

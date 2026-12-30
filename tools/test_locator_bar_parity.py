@@ -20,6 +20,8 @@ records every ClientboundTrackedWaypointPacket each of them receives. Bob then:
 the console turns the `locator_bar` game rule off and on, and Bob leaves. The waypoint packets each player
 received in each step are compared exactly: operation, player, style, colour and the block, chunk or angle.
 """
+import hashlib
+import json
 import os
 from pathlib import Path
 import platform
@@ -31,16 +33,18 @@ import threading
 import time
 
 try:
-    from . import fast_bins, lab, test_rust_parity as base
-    from .test_dedicated_server_parity import Server, free_port, wait_ticks
+    from . import fast_bins, file_lock, lab, test_rust_parity as base
+    from .test_dedicated_server_parity import Server, free_port, game_time, wait_ticks
 except ImportError:
     import fast_bins
+    import file_lock
     import lab
     import test_rust_parity as base
-    from test_dedicated_server_parity import Server, free_port, wait_ticks
+    from test_dedicated_server_parity import Server, free_port, game_time, wait_ticks
 
 NAME = 'locator-bar-parity'
 PROPERTIES = {
+    'server-ip': '127.0.0.1',
     'online-mode': 'false',
     'white-list': 'false',
     'level-seed': '12345',
@@ -168,8 +172,6 @@ def shown(lines):
 
 def ops_json():
     """Both players at level 4, by their offline UUIDs."""
-    import hashlib
-    import json
     import uuid as uuidlib
     entries = []
     for name in PLAYERS:
@@ -281,10 +283,40 @@ class Client:
                     raise AssertionError(f'the client exited (see {self.log.name})')
                 self.log.write(line)
 
-    def wait(self, server, names, ticks):
+    def wait(self, server, names, ticks, *, rate=None):
         self.sync(names)
-        wait_ticks(server, ticks)
+        wait_ticks(server, ticks, rate=rate)
         self.sync(names)
+
+    def wait_join(self, server, name):
+        # The join log precedes the first player tick. A teleport in that tick
+        # can skip the initial waypoint, even if we wait after the teleport.
+        server.wait_for(rf'{name} joined the game', timeout=120)
+        self.wait(server, [name], 2)
+
+    def act(self, server, joined, action):
+        self.tell(action)
+        verb, *rest = action.split()
+        if verb == 'join':
+            self.wait_join(server, rest[0])
+            joined.append(rest[0])
+        elif verb == 'quit':
+            joined.remove(rest[0])
+
+    def frozen_step(self, server, names, before, ticks):
+        """Run exactly ticks after the actions. Stay frozen for the next step's reads."""
+        self.sync(names)
+        if game_time(server) != before:
+            raise AssertionError(f'{server.log_path.name}: clock advanced during frozen actions at {before}')
+        server.console(f'tick step {ticks}')
+        target = before + ticks
+        deadline = time.monotonic() + 60
+        while (now := game_time(server, max(1, deadline - time.monotonic()))) != target:
+            if now > target or time.monotonic() >= deadline:
+                raise AssertionError(f'{server.log_path.name}: expected tick {target}, got {now}')
+            time.sleep(0.01)
+        self.sync(names)
+        return target
 
     def dump(self, timeout):
         """Has the client write its transcript so far, within `timeout` s."""
@@ -307,7 +339,51 @@ class Client:
             self.process.kill()
 
 
-def generate_world(server_command, build):
+TEMPLATE_WAIT_SECONDS = 60
+
+
+def template_dir():
+    # Keep one slot per set of properties across runs. In particular, generators
+    # with and without synchronous chunk writes can run alongside each other.
+    variant = hashlib.sha256(json.dumps(PROPERTIES).encode()).hexdigest()[:16]
+    return lab.LOCAL / 'flat-world-template' / variant
+
+
+def generate_world(server_command, build, *, share=False):
+    """Where requested, make one vanilla template per parity run. A separate copy goes
+    to each harness, which still starts each server on a copy of its own."""
+    run = os.environ.get('PARITY_SHIM_RUN')
+    # The runner gives each batch a new salt. Direct runs have none, fresh runs
+    # and retries have no shim, and flake checks need independent worlds.
+    if not (share and run and os.environ.get('PARITY_SHIM_REAL_PATH')) or '~' in os.environ.get('PARITY_SHIM_HARNESS', ''):
+        return _generate_world(server_command, build)
+
+    key = hashlib.sha256(json.dumps([run, list(map(str, server_command)), PROPERTIES, ops_json()]).encode()).hexdigest()
+    template = template_dir()
+    template.mkdir(parents=True, exist_ok=True)
+    ready = template / 'ready'
+    with (template / 'generate.lock').open('a') as handle:
+        # A stalled generator must not consume another harness's entire timeout.
+        deadline = time.monotonic() + TEMPLATE_WAIT_SECONDS
+        while not file_lock.lock(handle, wait=False):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return _generate_world(server_command, build)
+            time.sleep(min(0.1, remaining))
+        if not ready.exists() or ready.read_text() != key:
+            # Never publish a partial world, even if killed mid-save.
+            ready.unlink(missing_ok=True)
+            _generate_world(server_command, template)
+            ready.write_text(key)
+        directory = build / 'generate'
+        if directory.exists():
+            shutil.rmtree(directory)
+        shutil.copytree(template / 'generate', directory)
+        shutil.copyfile(template / 'generate.log', build / 'generate.log')
+    return directory / 'world'
+
+
+def _generate_world(server_command, build):
     """The flat world both servers load, made once by vanilla: players appear at its spawn itself
     (respawn_radius 0), on the ground at 0 -60 0, and the chunks around it are saved."""
     directory = build / 'generate'
@@ -324,6 +400,8 @@ def generate_world(server_command, build):
         server.console('forceload remove all')
     finally:
         server.stop()
+    if server.process.returncode != 0:
+        raise AssertionError(f'world generator exited {server.process.returncode} (see {server.log_path})')
     return directory / 'world'
 
 
@@ -335,6 +413,7 @@ def run_side(label, server_command, client_command, build, world):
     server = Server(server_command, directory, label)
     try:
         server.wait_for(r'Done \(')
+        server.console('tick rate 80')
         with (build / f'{label}-client.log').open('w') as log:
             client = Client(client_command, port, out, log)
             joined = []
@@ -344,14 +423,7 @@ def run_side(label, server_command, client_command, build, world):
                     for command in console:
                         server.console(command)
                     for action in actions:
-                        client.tell(action)
-                        verb, *rest = action.split()
-                        if verb == 'join':
-                            # Joining takes the world's first chunks: wait for the server to place the player.
-                            server.wait_for(rf'{rest[0]} joined the game', timeout=120)
-                            joined.append(rest[0])
-                        elif verb == 'quit':
-                            joined.remove(rest[0])
+                        client.act(server, joined, action)
                     client.wait(server, joined, STEP_TICKS)
                 client.end()
             finally:
@@ -381,7 +453,6 @@ def sides(name, binary=None):
     if binary is None:
         subprocess.run(fast_bins.command('horizon-client'), cwd=lab.ROOT,
                        check=True, capture_output=True)
-        import json
         metadata = json.loads(subprocess.check_output(['cargo', 'metadata', '--no-deps', '--format-version', '1'],
                                                       cwd=lab.ROOT, text=True))
         binary = Path(metadata['target_directory']) / 'fast' / ('horizon-client.exe' if os.name == 'nt' else 'horizon-client')
@@ -395,9 +466,15 @@ def sides(name, binary=None):
 VANILLA_ATTEMPTS = 5
 
 
-def one_player(name, script, shown, check, scope, step_seconds=4.0, facts=None):
+def one_player(name, script, shown, check, scope, step_seconds=4.0, facts=None, *, fast=False, share=False,
+               after_setup_rate=None, exact_steps=()):
     """A harness of one player, Alice: on each server she joins, then runs `script`, a list of (step, client
-    actions) that each last `step_seconds` of the server's time (20 ticks a second). The lines `shown(transcript)` keeps must match vanilla's exactly, and
+    actions) that each last `step_seconds` at the default 20 ticks a second. With share=True, each server gets a copy
+    of the run-keyed pristine flat template. With fast=True, scripts independent of wall time share that template and
+    run those same ticks at 80 ticks a second. If the first step sets its own tick rate, `after_setup_rate`
+    schedules clock queries after that step without changing the server rate or the minimum tick count.
+    Consecutive `exact_steps` run frozen with exactly that many ticks between actions.
+    The lines `shown(transcript)` keeps must match vanilla's exactly, and
     `check(vanilla's shown lines, vanilla's transcript)` returns why vanilla's run is no proof (the script did
     not run), or None. `facts(server)`, if given, gathers diagnostics from the console while Alice is still there,
     only for the run that matters: vanilla's run `check` accepts, and Horizon's when its lines differ from vanilla's.
@@ -405,6 +482,7 @@ def one_player(name, script, shown, check, scope, step_seconds=4.0, facts=None):
     the transcript the client wrote just before them."""
     lock, build, vanilla_server, horizon_server, client = sides(name)
     ticks = round(step_seconds * 20)
+    rate = 80 if fast else None
 
     def sample(server, lines, expected):
         """`facts(server)` when the transcript `lines` calls for it (see above), else None."""
@@ -417,24 +495,46 @@ def one_player(name, script, shown, check, scope, step_seconds=4.0, facts=None):
     def run(label, server_command, world, expected=None):
         directory = build / label
         port = server_dir(directory, world)
+        if exact_steps:
+            # Keep the harness's tick commands out of the operator's chat.
+            # Player commands still reply normally, including while frozen.
+            with (directory / 'server.properties').open('a', encoding='iso-8859-1') as properties:
+                properties.write('broadcast-console-to-ops=false\n')
         out = build / f'{label}.txt'
         out.unlink(missing_ok=True)
         snapshot = None
         server = Server(server_command, directory, label)
         try:
             server.wait_for(r'Done \(')
+            if rate:
+                server.console(f'tick rate {rate}')
             with (build / f'{label}-client.log').open('w') as log:
                 session = Client(client, port, out, log)
                 try:
                     for line in ['players on', 'state on', 'step joins', 'join Alice']:
                         session.tell(line)
                     server.wait_for(r'Alice joined the game', timeout=120)
-                    session.wait(server, ['Alice'], ticks)
+                    joined = ['Alice']
+                    session.wait(server, joined, ticks, rate=rate)
+                    frozen_at = None
+                    poll_rate = rate
                     for step, actions in script:
+                        if step in exact_steps and frozen_at is None:
+                            server.console('tick freeze')
+                            frozen_at = game_time(server)
+                        elif step not in exact_steps and frozen_at is not None:
+                            server.console('tick unfreeze')
+                            frozen_at = None
                         session.tell(f'step {step}')
                         for action in actions:
-                            session.tell(action)
-                        session.wait(server, ['Alice'], ticks)
+                            session.act(server, joined, action)
+                        if frozen_at is None:
+                            session.wait(server, joined, ticks, rate=poll_rate)
+                        else:
+                            frozen_at = session.frozen_step(server, joined, frozen_at, ticks)
+                        poll_rate = after_setup_rate or rate
+                    if frozen_at is not None:
+                        server.console('tick unfreeze')
                     if facts:
                         # What is compared is this snapshot, taken before the diagnostics: they can't change it.
                         try:
@@ -457,7 +557,7 @@ def one_player(name, script, shown, check, scope, step_seconds=4.0, facts=None):
         return out.read_text(encoding='utf-8').splitlines()
 
     seen = {}
-    world = generate_world(vanilla_server, build)
+    world = generate_world(vanilla_server, build, share=share or fast)
     # Vanilla's run is the specification only when `check` accepts it. On a loaded machine a real-time step can
     # miss its moment (a bobber that lands before the armor stand is there), so a run it rejects is made again,
     # up to VANILLA_ATTEMPTS times, before Horizon's is compared with it; Horizon's run is never retried.
@@ -488,7 +588,7 @@ def one_player(name, script, shown, check, scope, step_seconds=4.0, facts=None):
 def main():
     lock, build, vanilla_server, horizon_server, client = sides(NAME)
     report = build / 'report.json'
-    world = generate_world(vanilla_server, build)
+    world = generate_world(vanilla_server, build, share=True)
     vanilla = run_side('vanilla', vanilla_server, client, build, world)
     horizon = run_side('horizon', horizon_server, client, build, world)
     errors = [l for l in vanilla + horizon if ' error ' in f' {l} ' or 'disconnected' in l]

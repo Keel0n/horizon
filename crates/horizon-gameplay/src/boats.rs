@@ -70,7 +70,7 @@ pub struct Boat {
     pub eject_riders: bool,
     /// `Entity.tickCount`, counted where the wobble is (a client's tick).
     pub tick_count: i32,
-    /// Server tick in which the boat last moved under its own tick.
+    /// Last tick the boat ran, including a server tick with guest-supplied movement.
     pub last_tick: Option<u64>,
     /// `AbstractBoat.bubbleMultiplier`, `bubbleAngle` and `bubbleAngleO`
     /// (a client's).
@@ -102,8 +102,12 @@ pub struct Boat {
     /// `Entity.fallDistance`: counted by `AbstractBoat.checkFallDamage`, saved
     /// and loaded (`fall_distance`).
     pub fall_distance: f64,
+    /// Last fluid sample, including water touched by a block pass since then.
+    pub fall_multiplier: f64,
+    /// Server-side movement records from accepted driver packets.
+    pub client_moves: Option<Box<horizon_world::entity_move::MovementHistory>>,
     /// `AbstractBoat.lastYd`: the vertical velocity `checkFallDamage` saw,
-    /// before the move's collisions zeroed it; `getWaterLevelAbove` scans with it.
+    /// after the move's collisions; `getWaterLevelAbove` scans with it.
     pub last_yd: f64,
     /// `Entity.stuckSpeedMultiplier`: set where the boat sits in powder snow
     /// (`PowderSnowBlock.entityInside`) or a cobweb (`WebBlock.entityInside`),
@@ -215,6 +219,8 @@ impl Boat {
             on_ground: false,
             support: Default::default(),
             fall_distance: 0.0,
+            fall_multiplier: 1.0,
+            client_moves: None,
             last_yd: 0.0,
             stuck: Vec3::ZERO,
             chest: false,
@@ -559,30 +565,8 @@ mod entity_size_tests {
         assert!((bb.x - f64::from(cart_v[0] * 2.0)).abs() < 1e-6);
         assert!((bb.y - f64::from(cart_v[1] * 2.0)).abs() < 1e-6);
 
-        let mut tnt = PrimedTnt {
-            attachment_lifetime: Default::default(),
-            rotation: [0.0, 0.0],
-            join: Default::default(),
-            id: 3,
-            position: at,
-            previous: at,
-            velocity: Vec3::ZERO,
-            fuse: 80,
-            on_ground: true,
-            fall_distance: 0.0,
-            stuck: Vec3::ZERO,
-            in_water: false,
-            owner: None,
-            guest: None,
-            primer: None,
-            no_gravity: false,
-            power: 4.0,
-            used_portal: false,
-            block_state: None,
-            ticks: 0,
-            support: Default::default(),
-            size_answer: None,
-        };
+        let (mut tnt, _) = PrimedTnt::new_with_uuid(3, at);
+        tnt.on_ground = true;
         let tnt_v = tnt.vanilla_dims();
         tnt.size_answer = doubled(tnt_v);
         let bb = tnt.bounds().size();

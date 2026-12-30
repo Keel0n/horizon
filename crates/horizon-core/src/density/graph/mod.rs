@@ -2,12 +2,62 @@
 //! Seeded noise registration is supported; serialized codecs and remaining
 //! function kinds are pending.
 use super::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map};
 mod compiler;
 mod seeded;
+mod sky;
 #[cfg(test)]
 mod tests;
 pub use compiler::{DensityCompiler, MAX_PROGRAM_NODES, ProgramExportError, ProgramExportReason};
+pub use sky::SkyBound;
+
+fn leaf_axes(axes: u8, mapped: bool) -> u8 {
+    if mapped && axes & 5 != 0 {
+        axes | 5
+    } else {
+        axes
+    }
+}
+/// `DensityGraph::domain_axes_mapped` of `node`, whose children have the axes `axes_of` gives.
+fn node_axes(
+    node: &GraphNode,
+    mapped: bool,
+    mut axes_of: impl FnMut(FunctionId) -> Result<u8, CompileError>,
+) -> Result<u8, CompileError> {
+    let leaf = |axes: u8| Ok(leaf_axes(axes, mapped));
+    let mut node = node.clone();
+    let mask = match node {
+        GraphNode::EndIslands => return leaf(5),
+        GraphNode::WorldField(field) => return leaf(field.domain_axes()),
+        GraphNode::OffsetNoise { kind, .. } => {
+            return leaf(if kind == ShiftNoiseKind::Shift { 7 } else { 5 });
+        }
+        GraphNode::BlendedNoise(_) => return leaf(7),
+        GraphNode::Noise {
+            xz_scale, y_scale, ..
+        } => {
+            let mut axes = if xz_scale == 0.0 { 0 } else { 5 };
+            if y_scale != 0.0 {
+                axes |= 2;
+            }
+            for child in node.children_mut() {
+                axes |= axes_of(*child)?;
+            }
+            return leaf(axes);
+        }
+        GraphNode::Constant(_) => return Ok(0),
+        GraphNode::Gradient { axis, .. } => return leaf(1 << axis as u8),
+        GraphNode::DistanceToPoint { .. } => return leaf(7),
+        GraphNode::Slice { axis, .. } => !(1 << axis as u8),
+        GraphNode::Surface { .. } => !2,
+        _ => 7,
+    };
+    let mut axes = 0;
+    for child in node.children_mut() {
+        axes |= axes_of(*child)?;
+    }
+    Ok(axes & mask)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FunctionId(usize);
@@ -147,6 +197,10 @@ pub enum GraphNode {
         coordinate: i32,
         input: FunctionId,
     },
+    DomainWarp {
+        input: FunctionId,
+        offsets: [FunctionId; 3],
+    },
     Cache(FunctionId),
     Interpolated {
         input: FunctionId,
@@ -198,6 +252,10 @@ impl GraphNode {
             | Self::BlendDensity(input)
             | Self::Interpolated { input, .. }
             | Self::Upscale { input, .. } => vec![input],
+            Self::DomainWarp {
+                input,
+                offsets: [x, y, z],
+            } => vec![input, x, y, z],
             Self::Binary { left, right, .. } => vec![left, right],
             Self::Round {
                 input, multiple, ..
@@ -326,6 +384,10 @@ impl GraphNode {
                 coordinate,
                 input,
             } => vec![7, axis as u64, i(coordinate), id(input)],
+            Self::DomainWarp {
+                input,
+                offsets: [x, y, z],
+            } => vec![24, id(input), id(x), id(y), id(z)],
             Self::Cache(input) => vec![8, id(input)],
             Self::Interpolated { input, xz, y } => vec![9, id(input), i(xz), i(y)],
             Self::Upscale { input, axes } => {
@@ -435,11 +497,26 @@ struct Entry {
     equality_id: FunctionId,
     hash_variant: bool,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DivisorShape {
+    Other,
+    BlendAlpha,
+    Positive,
+}
+#[derive(Clone, Copy, Debug)]
+struct SkipInfo {
+    bounds: Interval,
+    shape: DivisorShape,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct DensityGraph {
+    // One bound per proven node in insertion order. Stop at the first
+    // unknown (including an external binding) and never resume.
+    skippable: Vec<SkipInfo>,
     entries: Vec<Entry>,
-    interned: HashMap<(Vec<u64>, bool), FunctionId>,
-    equal: HashMap<Vec<u64>, FunctionId>,
+    // One key per Java equality class, with a slot for each possible hash.
+    interned: HashMap<Vec<u64>, [Option<FunctionId>; 2]>,
     noises: Vec<seeded::NoiseEntry>,
     noise_names: HashMap<String, NoiseId>,
     holders: Vec<FunctionId>,
@@ -448,6 +525,151 @@ pub struct DensityGraph {
 impl DensityGraph {
     pub fn new() -> Self {
         Self::default()
+    }
+    /// Scalar multiplication short-circuits zero. A bulk cache fill can
+    /// instead produce -0 or NaN. Only skip fills if every node is bounded
+    /// and no operation can distinguish the signs of zero numerically.
+    pub fn can_skip_cache_fills(&self) -> bool {
+        self.skippable.len() == self.entries.len()
+    }
+
+    // Range endpoints alone cannot prove a divisor nonzero. Even a
+    // positive gradient can round to zero, and min can hide its scale.
+    // Vanilla's three factors are cache(lerp(blend_alpha, 10, spline)).
+    // Zero tangents prevent overshoot between positive control values.
+    fn divisor_shape(&self, node: &GraphNode) -> DivisorShape {
+        use DivisorShape::*;
+        fn positive(value: f32) -> bool {
+            (1.0 / 16.0..=1024.0).contains(&value)
+        }
+        fn positive_spline(spline: &CubicSpline<FunctionId>) -> bool {
+            match spline {
+                CubicSpline::Constant(value) => positive(*value),
+                CubicSpline::Multipoint(curve) => curve
+                    .points
+                    .iter()
+                    .all(|p| p.derivative == 0.0 && positive_spline(&p.value)),
+            }
+        }
+        let shape = |id: FunctionId| self.skippable[id.0].shape;
+        match *node {
+            GraphNode::Constant(value) if positive(value) => Positive,
+            GraphNode::Spline(ref spline) if positive_spline(spline) => Positive,
+            GraphNode::WorldField(WorldField::BlendAlpha) => BlendAlpha,
+            GraphNode::Cache(input)
+            | GraphNode::Reference { input, .. }
+            | GraphNode::Slice { input, .. } => shape(input),
+            GraphNode::Lerp {
+                alpha,
+                first,
+                second,
+            } if shape(alpha) == BlendAlpha
+                && shape(first) == Positive
+                && shape(second) == Positive =>
+            {
+                Positive
+            }
+            _ => Other,
+        }
+    }
+
+    fn skip_range(&self, node: &GraphNode) -> Option<Interval> {
+        use GraphNode::*;
+        let child = |id: FunctionId| self.skippable[id.0].bounds;
+        // Spline locations and derivatives are raw pack floats. Reject
+        // degenerate segments and leave room for their intermediate products.
+        fn bounded_spline(spline: &CubicSpline<FunctionId>) -> bool {
+            match spline {
+                CubicSpline::Constant(value) => value.abs() <= 1e12,
+                CubicSpline::Multipoint(curve) => {
+                    curve
+                        .points
+                        .windows(2)
+                        .all(|p| p[0].location < p[1].location)
+                        && curve.points.iter().all(|p| {
+                            p.location.abs() <= 1e12
+                                && p.derivative.abs() <= 1e12
+                                && bounded_spline(&p.value)
+                        })
+                }
+            }
+        }
+        let bounds = match *node {
+            // Game coordinates and structure contributions are finite, even
+            // where the public interval API reports an unbounded range.
+            WorldField(super::WorldField::Beardifier | super::WorldField::BlendOffset) => {
+                Interval::symmetric(i32::MAX as f32).ok()?
+            }
+            DistanceToPoint { .. } => Interval::new(0.0, 3.0 * (u32::MAX as f32).powi(2)).ok()?,
+            Noise {
+                xz_scale, y_scale, ..
+            } if !xz_scale.is_finite()
+                || !y_scale.is_finite()
+                || xz_scale.abs() > 1e30
+                || y_scale.abs() > 1e30 =>
+            {
+                return None;
+            }
+            Binary {
+                kind: GraphBinary::Divide,
+                right,
+                ..
+            } if self.skippable[right.0].shape != DivisorShape::Positive => return None,
+            Spline(ref spline) if !bounded_spline(spline) => return None,
+            // Min/max may propagate a zero's sign, but neither they nor the
+            // numeric comparisons in either choice distinguish it downstream.
+            Constant(_)
+            | Gradient { .. }
+            | Noise { .. }
+            | OffsetNoise { .. }
+            | BlendedNoise(_)
+            | EndIslands
+            | WorldField(super::WorldField::BlendAlpha)
+            | BlendDensity(_)
+            | Reference { .. }
+            | Clamp { .. }
+            | Choice { .. }
+            | Lerp { .. }
+            | Slice { .. }
+            | Cache(_)
+            | Interpolated { .. }
+            | Upscale { .. }
+            | Surface { .. }
+            | IntervalSelect { .. }
+            | Spline(_)
+            | Unary {
+                kind:
+                    GraphUnary::Abs
+                    | GraphUnary::Negate
+                    | GraphUnary::Square
+                    | GraphUnary::Cube
+                    | GraphUnary::HalfNegative
+                    | GraphUnary::QuarterNegative
+                    | GraphUnary::Squeeze,
+                ..
+            }
+            | Binary {
+                kind:
+                    GraphBinary::Add
+                    | GraphBinary::Subtract
+                    | GraphBinary::Multiply
+                    | GraphBinary::Minimum
+                    | GraphBinary::Maximum
+                    | GraphBinary::Divide,
+                ..
+            } => self.node_range(node, |id| Ok(child(id))).ok()?,
+            Unary {
+                kind: GraphUnary::Reciprocal | GraphUnary::Log | GraphUnary::Sqrt | GraphUnary::Sign,
+                ..
+            }
+            // A warp can read a shared cache at a different position, or
+            // switch from a bulk fill to scalar reads as the bounds grow.
+            | DomainWarp { .. }
+            | Round { .. }
+            | Power { .. } => return None,
+        };
+        // Leave headroom for intermediate differences in interpolation.
+        (bounds.min() >= -1e30 && bounds.max() <= 1e30).then_some(bounds)
     }
     pub fn insert(&mut self, node: GraphNode) -> Result<FunctionId, CompileError> {
         if let GraphNode::Reference {
@@ -523,22 +745,34 @@ impl DensityGraph {
             }
             *child = entry.equality_id;
         }
-        let key = canonical.key();
-        if let Some(id) = self.interned.get(&(key.clone(), hash_variant)) {
-            return Ok(*id);
+        let class = self.interned.entry(canonical.key());
+        if let hash_map::Entry::Occupied(entry) = &class
+            && let Some(id) = entry.get()[usize::from(hash_variant)]
+        {
+            return Ok(id);
         }
         if depth > 256 {
             return Err(CompileError::NestingTooDeep);
         }
         let id = FunctionId(self.entries.len());
-        let equality_id = *self.equal.entry(key.clone()).or_insert(id);
+        let variants = class.or_default();
+        // A new variant shares the first variant's equality ID, whichever came first.
+        let equality_id = variants[usize::from(!hash_variant)].unwrap_or(id);
+        variants[usize::from(hash_variant)] = Some(id);
+        if self.can_skip_cache_fills()
+            && let Some(bounds) = self.skip_range(&node)
+        {
+            self.skippable.push(SkipInfo {
+                bounds,
+                shape: self.divisor_shape(&node),
+            });
+        }
         self.entries.push(Entry {
             definition: Definition::Node(node),
             depth,
             equality_id,
             hash_variant,
         });
-        self.interned.insert((key, hash_variant), id);
         Ok(id)
     }
     /// Bind a precompiled input with its declared range and axis dependency
@@ -654,48 +888,14 @@ impl DensityGraph {
     /// The widening is at the leaves, below the slices: a slice of real X still leaves a mapped
     /// leaf moving with real Z. Unmapped, the declared axes.
     pub fn domain_axes_mapped(&self, id: FunctionId, mapped: bool) -> Result<u8, CompileError> {
-        let leaf = |axes: u8| {
-            Ok(if mapped && axes & 5 != 0 {
-                axes | 5
-            } else {
-                axes
-            })
-        };
-        let mut node = match &self.entry(id)?.definition {
-            Definition::Bound { axes, .. } | Definition::Seeded { axes, .. } => return leaf(*axes),
-            Definition::Node(node) => node.clone(),
-        };
-        let mask = match node {
-            GraphNode::EndIslands => return leaf(5),
-            GraphNode::WorldField(field) => return leaf(field.domain_axes()),
-            GraphNode::OffsetNoise { kind, .. } => {
-                return leaf(if kind == ShiftNoiseKind::Shift { 7 } else { 5 });
+        match &self.entry(id)?.definition {
+            Definition::Bound { axes, .. } | Definition::Seeded { axes, .. } => {
+                Ok(leaf_axes(*axes, mapped))
             }
-            GraphNode::BlendedNoise(_) => return leaf(7),
-            GraphNode::Noise {
-                xz_scale, y_scale, ..
-            } => {
-                let mut axes = if xz_scale == 0.0 { 0 } else { 5 };
-                if y_scale != 0.0 {
-                    axes |= 2;
-                }
-                for child in node.children_mut() {
-                    axes |= self.domain_axes_mapped(*child, mapped)?;
-                }
-                return leaf(axes);
+            Definition::Node(node) => {
+                node_axes(node, mapped, |child| self.domain_axes_mapped(child, mapped))
             }
-            GraphNode::Constant(_) => return Ok(0),
-            GraphNode::Gradient { axis, .. } => return leaf(1 << axis as u8),
-            GraphNode::DistanceToPoint { .. } => return leaf(7),
-            GraphNode::Slice { axis, .. } => !(1 << axis as u8),
-            GraphNode::Surface { .. } => !2,
-            _ => 7,
-        };
-        let mut axes = 0;
-        for child in node.children_mut() {
-            axes |= self.domain_axes_mapped(*child, mapped)?;
         }
-        Ok(axes & mask)
     }
     pub fn range(&self, id: FunctionId) -> Result<Interval, CompileError> {
         let node = match &self.entry(id)?.definition {
@@ -704,6 +904,13 @@ impl DensityGraph {
             }
             Definition::Node(node) => node,
         };
+        self.node_range(node, |id| self.range(id))
+    }
+    fn node_range(
+        &self,
+        node: &GraphNode,
+        mut range: impl Fn(FunctionId) -> Result<Interval, CompileError>,
+    ) -> Result<Interval, CompileError> {
         Ok(match *node {
             GraphNode::EndIslands => Interval::new(-0.84375, 0.5625)?,
             GraphNode::WorldField(field) => field.range(),
@@ -716,19 +923,19 @@ impl DensityGraph {
                 Interval::new(min, max)?.multiply_range(Interval::exact(4.0)?)
             }
             GraphNode::BlendedNoise(definition) => definition.range()?,
-            GraphNode::Spline(ref spline) => spline.try_range(&mut |id| self.range(id))?,
+            GraphNode::Spline(ref spline) => spline.try_range(&mut range)?,
             GraphNode::Constant(v) => Interval::exact(v)?,
             GraphNode::Gradient { low, high, .. } => Interval::encapsulating_values(low, high),
             GraphNode::DistanceToPoint { .. } => Interval::new(0.0, f32::INFINITY)?,
             GraphNode::IntervalSelect { ref branches, .. } => {
                 let ranges = branches
                     .iter()
-                    .map(|id| self.range(*id))
+                    .map(|id| range(*id))
                     .collect::<Result<Vec<_>, _>>()?;
                 Interval::encapsulating(&ranges)?
             }
             GraphNode::Unary { kind, input } => {
-                let range = self.range(input)?;
+                let range = range(input)?;
                 match kind {
                     GraphUnary::Abs => range.abs(),
                     GraphUnary::Square => range.square(),
@@ -741,8 +948,8 @@ impl DensityGraph {
                 }
             }
             GraphNode::Binary { kind, left, right } => {
-                let left = self.range(left)?;
-                let right = self.range(right)?;
+                let left = range(left)?;
+                let right = range(right)?;
                 match kind {
                     GraphBinary::Add => left.add_range(right),
                     GraphBinary::Subtract => left.subtract_range(right),
@@ -757,29 +964,27 @@ impl DensityGraph {
                 input,
                 multiple,
             } => {
-                let multiple = self.range(multiple)?;
-                self.range(input)?
+                let multiple = range(multiple)?;
+                range(input)?
                     .divide_range(multiple)
                     .map_monotonic(|v| mode.integer(v))?
                     .multiply_range(multiple)
             }
-            GraphNode::Power { base, exponent } => self.range(base)?.power(self.range(exponent)?),
-            GraphNode::Clamp { input, min, max } => self.range(input)?.clamp(min, max)?,
+            GraphNode::Power { base, exponent } => range(base)?.power(range(exponent)?),
+            GraphNode::Clamp { input, min, max } => range(input)?.clamp(min, max)?,
             GraphNode::Choice {
                 inside, outside, ..
-            } => Interval::encapsulating(&[self.range(inside)?, self.range(outside)?])?,
+            } => Interval::encapsulating(&[range(inside)?, range(outside)?])?,
             GraphNode::Lerp {
                 alpha,
                 first,
                 second,
-            } => self
-                .range(alpha)?
-                .lerp_ranges(self.range(first)?, self.range(second)?),
-            GraphNode::Upscale { input, axes } => super::upscale_range(self.range(input)?, axes)?,
+            } => range(alpha)?.lerp_ranges(range(first)?, range(second)?),
+            GraphNode::Upscale { input, axes } => super::upscale_range(range(input)?, axes)?,
             // Vanilla compiles interpolation to an UpscaleFunction with
             // linear axes, whose range applies the coefficient hulls.
             GraphNode::Interpolated { input, xz, y } => super::upscale_range(
-                self.range(input)?,
+                range(input)?,
                 [
                     UpscaleAxis {
                         mode: UpscaleMode::InterpolateLinear,
@@ -796,12 +1001,13 @@ impl DensityGraph {
                 ],
             )?,
             GraphNode::Slice { input, .. }
+            | GraphNode::DomainWarp { input, .. }
             | GraphNode::Cache(input)
             | GraphNode::BlendDensity(input)
-            | GraphNode::Reference { input, .. } => self.range(input)?,
+            | GraphNode::Reference { input, .. } => range(input)?,
             GraphNode::Surface { upper, lower, .. } => Interval::new(
                 lower as f32,
-                super::arithmetic::java_max(lower as f32, self.range(upper)?.max()),
+                super::arithmetic::java_max(lower as f32, range(upper)?.max()),
             )?,
         })
     }

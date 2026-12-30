@@ -39,7 +39,7 @@ pub(in crate::game) fn server_sources(
     item_data: &ItemData,
     overlay: &horizon_world::loot::PackOverlay,
 ) -> std::io::Result<Arc<ResolvedSources>> {
-    server_sources_with(root, item_data, overlay, || {
+    server_sources_with(root, item_data, overlay, Default::default(), || {
         server_data_load(root, item_data)
     })
 }
@@ -48,6 +48,7 @@ fn server_sources_with(
     root: &std::path::Path,
     item_data: &ItemData,
     overlay: &horizon_world::loot::PackOverlay,
+    checked: horizon_items::recipe_sources::CheckedRecipes,
     load: impl FnOnce() -> std::io::Result<horizon_world::native_load_context::LoadContext>,
 ) -> std::io::Result<Arc<ResolvedSources>> {
     let generation = item_data.defaults().generation();
@@ -61,7 +62,7 @@ fn server_sources_with(
     }
     let context = load()?;
     let sources = Arc::new(
-        ResolvedSources::load(root, overlay, &context)
+        ResolvedSources::load_checked(root, overlay, &context, checked)
             .map_err(|error| std::io::Error::other(error.to_string()))?,
     );
     *slot = Some(ServerSources {
@@ -80,14 +81,15 @@ pub(in crate::game) fn initial_sources(
     root: &std::path::Path,
     item_data: &ItemData,
     overlay: &horizon_world::loot::PackOverlay,
+    checked: horizon_items::recipe_sources::CheckedRecipes,
 ) -> std::io::Result<Arc<ResolvedSources>> {
     use horizon_world::native_load_context::DataLoadOrigin;
     let context = item_data.context();
     if context.origin() == DataLoadOrigin::ServerDataLoad {
-        server_sources_with(root, item_data, overlay, || Ok(context.clone()))
+        server_sources_with(root, item_data, overlay, checked, || Ok(context.clone()))
     } else {
         Ok(Arc::new(
-            ResolvedSources::load(root, overlay, context)
+            ResolvedSources::load_checked(root, overlay, context, checked)
                 .map_err(|error| std::io::Error::other(error.to_string()))?,
         ))
     }
@@ -460,7 +462,13 @@ mod initial_source_tests {
         let context = LoadContext::new(DataLoadOrigin::ClientPreload, inputs, [] as [&str; 0]);
         let data = ItemData::load(root.path(), context).unwrap();
         assert!(
-            initial_sources(root.path(), &data, &horizon_world::loot::PackOverlay::NONE).is_err()
+            initial_sources(
+                root.path(),
+                &data,
+                &horizon_world::loot::PackOverlay::NONE,
+                Default::default(),
+            )
+            .is_err()
         );
     }
 

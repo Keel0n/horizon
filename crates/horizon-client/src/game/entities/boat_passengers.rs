@@ -306,12 +306,19 @@ impl Game<'_> {
     /// where this game seats its riders itself.
     fn listed_boat_passengers(&self, i: usize) -> Vec<u32> {
         let b = &self.boats[i];
-        let Some(me) = self.remote.as_ref().map(|r| r.entity_id as u32) else {
+        let Some(remote) = self.remote.as_ref() else {
             return Vec::new();
         };
         let riding = |p: u32| {
-            if p == me {
+            if p == remote.entity_id as u32 {
                 self.riding == Some(b.id)
+            } else if remote.general_entities.shown(p as i32).is_some()
+                || self.general_row(p).is_some()
+            {
+                remote
+                    .passenger_vehicles
+                    .get(&p)
+                    .is_some_and(|s| s.vehicle == b.id)
             } else {
                 self.mobs
                     .iter()
@@ -361,6 +368,25 @@ impl Game<'_> {
             }
         }
         root
+    }
+    /// What vehicle `id` rides, nearest first, down to `getRootVehicle`: none of them may
+    /// board it (`Entity.startRiding` refuses a ring), and it pushes none of them
+    /// (`Entity.isPassengerOfSameVehicle`).
+    pub(super) fn vehicle_carriers(&self, id: u32) -> Vec<u32> {
+        let mut carriers = Vec::new();
+        // Only a slot links a boat or a cart to what it rides.
+        if self.persist.passenger_slots.is_empty() {
+            return carriers;
+        }
+        let mut at = id;
+        while let Some(vehicle) = self.passenger_object_vehicle(at)
+            && vehicle != id
+            && !carriers.contains(&vehicle)
+        {
+            carriers.push(vehicle);
+            at = vehicle;
+        }
+        carriers
     }
     /// The players outside boat `id` that push and block it (living, not
     /// spectators), with the window player's team.
@@ -450,6 +476,14 @@ impl Game<'_> {
             }
         });
         let outside = self.players_outside(id);
+        // AbstractBoat.tick leaves out what carries it (`entity.hasPassenger(this)`).
+        // Looked up once, and only when something is near enough to need it.
+        let carriers = std::cell::OnceCell::new();
+        let carried_by = |other: u32| {
+            carriers
+                .get_or_init(|| self.vehicle_carriers(id))
+                .contains(&other)
+        };
         let touching = !near.is_empty()
             || outside
                 .iter()
@@ -466,25 +500,35 @@ impl Game<'_> {
             .into_iter()
             .filter_map(|j| {
                 let m = &self.mobs[j];
-                if !pushable(m) || m.extra.mount.is_some() && self.mob_root_vehicle(j) == Some(id) {
+                // A type refusing pushes can still push the boat on its own turn.
+                // The boat cannot pick it up, even if its template is a shulker.
+                let refuses = m.kind.flags.is_pushable == Some(false);
+                if !(pushable(m) || refuses && !m.removed && m.alive())
+                    || m.extra.mount.is_some() && self.mob_root_vehicle(j) == Some(id)
+                    || carried_by(m.id)
+                {
                     return None;
                 }
                 let mb = m.bounds();
                 let team = teams.of(Who::Mob(m.id));
-                let touched = mb.intersects(area) && pushable_by(None, team, true);
+                let touched = !refuses && mb.intersects(area) && pushable_by(None, team, true);
                 // Bats push nothing (Bat.pushEntities).
                 let pushes = m.species() != Species::Bat
                     && mb.intersects(bb)
+                    && !m.kind.flags.skip_do_push
                     && pushable_by(team, None, true);
                 (touched || pushes).then_some((m.join, Met::Mob(m.id, touched, pushes)))
             })
             .collect();
         met.extend(self.boats.iter().enumerate().filter_map(|(k, ob)| {
-            (k != i && ob.bounds().intersects(area) && boat_pushes(bb, ob.bounds(), true))
-                .then_some((ob.join, Met::Boat(ob.id)))
+            (k != i
+                && ob.bounds().intersects(area)
+                && boat_pushes(bb, ob.bounds(), true)
+                && !carried_by(ob.id))
+            .then_some((ob.join, Met::Boat(ob.id)))
         }));
         met.extend(self.carts.iter().filter_map(|c| {
-            (c.bounds().intersects(area) && boat_pushes(bb, c.bounds(), false))
+            (c.bounds().intersects(area) && boat_pushes(bb, c.bounds(), false) && !carried_by(c.id))
                 .then_some((c.join, Met::Cart(c.id)))
         }));
         met.sort_by_key(|&(join, _)| join);
@@ -566,6 +610,7 @@ impl Game<'_> {
                         self.break_leash(mob, true, false);
                         self.note_started_riding(id);
                         self.vehicle_picked_up();
+                        self.note_vehicle_picked_up_mob(mob, id);
                         // The unleash and advancement hooks have `&mut self` too.
                         count = self.boat_passengers(id);
                     }
@@ -847,6 +892,9 @@ impl Game<'_> {
         if broken {
             self.dismount_removed_passengers(id, Some(y));
             return;
+        }
+        for stand in self.stands_riding(id).into_iter().rev() {
+            self.dismount_stand(stand, None, None);
         }
         for (_, rider, player) in self.seated_passengers(id).into_iter().rev() {
             if player {

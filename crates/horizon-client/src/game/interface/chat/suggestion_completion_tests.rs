@@ -79,10 +79,7 @@ fn chat_completion_reaches_mods_from_keyboard_and_mouse_isolated() {
         game.ui.registries.players = vec!["Steve".into(), "Steven".into()];
         game.ui.chat_screen = Some(ChatScreen::new(
             &Measure(&game.gui.atlas.font),
-            &Commands {
-                dispatcher: chat_tree(&game.remote),
-                registries: &game.ui.registries,
-            },
+            &chat_commands(&game.remote, &game.ui.registries),
             "",
             false,
             0,
@@ -139,10 +136,7 @@ fn open_chat(game: &mut Game<'_>) {
     game.screen = Screen::Chat;
     game.ui.chat_screen = Some(ChatScreen::new(
         &Measure(&game.gui.atlas.font),
-        &Commands {
-            dispatcher: chat_tree(&game.remote),
-            registries: &game.ui.registries,
-        },
+        &chat_commands(&game.remote, &game.ui.registries),
         "",
         false,
         0,

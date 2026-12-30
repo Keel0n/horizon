@@ -1,12 +1,20 @@
 import json
 import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
 from datetime import datetime, timedelta, timezone
 
 from tools.ci import stale_prs as sp
-from tests.environment import patched_environment
+from tests.environment import patched_environment, workflow_bash
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools/ci/vendor/pyyaml-6.0.3.zip"))
+import yaml
 
 NOW = datetime(2026, 11, 21, 12, 0, tzinfo=timezone.utc)
 DAYS = {sp.CONFLICT: 4, sp.CHANGES: 7, sp.DRAFT: 7, "grace": 3}
@@ -67,6 +75,51 @@ def decide(p):
     return sp.decide(p, NOW, DAYS)
 
 
+@unittest.skipUnless(workflow_bash() and shutil.which("jq"), "needs bash and jq")
+class CancellationTests(unittest.TestCase):
+    def cancel(self, *pages, fail=False):
+        workflow = yaml.safe_load((ROOT / ".github/workflows/stale-prs.yml").read_text(encoding="utf-8"))
+        script = workflow["jobs"]["cancel"]["steps"][0]["run"]
+        # Exercise the actual pipeline, including jq's argument parsing, without touching any GitHub runs.
+        stub = r'''
+        gh() {
+          if [[ $1 == api ]]; then
+            [[ "$*" != *"--arg"* ]] || return 1
+            [[ "$FAIL" != yes ]] || return 2
+            if [[ "$*" == *"status=queued"* ]]; then
+              printf '%s\n' "$PAGES"
+            fi
+          elif [[ "$1 $2" == "run cancel" ]]; then
+            printf '%s\n' "${@: -1}"
+          else
+            return 1
+          fi
+        }
+        '''
+        if os.name == "nt":
+            stub += 'jq() { command jq -b "$@"; }\n'
+        closed = [{"number": 123, "repo": "fork/r", "head": HEAD, "branch": "topic", "closed_at": ago(0)}]
+        data = "\n".join(json.dumps({"workflow_runs": page}) for page in pages)
+        return subprocess.run([workflow_bash(), "-e", "-c", stub + script], text=True, capture_output=True,
+                              env={**os.environ, "REPO": "o/r", "CLOSED": json.dumps(closed), "PAGES": data,
+                                   "FAIL": "yes" if fail else "no"}, timeout=30)
+
+    def test_only_owned_runs_through_close_are_cancelled_once_across_pages(self):
+        run = {"id": 11, "head_repository": {"full_name": "fork/r"}, "head_sha": HEAD,
+               "created_at": ago(0), "pull_requests": []}
+        result = self.cancel([run, dict(run, id=12, head_sha=OTHER, pull_requests=[{"number": 123}]),
+                              dict(run, id=13, pull_requests=[{"number": 456}])],
+                             [run, dict(run, id=14, created_at=ago(-1)), dict(run, id=15, head_sha=OTHER),
+                              dict(run, id=16, head_repository={"full_name": "other/r"}), dict(run, id=17)])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertCountEqual(result.stdout.splitlines(), ["11", "12", "17"])
+
+    def test_failed_run_listing_fails_the_job(self):
+        result = self.cancel(fail=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+
+
 class TriggerTests(unittest.TestCase):
     def test_conflicting_four_idle_days_warns(self):
         self.assertEqual(decide(pr(idle=4.1)), "warn")
@@ -119,6 +172,9 @@ class TriggerTests(unittest.TestCase):
     def test_changes_requested_seven_days_on_the_same_head_warns(self):
         self.assertEqual(decide(pr(mergeable="MERGEABLE", idle=20, review=(7.1, HEAD))), "warn")
         self.assertEqual(decide(pr(mergeable="MERGEABLE", idle=20, review=(6.9, HEAD))), "skip")
+
+    def test_a_ci_rerun_does_not_reset_the_changes_requested_clock(self):
+        self.assertEqual(decide(pr(mergeable="MERGEABLE", idle=20, review=(10, HEAD), suite_updated=1)), "warn")
 
     def test_a_push_after_the_review_waits_for_the_reviewer(self):
         # reviewDecision stays CHANGES_REQUESTED until the reviewer looks again: that's not on the author.
@@ -235,6 +291,13 @@ class NoticeTests(unittest.TestCase):
     def test_an_exclusion_label_clears(self):
         self.assertEqual(decide(pr(labels=["stale", "keep-open"], comments=[notice(ago(5))])), "clear")
 
+    def test_exclusion_does_not_clear_a_stale_label_without_our_notice(self):
+        for exclusion in ({"labels": ["stale", "keep-open"]}, {"queue": True, "labels": ["stale"]},
+                          {"base": "release", "labels": ["stale"]}):
+            for label_by in ("maintainer", sp.BOT):
+                with self.subTest(exclusion=exclusion, label_by=label_by):
+                    self.assertEqual(decide(pr(**exclusion, label_by=label_by)), "unclear")
+
     def test_a_draft_marked_ready_clears(self):
         for actor in ("author", "maintainer"):
             p = pr(draft=True, labels=["stale"], comments=[notice(ago(2), reasons=(sp.DRAFT,))])
@@ -286,6 +349,9 @@ class NoticeTests(unittest.TestCase):
     def test_bot_comments_after_the_notice_dont_stop_the_close(self):
         p = pr(labels=["stale"], comments=[notice(ago(4)), comment(ago(1), login="coderabbitai", bot=True)])
         self.assertEqual(decide(p), "close")
+
+    def test_a_ci_rerun_after_the_notice_doesnt_stop_the_close(self):
+        self.assertEqual(decide(pr(labels=["stale"], comments=[notice(ago(4))], suite_updated=1)), "close")
 
     def test_only_the_reason_named_closes(self):
         # Warned for the conflict, which went away; the review clock never had its own notice.
@@ -391,6 +457,105 @@ class SweepTests(unittest.TestCase):
         done = sweep(api)
         self.assertEqual(done["recheck"], [2])
         self.assertEqual(api.calls, [])
+
+    def test_excluded_stale_labels_use_current_notice_provenance(self):
+        class ListWithoutNotice(FakeApi):
+            def open_pulls(self):
+                # The actual list query omits comment bodies and label events.
+                return [{**{k: v for k, v in p.items() if k != "labelEvents"},
+                         "comments": {"nodes": [{k: v for k, v in c.items() if k != "body"}
+                                                     for c in p["comments"]["nodes"]]}}
+                        for p in self.prs]
+
+        requests = [
+            pr(1, labels=["stale", "keep-open"], label_by="maintainer"),
+            pr(2, labels=["stale", "keep-open"]),  # /label stale, no marker
+            pr(3, queue=True, labels=["stale"], label_by="maintainer"),
+            pr(4, base="release", labels=["stale"], label_by="maintainer"),
+            pr(5, labels=["stale"], label_by="maintainer"),
+            pr(6, labels=["stale", "keep-open"], comments=[notice(ago(5))]),
+            pr(7, mergeable="MERGEABLE", labels=["stale"], comments=[notice(ago(5))]),
+            pr(8, labels=["stale"], comments=[notice(ago(5))]),
+        ]
+        api = ListWithoutNotice(requests)
+        done = sweep(api)
+        self.assertEqual(done["unclear"], [1, 2, 3, 4, 5])
+        self.assertEqual(done["clear"], [6, 7])
+        self.assertEqual(done["close"], [8])
+        self.assertEqual(api.calls, [("unlabel", 6), ("unlabel", 7), ("close", 8), ("comment", 8)])
+
+    def test_unreadable_excluded_labels_do_not_block_other_actions(self):
+        class Unreadable(FakeApi):
+            def pull(self, n):
+                if n == 1:
+                    raise RuntimeError("gh api graphql: HTTP 404")
+                return super().pull(n)
+
+        for excluded in (
+            pr(1, labels=["stale", "keep-open"], comments=[notice(ago(5))]),
+            pr(1, labels=["stale"], base="release", comments=[notice(ago(5))]),
+            pr(1, labels=["stale"], queue=True, comments=[notice(ago(5))]),
+        ):
+            with self.subTest(excluded=excluded):
+                api = Unreadable([
+                    excluded,
+                    pr(2, labels=["stale", "keep-open"], comments=[notice(ago(5))]),
+                    pr(3, labels=["stale"], comments=[notice(ago(5))]),
+                    pr(4),
+                ])
+                done = sweep(api)
+                self.assertEqual(done["excluded unreadable"], [1])
+                self.assertEqual(done["clear"], [2])
+                self.assertEqual(done["close"], [3])
+                self.assertEqual(done["warn"], [4])
+                self.assertEqual(api.calls, [("unlabel", 2), ("close", 3), ("comment", 3),
+                                             ("comment", 4), ("label", 4)])
+
+    def test_an_excluded_clear_that_becomes_unreadable_is_left_untouched(self):
+        class BecomesUnreadable(FakeApi):
+            def pull(self, n):
+                if n == 1 and n in self.reads:
+                    raise RuntimeError("gh api graphql: HTTP 404")
+                return super().pull(n)
+
+        api = BecomesUnreadable([
+            pr(1, labels=["stale", "keep-open"], comments=[notice(ago(5))]),
+            pr(2, labels=["stale"], comments=[notice(ago(5))]),
+        ])
+        done = sweep(api)
+        self.assertEqual(done["excluded unreadable"], [1])
+        self.assertEqual(done["close"], [2])
+        self.assertEqual(api.calls, [("close", 2), ("comment", 2)])
+
+    def test_a_nonexcluded_unreadable_pull_remains_an_error(self):
+        class Unreadable(FakeApi):
+            def pull(self, n):
+                if n == 1:
+                    raise RuntimeError("gh api graphql: HTTP 404")
+                return super().pull(n)
+
+        for first in (pr(1, labels=["stale"], comments=[notice(ago(5))]), pr(1)):
+            with self.subTest(first=first):
+                api = Unreadable([first, pr(2)])
+                with self.assertRaisesRegex(RuntimeError, "HTTP 404"):
+                    sweep(api)
+                self.assertEqual(api.calls, [])
+
+    def test_a_clear_reads_the_pull_request_again(self):
+        old = pr(1, mergeable="MERGEABLE", labels=["stale"], comments=[notice(ago(5))])
+        for fresh in (
+            pr(1, mergeable="MERGEABLE", labels=["stale"], comments=[notice(ago(5))],
+               label_by="maintainer", label_at=ago(0.1)),
+            pr(1, mergeable="MERGEABLE", labels=["stale"], comments=[notice(ago(5))],
+               label_at=ago(0.1)),  # triage relabel, old notice no longer matches
+            pr(1, labels=["stale"], comments=[notice(ago(5))]),  # no longer resolved
+            pr(1, mergeable="MERGEABLE"),  # already cleared
+            pr(1, mergeable="MERGEABLE", labels=["stale"], comments=[notice(ago(5))], state="CLOSED"),
+        ):
+            with self.subTest(fresh=fresh):
+                api = FakeApi([old], fresh={1: fresh})
+                self.assertEqual(sweep(api).get("recheck"), [1])
+                self.assertEqual(api.calls, [])
 
     def test_a_warning_reads_the_pull_request_again(self):
         for fresh in (pr(1, idle=1, draft=True), pr(1, mergeable="MERGEABLE", idle=10),

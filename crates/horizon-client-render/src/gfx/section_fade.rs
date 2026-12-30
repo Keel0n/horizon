@@ -1,9 +1,9 @@
 //! How far through vanilla's chunk fade-in a section is, and the instance that carries it to `terrain.wgsl`.
-use crate::fast_hash::FxHashMap;
+use crate::section_map::SectionMap;
 use std::time::Instant;
 
 /// A section's instance: its camera-relative origin and its UV step, negated
-/// past its fade code while it fades in over far terrain (`lod::instance`).
+/// past its fade code while it fades in over far terrain (`lod::Visible::instance`).
 pub(super) fn section_instance(origin: [f32; 3], fade: u32, visibility: f32) -> [f32; 4] {
     let step = 1.0 / crate::mesher::UV_STEPS;
     [
@@ -53,7 +53,7 @@ pub(super) fn section_visibility(uploaded: Option<&Instant>, fade_ms: u64, now: 
 pub(super) struct FadeInputs<'a> {
     pub(super) now: Instant,
     pub(super) fade_ms: u64,
-    pub(super) uploaded: &'a FxHashMap<super::SectionKey, Instant>,
+    pub(super) uploaded: &'a SectionMap<Instant>,
     pub(super) retiring: &'a crate::fast_hash::FxHashSet<super::SectionKey>,
 }
 /// `LevelRenderer.CHUNK_VISIBILITY_THRESHOLD`: a section's block entities wait for it.

@@ -6,10 +6,7 @@ pub fn poi_at(w: &MobWorld, x: i32, y: i32, z: i32) -> Option<Poi> {
 }
 /// Cache only vanilla classification. Mod additions are process-wide and replaced
 /// on reload, so every live resource set consults the current extension table.
-pub(in crate::mobs) fn poi_of_state(
-    w: &MobWorld,
-    state: horizon_world::registry::BlockStateId,
-) -> Option<Poi> {
+pub fn poi_of_state(w: &MobWorld, state: horizon_world::registry::BlockStateId) -> Option<Poi> {
     let table = w.data.pois.get_or_init(|| {
         (0..w.registry.len())
             .map(|i| vanilla_state_poi(w, horizon_world::registry::BlockStateId(i as u32)))

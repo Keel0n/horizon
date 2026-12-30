@@ -1,6 +1,6 @@
 use super::*;
+use crate::packets::{custom_payload::CustomPayload, play::Clientbound};
 use std::net::TcpListener;
-use std::sync::Mutex;
 
 #[test]
 fn ipv4_first_keeps_each_familys_order() {
@@ -46,10 +46,7 @@ impl ClientboundRewriter for EastAndQuiet {
 /// the rewriter on the prepared path: it is decoded with the connection's codecs.
 #[test]
 fn a_rewriter_reads_a_large_registered_payload() {
-    use crate::packets::custom_payload::{
-        CustomPayload, PayloadCodecs, PayloadFlow, PayloadProtocol,
-    };
-    use crate::packets::play::Clientbound;
+    use crate::packets::custom_payload::{PayloadCodecs, PayloadFlow, PayloadProtocol};
     struct Mark;
     impl ClientboundRewriter for Mark {
         fn wants(&self, id: i32) -> bool {
@@ -104,8 +101,6 @@ fn a_rewriter_reads_a_large_registered_payload() {
 /// 26, one up from pinned 26.4's 25 (1.21.4's 25 is the pinned one now).
 #[test]
 fn a_rewriter_reads_an_older_clients_published_payload() {
-    use crate::packets::custom_payload::CustomPayload;
-    use crate::packets::play::Clientbound;
     struct Mark;
     impl ClientboundRewriter for Mark {
         fn wants(&self, id: i32) -> bool {
@@ -156,8 +151,7 @@ fn a_rewriter_reads_an_older_clients_published_payload() {
 /// client's release as `for_client` does, not only its id.
 #[test]
 fn a_rewritten_payload_becomes_the_older_clients_own_packet() {
-    use crate::packets::custom_payload::CustomPayload;
-    use crate::packets::play::{AddEntity, Clientbound};
+    use crate::packets::play::AddEntity;
     fn spawn() -> Clientbound {
         Clientbound::AddEntity(AddEntity {
             id: 5,
@@ -216,7 +210,7 @@ fn a_rewritten_payload_becomes_the_older_clients_own_packet() {
 /// dropped, or the same bytes when it doesn't want them.
 #[test]
 fn a_rewriter_sees_prepared_contents_too() {
-    use crate::packets::play::{BlockUpdate, Clientbound, SetChunkCacheCenter, Sound};
+    use crate::packets::play::{BlockUpdate, SetChunkCacheCenter, Sound};
     let mut w = writer(false);
     let center = w
         .contents(&Clientbound::SetChunkCacheCenter(SetChunkCacheCenter { x: 2, z: 3 }).encode())
@@ -267,7 +261,7 @@ fn a_rewriter_sees_prepared_contents_too() {
 
 #[test]
 fn a_rewriter_changes_or_drops_what_it_wants_and_leaves_the_rest() {
-    use crate::packets::play::{BlockUpdate, Clientbound, SetChunkCacheCenter, Sound};
+    use crate::packets::play::{BlockUpdate, SetChunkCacheCenter, Sound};
     let mut w = writer(false);
     let center = Clientbound::SetChunkCacheCenter(SetChunkCacheCenter { x: 2, z: 3 }).encode();
     assert!(w.for_client_is_plain());
@@ -449,28 +443,24 @@ fn a_dead_address_does_not_hold_up_the_next() {
     let dead = held_listener.local_addr().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let live = listener.local_addr().unwrap();
-    let (release, wait) = std::sync::mpsc::channel::<()>();
-    let wait = Arc::new(Mutex::new(wait));
-    let pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let entered = pending.clone();
     let start = Instant::now();
-    let c = Connection::connect_addresses_with(
-        "test",
+    let mut entered = false;
+    let stream = dial::connect_with(
         vec![dead, live],
         Duration::from_secs(10),
-        move |addr, timeout| {
+        |poll, i, addr| {
             if addr == dead {
-                entered.store(true, Ordering::SeqCst);
-                let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(5));
-                Err(std::io::ErrorKind::TimedOut.into())
+                entered = true;
+                // Keep a socket alive without registering a completion for it.
+                mio::net::TcpStream::connect(addr)
             } else {
-                TcpStream::connect_timeout(&addr, timeout)
+                dial::start(poll, i, addr)
             }
         },
     )
     .unwrap();
-    drop(release);
-    assert!(pending.load(Ordering::SeqCst));
+    let c = Connection::from_stream(stream).unwrap();
+    assert!(entered);
     assert_eq!(peer(&c), live);
     assert!(
         start.elapsed() >= ATTEMPT_DELAY && start.elapsed() < Duration::from_secs(5),
@@ -942,6 +932,34 @@ fn body_of(id: u8, len: usize) -> Vec<u8> {
     body
 }
 
+#[test]
+fn recv_into_reuses_plain_storage_and_replaces_the_whole_payload() {
+    let (a, b) = Pipe::pair();
+    let mut sender = network_pipe(b);
+    let mut c = network_pipe(a);
+    sender.set_compression(8);
+    c.set_compression(8);
+    let mut payload = vec![99; 32];
+    let storage = payload.as_ptr();
+    sender.writer.send_contents(&[0]).unwrap();
+    sender.send(&[0xac, 2, 0, 255, 7]).unwrap();
+    assert_eq!(c.reader.recv_into(&mut payload).unwrap(), 300);
+    assert_eq!(payload, [0, 255, 7]);
+    assert_eq!(payload.as_ptr(), storage);
+    sender.send(&[1]).unwrap();
+    assert_eq!(c.reader.recv_into(&mut payload).unwrap(), 1);
+    assert!(payload.is_empty());
+    assert_eq!(payload.as_ptr(), storage);
+
+    sender.send(&[2, 9, 8, 7, 6, 5, 4, 3]).unwrap();
+    assert_eq!(c.reader.recv_into(&mut payload).unwrap(), 2);
+    assert_eq!(payload, [9, 8, 7, 6, 5, 4, 3]);
+    sender.writer.send_contents(&[0, 0x80]).unwrap();
+    assert!(c.reader.recv_into(&mut payload).is_err());
+    assert!(payload.is_empty());
+    assert_eq!(c.reader.counters.received.load(Ordering::Relaxed), 3);
+}
+
 /// The frame a framed read gives is, byte for byte, the frame's contents
 /// the sender wrote, for bodies around the threshold and far past it, with
 /// encryption on; a body under the threshold has none.
@@ -968,6 +986,84 @@ fn a_framed_read_gives_the_frame_as_it_was_sent() {
         c.reader.counters.received.load(Ordering::Relaxed),
         lens.len() as i64
     );
+}
+
+#[test]
+fn forwarding_preserves_mixed_wire_order_and_reframes_for_other_thresholds() {
+    use flate2::{Compression, write::ZlibEncoder};
+
+    for (threshold, encrypted) in [(16, false), (16, true), (512, false)] {
+        let (a, b) = Pipe::pair();
+        let (c, d) = Pipe::pair();
+        let (mut game, mut input) = (network_pipe(a), network_pipe(b));
+        let (mut output, mut client) = (network_pipe(c), network_pipe(d));
+        game.set_compression(16);
+        input.set_compression(16);
+        output.set_compression(threshold);
+        client.set_compression(threshold);
+        if encrypted {
+            output.enable_encryption(&[3; 16]);
+            client.enable_encryption(&[3; 16]);
+        }
+        let mut scratch = ForwardScratch::new(&input.reader, &output.writer);
+        // A stored zlib block, unlike our normal compressor's output. Recompressing
+        // would decode correctly but would not preserve these bytes.
+        let mut zlib = ZlibEncoder::new(vec![101], Compression::none());
+        zlib.write_all(&[7; 101]).unwrap();
+        let stored = zlib.finish().unwrap();
+        let mut batch = Vec::new();
+        for i in 0..=33 {
+            game.send(&[0x80, 1, i]).unwrap();
+            batch.push(scratch.recv(&mut input.reader).unwrap());
+            if i != 33 {
+                game.writer.send_contents(&stored).unwrap();
+                batch.push(scratch.recv(&mut input.reader).unwrap());
+            }
+        }
+        output.writer.forward_batch(&batch, &mut scratch).unwrap();
+        drop(output);
+        for i in 0..=33 {
+            assert_eq!(client.recv().unwrap(), (128, vec![i]));
+            if i != 33 {
+                let packet = client.reader.recv_framed().unwrap();
+                assert_eq!((packet.id, packet.payload), (7, vec![7; 100]));
+                assert_eq!(
+                    packet.compressed.as_ref(),
+                    (threshold == 16).then_some(&stored)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn forwarding_does_not_bypass_an_older_clients_adapter() {
+    use crate::packets::play::{Clientbound, SetChunkCacheCenter};
+
+    let (a, b) = Pipe::pair();
+    let (mut output, mut client) = (network_pipe(a), network_pipe(b));
+    output.set_compression(1);
+    client.set_compression(1);
+    let version = crate::adapter::ServerVersion::V1_21_4;
+    let body = Clientbound::SetChunkCacheCenter(SetChunkCacheCenter { x: 2, z: 3 }).encode();
+    let mut scratch = ForwardScratch::new(&output.reader, &output.writer);
+    client.send(&body).unwrap();
+    let packet = scratch.recv(&mut output.reader).unwrap();
+    // Even a frame already retained must not bypass the destination's adapter.
+    output.writer.older_client = Some(Arc::new(crate::adapter::ClientSession::in_play(version)));
+    let expected = version
+        .clientbound_body_down(crate::State::Play, body)
+        .unwrap();
+    output
+        .writer
+        .forward_batch(&[packet], &mut scratch)
+        .unwrap();
+    drop(output);
+    let (id, payload) = client.recv().unwrap();
+    let mut got = Vec::new();
+    crate::buf::write_varint(&mut got, id);
+    got.extend_from_slice(&payload);
+    assert_eq!(got, expected);
 }
 
 /// With compression off no frame is compressed, so none is given.

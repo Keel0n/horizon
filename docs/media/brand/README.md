@@ -3,7 +3,7 @@
 **The mark.** An H whose crossbar is the horizon: the line runs edge to edge in Horizon's violet,
 the stems above it in full strength and their reflection below at a third. It is drawn on whole
 units of a 16-unit grid, so it is sharp at 16 px and holds at 1024 px. `docs/design-system.md`
-places it in the design system; `candidates/` keeps the two alternatives that were shown with it.
+places it in the design system.
 
 ## Masters (edit these)
 
@@ -66,7 +66,7 @@ fill the README's width.
 |-------|------|
 | `crates/horizon-client-render/src/title_edition.rs` and `crates/horizon-client-render/src/title_edition/rust_edition.obj` | "RUST EDITION" under the classic title screen's logo: Horizon's own clean-room 3D glyph mesh (MIT/LGPL-3.0, material names in the `.obj` shaded from the sampled palette). The banner is rendered at load time from the player's own `textures/gui/title/edition.png` (its shades sampled), so no Mojang pixels are in the repository; a resource pack's banner is left as drawn |
 
-## Uploading (the accounts are Ludovic's)
+## Uploading with the appropriate account permissions
 
 - **GitHub avatar**: github.com/settings/profile (or the organisation's settings), *Edit* the
   picture, upload `social/github-avatar-500.png`.

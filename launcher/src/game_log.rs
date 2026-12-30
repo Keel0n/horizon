@@ -221,7 +221,8 @@ pub fn names(homes: &[&Path]) -> Vec<String> {
 pub fn private(text: &str, home: Option<&Path>, names: &[String]) -> String {
     // Borrowed until something actually changes: a name that never occurs in the log must
     // not cost a copy of the whole log per name.
-    let mut out: Cow<'_, str> = Cow::Borrowed(text);
+    // Tokens first: replacing the home folder or a name could take away what marks one.
+    let mut out = without_tokens(Cow::Borrowed(text));
     if let Some(home) = home
         .map(|h| h.to_string_lossy().into_owned())
         .filter(|h| h.len() > 1)
@@ -234,6 +235,52 @@ pub fn private(text: &str, home: Option<&Path>, names: &[String]) -> String {
         out = replace_word(out, name, "<player>");
     }
     out.into_owned()
+}
+
+/// The log without sign-in tokens: what old versions write after `Session ID is`, any
+/// `token:…` session, what follows `--accessToken`, and any JSON Web Token.
+fn without_tokens(text: Cow<'_, str>) -> Cow<'_, str> {
+    const HIDDEN: &str = "<token>";
+    if !["Session ID is", "token:", "--accessToken", "eyJ"]
+        .iter()
+        .any(|mark| text.contains(mark))
+    {
+        return text;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut secret_next = false;
+    for line in text.split_inclusive('\n') {
+        let end = &line[line.trim_end_matches(['\r', '\n']).len()..];
+        if let Some(at) = line.find("Session ID is") {
+            out += &line[..at];
+            out += "Session ID is ";
+            out += HIDDEN;
+            out += end;
+            continue;
+        }
+        for piece in
+            line.split_inclusive([' ', '\t', '\r', '\n', ',', '(', ')', '[', ']', '"', '\''])
+        {
+            let word =
+                piece.trim_end_matches([' ', '\t', '\r', '\n', ',', '(', ')', '[', ']', '"', '\'']);
+            let tail = &piece[word.len()..];
+            if word.is_empty() {
+                out += tail;
+                continue;
+            }
+            let jwt = word
+                .find("eyJ")
+                .is_some_and(|at| word[at..].matches('.').count() >= 2);
+            if secret_next || jwt || word.starts_with("token:") {
+                out += HIDDEN;
+            } else {
+                out += word;
+            }
+            out += tail;
+            secret_next = word == "--accessToken";
+        }
+    }
+    Cow::Owned(out)
 }
 
 /// `text.replace(from, to)`, borrowing `text` unchanged when `from` never occurs in it.
@@ -367,10 +414,10 @@ pub fn fit(text: &str) -> &str {
     }
     while text.len() - start > MAX_BYTES {
         match text[start..].find('\n') {
-            Some(i) => start += i + 1,
-            // One line longer than the byte cap: keep its last MAX_BYTES,
-            // starting at the next character boundary.
-            None => {
+            Some(i) if start + i + 1 < text.len() => start += i + 1,
+            // One line longer than the byte cap (with or without a terminal newline):
+            // keep its last MAX_BYTES, starting at the next character boundary.
+            _ => {
                 start = text.len() - MAX_BYTES;
                 while !text.is_char_boundary(start) {
                     start += 1;
@@ -390,10 +437,74 @@ pub struct Shared {
     pub token: String,
 }
 
+/// How long a DNS lookup may take before sharing or deleting fails instead of waiting forever.
+const DNS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+struct Lookup {
+    netloc: String,
+    reply: std::sync::mpsc::Sender<std::io::Result<Vec<std::net::SocketAddr>>>,
+}
+
+/// Resolves on one background thread, so a stalled lookup cannot hold a request past
+/// [`DNS_TIMEOUT`] and repeated attempts wait on the same worker instead of piling up threads.
+fn lookup(netloc: &str) -> std::io::Result<Vec<std::net::SocketAddr>> {
+    use std::net::ToSocketAddrs;
+    use std::sync::mpsc::Sender;
+    use std::sync::OnceLock;
+    static WORKER: OnceLock<Sender<Lookup>> = OnceLock::new();
+    let worker = WORKER.get_or_init(|| {
+        let (send, receive) = std::sync::mpsc::channel::<Lookup>();
+        std::thread::Builder::new()
+            .name("mclo-dns".into())
+            .spawn(move || {
+                while let Ok(Lookup { netloc, reply }) = receive.recv() {
+                    let found = netloc
+                        .to_socket_addrs()
+                        .map(|addresses| addresses.collect::<Vec<_>>());
+                    let _ = reply.send(found);
+                }
+            })
+            .expect("DNS worker thread");
+        send
+    });
+    let (reply, answer) = std::sync::mpsc::channel();
+    worker
+        .send(Lookup {
+            netloc: netloc.to_owned(),
+            reply,
+        })
+        .map_err(|_| std::io::Error::other("DNS worker is gone"))?;
+    answer
+        .recv_timeout(DNS_TIMEOUT)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "DNS lookup timed out"))?
+}
+
+/// The agent for mclo.gs: the launcher's user agent, the player's proxy, and timeouts, so a host
+/// that stops answering cannot leave the window on "Sharing…".
+fn agent(url: &str) -> Result<ureq::Agent, String> {
+    let mut builder = ureq::AgentBuilder::new()
+        .user_agent(&format!("horizon-launcher/{}", crate::backend::VERSION))
+        .resolver(lookup)
+        .redirects(0)
+        .timeout_connect(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(60));
+    // A configured but unusable proxy must never turn a private upload into a direct request.
+    if let Some(spec) = crate::proxy::spec_for(url) {
+        if let Some(reason) = crate::proxy::refuse(&spec) {
+            return Err(reason);
+        }
+        let proxy = horizon_port_pack::net::parse(&spec).expect("validated proxy");
+        builder = builder.proxy(proxy);
+    }
+    Ok(crate::proxy::tls_config(builder).build())
+}
+
 /// Uploads `text` (already [`private`]) and returns its link.
 pub fn share(text: &str) -> Result<Shared, String> {
     let body = serde_json::json!({ "content": fit(text), "source": "Horizon launcher" });
-    let answer: serde_json::Value = ureq::post(&format!("{}/log", api()))
+    let url = format!("{}/log", api());
+    let answer: serde_json::Value = agent(&url)?
+        .post(&url)
         .send_json(body)
         .map_err(|e| format!("mclo.gs didn't take the log: {e}"))?
         .into_json()
@@ -415,10 +526,15 @@ pub fn share(text: &str) -> Result<Shared, String> {
 
 /// Deletes a log shared from here.
 pub fn unshare(shared: &Shared) -> Result<(), String> {
-    ureq::delete(&format!("{}/log/{}", api(), shared.id))
+    let url = format!("{}/log/{}", api(), shared.id);
+    let response = agent(&url)?
+        .delete(&url)
         .set("Authorization", &format!("Bearer {}", shared.token))
         .call()
         .map_err(|e| format!("mclo.gs didn't delete it: {e}"))?;
+    if !(200..300).contains(&response.status()) {
+        return Err(crate::i18n::tr("The log service did not confirm deletion.").into());
+    }
     Ok(())
 }
 

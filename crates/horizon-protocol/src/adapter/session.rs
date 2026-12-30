@@ -144,7 +144,7 @@ impl Session {
     pub fn writing(&self) -> State {
         from_u8(self.writing.load(Ordering::Acquire))
     }
-    fn set_reading(&self, state: State) {
+    pub(super) fn set_reading(&self, state: State) {
         self.reading.store(to_u8(state), Ordering::Release);
     }
     fn set_writing(&self, state: State) {

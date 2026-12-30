@@ -242,6 +242,28 @@ class PngTests(unittest.TestCase):
             differences = {row["scene"]: row["difference"] for row in report["scenes"]}
             self.assertEqual(differences, {"rgba": 0.0, "indexed": 0.0})
 
+    def test_png_greyscale_and_rgb_transparency_keys(self):
+        cases = (
+            (0, (200,), bytes((200, 80)), bytes((0, 0, 0, 80, 80, 80))),
+            (2, (0x1250, 120, 200), bytes((80, 120, 200, 80, 120, 201)),
+             bytes((0, 0, 0, 80, 120, 201))),
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "key.png"
+            for mode, key, samples, expected in cases:
+                with self.subTest(mode=mode):
+                    trns = struct.pack(">" + "H" * len(key), *key)
+                    path.write_bytes(png(2, 1, mode, [samples], chunks=[(b"tRNS", trns)]))
+                    self.assertEqual(compare.read_png(path), compare.Image(2, 1, expected))
+
+    def test_rgb_transparency_key_requires_all_three_samples(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "short-key.png"
+            path.write_bytes(png(1, 1, 2, [bytes((80, 120, 200))],
+                                 chunks=[(b"tRNS", struct.pack(">HH", 80, 120))]))
+            with self.assertRaisesRegex(compare.PngError, "wrong tRNS length for colour type 2"):
+                compare.read_png(path)
+
     def test_refuses_what_it_cannot_read(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "a.png"

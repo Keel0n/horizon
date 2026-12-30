@@ -280,16 +280,11 @@ impl PlayerDraw for DrawPlayer<'_, '_> {
 
     fn motion(&self) -> Motion {
         let (m, a) = (self.m, self.alpha);
-        let t = f64::from(a);
-        let (p, n) = (m.previous, m.position);
-        let feet = [
-            p.x + (n.x - p.x) * t,
-            p.y + (n.y - p.y) * t,
-            p.z + (n.z - p.z) * t,
-        ];
+        let feet = m.presentation_pose().position(a).components();
         let turn = horizon_client::mobs::living::wrap(m.head_yaw - m.previous_head_yaw);
         let yaw = m.previous_head_yaw + turn * a;
-        let pitch = m.previous_head_pitch + (m.head_pitch - m.previous_head_pitch) * a;
+        let [head, previous] = m.posed_head_pitch();
+        let pitch = previous + (head - previous) * a;
         let asleep = m.extra.avatar_pose == horizon_client::pose::Pose::Sleeping;
         let swimming = m.extra.swim.amount(a) > 0.0;
         Motion::new(feet, yaw, pitch).poses(
@@ -372,7 +367,8 @@ impl PlayerDraw for DrawPlayer<'_, '_> {
         if self.gpu {
             let mut models = self.game.skin_models.borrow_mut();
             let mut frame = self.game.skin_frame.borrow_mut();
-            let mut skin = horizon_client::mobs::skin::Skin::new(&mut models, &mut frame);
+            let mut skin = horizon_client::mobs::skin::Skin::new(&mut models, &mut frame)
+                .with_bounds(self.game.needs_skinned_bounds());
             skin.bounds = self.bounds;
             let paint = horizon_client::mobs::skin::Paint {
                 uv,

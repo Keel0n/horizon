@@ -42,6 +42,8 @@ pub(crate) const FLUID_SOURCE: u32 = 1 << 26;
 /// Fluid amount 8 (sources and falling fluids).
 pub(crate) const FLUID_FULL: u32 = 1 << 27;
 pub(crate) const BASE_STONE_OVERWORLD: u32 = 1 << 28;
+/// WATERLOGGED is true.
+const WATERLOGGED: u32 = 1 << 29;
 
 /// Immutable per-state facts. Missing tags or blocks are empty classifications.
 pub struct TreeBlocks {
@@ -88,7 +90,7 @@ const DEFAULTS: [&str; 21] = [
 ];
 const DISTANCE_TEXT: [&str; 8] = ["0", "1", "2", "3", "4", "5", "6", "7"];
 impl TreeBlocks {
-    pub(crate) fn build(bindings: &FeatureBlockBindings<'_>) -> Result<Self, DecodeError> {
+    pub(crate) fn build(bindings: &FeatureBlockBindings) -> Result<Self, DecodeError> {
         let registry: &BlockRegistry = bindings.registry();
         let (providers, _, _) = bindings
             .simple_blocks
@@ -206,6 +208,9 @@ impl TreeBlocks {
                 .is_some_and(|v| v.len() == 2)
             {
                 *flag |= WATERLOGGABLE;
+                if properties.value(id, "waterlogged") == Some("true") {
+                    *flag |= WATERLOGGED;
+                }
             }
             if properties.values(id, "axis").is_some_and(|values| {
                 values.len() == 3
@@ -358,7 +363,7 @@ impl TreeBlocks {
     }
     /// Set WATERLOGGED when the state has that property; otherwise unchanged.
     pub(crate) fn waterlogged(&self, state: BlockStateId, value: bool) -> BlockStateId {
-        if self.has(state, WATERLOGGABLE) {
+        if self.has(state, WATERLOGGABLE) && self.has(state, WATERLOGGED) != value {
             self.with(state, "waterlogged", if value { "true" } else { "false" })
                 .unwrap_or(state)
         } else {

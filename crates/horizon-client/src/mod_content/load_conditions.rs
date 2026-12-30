@@ -206,6 +206,7 @@ pub fn build_with_conditions(
     let base = &std::path::absolute(base)?;
     let loaded = load_layers(jar_store, mods)?;
     let plan = Plan::of_mods(base, mods)?;
+    let table_mask = plan.table_mask(base)?;
     // Publish the completed tables as one generation. Passive asset layers
     // retain their original sources instead of being written into this tree.
     let tables_root = out.with_file_name(format!(
@@ -214,7 +215,7 @@ pub fn build_with_conditions(
     ));
     let _staging = super::root_lifetime::StagingRoot(tables_root.clone());
     let overlay = Overlay::new(base, &tables_root)?;
-    let jobs = table_jobs(base, &overlay)?;
+    let jobs = table_jobs(base, &overlay, table_mask)?;
     tables(base, &plan, &overlay, &jobs)?;
     // Mod files, and every tag addition gathered per tag file.
     let mut tags: BTreeMap<String, TagMerge> = BTreeMap::new();
@@ -414,24 +415,39 @@ pub fn build_with_conditions(
     for (bundle, entries) in &mod_layer {
         overlay.write(&mod_layer_file(bundle), &serde_json::to_vec(entries)?)?;
     }
-    // A tag naming an id nobody registers fails as a whole in vanilla, and
-    // carried-over mods name blocks left out or other mods' ids: such
-    // entries are dropped instead, so the rest of the tag holds.
-    let mut known = Known::new(base, &plan, &tags)?;
-    // The mods' own biomes join the bundle below, so their tags may name them.
-    if base.join(BIOMES).exists() {
-        let ids = worldgen.get(BIOMES).into_iter().flatten();
-        known.biomes.extend(ids.map(|(id, _)| id.clone()));
-    }
-    for (file, merge) in &mut tags {
-        for (values, _) in &mut merge.layers {
-            values.retain(|v| known.keeps(file, v));
+    if !tags.is_empty() {
+        // A tag naming an id nobody registers fails as a whole in vanilla, and
+        // carried-over mods name blocks left out or other mods' ids: such
+        // entries are dropped instead, so the rest of the tag holds.
+        let mut known = Known::new(base, &plan, &tags)?;
+        // The mods' own biomes join the bundle below, so their tags may name them.
+        if base.join(BIOMES).exists() {
+            let ids = worldgen.get(BIOMES).into_iter().flatten();
+            known.biomes.extend(ids.map(|(id, _)| id.clone()));
+        }
+        for (file, merge) in &mut tags {
+            for (values, _) in &mut merge.layers {
+                values.retain(|v| known.keeps(file, v));
+            }
         }
     }
     let mut bundles: Vec<(&str, J)> = Vec::new();
     for name in TAG_BUNDLES {
         if base.join(name).exists() {
-            bundles.push((name, read_json(&base.join(name))?));
+            let mut doc = read_json(&base.join(name))?;
+            // The shared `c:` tags, below the mods' layers: `Known` keeps the entries naming them.
+            // Optional entries, as the item tags' defaults are.
+            for (id, entries) in horizon_core::convention_tags::defaults("block") {
+                if doc.get(id).is_none() {
+                    let values: Vec<_> = entries
+                        .iter()
+                        .map(|entry| serde_json::json!({"id": entry, "required": false}))
+                        .collect();
+                    let text = serde_json::json!({"values": values}).to_string();
+                    doc.set(id, J::Str(text));
+                }
+            }
+            bundles.push((name, doc));
         }
     }
     for (file, merge) in &tags {
@@ -550,8 +566,13 @@ pub fn build_with_conditions(
     }
     // The commands suggest ids from `command-registries.json`: add the
     // biomes, structures, pools, sets and features the mods bring.
+    let has_worldgen_commands = COMMAND_REGISTRIES.iter().any(|(bundle, _)| {
+        worldgen
+            .get(bundle)
+            .is_some_and(|entries| !entries.is_empty())
+    });
     let registries = out_path(&overlay, "command-registries.json");
-    if let Ok(mut doc) = read_json(&registries) {
+    if has_worldgen_commands && let Ok(mut doc) = read_json(&registries) {
         // Registry names hold `/`, so each key is looked up by itself.
         let mut add = |keys: &[&str], new: &[J]| {
             let found = keys.iter().try_fold(&mut doc, |j, k| j.get_mut(k));
@@ -758,6 +779,7 @@ pub fn resource_root_with_conditions(
         // Used again: kept another day. Marked beside the root, not in it: the pack overlay
         // laid over the root reads its files, and a rewritten one would rebuild it (#12403).
         super::root_lifetime::renew_root(&out);
+        horizon_core::prepared_files::share(&out, base);
         return Ok(out);
     }
     let build = |into: &Path| -> Result<()> {
@@ -781,9 +803,12 @@ pub fn resource_root_with_conditions(
         super::root_check::publish(into, &stamp)
     };
     if building.is_none() {
-        return super::root_check::build_apart(&out, build, || reusable(&out) == Ok(true));
+        let root = super::root_check::build_apart(&out, build, || reusable(&out) == Ok(true))?;
+        horizon_core::prepared_files::share(&root, base);
+        return Ok(root);
     }
     build(&out)?;
+    horizon_core::prepared_files::share(&out, base);
     // Old roots go on a thread of their own: removing one linked file by file takes seconds, and
     // the start would wait for each. Tests prune inline: a detached prune holds lock files open
     // while a test removes its cache, which Windows refuses.

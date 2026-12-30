@@ -483,6 +483,89 @@ fn a_powder_snow_fill_prediction_plays_on_the_players_source() {
     });
 }
 
+/// The client's half of `Level.playSound(player, ...)`: a click plays the clicked
+/// button's, comparator's or door's own sound once, and none the server sends the
+/// clicker too (a lever's, a cauldron's, a door's the button opens).
+#[test]
+#[ignore = "daily"]
+fn a_click_plays_only_the_sound_the_server_leaves_out() {
+    type Placed<'a> = (&'a str, &'a [(&'a str, &'a str)]);
+    const AIR: Placed<'_> = ("minecraft:air", &[]);
+    const WIRE: Placed<'_> = ("minecraft:redstone_wire", &[]);
+    const FLOOR_FACE: &[(&str, &str)] = &[("face", "floor")];
+    const LEVER: Placed<'_> = ("minecraft:lever", FLOOR_FACE);
+    const BUTTON: Placed<'_> = ("minecraft:oak_button", FLOOR_FACE);
+    const COMPARATOR: Placed<'_> = ("minecraft:comparator", &[("facing", "west")]);
+    const GATE: Placed<'_> = ("minecraft:oak_fence_gate", &[]);
+    let press: &[&str] = &["minecraft:block.wooden_button.click_on"];
+    let compare: &[&str] = &["minecraft:block.comparator.click"];
+    let open: &[&str] = &["minecraft:block.fence_gate.open"];
+    let rows: &[(Placed<'_>, Placed<'_>, Option<&str>, &[&str])] = &[
+        (LEVER, AIR, None, &[]),
+        (LEVER, WIRE, None, &[]),
+        (BUTTON, AIR, None, press),
+        (BUTTON, WIRE, None, press),
+        (BUTTON, GATE, None, press),
+        (COMPARATOR, AIR, None, compare),
+        (COMPARATOR, WIRE, None, compare),
+        (GATE, AIR, None, open),
+        (GATE, WIRE, None, open),
+        (
+            ("minecraft:cauldron", &[]),
+            AIR,
+            Some("minecraft:water_bucket"),
+            &[],
+        ),
+    ];
+    with_client_game(|game| {
+        let _server = logged_client(game);
+        game.set_mode_id(1);
+        game.player = Some(PlayerMotion::new(game.motion, Vec3::new(1.5, 64.0, 3.5)).unwrap());
+        game.streaming
+            .insert_remote(&mut game.world, Chunk::empty(0, 0));
+        let mut wrong = Vec::new();
+        for &(block, beside, held, expected) in rows {
+            for (pos, (name, props)) in [
+                ([1, 63, 1], ("minecraft:stone", &[][..])),
+                ([2, 63, 1], ("minecraft:stone", &[][..])),
+                ([1, 64, 1], block),
+                ([2, 64, 1], beside),
+            ] {
+                let state = game.pack.assets.registry.default_state(name).unwrap();
+                let state = game.with_props(state, props).unwrap();
+                game.world.set(pos[0], pos[1], pos[2], state).unwrap();
+            }
+            game.inventory[game.selected] = held.map(|item| ItemStack::new(item, 1));
+            game.forced_hit = Some(crate::game::Hit {
+                pos: [1, 64, 1],
+                face: [0, 1, 0],
+                point: [1.5, 64.5, 1.5],
+                inside: false,
+            });
+            game.audio.heard.clear();
+            game.remote_use_item_on(Hand::Main);
+            // Held down, the button is clicked again before the server answers.
+            if block.0 == BUTTON.0 {
+                game.remote_use_item_on(Hand::Main);
+            }
+            let heard: Vec<_> = game
+                .audio
+                .heard
+                .iter()
+                .map(|(name, &times)| (name.as_str(), times))
+                .collect();
+            let expected: Vec<_> = expected.iter().map(|&name| (name, 1)).collect();
+            if heard != expected {
+                wrong.push(format!(
+                    "{} beside {}: {heard:?}, not {expected:?}",
+                    block.0, beside.0
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    });
+}
+
 #[test]
 #[ignore = "daily"]
 fn client_hooks_and_local_sounds_share_level_random_in_order() {

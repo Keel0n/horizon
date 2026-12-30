@@ -139,3 +139,61 @@ fn a_vibration_from_another_player_does_not_anger_the_guest_it_sees() {
         "the prepared resources the test world needs are present"
     );
 }
+
+/// #13873: `AngerManagement` keys a suspect by the entity, so a warden angered by a
+/// vibration alone saves the UUID of the player who made it. Vanilla 26.4.1 saves
+/// `[I; 1100571785, 643185331, -1474652091, 687307347]` for the player `ParityObserver`.
+#[test]
+#[ignore = "daily"]
+fn a_vibration_saves_the_uuid_of_the_player_who_made_it() {
+    const PLAYER: [i32; 4] = [1_100_571_785, 643_185_331, -1_474_652_091, 687_307_347];
+    assert!(
+        crate::mobs::world::with_test_world(&[], |w, types| {
+            let mut m = Mob::new(
+                1,
+                std::sync::Arc::new(types.types["minecraft:warden"].clone()),
+                Vec3::new(0.5, 64.0, 0.5),
+                0.0,
+            );
+            register(&mut m);
+            let mut seen = crate::mobs::world::test_player(Vec3::new(2.5, 64.0, 0.5));
+            seen.uuid = PLAYER;
+            let mut w = w.clone();
+            // A touch saves the first guest's identity without forcing the LAN
+            // player selector to ignore the second guest's incoming vibration.
+            let mut first = seen.clone();
+            first.uuid = [42; 4];
+            w.player = Some(first);
+            do_push(&mut m, &w, Who::Player, &mut Vec::new());
+            let state = m.extra.warden.as_ref().unwrap();
+            assert_eq!(state.anger.player(), Some([42; 4]));
+            assert_eq!(state.hurt_players().next(), None);
+            w.player = Some(seen);
+            let info = Info {
+                event: "minecraft:splash",
+                distance: 2.0,
+                pos: [2.5, 64.0, 0.5],
+                source: Some(Who::Player.into()),
+                owner: None,
+                source_uuid: Some(PLAYER),
+                owner_uuid: None,
+            };
+            receive_vibration(&mut m, &w, info, &mut Vec::new());
+            let tag = crate::entity_nbt::mob_to_nbt(&m, [9; 4], None, None, |_| None);
+            let suspects = tag.get("anger").and_then(|a| a.get("suspects"));
+            let Some(horizon_core::nbt::Tag::List(suspects)) = suspects else {
+                panic!("the anger is saved as a suspects list");
+            };
+            assert_eq!(suspects.len(), 2);
+            assert_eq!(
+                crate::save::uuid_from_tag(suspects[1].get("uuid")),
+                Some([42; 4])
+            );
+            assert_eq!(
+                crate::save::uuid_from_tag(suspects[0].get("uuid")),
+                Some(PLAYER)
+            );
+        }),
+        "vanilla data is missing"
+    );
+}

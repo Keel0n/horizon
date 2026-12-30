@@ -1,0 +1,2 @@
+ids = ["method:prelude::ConfigServerHost::world_gen_dimensions"]
+why = "Additive server read world_gen_dimensions() -> Option<Compound>: the open world's saved dimension stems, so what a mod's preset editor (register_preset_editors, set_preset_editor_dimensions) saved into a new world can be read back in that world (#27589)."

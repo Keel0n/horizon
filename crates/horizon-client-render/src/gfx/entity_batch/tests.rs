@@ -45,16 +45,74 @@ fn ordinary_cuts_skip_shadows_and_text() {
         4,
     ));
     assert_eq!(ordinary_vertices_before(&stream, cut, false), 4);
-    assert_ne!(cut, 4, "the raw cut still counts the shadow");
     let tagged = vec![
         Vertex {
             layer: OIT_ENTITY,
+            color: u32::MAX,
             ..geometry(1, false)[0]
         };
         4
     ];
     assert_eq!(ordinary_vertices_before(&tagged, 4, true), 0);
     assert_eq!(ordinary_vertices_before(&tagged, 4, false), 4);
+}
+
+/// A spectator in front of a later display blends over it. A full-alpha player can
+/// share the head's layer, and a pack still sees each model's own material and HDR tier.
+#[test]
+fn faded_bodies_follow_opaque_displays_and_blend_far_to_near() {
+    use super::super::native_entity::EntityKind;
+    let body = OIT_ENTITY | 3 << 16;
+    let quad = |layer, color, z| {
+        [Vertex {
+            layer,
+            color,
+            pos: [0.0, 0.0, z],
+            ..geometry(1, false)[0]
+        }; 4]
+    };
+    let head = 0x26ff_ffff;
+    let stream = [
+        quad(body, head, 2.0),
+        quad(body, u32::MAX, 5.0),
+        quad(body, head, 9.0),
+        quad(0, u32::MAX, 8.0),
+        quad(body | 1, 0x13ff_ffff, 9.0),
+        quad(TEXT_POLYGON_OFFSET_OVERLAY, u32::MAX, 7.0),
+        quad(body, 0x80ff_ffff, 6.0),           // experience orb
+        quad(OIT_ENTITY | 6, 0x20ff_ffff, 3.0), // beacon glow
+    ]
+    .concat();
+    let mut batch = EntityBatch::default();
+    for i in 0..8 {
+        batch.kinds.mark(i * 4, i as u32 + 1);
+    }
+    batch.kinds.push(0..stream.len(), EntityKind::Entity);
+    let counts = batch.update(&stream, &[], &[], &[], false);
+    assert_eq!((counts[0], counts[1], counts[9]), (4, 1, 3));
+    assert_eq!(batch.quad_ids, [2, 4, 7, 8, 0, 3, 5, 1]);
+    let order = |batch: &EntityBatch| {
+        batch
+            .combined
+            .iter()
+            .step_by(4)
+            .map(|v| v.pos[2])
+            .collect::<Vec<_>>()
+    };
+    let classic = [5.0, 8.0, 6.0, 3.0, 7.0, 9.0, 9.0, 2.0];
+    assert_eq!(order(&batch), classic);
+    assert!(batch.combined[20..].iter().all(|v| v.layer & body == body));
+    let mut cuts = Vec::new();
+    ordinary_vertices_at_cuts(&stream, [4, 8, 20], false, &mut cuts);
+    assert_eq!(cuts, [0, 4, 8]);
+
+    // The same sort without a pack. Improved transparency takes all tagged
+    // models in submission order instead.
+    batch.update(&stream, &[], &[], &[], false);
+    assert_eq!(order(&batch), classic);
+    let counts = batch.update(&stream, &[], &[], &[], true);
+    assert_eq!((counts[0], counts[9]), (1, 6));
+    assert_eq!(order(&batch), [8.0, 7.0, 2.0, 5.0, 9.0, 9.0, 6.0, 3.0]);
 }
 
 #[test]
@@ -431,12 +489,55 @@ fn fluid_and_world_text_sort_is_stable_on_equal_distances() {
     assert_eq!(order, [3, 5, 1, 2, 4]);
 }
 
+/// Glass items one behind the other: each writes depth, so the far one goes first, whatever
+/// order the game drew them in. What a native pack's stage reads of a quad follows it.
+#[test]
+fn translucent_items_draw_far_to_near() {
+    use super::super::native_entity::{EntityKind, kind_bits};
+    let quad = |layer: u32, z: f32| {
+        (0..4).map(move |_| Vertex {
+            pos: [0.0, 0.0, z],
+            layer,
+            ..geometry(1, false)[0]
+        })
+    };
+    let glass = TRANSLUCENT_ITEM_OVERLAY;
+    let entities: Vec<Vertex> = [(glass, -2.0), (0, -9.0), (glass, -5.0), (glass, -3.0)]
+        .into_iter()
+        .flat_map(|(layer, z)| quad(layer, z))
+        .collect();
+    let mut batch = EntityBatch::default();
+    batch.kinds.mark(0, 3);
+    batch.kinds.push(0..4, EntityKind::Item);
+    batch.kinds.mark(8, 5);
+    batch.kinds.push(8..16, EntityKind::Entity);
+    let counts = batch.update(&entities, &[], &[], &[], false);
+    assert_eq!((counts[ORDINARY], counts[TRANSLUCENT_ITEMS]), (1, 3));
+    let zs = |batch: &EntityBatch| -> Vec<f32> {
+        batch.combined.iter().step_by(4).map(|v| v.pos[2]).collect()
+    };
+    assert_eq!(zs(&batch), [-9.0, -5.0, -3.0, -2.0]);
+    assert_eq!(batch.quad_ids, [0, 5, 5, 3]);
+    let kinds = [
+        None,
+        Some(EntityKind::Entity),
+        Some(EntityKind::Entity),
+        Some(EntityKind::Item),
+    ];
+    let layers = batch.combined.iter().step_by(4).map(|v| v.layer & !0xffff);
+    assert!(layers.eq(kinds.map(|kind| kind.map_or(0, kind_bits))));
+    // Improved transparency needs no order.
+    batch.update(&entities, &[], &[], &[], true);
+    assert_eq!(zs(&batch), [-9.0, -2.0, -5.0, -3.0]);
+}
+
 #[test]
 fn oit_entity_quads_are_a_last_material_only_when_on() {
     let quad = |layer: u32, x: f32| {
         (0..4).map(move |_| Vertex {
             pos: [x, 0.0, 0.0],
             layer,
+            color: u32::MAX,
             ..geometry(1, false)[0]
         })
     };
@@ -452,7 +553,7 @@ fn oit_entity_quads_are_a_last_material_only_when_on() {
     .flat_map(|(layer, x)| quad(layer, x))
     .collect();
     let mut batch = EntityBatch::default();
-    // Off: the tag changes nothing, the quads keep their place.
+    // Off: the tag alone changes nothing, full-alpha quads keep their place.
     let counts = batch.update(&entities, &[], &[], &[], false);
     assert_eq!(
         counts,

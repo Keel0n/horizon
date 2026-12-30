@@ -8,42 +8,75 @@ use std::{
     path::Path,
 };
 
-/// The items and item tags of the root a recipe load reads, for the
-/// `neoforge:item_exists` and `neoforge:tag_empty` conditions. Read on the
+/// The items and item tags of the root a recipe or advancement load reads, for
+/// the `neoforge:item_exists` and `neoforge:tag_empty` conditions. Read on the
 /// first condition that asks, so a load without them never reads them.
-struct RootItems<'a> {
+pub struct RootItems<'a> {
     root: &'a Path,
     overlay: PackOverlay<'a>,
-    facts: OnceCell<Option<(HashSet<String>, HashMap<String, HashSet<String>>)>>,
+    facts: OnceCell<Option<ItemsAndTags>>,
 }
 
-impl RootItems<'_> {
-    fn facts(&self) -> Option<&(HashSet<String>, HashMap<String, HashSet<String>>)> {
+/// The ids of a root's items, and its item tags holding only those.
+pub struct ItemsAndTags {
+    items: HashSet<String>,
+    tags: HashMap<String, HashSet<String>>,
+}
+
+impl ItemsAndTags {
+    /// `None` when the root's items can't be read.
+    pub fn read(root: &Path, overlay: &PackOverlay) -> Option<Self> {
+        let bytes = std::fs::read(root.join("items.json")).ok()?;
+        let items: HashMap<String, serde::de::IgnoredAny> = serde_json::from_slice(&bytes).ok()?;
+        let items: HashSet<String> = items.into_keys().collect();
+        // A tag lists entries for items that may not be there (optional ones);
+        // vanilla's tag holds only the items that are, so `tag_empty` counts those.
+        let mut tags = crate::items::load_tags(root, "item", overlay).ok()?;
+        for members in tags.values_mut() {
+            members.retain(|id| items.contains(id));
+        }
+        Some(Self { items, tags })
+    }
+}
+
+impl horizon_world::conditions::ItemFacts for ItemsAndTags {
+    fn item_exists(&self, id: &str) -> Option<bool> {
+        Some(self.items.contains(id))
+    }
+
+    fn item_tag_empty(&self, tag: &str) -> Option<bool> {
+        Some(self.tags.get(tag).is_none_or(HashSet::is_empty))
+    }
+}
+
+impl<'a> RootItems<'a> {
+    pub fn new(root: &'a Path, overlay: &PackOverlay<'a>) -> Self {
+        Self {
+            root,
+            overlay: *overlay,
+            facts: OnceCell::new(),
+        }
+    }
+
+    /// Whether a condition has asked: only then can an answer depend on the items.
+    pub fn asked(&self) -> bool {
+        self.facts.get().is_some()
+    }
+
+    fn facts(&self) -> Option<&ItemsAndTags> {
         self.facts
-            .get_or_init(|| {
-                let bytes = std::fs::read(self.root.join("items.json")).ok()?;
-                let items: HashMap<String, serde::de::IgnoredAny> =
-                    serde_json::from_slice(&bytes).ok()?;
-                let items: HashSet<String> = items.into_keys().collect();
-                // A tag lists entries for items that may not be there (optional ones);
-                // vanilla's tag holds only the items that are, so `tag_empty` counts those.
-                let mut tags = crate::items::load_tags(self.root, "item", &self.overlay).ok()?;
-                for members in tags.values_mut() {
-                    members.retain(|id| items.contains(id));
-                }
-                Some((items, tags))
-            })
+            .get_or_init(|| ItemsAndTags::read(self.root, &self.overlay))
             .as_ref()
     }
 }
 
 impl horizon_world::conditions::ItemFacts for RootItems<'_> {
     fn item_exists(&self, id: &str) -> Option<bool> {
-        Some(self.facts()?.0.contains(id))
+        self.facts()?.item_exists(id)
     }
 
     fn item_tag_empty(&self, tag: &str) -> Option<bool> {
-        Some(self.facts()?.1.get(tag).is_none_or(HashSet::is_empty))
+        self.facts()?.item_tag_empty(tag)
     }
 }
 
@@ -68,11 +101,7 @@ impl<'a> Reader<'a> {
                 .with_mod_inventory(inventory.server_ids())
                 .with_diagnostics(),
             filters: crate::recipe_filters::RecipeFilters::load(root, overlay),
-            items: RootItems {
-                root,
-                overlay: *overlay,
-                facts: OnceCell::new(),
-            },
+            items: RootItems::new(root, overlay),
         })
     }
 
@@ -104,6 +133,12 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// Results for the selected mod files of one initial load. A valid file can
+/// also be absent (a false condition or a filter). Invalid files never enter
+/// this map, so a lower layer exposed by skipping one is read normally.
+#[derive(Default)]
+pub struct CheckedRecipes(HashMap<String, (Vec<u8>, Option<Value>)>);
+
 /// The recipe files of `overlay` whose id `picked` names that can't be loaded,
 /// with the reason of each: unreadable, a load condition that fails, or
 /// refused by `check`. Nothing of them reaches the load's own diagnostics.
@@ -112,6 +147,17 @@ pub fn invalid_files(
     overlay: &PackOverlay,
     picked: impl Fn(&str) -> bool,
     check: impl Fn(&str, &Value) -> std::result::Result<(), String>,
+) -> Result<Vec<(String, String)>> {
+    check_files(root, overlay, picked, check, None)
+}
+
+/// As [`invalid_files`], retaining checked recipes for discovery in this load.
+pub fn check_files(
+    root: &Path,
+    overlay: &PackOverlay,
+    picked: impl Fn(&str) -> bool,
+    check: impl Fn(&str, &Value) -> std::result::Result<(), String>,
+    mut checked: Option<&mut CheckedRecipes>,
 ) -> Result<Vec<(String, String)>> {
     let files: Vec<_> = overlay
         .kind("recipe")
@@ -126,13 +172,26 @@ pub fn invalid_files(
     for (id, versions) in files {
         let mut result = reader
             .read(&conditions, id, PackOverlay::top(versions))
-            .and_then(|file| file.map_or(Ok(()), |file| check(id, &file)));
+            .and_then(|file| {
+                if let Some(value) = &file {
+                    check(id, value)?;
+                }
+                Ok(file)
+            });
         if let Err(error) = conditions.check_resource_errors("recipe") {
             result = Err(error);
             conditions = conditions.with_own_diagnostics();
         }
-        if let Err(reason) = result {
-            invalid.push((id.to_owned(), reason));
+        match result {
+            Err(reason) => invalid.push((id.to_owned(), reason)),
+            Ok(file) => {
+                if let Some(checked) = checked.as_deref_mut() {
+                    let name = id.strip_prefix("minecraft:").unwrap_or(id);
+                    checked
+                        .0
+                        .insert(name.to_owned(), (PackOverlay::top(versions).to_vec(), file));
+                }
+            }
         }
     }
     Ok(invalid)
@@ -176,6 +235,28 @@ pub fn collect_sources(
     overlay: &PackOverlay,
     errors: &mut Vec<String>,
 ) -> Result<Vec<(String, Value)>> {
+    collect_checked(root, overlay, errors, CheckedRecipes::default())
+}
+
+/// Collect this load's sources after removing the invalid top layers.
+pub fn collect_checked(
+    root: &Path,
+    overlay: &PackOverlay,
+    errors: &mut Vec<String>,
+    checked: CheckedRecipes,
+) -> Result<Vec<(String, Value)>> {
+    collect_checked_as(root, overlay, errors, checked, std::convert::identity)
+}
+
+/// Store each accepted file as soon as it is parsed. A second load can then
+/// share live files without first collecting a second set of JSON trees.
+pub fn collect_checked_as<T>(
+    root: &Path,
+    overlay: &PackOverlay,
+    errors: &mut Vec<String>,
+    mut checked: CheckedRecipes,
+    store: impl Fn(Value) -> T,
+) -> Result<Vec<(String, T)>> {
     // Vanilla's recipes by bare name, then content mods' as `<ns>:<name>`.
     let mut sources = Vec::new();
     let reader = Reader::new(root, overlay)?;
@@ -221,17 +302,20 @@ pub fn collect_sources(
     let mut parsed = Vec::with_capacity(sources.len());
     for (name, bytes) in sources {
         let read = match bytes {
-            Ok(bytes) => reader.read(&reader.conditions, &name, &bytes),
+            Ok(bytes) => match checked.0.remove(&name) {
+                Some((original, file)) if original == bytes => Ok(file),
+                _ => reader.read(&reader.conditions, &name, &bytes),
+            },
             Err(e) => Err(format!("recipe {}: {e}", source_path(&name))),
         };
         match read {
-            Ok(Some(file)) => parsed.push((name, file)),
+            Ok(Some(file)) => parsed.push((name, store(file))),
             Ok(None) => {}
             Err(error) => errors.push(error),
         }
     }
     if let Err(error) = reader.conditions.check_resource_errors("recipe") {
-        errors.push(error.to_string());
+        errors.push(error);
     }
     Ok(parsed)
 }

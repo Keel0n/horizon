@@ -617,7 +617,11 @@ fn containers_keep_their_items_and_the_loot_of_a_missing_table() {
         g.server_loot.set(Some(Arc::new(without)));
         let unpack = |g: &mut Game<'_>| {
             let (cart, boat) = (g.carts[0].id, g.boats[0].id);
-            for target in [LootTarget::Cart(cart), LootTarget::Boat(boat), LootTarget::Block(POS)] {
+            for target in [
+                LootTarget::Cart(cart),
+                LootTarget::Boat(boat),
+                LootTarget::Block(POS),
+            ] {
                 g.unpack_loot(target, None);
             }
             // The world's own access, as a comparator's.
@@ -1377,6 +1381,22 @@ fn transfers_between_containers() {
             double_chest_hopper_push_keeps_other_half_pending as fn(),
         ),
     ]);
+}
+
+#[path = "vehicle_open_tests.rs"]
+mod vehicle_open_tests;
+
+#[test]
+#[ignore = "daily"]
+fn vehicle_container_admission() {
+    if crate::game::native_entity_refs::tests::run_fresh_cases(
+        "game::container_loot::tests::vehicle_container_admission",
+        "HORIZON_VEHICLE_ADMISSION_CHILD",
+        &["vehicles"],
+    ) {
+        return;
+    }
+    with_game(vehicle_open_tests::exercise);
 }
 
 #[test]

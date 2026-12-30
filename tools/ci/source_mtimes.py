@@ -15,6 +15,7 @@ targets left with another tree's artifacts are judged afresh.
 """
 
 import argparse
+import errno
 import json
 import os
 from pathlib import Path
@@ -33,7 +34,7 @@ def load(snapshot):
     except (OSError, ValueError):
         previous = None
     if isinstance(previous, dict) and all(isinstance(old, list) and len(old) == 2 and isinstance(old[0], str)
-                                          and isinstance(old[1], int) for old in previous.values()):
+                                          and type(old[1]) is int for old in previous.values()):
         return previous
     print(f"::warning::{snapshot.name} is damaged: ignored, every source file is dated now")
     return {}
@@ -88,7 +89,18 @@ def checkout_attributes(root, paths):
     }
 
 
-def restore_and_snapshot(root, snapshot, worktree=False):
+def agreed(snapshots):
+    """The entries every snapshot holds with the same identity, each at its newest date: a folder may hold builds
+    from other content (another feature selection's), made before the date it recorded, which an older date would
+    pass off as current. A newer one only rebuilds. A file they disagree on is left out, so it is dated now."""
+    previous, *others = [load(snapshot) for snapshot in snapshots]
+    for other in others:
+        previous = {name: [old[0], max(old[1], other[name][1])] for name, old in previous.items()
+                    if name in other and other[name][0] == old[0]}
+    return previous
+
+
+def restore_and_snapshot(root, snapshot, worktree=False, also=()):
     if worktree:
         tree = worktree_tree(root)
     else:
@@ -102,7 +114,7 @@ def restore_and_snapshot(root, snapshot, worktree=False):
     entries = [entry.split(b"\t", 1) for entry in entries.split(b"\0") if entry]
     conversion = checkout_conversion(root)
     attributes = checkout_attributes(root, [name for metadata, name in entries if metadata.startswith(b"100")])
-    previous = load(snapshot)
+    previous = agreed([snapshot, *also])
     root = str(root)
     current = {}
     restored = 0
@@ -121,16 +133,25 @@ def restore_and_snapshot(root, snapshot, worktree=False):
         path = os.path.join(root, name)
         stat = os.stat(path)
         old = previous.get(name)
-        if old is not None and old[0] == identity:
-            mtime = old[1]
-            restored += 1
-        else:
+        mtime = old[1] if old is not None and old[0] == identity else None
+        if mtime is not None:
+            try:
+                if stat.st_mtime_ns != mtime:
+                    os.utime(path, ns=(stat.st_atime_ns, mtime))
+            except (OverflowError, OSError) as error:
+                if isinstance(error, OSError) and error.errno not in (errno.EINVAL, errno.EOVERFLOW):
+                    raise
+                print(f"::warning::{snapshot.name}: unusable cached mtime for {name!r}; refreshing it")
+                mtime = None
+            else:
+                restored += 1
+        if mtime is None:
             # The cache may have been saved after this job's checkout started.
             # Changed inputs must be newer than its artifacts, not merely new
             # relative to this checkout's start time.
             mtime = time.time_ns()
-        if stat.st_mtime_ns != mtime:
-            os.utime(path, ns=(stat.st_atime_ns, mtime))
+            if stat.st_mtime_ns != mtime:
+                os.utime(path, ns=(stat.st_atime_ns, mtime))
         # Record the mtime just set (or already present) instead of re-statting:
         # the snapshot only feeds the next run's utime, which requests it again.
         current[name] = [identity, mtime]
@@ -144,5 +165,7 @@ if __name__ == "__main__":
     parser.add_argument("snapshot", type=Path, help="snapshot inside the restored target directory")
     parser.add_argument("--worktree", action="store_true",
                         help="judge the files as they are now, not HEAD's (testbox.yml: a session's synced tree)")
+    parser.add_argument("--also", type=Path, action="append", default=[],
+                        help="another target's snapshot: only content both agree on gets a date back (testbox.yml)")
     args = parser.parse_args()
-    restore_and_snapshot(Path.cwd(), args.snapshot, args.worktree)
+    restore_and_snapshot(Path.cwd(), args.snapshot, args.worktree, args.also)

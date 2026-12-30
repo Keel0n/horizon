@@ -1,0 +1,2 @@
+ids = ["type:GuiTexturedVertex", "handle:GuiTexturedVertex::new", "method:DrawContext::sprite_triangles"]
+why = "Mods can draw rotated or arbitrarily clipped sprites and dynamic textures (e.g. rotated or circular minimaps and maps) on the GPU via DrawContext::sprite_triangles using GuiTexturedVertex corners with sprite-pixel UVs and per-vertex ARGB tints."

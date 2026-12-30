@@ -451,3 +451,41 @@ fn an_unknown_item_in_the_ender_chest_is_not_written_over() {
         assert_eq!(b.ender_chest(game), Some(vec![(0, pearls)]));
     });
 }
+
+/// Player.getSlot and EnderChestBlock.useWithoutItem share the player's inventory.
+#[test]
+#[ignore = "daily"]
+fn commands_see_the_current_contents_of_an_open_ender_chest() {
+    use super::commands::items::Slot;
+    use horizon_client::{containers::BlockEntity, items::ItemStack, motion::PlayerMotion};
+    use horizon_core::geometry::Vec3;
+
+    with_guests(|game| {
+        game.player = Some(PlayerMotion::new(game.motion, Vec3::new(1.5, 64.0, 1.5)).unwrap());
+        game.set_allow_commands(true);
+        let key = (1, 64, 1);
+        game.ender_items = vec![None; 27];
+        game.ender_items[3] = Some(ItemStack::new("minecraft:diamond", 2));
+        game.open_ender_chest(key);
+        let Some(BlockEntity::Chest(open)) = game.world.block_entities.get_mut(&key) else {
+            panic!("expected an open ender chest")
+        };
+        open.swap(3, 4);
+
+        assert!(game.run_command(
+            r#"item modify entity @s enderchest.4 {type:"minecraft:set_count",count:7}"#
+        ));
+        let diamonds = Some(ItemStack::new("minecraft:diamond", 7));
+        assert_eq!(game.slot_get(&Slot::Ender(3)), None);
+        assert_eq!(game.slot_get(&Slot::Ender(4)), diamonds);
+
+        let guest = Slot::Guest(12, Box::new(Slot::Ender(4)));
+        assert_eq!(game.slot_get(&guest), None);
+        let pearls = Some(ItemStack::new("minecraft:ender_pearl", 3));
+        assert!(game.slot_set(&guest, pearls.clone()));
+        assert_eq!(game.slot_get(&guest), pearls);
+        game.close_ender_chest();
+        assert_eq!(game.ender_items[3], None);
+        assert_eq!(game.ender_items[4], diamonds);
+    });
+}

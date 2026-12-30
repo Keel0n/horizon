@@ -1,0 +1,1 @@
+horizon-client game::beacon::tests::a_beacon_builds_its_beam_and_levels_on_both_sides lib daily resources

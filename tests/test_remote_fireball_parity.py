@@ -1,25 +1,11 @@
-import importlib.util
 from pathlib import Path
 import sys
 import unittest
+from unittest import mock
 
-TOOLS = Path(__file__).resolve().parents[1] / "tools"
-
-
-def _load_harness():
-    spec = importlib.util.spec_from_file_location(
-        "_remote_fireball_parity_harness", TOOLS / "test_remote_fireball_parity.py"
-    )
-    module = importlib.util.module_from_spec(spec)
-    sys.path.append(str(TOOLS))
-    try:
-        spec.loader.exec_module(module)
-    finally:
-        sys.path.remove(str(TOOLS))
-    return module
-
-
-harness = _load_harness()
+ROOT = Path(__file__).resolve().parents[1]
+with mock.patch.object(sys, "path", [str(ROOT), *sys.path, str(ROOT / "tools")]):
+    from tools import test_remote_fireball_parity as harness
 
 
 class FakeGame:

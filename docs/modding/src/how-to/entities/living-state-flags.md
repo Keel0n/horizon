@@ -8,7 +8,7 @@ no such state for reads `None` and writes `false`, as every handle does.
 
 Through `LivingRef`: the glide (`is_gliding`, `gliding_ticks`, `start_gliding`, `stop_gliding`), the sleep of a server player or a
 villager (`is_sleeping`, `sleeping_pos`, `start_sleeping`, `stop_sleeping`, `set_sleeping_pos`, `clear_sleeping_pos`),
-the jump of the player in place (`is_jumping`, `set_is_jumping`), climbing (`is_climbing`, the same `onClimbable`
+the jump flag (`is_jumping`, `set_is_jumping`), climbing (`is_climbing`, the same `onClimbable`
 movement uses, including the gliding exclusion for vines), the baby read (`baby`) and shield blocking
 (`is_blocking`: `LivingEntity.isBlocking`, an item with `blocks_attacks` in use past its block delay, for players
 and mobs). Server player sleep writes
@@ -18,6 +18,10 @@ mutation. A suspended outer actor is unavailable during a nested turn. Glide cou
 same authoritative body across turns; `LivingRef::start_gliding` (server) and `ClientHost::start_local_player_gliding`
 (client, typically from `player_tick_pre` so the tick sends `START_FALL_FLYING`) write the raw fall-flying flag
 without running `Player.tryToStartFallFlying` elytra eligibility checks. These reads do not add client tracked-entity coverage.
+
+`is_jumping` reads the current jump flag of the player in place or a mob. A guest outside their turn reads
+`false`. Only the player in place accepts `set_is_jumping`. For a mob, `MobRef::jump` queues a request that
+its jump control applies when it next ticks. The flag can clear while the mob is still in the air.
 
 `start_sleeping` requires a bed with an available sleep shape before changing any state (a villager also refuses an
 occupied bed). It moves the sleeper onto that shape and occupies the bed. `stop_sleeping` stands the sleeper up
@@ -36,16 +40,16 @@ a client, for stale handles, for kinds with no sprinting flag, and for a guest w
 
 `EntityRef::portal_cooldown` takes `&dyn Host` and reads the remaining portal cooldown in ticks from the
 server's portal state: a player's own (the acting player inside its turn and other players outside it), and the
-level's for mobs, items, experience orbs, boats, minecarts, primed TNT, falling blocks, arrows and the thrown items
-and fireballs a chunk saves, fireworks and tridents; an ender pearl's comes from End gateways only. Zero means no
-cooldown; `None` means a kind with no portal cooldown (armor stands, wind charges, the separately modelled dragon and
-others), a client, or a stale, parked or otherwise unavailable handle. The read does not load levels.
+level's for mobs, items, experience orbs, boats, minecarts, primed TNT, falling blocks, arrows and the other
+projectiles a chunk saves, fireworks and tridents; an ender pearl's comes from End gateways only. Zero means no
+cooldown; `None` means a kind with no portal cooldown (armor stands, the separately modelled dragon and others), a
+client, or a stale, parked or otherwise unavailable handle. The read does not load levels.
 
 `EntityRef::set_portal_cooldown` takes `&mut dyn ServerHost` and writes the value the read returns, for the kinds
 whose cooldown the level's portal walk owns: mobs, items, experience orbs, boats, minecarts, primed TNT, fireworks,
-tridents, arrows and the thrown items and fireballs a chunk saves. A positive value blocks portal entry on the next
-tick (and is refilled while the entity stands in a portal), and `0` lets it enter at once. A negative value, a
-client-side write and a stale handle are refused (`false`). The write also refuses a player, an acting guest, a
+tridents, arrows and the other projectiles a chunk saves. A positive value blocks portal entry on the next tick (and
+is refilled while the entity stands in a portal), and `0` lets it enter at once. A negative value, a client-side write
+and a stale handle are refused (`false`). The write also refuses a player, an acting guest, a
 falling block and an ender pearl by name: each keeps its cooldown in a store of its own (the player and guest portal
 states, the falling block's saved field, an End gateway traveller) that this write does not own, so a write can only
 reach them once that kind has its own owner decision.

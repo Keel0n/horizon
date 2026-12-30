@@ -55,7 +55,8 @@ class Api:
                         "--jq", ".[] | {at: .created_at, bot: (.user.type == \"Bot\")}"))
 
     def has_label(self, n: int) -> bool:
-        return LABEL in gh("api", f"repos/{self.repo}/issues/{n}/labels", "--jq", ".[].name").splitlines()
+        return LABEL in gh("api", "--paginate", f"repos/{self.repo}/issues/{n}/labels?per_page=100", "--jq",
+                           ".[].name").splitlines()
 
     def unlabel(self, n: int) -> None:
         gh("api", "-X", "DELETE", f"repos/{self.repo}/issues/{n}/labels/{urllib.parse.quote(LABEL, safe='')}")
@@ -82,6 +83,13 @@ def run(api, apply: bool, now: datetime) -> list[str]:
     for n in api.labelled():
         at = api.labelled_at(n)
         action = decide(at, api.comments_since(n, at) if at else [], now)
+        if action is None:
+            continue
+        if apply:
+            # Refresh the decision before mutating: the label may have been re-added or a person
+            # may have answered since the first read, even if the label is still present.
+            at = api.labelled_at(n)
+            action = decide(at, api.comments_since(n, at) if at else [], now)
         # The listing can be minutes old: someone may have taken the label off since.
         if action is None or not api.has_label(n):
             continue

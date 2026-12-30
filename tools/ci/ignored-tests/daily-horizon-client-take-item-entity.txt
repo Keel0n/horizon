@@ -1,0 +1,1 @@
+horizon-client game::item_entities::thrown_items_tests::a_client_shrinks_the_drop_by_the_amount_taken lib daily resources

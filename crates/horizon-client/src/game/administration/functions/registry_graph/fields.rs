@@ -3,7 +3,9 @@ use super::{Reference, Registries, Registry, parse_identifier};
 use serde_json::Value;
 
 pub(super) fn kind(name: &str) -> &str {
-    name.strip_prefix("minecraft:").unwrap_or(name)
+    name.strip_prefix("minecraft:")
+        .or_else(|| name.strip_prefix(':'))
+        .unwrap_or(name)
 }
 
 fn loot_extension(registry: &str, id: &str) -> bool {
@@ -119,8 +121,23 @@ impl Fields {
     }
 
     fn field(&mut self, value: &Value, field: &str, registry: Registry, path: &str) {
-        if let Some(child) = value.get(field) {
-            self.holder(child, registry, &format!("{path}.{field}"));
+        let Some(child) = value.get(field) else {
+            return;
+        };
+        let path = format!("{path}.{field}");
+        // `LootItemFunctions.DIRECT_CODEC` also reads `SequenceFunction.INLINE_CODEC`, and
+        // `SlotSources.DIRECT_CODEC` a group's: a tag where one modifier or source goes.
+        let inline = match registry {
+            Registry::Modifier => Some("functions"),
+            Registry::Slots => Some("terms"),
+            _ => None,
+        };
+        if let Some(list) = inline
+            && child.as_str().is_some_and(|s| s.starts_with('#'))
+        {
+            self.set(child, registry, &format!("{path}.{list}"));
+        } else {
+            self.holder(child, registry, &path);
         }
     }
 
@@ -193,7 +210,8 @@ impl Fields {
     }
 
     fn condition(&mut self, value: &Value, path: &str) {
-        let required: &[&str] = match value_kind(value) {
+        let kind = value_kind(value);
+        let required: &[&str] = match kind {
             "all_of" | "any_of" => &["terms"],
             "inverted" => &["term"],
             "random_chance" => &["chance"],
@@ -205,10 +223,35 @@ impl Fields {
             "random_chance_with_enchanted_bonus" => {
                 &["enchantment", "enchanted_chance", "unenchanted_chance"]
             }
-            _ => &[],
+            "environment_attribute_check" => &["attribute", "value"],
+            "enchantment_active_check" => &["active"],
+            "killed_by_player"
+            | "match_block"
+            | "match_tool"
+            | "survives_explosion"
+            | "damage_source_properties"
+            | "location_check"
+            | "weather_check" => &[],
+            // A mod can supply its own type. Without registry data, still enforce
+            // `LootItemConditionTypes` for the default namespace.
+            _ if kind.contains(':') => return,
+            _ => {
+                self.errors.push(format!(
+                    "{path}.type: Unknown minecraft:loot_condition_type minecraft:{kind}"
+                ));
+                return;
+            }
         };
         self.require(value, path, required);
-        match value_kind(value) {
+        match kind {
+            "environment_attribute_check" => self.environment_check(value, path),
+            "enchantment_active_check" => {
+                let active = &value["active"];
+                if !active.is_null() && !active.is_boolean() {
+                    self.errors
+                        .push(format!("{path}.active: Not a boolean: {active}"));
+                }
+            }
             "all_of" | "any_of" => self.set(
                 &value["terms"],
                 Registry::Predicate,
@@ -217,7 +260,7 @@ impl Fields {
             "inverted" => self.field(value, "term", Registry::Predicate, path),
             "random_chance" => self.bind_field(value, "chance", Registry::Float, path),
             "int_value_check" | "float_value_check" => {
-                let registry = if value_kind(value) == "int_value_check" {
+                let registry = if kind == "int_value_check" {
                     Registry::Int
                 } else {
                     Registry::Float
@@ -234,6 +277,29 @@ impl Fields {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// `EnvironmentAttributeCheck.createCodec` decodes the expected value with
+    /// the selected attribute's value codec, without map-entry modifiers.
+    fn environment_check(&mut self, value: &Value, path: &str) {
+        let name = &value["attribute"];
+        if name.is_null() || value["value"].is_null() {
+            return;
+        }
+        let Some(id) = name.as_str().and_then(parse_identifier) else {
+            self.errors
+                .push(format!("{path}.attribute: Invalid identifier {name}"));
+            return;
+        };
+        let Some(attribute) = horizon_world::environment_attributes::attribute(&id) else {
+            self.errors.push(format!(
+                "{path}.attribute: Unknown minecraft:environment_attribute {id}"
+            ));
+            return;
+        };
+        if let Err(error) = attribute.value(&value["value"]) {
+            self.errors.push(format!("{path}.value: {error}"));
         }
     }
 
@@ -330,6 +396,14 @@ impl Fields {
                 for (field, registry) in [("floats", Registry::Float), ("colors", Registry::Int)] {
                     if let Some(entries) = value[field]["values"].as_array() {
                         for (index, entry) in entries.iter().enumerate() {
+                            // COLOR_PROVIDER_CODEC also accepts a literal RGB vector.
+                            if field == "colors"
+                                && let Some(rgb) = entry.as_array()
+                                && rgb.len() == 3
+                                && rgb.iter().all(Value::is_number)
+                            {
+                                continue;
+                            }
                             self.holder(
                                 entry,
                                 registry,

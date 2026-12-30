@@ -49,6 +49,7 @@ class World:
         self.main, self.published, self.started = [SHA], OTHER, []
         self.tree = {"food", "light", "sculk", "music", "lan_integration"}
         self.parity_main, self.checks, self.attempt = [], [], 1
+        self.newer_jobs = []  # of a run 71 a test adds
 
     def job(self, name):
         return next(job for job in self.jobs if job["name"] == name)
@@ -60,7 +61,7 @@ class World:
             query = dict(urllib.parse.parse_qsl(path.split("?", 1)[1]))
             found = [run for run in self.runs if run["event"] == query["event"] and run["head_branch"] == query["branch"]
                      and query.get("head_sha") in (None, run["head_sha"])
-                     and query.get("status") in (None, run["conclusion"])]
+                     and query.get("status") in (None, run["status"], run["conclusion"])]
             first = 100 * (int(query["page"]) - 1)
             return {"workflow_runs": copy.deepcopy(found[first:first + 100])}
         if path == "commits/refs/tags/nightly":
@@ -75,7 +76,7 @@ class World:
             return {"workflow_runs": [{"id": 500, "conclusion": ended, "run_attempt": self.attempt}
                                       for head, ended in self.checks if path.endswith(head)]}
         if path.startswith("actions/runs/71/jobs"):
-            return {"total_count": 0, "jobs": []}
+            return {"total_count": len(self.newer_jobs), "jobs": copy.deepcopy(self.newer_jobs)}
         if "/artifacts?" in path:
             return {"artifacts": copy.deepcopy(self.artifacts) if path.startswith("actions/runs/70/") else []}
         raise AssertionError(path)
@@ -268,6 +269,81 @@ class ParityGateTests(unittest.TestCase):
         with world.answers():
             self.assertEqual(gate.newest_green(), SHA)
 
+    def test_a_commit_whose_full_run_is_going_on_can_be_built_on_but_is_not_green(self):
+        def going(shards, **run):
+            world = World()
+            world.artifacts.clear()
+            world.run.update({"status": "in_progress", "conclusion": None, **run})
+            world.jobs = [{"name": "hosted parity plan", "conclusion": "success"}] + [
+                {"name": name, "conclusion": ended} for name, ended in shards]
+            return world
+        first, second = "hosted parity 1/2 (game)", "hosted parity 2/2 (world)"
+        for world, taken in ((going([(first, None), (second, "success")]), True),
+                             (going([(first, None), (second, "failure")]), False),
+                             (going([("hosted parity 1/1 (game)", None)]), False),  # a few harnesses by name
+                             (going([]), False),  # the spacing job may still end it
+                             (going([(first, None)], head_repository={"id": 12}), False)):
+            with self.subTest(jobs=world.jobs), world.answers(), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(gate.newest_green(going=True), SHA if taken else None)
+                with mock.patch.object(train, "passed_on", lambda workflow, sha: workflow == "checks"), \
+                        mock.patch.object(train, "parity_gate", lambda: gate):
+                    self.assertEqual(train.green_main_head(parity=True, going=True), SHA if taken else None)
+                    self.assertIsNone(train.green_main_head(parity=True))
+                self.assertIsNone(gate.newest_green(going=True, also=lambda sha: False))
+                self.assertIsNone(gate.newest_green())
+                self.assertFalse(gate.passed(SHA))
+
+    def test_a_run_that_ends_while_the_commit_is_chosen_keeps_it(self):
+        world = World()
+        world.run.update(status="in_progress", conclusion=None)
+
+        def listed_as_running(query):
+            found = listing(query)
+            world.run.update(status="completed", conclusion="success")
+            return found
+        listing = gate.runs_of_main
+        with world.answers(), mock.patch.object(gate, "runs_of_main", listed_as_running):
+            self.assertEqual(gate.newest_green(going=True), SHA)
+
+    def test_waiting_ends_with_the_runs_own_verdict(self):
+        def waited(ending, checks=True):
+            """The answer and the number of pauses, when the run ends as `ending` makes it after the second."""
+            world, ended, pauses = World(), World(), []
+            ending(ended)
+            world.run.update(status="in_progress", conclusion=None)
+            world.jobs = [{"name": "hosted parity 1/2 (game)", "conclusion": None}]
+
+            def pause(_):
+                pauses.append(1)
+                if len(pauses) == 2:
+                    vars(world).update(vars(ended))
+            with world.answers(), mock.patch.object(gate.time, "sleep", pause), \
+                    mock.patch.object(train, "passed_on", lambda workflow, sha: workflow == "checks" and checks), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                return gate.wait(SHA), len(pauses)
+        self.assertEqual(waited(lambda world: None), (True, 2))
+        self.assertFalse(waited(lambda world: world.run.update(conclusion="failure"))[0])
+        self.assertFalse(waited(lambda world: world.record.update(selection="subset"))[0])
+        self.assertFalse(waited(lambda world: None, checks=False)[0], "the checks ran again and failed")
+
+    def test_waiting_outlasts_a_runs_first_failed_shard(self):
+        world = World()
+        newer = {**world.run, "id": 71, "status": "in_progress", "conclusion": None}
+        world.runs.append(newer)
+        world.newer_jobs = [{"name": "hosted parity 1/2 (game)", "conclusion": "failure"},
+                            {"name": "hosted parity 2/2 (world)", "conclusion": None}]
+        with world.answers(), contextlib.redirect_stderr(io.StringIO()), \
+                mock.patch.object(train, "passed_on", lambda workflow, sha: workflow == "checks"), \
+                mock.patch.object(gate.time, "sleep", lambda _: newer.update(status="completed", conclusion="failure")):
+            self.assertFalse(gate.wait(SHA), "the older green run must not answer for one still going on")
+
+    def test_waiting_outlasts_a_call_that_fails(self):
+        for name, answer in (("under_way", False), ("download", zipped(World().record))):
+            with self.subTest(call=name), World().answers(), mock.patch.object(gate.time, "sleep"), \
+                    contextlib.redirect_stderr(io.StringIO()), mock.patch.object(train, "passed_on", return_value=True), \
+                    mock.patch.object(gate, name, side_effect=[subprocess.CalledProcessError(1, "gh")] * 5 + [answer]):
+                self.assertTrue(gate.wait(SHA))
+
     def test_mains_head_gets_a_full_run_when_it_has_none(self):
         def started(change=lambda world: None):
             world = World()
@@ -321,8 +397,11 @@ class ParityGateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             (root / "tools").mkdir()
-            for name, text in (("food", ""), ("spawn", "PARITY_SHARDS = 3\n"), ("proof", 'PARITY_MANUAL = "by hand"\n'),
-                               ("shard_words", "# PARITY_SHARDS = 9\n")):
+            for name, text in (("food", ""), ("snack", 'PARITY_ALIAS = "food"\n'), ("spawn", "PARITY_SHARDS = 3\n"), ("proof", 'PARITY_MANUAL = "by hand"\n'),
+                               ("shard_words", "# PARITY_SHARDS = 9\n"),
+                               ("doc_words", '"""\nPARITY_MANUAL = "an example"\n"""\n'), ("not_manual", 'PARITY_MANUAL = ""\n'),
+                               ("with-hyphen", ""), ("digits", "PARITY_SHARDS = 1_0\n"),
+                               ("café", "PARITY_SHARDS = 2\n")):
                 (root / f"tools/test_{name}_parity.py").write_text(text)
             for command in (["init", "-q"], ["add", "."], ["-c", "user.name=x", "-c", "user.email=x@localhost",
                                                            "commit", "-qm", "x", "--no-verify"]):
@@ -330,7 +409,21 @@ class ParityGateTests(unittest.TestCase):
             head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, check=True, capture_output=True,
                                   text=True).stdout.strip()
             with mock.patch.object(train, "ROOT", root):
-                self.assertEqual(gate.tree_harnesses(head), {"food", "spawn#1", "spawn#2", "spawn#3", "shard_words"})
+                found = gate.tree_harnesses(head)
+                self.assertEqual(found, {
+                    "food", "spawn#1", "spawn#2", "spawn#3", "shard_words", "doc_words", "not_manual", "with-hyphen",
+                    "café#1", "café#2", *(f"digits#{index}" for index in range(1, 11))})
+            with mock.patch.object(parity, "ROOT", root), mock.patch.multiple(parity, ALIASES={}, MANUAL={}, SHARDS={}, TIERS={}):
+                self.assertEqual(found, set(parity.harnesses()))
+
+    def test_a_setting_that_cannot_be_read_is_not_green(self):
+        for text in ('PARITY_ALIAS = "missing"\n', "PARITY_SHARDS = count()\n", "PARITY_SHARDS = (\n", 'PARITY_SHARDS = "4"\n'):
+            with self.subTest(text=text), \
+                    mock.patch.object(gate.subprocess, "run", return_value=mock.Mock(
+                        returncode=0, stdout=f"{SHA}:tools/test_food_parity.py\0")), \
+                    mock.patch.object(train, "run", side_effect=["tools/test_food_parity.py\0", text]), \
+                    self.assertRaises(gate.NotGreen):
+                gate.tree_harnesses(SHA)
 
     def test_a_harness_left_out_for_its_runner_alone_is_not_gated_past(self):
         # tools/parity_plan.py's reasons: those the gate accepts are the ones no automatic run waits for.

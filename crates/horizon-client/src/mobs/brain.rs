@@ -5,11 +5,61 @@
 use super::{
     Mob, MobWorld, Who,
     goals::{Cx, MeleeAttack},
+    path::Path,
+    villager_brain::Tracker,
 };
 use horizon_core::{
     geometry::Vec3,
     random::{LevelRandom, RandomSource},
 };
+
+pub(super) fn block_of(p: Vec3) -> [i32; 3] {
+    [p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32]
+}
+
+pub(super) fn same_path(a: Option<&Path>, b: Option<&Path>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.nodes == b.nodes && a.target == b.target,
+        _ => false,
+    }
+}
+
+pub(super) fn manhattan(a: [i32; 3], b: [i32; 3]) -> i32 {
+    (a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()
+}
+
+pub(super) fn dist_sqr(a: [i32; 3], b: [i32; 3]) -> i64 {
+    let [x, y, z] = [0, 1, 2].map(|i| i64::from(a[i] - b[i]));
+    x * x + y * y + z * z
+}
+
+/// Whether the block at `p` is a door mobs open (`MOB_INTERACTABLE_DOORS`), and
+/// then whether it is open.
+pub(super) fn door_open(w: &MobWorld, p: [i32; 3]) -> Option<bool> {
+    let name = w.block_name(p[0], p[1], p[2]);
+    (name.ends_with("_door") && w.has_tag("minecraft:mob_interactable_doors", name))
+        .then(|| w.prop(p[0], p[1], p[2], "open") == Some("true"))
+}
+
+pub(super) fn who(w: Who) -> String {
+    match w {
+        Who::Player => "player".into(),
+        Who::Mob(id) => format!("e{id}"),
+    }
+}
+
+pub(super) fn pos(p: [i32; 3]) -> String {
+    format!("{},{},{}", p[0], p[1], p[2])
+}
+
+pub(super) fn tracker(t: Tracker) -> String {
+    match t {
+        Tracker::Entity(e, _) => who(e),
+        Tracker::Block(p) => pos(p),
+        Tracker::Point(v) => pos(v.map(|c| c.floor() as i32)),
+    }
+}
 
 /// A memory with an expiry (`Brain.setMemoryWithExpiry`): present for the
 /// tick it was set and `ttl` more ticks. `Ttl::default()` is absent.
@@ -63,11 +113,22 @@ impl Timed {
         now > self.end
     }
 }
+/// A key that orders as `f64::total_cmp` does, and compares as one integer.
+fn total_order(v: f64) -> u64 {
+    let bits = v.to_bits();
+    if v.is_sign_negative() {
+        !bits
+    } else {
+        bits | 1 << 63
+    }
+}
+/// A living entity met by a scan: its distance's [`total_order`], its place in the scan, who.
+type Met = (u64, u32, Who);
 thread_local! {
-    static PAIRS_POOL: std::cell::RefCell<Vec<Vec<(Who, f64)>>> =
+    static PAIRS_POOL: std::cell::RefCell<Vec<Vec<Met>>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
-fn take_pairs() -> Vec<(Who, f64)> {
+fn take_pairs() -> Vec<Met> {
     let mut buf = PAIRS_POOL.with(|pool| {
         pool.try_borrow_mut()
             .ok()
@@ -77,7 +138,7 @@ fn take_pairs() -> Vec<(Who, f64)> {
     buf.clear();
     buf
 }
-fn give_pairs(mut buf: Vec<(Who, f64)>) {
+fn give_pairs(mut buf: Vec<Met>) {
     buf.clear();
     if buf.capacity() > 4096 {
         return;
@@ -95,21 +156,27 @@ fn give_pairs(mut buf: Vec<(Who, f64)>) {
 pub fn living_near_into(m: &Mob, w: &MobWorld, out: &mut Vec<Who>) {
     let r = m.attrs.follow_range;
     let area = m.bounds().inflate(Vec3::new(r, r, r));
+    // By distance, then in the order they were met.
     let mut found = take_pairs();
+    let mut met = 0;
+    let mut meet = |who, distance: f64| {
+        found.push((total_order(distance), met, who));
+        met += 1;
+    };
     for o in w.others_near(area) {
         if o.id != m.id && o.alive && o.bounds.intersects(area) {
-            found.push((Who::Mob(o.id), m.distance_sqr(o.position)));
+            meet(Who::Mob(o.id), m.distance_sqr(o.position));
         }
     }
     if let Some(p) = w.selected_player()
         && p.alive
         && p.bounds.intersects(area)
     {
-        found.push((Who::Player, m.distance_sqr(p.position)));
+        meet(Who::Player, m.distance_sqr(p.position));
     }
-    found.sort_by(|a, b| a.1.total_cmp(&b.1));
+    found.sort_unstable_by_key(|&(distance, met, _)| (distance, met));
     out.clear();
-    out.extend(found.iter().map(|&(who, _)| who));
+    out.extend(found.iter().map(|&(_, _, who)| who));
     give_pairs(found);
 }
 /// `NearestLivingEntitySensor`'s scan: the living entities (the player
@@ -316,5 +383,32 @@ mod tests {
             t.tick();
         }
         assert_eq!(ticks, 3);
+    }
+}
+
+#[cfg(test)]
+mod total_order_tests {
+    /// The integer key sorts distances as `f64::total_cmp` does.
+    #[test]
+    fn a_distance_key_orders_as_the_distance_does() {
+        let values = [
+            f64::NEG_INFINITY,
+            -2.5,
+            -0.0,
+            0.0,
+            1e-300,
+            2.5,
+            1e300,
+            f64::INFINITY,
+            f64::NAN,
+        ];
+        for a in values {
+            for b in values {
+                assert_eq!(
+                    super::total_order(a).cmp(&super::total_order(b)),
+                    a.total_cmp(&b)
+                );
+            }
+        }
     }
 }

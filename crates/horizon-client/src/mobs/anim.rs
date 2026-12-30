@@ -213,7 +213,7 @@ impl Poses {
         poses
     }
     #[cfg(test)]
-    fn from_entries<'a>(entries: impl IntoIterator<Item = (&'a str, [f32; 9])>) -> Self {
+    pub(super) fn from_entries<'a>(entries: impl IntoIterator<Item = (&'a str, [f32; 9])>) -> Self {
         let mut poses = Self::default();
         for (name, pose) in entries {
             let k = key(name);
@@ -555,7 +555,10 @@ pub fn state(m: &Mob, alpha: f32) -> State {
         },
         age: m.age as f32 + alpha,
         y_rot: wrap(head - body),
-        x_rot: m.previous_head_pitch + (m.head_pitch - m.previous_head_pitch) * alpha,
+        x_rot: {
+            let [pitch, previous] = m.posed_head_pitch();
+            previous + (pitch - previous) * alpha
+        },
         swing,
         baby: m.is_baby(),
         partial: alpha,
@@ -739,11 +742,13 @@ pub struct Hum {
     pub swing_right_arm: Option<bool>,
     /// The swing is a STAB (`SwingAnimationType` 2): a spear's jab.
     pub stab: bool,
+    /// The swing is a NONE (0): it turns the body, but the arm strikes no blow.
+    pub no_blow: bool,
     /// `mainArm` is the left one (`Mob.isLeftHanded`): a mob's swing uses it.
     pub left_main: bool,
-    /// The spear each arm (right, left) holds, and how long that arm has
-    /// been using it (`ticksUsingItem(arm)`, 0 when it is not).
-    pub spear: [Option<crate::spear::Kinetic>; 2],
+    /// The `kinetic_weapon` timing of what each arm (right, left) holds, and how long that arm
+    /// has been using it (`ticksUsingItem(arm)`, 0 when it is not).
+    pub spear: [Option<crate::spear::UseTiming>; 2],
     pub spear_ticks: [f32; 2],
 }
 impl Hum {
@@ -764,6 +769,7 @@ impl Hum {
             using_item: false,
             swing_right_arm: None,
             stab: false,
+            no_blow: false,
             left_main: false,
             spear: [None; 2],
             spear_ticks: [0.0; 2],
@@ -772,9 +778,10 @@ impl Hum {
 }
 /// Kinetic data belongs to the physical arm holding the item, including a mob's off hand.
 pub(super) fn humanoid_spears(m: &Mob, h: &mut Hum, partial: f32) {
+    use horizon_items::equipment::{MAINHAND, OFFHAND};
     let main_side = usize::from(m.main_arm_left());
-    h.spear[main_side] = m.extra.main_hand_id().and_then(crate::spear::Kinetic::of);
-    h.spear[1 - main_side] = m.extra.off_hand_id().and_then(crate::spear::Kinetic::of);
+    h.spear[main_side] = (m.extra.slot_stack(MAINHAND)).and_then(crate::spear::timing);
+    h.spear[1 - main_side] = (m.extra.slot_stack(OFFHAND)).and_then(crate::spear::timing);
     if m.extra.using_item > 0 {
         let using_side = if m.extra.using_off_hand {
             1 - main_side
@@ -873,11 +880,8 @@ fn pose_arm(p: &mut Poses, pose: ArmPose, right: bool, h: &Hum) {
         // SpearAnimations.thirdPersonHandUse.
         ArmPose::Spear => {
             let side = usize::from(!right);
-            let Some(kinetic) = h.spear[side] else {
-                return;
-            };
             let (x, y, z) = crate::spear::third_person_arm(
-                &kinetic,
+                h.spear[side].as_ref(),
                 h.spear_ticks[side],
                 right,
                 (hx, hy),
@@ -962,7 +966,7 @@ pub(super) fn humanoid(p: &mut Poses, s: &State, h: &Hum) {
     {
         pose_arm(p, if right { h.right } else { h.left }, right, h);
     }
-    // setupAttackAnimation: a WHACK or STAB swing of the swinging hand's arm.
+    // setupAttackAnimation: a WHACK, STAB or NONE swing of the swinging hand's arm.
     let hx = p.get("head")[3];
     let swing = s.swing;
     let swing_left = h.swing_right_arm.map_or(h.left_main, |right| !right);
@@ -993,14 +997,16 @@ pub(super) fn humanoid(p: &mut Poses, s: &State, h: &Hum) {
             p.get("right_arm")[4] += body_y;
             p.get("left_arm")[4] += body_y;
             p.get("left_arm")[3] += body_y;
-            // Ease.outQuart
-            let eased = 1.0 - (1.0 - swing).powi(4);
-            let aa = (eased * PI).msin();
-            let bb = (swing * PI).msin() * -(hx - 0.7) * 0.75;
-            let r = p.get(arm);
-            r[3] -= aa * 1.2 + bb;
-            r[4] += body_y * 2.0;
-            r[5] += (swing * PI).msin() * -0.4;
+            if !h.no_blow {
+                // Ease.outQuart
+                let eased = 1.0 - (1.0 - swing).powi(4);
+                let aa = (eased * PI).msin();
+                let bb = (swing * PI).msin() * -(hx - 0.7) * 0.75;
+                let r = p.get(arm);
+                r[3] -= aa * 1.2 + bb;
+                r[4] += body_y * 2.0;
+                r[5] += (swing * PI).msin() * -0.4;
+            }
         }
     }
     // AnimationUtils.animateZombieArms leaves the arms of a spear alone.
@@ -1471,6 +1477,7 @@ fn vanilla_setup(
             h.using_item = m.extra.using_item > 0;
             h.swing_right_arm = m.extra.swing_right_arm;
             h.stab = m.extra.swing_stab;
+            h.no_blow = m.anim.swing_animation.kind == 0;
             h.left_main = m.main_arm_left();
             humanoid_spears(m, &mut h, s.partial);
             humanoid(p, s, &h);
@@ -1880,8 +1887,6 @@ mod flight_pose_tests {
     fn a_seated_enderman_keeps_the_riding_leg_twist() {
         use super::super::enderman;
         use super::super::{Mob, Species};
-        use horizon_core::geometry::Vec3;
-        use std::sync::Arc;
         let mut kind = (*crate::mobs::sensor_scan_tests::kind()).clone();
         kind.species = Species::Enderman;
         let mut seated = Mob::new(1, Arc::new(kind), Vec3::ZERO, 0.0);
@@ -2091,6 +2096,16 @@ mod flight_pose_tests {
             still.get("right_arm")[3] + arm_pitch
         ));
         assert_eq!(stabbing.get("left_arm")[3], still.get("left_arm")[3]);
+        // A NONE swing turns the body and its arms, but keeps that arm down.
+        let mut none = make();
+        h.stab = false;
+        h.no_blow = true;
+        humanoid(&mut none, &stab, &h);
+        assert_ne!(none.get("body")[4], 0.0);
+        assert!(same_angle(
+            none.get("right_arm")[3],
+            still.get("right_arm")[3]
+        ));
         // Out of the pose nothing changes.
         let mut dry = make();
         humanoid(&mut dry, &state, &Hum::new(ArmPose::Empty, ArmPose::Empty));

@@ -109,7 +109,9 @@ mod tests {
         registered();
         horizon_hooks::engine::set_seat(seat);
         keep(settings);
-        horizon_hooks::settings::engine::save_own(dir, &[]);
+        horizon_hooks::settings::engine::save_own(dir, &[], &mut |path, text| {
+            fs::write(path, text).unwrap()
+        });
     }
 
     fn scratch(name: &str) -> std::path::PathBuf {

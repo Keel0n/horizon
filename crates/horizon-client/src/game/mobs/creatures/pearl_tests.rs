@@ -23,7 +23,7 @@ fn a_pearl_feels_the_water_its_box_touches() {
             root.to_path_buf(),
         ))
         .unwrap();
-    let registry = assets.registry;
+    let registry = &assets.registry;
     let facts = horizon_client::blocks::BlockFacts::load(&root, registry).unwrap();
     let motion = horizon_client::motion::MotionResources::load(&root, &assets).unwrap();
     let data = horizon_client::mobs::MobData::load(
@@ -91,6 +91,7 @@ fn a_pearl_feels_the_water_its_box_touches() {
         player_selection: None,
         controlling_player_movement: None,
         nearest_player: None,
+        fake_despawn_distance_sqr: None,
         others: &[],
         dragons: Vec::new(),
         armor_stands: &[],
@@ -105,6 +106,7 @@ fn a_pearl_feels_the_water_its_box_touches() {
         species_slots: None,
         others_solid: None,
         solid_entities: &[],
+        vehicles: None,
         daylight: true,
         monsters_burn: false,
         entity_tags: None,

@@ -13,6 +13,23 @@ use horizon_core::{
 };
 use std::{io, sync::OnceLock};
 
+thread_local! {
+    static ICICLE_AS_DRIPSTONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Only for movement against a client's view of the level. Dripstone and icicles
+/// share the same six shapes, but only dripstone offsets them by column.
+pub fn with_icicle_as_dripstone<T>(shown: bool, run: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ICICLE_AS_DRIPSTONE.set(self.0);
+        }
+    }
+    let _restore = Restore(ICICLE_AS_DRIPSTONE.replace(shown));
+    run()
+}
+
 pub trait DynamicSupportWorld {
     type Error;
     /// None represents a missing block entity or a different block-entity type.
@@ -119,7 +136,7 @@ impl DynamicSupport {
     pub fn offset(&self, position: [i32; 3]) -> Vec3 {
         let maximum = match self.kind {
             Kind::Bamboo => 0.25f32,
-            Kind::Speleothem(_, true) => 0.125f32,
+            Kind::Speleothem(_, offset) if offset || ICICLE_AS_DRIPSTONE.get() => 0.125f32,
             _ => return Vec3::ZERO,
         };
         let seed = position_seed(BlockPos::new(position[0], 0, position[2]));

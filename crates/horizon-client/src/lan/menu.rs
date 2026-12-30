@@ -184,7 +184,7 @@ impl Menu {
 
 /// What a guest did with a native mod's menu (`Slots::Native`), for the game
 /// to tell the mod once the hub is back in its hands.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum NativeMenuEvent {
     /// A click (`ServerboundContainerClickPacket`): the menu's slot (its own
     /// first, then the player's 36; -999 outside), the button and the mode.
@@ -197,10 +197,28 @@ pub enum NativeMenuEvent {
     },
     /// The menu closed: by the player, by the server, another opened, or
     /// the player left.
-    Closed { uuid: u128, window: i32 },
+    Closed {
+        uuid: u128,
+        window: i32,
+        /// The menu's own slots, moved out before a replacement can reuse them.
+        items: Vec<Option<ItemStack>>,
+    },
     /// The storage a mod backed the menu's slots with was written (the game's notice): its
     /// slots are looked at again once the write is done.
     PlacesChanged { uuid: u128, window: i32 },
+}
+
+impl NativeMenuEvent {
+    /// Keep the final stacks with this close notification, including on disconnect.
+    /// Counts drawn over icons are presentation only.
+    pub(super) fn closed(g: &mut Guest, window: i32) -> Self {
+        g.native_menu_counts.clear();
+        Self::Closed {
+            uuid: g.uuid,
+            window,
+            items: std::mem::take(&mut g.native_menu),
+        }
+    }
 }
 
 /// The y of the key a chest minecart's or chest boat's items are kept under
@@ -1796,7 +1814,7 @@ pub(crate) mod tests {
 
         test_hooks::install();
         let context = test_hooks::answering("max_stack_size", "16");
-        let rules = ItemRules(Items::for_tests(Default::default()));
+        let rules = bare_rules();
         let mut chest = [None];
         let mut guest = guest();
         let mut view = test_view(&mut guest, Some(&mut chest), &context);
@@ -2929,7 +2947,7 @@ pub(crate) mod tests {
     /// goes to the hotbar.
     #[test]
     fn inventory_quick_move_equips_an_off_hand_item() {
-        let rules = ItemRules(Items::for_tests(Default::default()));
+        let rules = bare_rules();
         let mut g = guest();
         let mut drag = None;
         let context = crate::test_resources::loop_context(LoopSide::Server);
@@ -3223,7 +3241,7 @@ pub(crate) mod tests {
     /// hand, the stack fills the main inventory before the hotbar.
     #[test]
     fn inventory_quick_move_wears_armor_from_the_off_hand() {
-        let rules = ItemRules(Items::for_tests(Default::default()));
+        let rules = bare_rules();
         let mut g = guest();
         let mut drag = None;
         let context = crate::test_resources::loop_context(LoopSide::Server);
@@ -3261,7 +3279,7 @@ pub(crate) mod tests {
     /// stack where it is.
     #[test]
     fn container_override_caps_guest_pickup_and_shift_click() {
-        let rules = ItemRules(Items::for_tests(Default::default()));
+        let rules = bare_rules();
         let mut g = guest();
         let mut chest = vec![None; 3];
         let context = crate::test_resources::loop_context(
@@ -3341,7 +3359,7 @@ pub(crate) mod tests {
     /// drop nothing from the cursor. The other modes are not buttons' business.
     #[test]
     fn guest_clicks_with_a_button_other_than_0_or_1_move_nothing() {
-        let rules = ItemRules(Items::for_tests(Default::default()));
+        let rules = bare_rules();
         let mut g = guest();
         let mut drag = None;
         let context = crate::test_resources::loop_context(LoopSide::Server);

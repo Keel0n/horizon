@@ -41,10 +41,35 @@ elif change == "reload-duplicate" and stage == "reload":
     rows.append(rows[0])
 elif change == "short-operations" and stage != "reload":
     rows[0]["out"].pop()
-elif change == "oracle-error" and stage == "vanilla":
-    rows[0] = {"case": 0, "error": "oracle fixture failed"}
-elif change == "reload-error" and stage == "reload":
-    rows[0] = {"case": 0, "error": "reload fixture failed"}
+
+errors = {
+    ("oracle-error", "vanilla"): "oracle fixture failed",
+    ("reload-error", "reload"): "reload fixture failed",
+    ("oracle-error-with-missing-vanilla", "vanilla"): "oracle fixture failed",
+    ("both-errors-with-missing-rust", "vanilla"): "oracle fixture failed",
+    ("both-errors-with-missing-rust", "rust"): "Rust fixture failed",
+    ("reload-error-with-missing-reload", "reload"): "reload fixture failed",
+    ("rust-error", "rust"): "Rust fixture failed",
+}
+if error := errors.get((change, stage)):
+    rows[0] = {"case": 0, "error": error}
+if (change, stage) in {
+    ("oracle-error-with-missing-vanilla", "vanilla"),
+    ("both-errors-with-missing-rust", "rust"),
+    ("reload-error-with-missing-reload", "reload"),
+}:
+    rows.pop()
+
+if change.startswith("late-rust-error") or change == "many-vanilla-errors":
+    if stage == "vanilla":
+        for case in range(6 if change == "many-vanilla-errors" else 5):
+            rows[case] = {"case": case, "error": f"vanilla fixture failed at case {case}"}
+    elif stage == "rust" and change.startswith("late-rust-error"):
+        rows[5] = {"case": 5, "error": "late Rust fixture failed"}
+        if change == "late-rust-error-missing":
+            rows.pop()
+        elif change == "late-rust-error-reordered":
+            rows[5], rows[6] = rows[6], rows[5]
 
 Path(output).write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
 """
@@ -112,12 +137,50 @@ class ScoreboardCoverageTests(unittest.TestCase):
     def test_oracle_errors_are_reported(self):
         for change, diagnostic in (
             ("oracle-error", "ORACLE ERROR 0 oracle fixture failed"),
+            ("rust-error", "ORACLE ERROR 0 horizon: Rust fixture failed"),
             ("reload-error", "ORACLE ERROR 0 vanilla reload: reload fixture failed"),
         ):
             with self.subTest(change=change):
                 status, output, _ = self.run_fixture(change)
                 self.assertEqual(status, 1, output)
                 self.assertIn(diagnostic, output)
+
+    def test_coverage_failure_keeps_available_oracle_errors(self):
+        for change, filename, diagnostics in (
+            ("oracle-error-with-missing-vanilla", "vanilla.jsonl", ("ORACLE ERROR 0 oracle fixture failed",)),
+            ("both-errors-with-missing-rust", "rust.jsonl",
+             ("ORACLE ERROR 0 oracle fixture failed", "ORACLE ERROR 0 horizon: Rust fixture failed")),
+            ("reload-error-with-missing-reload", "vanilla-reload.jsonl",
+             ("ORACLE ERROR 0 vanilla reload: reload fixture failed",)),
+        ):
+            with self.subTest(change=change):
+                status, output, _ = self.run_fixture(change)
+                self.assertEqual(status, 1, output)
+                self.assertIn(f"{filename}: expected 3 cases, got 2", output)
+                self.assertNotIn("scoreboard parity ok", output)
+                for diagnostic in diagnostics:
+                    self.assertIn(diagnostic, output)
+
+    def test_early_exit_reports_horizon_error_after_five_vanilla_errors(self):
+        for change, coverage in (
+            ("late-rust-error", None),
+            ("late-rust-error-missing", "rust.jsonl: expected 7 cases, got 6"),
+            ("late-rust-error-reordered", "rust.jsonl: row 6: expected case 5, got 6"),
+        ):
+            with self.subTest(change=change):
+                status, output, _ = self.run_fixture(change, count=7)
+                self.assertEqual(status, 1, output)
+                for case in range(5):
+                    self.assertIn(f"ORACLE ERROR {case} vanilla fixture failed at case {case}", output)
+                self.assertIn("ORACLE ERROR 5 horizon: late Rust fixture failed", output)
+                if coverage:
+                    self.assertIn(coverage, output)
+
+    def test_completed_comparison_limits_oracle_error_details(self):
+        status, output, _ = self.run_fixture("many-vanilla-errors", count=7)
+        self.assertEqual(status, 1, output)
+        self.assertEqual(output.count("ORACLE ERROR "), 5, output)
+        self.assertIn("6 oracle errors", output)
 
     def test_rejects_nonpositive_count_before_using_engines(self):
         for count in (0, -1):

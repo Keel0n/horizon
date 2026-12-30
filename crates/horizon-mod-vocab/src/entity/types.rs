@@ -1237,6 +1237,36 @@ impl PlayerRef {
     pub fn uuid(self) -> u128 {
         self.uuid
     }
+    /// Side: server.
+    /// Entity boxes intersected by the player's view ray, nearest first, up to
+    /// `distance` blocks from their eyes. Block outlines stop the ray, and fluids
+    /// are ignored. The player is excluded. Candidates follow
+    /// [`LevelRef::ray_trace_entities`]; callers can filter the returned hits for
+    /// their own targeting rules.
+    ///
+    /// Returns an empty list when the ray finds no entity, or `None` when the
+    /// player or ray is unavailable (including unloaded columns) or `distance`
+    /// is outside `(0, 128]`. This uses the server's latest player pose.
+    pub fn gaze_hits(self, host: &dyn Host, distance: f64) -> Option<Vec<EntityRayHit>> {
+        if !distance.is_finite() || distance <= 0.0 || distance > 128.0 {
+            return None;
+        }
+        let player = self.entity();
+        let level = player.level(host)?;
+        let from = player.eye_position(host)?;
+        let end = player.pick(host, distance)?;
+        let mut hits = level.ray_trace_entities(host, from, end.location, 0.0, Some(player))?;
+        if !end.miss {
+            let block_distance = from
+                .into_iter()
+                .zip(end.location)
+                .map(|(start, end)| (end - start).powi(2))
+                .sum::<f64>()
+                .sqrt();
+            hits.retain(|hit| hit.distance < block_distance);
+        }
+        Some(hits)
+    }
     /// Runs every mod's `anvil_update` listeners for this player at `pos` with `inputs`'s
     /// inputs, baseline result and starting costs, in the same priority and dependency order
     /// as the vanilla anvil menu (`CommonHooks.onAnvilUpdate`).
@@ -1599,10 +1629,14 @@ mod apply_effect_tick_tests {
         impl crate::Host for World {}
         crate::impl_host_areas!(World);
 
+        #[derive(Default)]
+        struct Observations {
+            calls: AtomicUsize,
+            saw_present: AtomicBool,
+            saw_absent: AtomicBool,
+        }
         struct Listener {
-            calls: Arc<AtomicUsize>,
-            saw_present: Arc<AtomicBool>,
-            saw_absent: Arc<AtomicBool>,
+            observed: Arc<Observations>,
             present: EffectKey,
             absent: EffectKey,
         }
@@ -1611,41 +1645,33 @@ mod apply_effect_tick_tests {
                 &[Some(crate::HookId::ApplyEffectTick)]
             }
             fn apply_effect_tick(&self, _: &dyn crate::Host, event: &mut ApplyEffectTickEvent<'_>) {
-                self.calls.fetch_add(1, Ordering::SeqCst);
-                self.saw_present
+                self.observed.calls.fetch_add(1, Ordering::SeqCst);
+                self.observed
+                    .saw_present
                     .store(event.has_effect(self.present), Ordering::SeqCst);
-                self.saw_absent
+                self.observed
+                    .saw_absent
                     .store(event.has_effect(self.absent), Ordering::SeqCst);
             }
         }
 
         let present = EffectKey(1);
         let absent = EffectKey(2);
-        let owner_calls = Arc::new(AtomicUsize::new(0));
-        let other_calls = Arc::new(AtomicUsize::new(0));
-        let saw_present = Arc::new(AtomicBool::new(false));
-        let saw_absent = Arc::new(AtomicBool::new(true));
+        let owner = Arc::new(Observations {
+            saw_absent: AtomicBool::new(true),
+            ..Observations::default()
+        });
+        let other = Arc::new(Observations::default());
+        let listener = |observed| {
+            Box::new(Listener {
+                observed,
+                present,
+                absent,
+            })
+        };
         let mods = Arc::from([
-            crate::ModEntry::new(
-                "owner_mod",
-                Box::new(Listener {
-                    calls: owner_calls.clone(),
-                    saw_present: saw_present.clone(),
-                    saw_absent: saw_absent.clone(),
-                    present,
-                    absent,
-                }),
-            ),
-            crate::ModEntry::new(
-                "other_mod",
-                Box::new(Listener {
-                    calls: other_calls.clone(),
-                    saw_present: Arc::new(AtomicBool::new(false)),
-                    saw_absent: Arc::new(AtomicBool::new(false)),
-                    present,
-                    absent,
-                }),
-            ),
+            crate::ModEntry::new("owner_mod", listener(owner.clone())),
+            crate::ModEntry::new("other_mod", listener(other.clone())),
         ]);
         let holder = crate::LivingRef::new(crate::EntityRef::new(crate::WorldEpoch::new(1), 42));
         let mut changes = Vec::new();
@@ -1669,10 +1695,10 @@ mod apply_effect_tick_tests {
                 },
             );
         });
-        assert_eq!(owner_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(other_calls.load(Ordering::SeqCst), 0);
-        assert!(saw_present.load(Ordering::SeqCst));
-        assert!(!saw_absent.load(Ordering::SeqCst));
+        assert_eq!(owner.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(other.calls.load(Ordering::SeqCst), 0);
+        assert!(owner.saw_present.load(Ordering::SeqCst));
+        assert!(!owner.saw_absent.load(Ordering::SeqCst));
     }
 }
 
@@ -1842,6 +1868,22 @@ pub enum PlayerAction {
     },
 }
 
+/// Which parts of level simulation treat a connectionless player as present.
+/// All are off on a new fake. These choices never give it a connection, a
+/// player-data save, a place in the online roster or a vote on sleeping.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, horizon_mod_api_macros::Wire)]
+#[non_exhaustive]
+pub struct FakePlayerPresence {
+    /// Load and tick chunks around the fake at the server's view and simulation distances.
+    pub chunk_tickets: bool,
+    /// Count the fake in natural spawn ranges, attempts and mob caps.
+    pub natural_spawning: bool,
+    /// Count the fake when mobs measure their distance to the nearest player for despawning.
+    pub despawn_protection: bool,
+    /// Activate nearby monster spawner blocks and spawner minecarts.
+    pub spawners: bool,
+}
+
 /// Temporary state for [`PlayerRef::perform_action_scoped`]. The existing fake acts in
 /// survival with a fresh standing body, holding only `stack` in its main hand; its persistent
 /// body, items, look, secondary-use state and action timers are restored afterwards.
@@ -1994,6 +2036,16 @@ impl NoBackend for WantedPositionError {
     }
 }
 
+/// One objective on the server's saved scoreboard. A new objective with the same name is a
+/// different handle, even if a command removed and recreated it between two calls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, horizon_mod_api_macros::Wire)]
+#[wire(internal_field_layouts)]
+// exhaustive: the game alone constructs this handle
+pub struct ObjectiveRef {
+    pub(crate) epoch: WorldEpoch,
+    pub(crate) instance: u64,
+}
+
 /// A scoreboard team by name, as `team` and `add_team` return it. A handle resolves again on each call:
 /// it reads as `None` or `false` once the team is removed, and for a handle of an earlier open.
 #[derive(horizon_mod_api_macros::Wire)]
@@ -2041,6 +2093,34 @@ pub enum TeamColor {
     Yellow,
     /// `white`.
     White,
+}
+
+/// Who sees a team member's name tag (`Team.Visibility`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, horizon_mod_api_macros::Wire)]
+#[non_exhaustive]
+pub enum TeamNameTagVisibility {
+    /// `always`.
+    Always,
+    /// `never`.
+    Never,
+    /// `hideForOtherTeams`.
+    HideForOtherTeams,
+    /// `hideForOwnTeam`.
+    HideForOwnTeam,
+}
+
+/// A team's entity collision rule (`Team.CollisionRule`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, horizon_mod_api_macros::Wire)]
+#[non_exhaustive]
+pub enum TeamCollisionRule {
+    /// `always`.
+    Always,
+    /// `never`.
+    Never,
+    /// `pushOtherTeams`.
+    PushOtherTeams,
+    /// `pushOwnTeam`.
+    PushOwnTeam,
 }
 
 /// The colour a team has now, read with `TeamRef::color`.

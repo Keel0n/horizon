@@ -355,7 +355,7 @@ pub(super) mod tests {
              palette_cache: Option<Arc<SavedPaletteBudget>>| {
                 let encoding = Arc::new(Encoding {
                     provenance: false,
-                    registry,
+                    registry: registry.clone(),
                     biomes: Arc::clone(&biomes),
                     tables: None,
                     shape: LevelShape::OVERWORLD,
@@ -472,6 +472,7 @@ pub(super) mod tests {
                 LevelShape::OVERWORLD,
                 None,
                 SaveCaches {
+                    lists: Lists::All,
                     palettes: Some(&budget),
                     provenance: false,
                     block_entities: None,
@@ -486,6 +487,7 @@ pub(super) mod tests {
             LevelShape::OVERWORLD,
             None,
             SaveCaches {
+                lists: Lists::All,
                 palettes: Some(&budget),
                 provenance: false,
                 block_entities: None,
@@ -506,6 +508,7 @@ pub(super) mod tests {
             LevelShape::OVERWORLD,
             None,
             SaveCaches {
+                lists: Lists::All,
                 palettes: Some(&budget),
                 provenance: false,
                 block_entities: None,
@@ -549,6 +552,7 @@ pub(super) mod tests {
                     LevelShape::OVERWORLD,
                     None,
                     SaveCaches {
+                        lists: Lists::All,
                         palettes: Some(&save.section_palettes),
                         provenance: false,
                         block_entities: None,

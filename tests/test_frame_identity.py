@@ -50,7 +50,7 @@ def picture(width, height, depth):
 
 class CompareTests(unittest.TestCase):
     def setUp(self):
-        self.dir = Path(tempfile.mkdtemp())
+        self.dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
 
     def test_the_same_pixels_filtered_differently_are_identical(self):
         for depth in (8, 16):
@@ -105,7 +105,7 @@ class SessionCheckTests(unittest.TestCase):
     """A session that didn't do its job would pass as identical in both builds: the harness says so instead."""
 
     def setUp(self):
-        self.dir = Path(tempfile.mkdtemp())
+        self.dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.rows = picture(4, 4, 8)
 
     def shot(self, name, rows=None):
@@ -268,6 +268,22 @@ class SessionCheckTests(unittest.TestCase):
         self.assertEqual(identity.session_checks(self.dir, ['vanilla', 'oit']),
                          [f'vanilla.{missing}: screenshot missing'])
 
+    def test_every_yaw_is_wrapped(self):
+        # 🤖 Agent: 180 or 210 draws one of two pictures by chance (SCENES).
+        self.assertEqual({name: yaw for name, (_, _, _, yaw, _) in identity.SCENES.items() if not -180 <= yaw < 180}, {})
+
+    def test_a_crack_or_a_border_that_is_not_in_its_picture_is_reported(self):
+        for shade, (scene, plain) in enumerate(identity.FEATURES.items()):
+            for shown in (scene, plain):
+                self.shot(f'features.{shown}.png', [bytes((shade,)) * 12] * 4)
+        self.assertEqual(identity.session_checks(self.dir, ['features']), [
+            "features.crack: the same as wall: it wasn't drawn",
+            "features.crack_glass: the same as glass_wall: it wasn't drawn",
+            "features.border: the same as corner: it wasn't drawn"])
+        for scene in identity.FEATURES:
+            self.shot(f'features.{scene}.png', self.rows[::-1])
+        self.assertEqual(identity.session_checks(self.dir, ['features']), [])
+
     def test_the_visibility_buffer_line_stays_in_a_log_longer_than_400_lines(self):
         for scene in identity.SESSIONS['visbuffer'][2]:
             self.shot(f'visbuffer.{scene}.png')
@@ -286,7 +302,7 @@ class HdrGateTests(unittest.TestCase):
     """The HDR gates' arithmetic, against the standards and the shader's own checkpoints, and what they report."""
 
     def setUp(self):
-        self.dir = Path(tempfile.mkdtemp())
+        self.dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
 
     def test_pq_is_st_2084(self):
         # 🤖 Agent: SMPTE ST 2084's signal at 0, 100, 203 (ITU-R BT.2408's reference white, 58%), 1000 and 10 000 nits.
@@ -434,7 +450,7 @@ class HdrGateTests(unittest.TestCase):
 
 class ReliefPackTests(unittest.TestCase):
     def test_the_normal_maps_hold_the_heights_and_lean_down_their_slopes(self):
-        folder = Path(tempfile.mkdtemp()) / 'relief'
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'relief'
         identity.relief_pack(folder)
         width, height, bpp, raw, (depth, colour) = identity.read_png(
             folder / 'assets/minecraft/textures/block/stone_n.png')
@@ -455,7 +471,7 @@ class LookGateTests(unittest.TestCase):
     WIDTH, HEIGHT = 240, 64
 
     def setUp(self):
-        self.dir = Path(tempfile.mkdtemp())
+        self.dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
 
     def shots(self, changed=None, look=None):
         """Both sessions' shots of every scene, a flat grey; `changed` and `look` map (scene, kind) to the pack's and
@@ -549,14 +565,15 @@ class LookGateTests(unittest.TestCase):
         (self.dir / 'horizon_hdr.log').write_text('INFO shader pack horizon_hdr 1.0.0: Blocks, Entities in 9 ms\n')
         self.assertEqual(problems(), [])
 
-    def test_the_pack_is_not_drawn_without_the_look_it_is_held_to(self):
-        sessions = 'vanilla,horizon_hdr,float_dim,horizon_hdr_dim'
+    def test_no_session_is_drawn_without_the_one_it_is_held_to(self):
+        sessions = 'vanilla,horizon_hdr,float_dim,horizon_hdr_dim,oit,features_oit'
         with mock.patch.object(identity.sys, 'argv', ['tool', '--sessions', sessions]), \
                 mock.patch.object(identity, 'base_revision', side_effect=AssertionError('went on to its base')):
             with self.assertRaises(SystemExit) as stopped:
                 identity.main()
         self.assertEqual(stopped.exception.code,
-                         '--sessions leaves out a session another is held to: horizon_hdr needs float_hdr')
+                         '--sessions leaves out a session another is held to: horizon_hdr needs float_hdr, '
+                         'features_oit needs features')
 
 
 class BaseTests(unittest.TestCase):

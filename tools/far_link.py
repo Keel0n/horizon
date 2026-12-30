@@ -28,6 +28,7 @@ class Pipe(threading.Thread):
         self.room = max(64 * 1024, int(rate * delay)) if rate else 8 << 20
         self.cond = threading.Condition()
         self.done = False
+        self.failed = False
 
     def run(self):
         threading.Thread(target=self.read, daemon=True).start()
@@ -56,14 +57,18 @@ class Pipe(threading.Thread):
             except OSError:
                 with self.cond:
                     self.done = True
+                    self.failed = True
                     self.cond.notify_all()
                 break
             with self.cond:
                 self.queued -= len(data)
                 self.cond.notify_all()
-        for s in (self.src, self.dst):
+        # Forward a clean EOF after every queued byte, without ending the other pipe.
+        targets = (self.src, self.dst) if self.failed else (self.dst,)
+        how = socket.SHUT_RDWR if self.failed else socket.SHUT_WR
+        for s in targets:
             try:
-                s.shutdown(socket.SHUT_RDWR)
+                s.shutdown(how)
             except OSError:
                 pass
 
@@ -72,7 +77,11 @@ class Pipe(threading.Thread):
             try:
                 data = self.src.recv(65536)
             except OSError:
-                data = b''
+                with self.cond:
+                    self.failed = True
+                    self.done = True
+                    self.cond.notify_all()
+                return
             with self.cond:
                 if not data:
                     self.done = True
@@ -80,6 +89,8 @@ class Pipe(threading.Thread):
                     return
                 while self.queued >= self.room and not self.done:
                     self.cond.wait()
+                if self.done:
+                    return
                 self.queue.append((time.perf_counter() + self.delay, data))
                 self.queued += len(data)
                 self.cond.notify_all()

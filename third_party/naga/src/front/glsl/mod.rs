@@ -46,6 +46,12 @@ type Result<T> = core::result::Result<T, Error>;
 // for more passes its own limit to `parse_with_nesting_limit`.
 const NESTING_LIMIT: u16 = 32;
 
+// Every function starts with an expression for each global variable before it, so
+// a shader of many of both takes their product in time and memory. This is the
+// most of these a shader may take; one of 500 functions and 500 globals takes an
+// eighth of it.
+const FUNCTION_GLOBALS_LIMIT: u32 = 1 << 21;
+
 #[derive(Clone, Copy, Debug, Default)]
 struct Nesting(u16);
 
@@ -201,9 +207,17 @@ pub struct Frontend {
 
     errors: Vec<Error>,
     nesting: Nesting,
+    /// How many of `FUNCTION_GLOBALS_LIMIT` are taken.
+    function_globals: core::cell::Cell<u32>,
 
     /// Globals and struct fields accessed by atomic functions, whose types become atomic.
     atomic_upgrades: crate::front::atomic_upgrade::Upgrades,
+
+    /// In-memory block member types against the declared value types they
+    /// were laid out from, recorded by `offset::calculate_offset`. Whole
+    /// loads of a rewritten type (padded strides, two-row std140 matrices
+    /// stored as column arrays) are rebuilt into the declared type.
+    block_value_types: FastHashMap<Handle<Type>, Handle<Type>>,
 }
 
 impl Frontend {
@@ -215,7 +229,9 @@ impl Frontend {
         self.global_variables.clear();
         self.entry_args.clear();
         self.layouter.clear();
+        self.function_globals.set(0);
         self.atomic_upgrades = Default::default();
+        self.block_value_types.clear();
     }
 
     /// Parses a shader either outputting a shader [`Module`] or a list of

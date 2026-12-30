@@ -12,7 +12,7 @@ impl ItemEntity {
         &mut self,
         world: &World,
         facts: &BlockFacts,
-        collision: &BlockCollisionRegistry<'_>,
+        collision: &BlockCollisionRegistry,
         no_physics: bool,
         heights: (f64, f64),
         entity_boxes: &[Aabb],
@@ -44,7 +44,7 @@ impl ItemEntity {
         &mut self,
         world: &World,
         facts: &BlockFacts,
-        collision: &BlockCollisionRegistry<'_>,
+        collision: &BlockCollisionRegistry,
         no_physics: bool,
         escape_speed: Option<f32>,
         (water_height, lava_height): (f64, f64),
@@ -56,7 +56,7 @@ impl ItemEntity {
         self.ticks += 1;
         self.previous = self.position;
         self.tick_pickup_delay();
-        let prior_fall = self.fall_distance;
+        let mut prior_fall = self.fall_distance;
         let old_velocity = self.velocity;
         // Entity.updateInWaterStateAndDoFluidPushing: touching water resets the fall.
         if water_height > 0.0 {
@@ -70,7 +70,14 @@ impl ItemEntity {
             // ItemEntity.setUnderLavaMovement: 0.95F, 5.0E-4F, 0.06F.
             self.set_fluid_movement(0.95_f32);
         } else {
-            self.velocity.y -= self.get_gravity();
+            self.velocity = crate::entity_rules::velocity_with_gravity(
+                context,
+                self.id,
+                "minecraft:item",
+                self.position,
+                self.velocity,
+                self.get_gravity(),
+            );
         }
         // ItemEntity.tick: out of a block placed on it after gravity, so the
         // escape's 0.75 scales the fallen vertical speed (#12018).
@@ -91,10 +98,17 @@ impl ItemEntity {
             let scene = || SceneCollisions {
                 world,
                 binding: collision,
-                subject: Some(crate::collisions::PowderSnowSubject {
-                    fall_distance: self.fall_distance,
-                    ..Default::default()
-                }),
+                subject: Some(
+                    crate::collisions::PowderSnowSubject {
+                        fall_distance: self.fall_distance,
+                        ..Default::default()
+                    }
+                    .with_walkable(
+                        context,
+                        self.id,
+                        crate::motion::powder_snow_walkable,
+                    ),
+                ),
             };
             let from = self.position;
             let wanted = self.velocity;
@@ -112,6 +126,7 @@ impl ItemEntity {
                 return ItemStep {
                     old_velocity,
                     prior_fall,
+                    touched_water: false,
                     vertical_contact: None,
                     movement: None,
                     landed: None,
@@ -129,9 +144,9 @@ impl ItemEntity {
                 // scales this move once and stops it.
                 if self.stuck.length_squared() > 1.0e-7 {
                     wanted = wanted.multiply(self.stuck);
-                    self.stuck = Vec3::ZERO;
                     self.velocity = Vec3::ZERO;
                 }
+                self.stuck = Vec3::ZERO;
                 // `Entity.collide`: the entities that `canBeCollidedWith` the item stop it
                 // too (a boat, a shulker, a happy ghast held still; not a minecart), and
                 // so does the world border (`Entity.collectAllColliders`).
@@ -161,6 +176,7 @@ impl ItemEntity {
             }
             let mut landed = None;
             let mut vertical_contact = None;
+            let mut touched_water = water_height > 0.0;
             if !no_physics {
                 if wanted.y != 0.0
                     || context.side() == horizon_world::native_load_context::LoopSide::Server
@@ -179,10 +195,34 @@ impl ItemEntity {
                 if moved.y != wanted.y {
                     vertical_contact = Some(self.vertical_contact(world, facts, blocks));
                 }
-                // Entity.checkFallDamage: the move's drop counts out of water, and a landing
-                // hands the whole fall to the block below (`getOnPosLegacy`).
-                if water_height <= 0.0 && moved.y < 0.0 {
-                    self.fall_distance -= f64::from(moved.y as f32);
+                // The caller needs the landing before it resumes block effects.
+                // makeStuckInBlock clears the old fall before this drop counts.
+                if self.on_ground
+                    && prior_fall != 0.0
+                    && self.stuck_multiplier(world, facts).is_some()
+                {
+                    prior_fall = 0.0;
+                    self.fall_distance = 0.0;
+                }
+                let dy = self.position.y - from.y;
+                if !touched_water && (dy < 0.0 || self.fall_distance != 0.0) {
+                    let dims = crate::pose::Dimensions::from_array(self.dims());
+                    let movement = horizon_world::entity_move::MovementRecord {
+                        from,
+                        to: self.position,
+                        original: applied.then_some(wanted),
+                    };
+                    touched_water = crate::block_contact::FallBreak::touches_water(
+                        world,
+                        facts,
+                        movement,
+                        |at| dims.bounds(at),
+                    );
+                }
+                if touched_water {
+                    self.fall_distance = 0.0;
+                } else if dy < 0.0 {
+                    self.fall_distance -= dy;
                 }
                 if self.on_ground {
                     if self.fall_distance > 0.0 {
@@ -234,19 +274,30 @@ impl ItemEntity {
                 movement: Some(wanted),
                 landed,
                 prior_fall,
+                touched_water,
                 fall_move: (!no_physics).then_some((from, moved, applied)),
             };
         }
-        // applyEffectsFromBlocksForLastMovements: still lift/drag while idle.
+        // applyEffectsFromBlocksForLastMovements still checks the ground,
+        // including on a newly loaded item's first idle tick.
+        let mut landed = None;
         if !no_physics {
             self.slime_step_on(world, facts, blocks);
+            if self.fall_distance > 0.0 {
+                landed = Some((
+                    self.vertical_contact(world, facts, blocks),
+                    self.fall_distance,
+                ));
+            }
+            self.fall_distance = 0.0;
         }
         ItemStep {
             old_velocity,
-            landed: None,
+            landed,
             vertical_contact: None,
             movement: None,
             prior_fall,
+            touched_water: false,
             fall_move: None,
         }
     }
@@ -292,14 +343,21 @@ impl ItemEntity {
                     horizon_world::entity_move::scale_by_block_speed(self.velocity, factor);
             }
             self.apply_honey_slide(world, facts);
-            self.stuck = match self.stuck_multiplier(world, facts) {
-                // Entity.makeStuckInBlock resets the fall.
-                Some(stuck) => {
-                    self.fall_distance = 0.0;
-                    stuck
-                }
-                None => Vec3::ZERO,
-            };
+            // Entity.move already consumed the previous multiplier. A later
+            // makeStuckInBlock overrides stepOn, but empty air must not clear it.
+            if let Some(stuck) = self.stuck_multiplier(world, facts) {
+                // Keep the drop recorded after makeStuckInBlock. A landing
+                // or water still zeroes the whole fall.
+                self.fall_distance = if self.on_ground || step.touched_water {
+                    0.0
+                } else {
+                    (-step.fall_dy()).max(0.0)
+                };
+                self.stuck = stuck;
+            } else if no_physics {
+                // A move out of an obstruction ran no step parts.
+                self.stuck = Vec3::ZERO;
+            }
         }
     }
 }

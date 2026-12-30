@@ -106,13 +106,14 @@ def main():
     args.out.mkdir(parents=True, exist_ok=True)
     archive = args.out / f'{name}.tar.gz'
     with tarfile.open(archive, 'w:gz', compresslevel=1) as tar:
-        tar.add(args.binary, 'horizon/horizon-client')
+        # Archive the selected executable's contents, not a link into this machine.
+        tar.add(args.binary.resolve(strict=True), 'horizon/horizon-client')
         tar.add(ROOT / 'LICENSE', 'horizon/LICENSE')
         tar.add(ROOT / 'LICENSES', 'horizon/LICENSES')  # the GPL text the LGPL needs beside it (section 4b)
         tar.add(ROOT / 'THIRD_PARTY_NOTICES.md', 'horizon/THIRD_PARTY_NOTICES.md')
         ctl = lab.binary(args.binary.parent, 'horizon-ctl')  # built with --bins: scripts and agents play through it
         if ctl.is_file():
-            tar.add(ctl, 'horizon/horizon-ctl')
+            tar.add(ctl.resolve(strict=True), 'horizon/horizon-ctl')
         add_bytes(tar, 'horizon/horizon.sh', LAUNCHER.replace('@MINECRAFT@', lab.VERSION).encode(), 0o755)
         tar.add(ROOT / 'docs/media/icon-256.png', 'horizon/horizon.png')
         add_bytes(tar, 'horizon/README.txt', README.format(version=version, commit=commit, platform=plat).encode())

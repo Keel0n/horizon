@@ -194,7 +194,16 @@ impl LivingAirWorld for MotionWorld<'_, '_, '_> {
         self.player.was_in_powder_snow
     }
     fn can_walk_powder_snow(&mut self) -> Result<bool> {
-        Ok(self.player.leather_boots)
+        let mut can_walk = self.player.leather_boots;
+        if let Some(pos) = self.player.powder_snow_contact {
+            crate::motion::powder_snow_walkable(
+                self.loop_context,
+                self.player.entity_id as u32,
+                pos,
+                &mut can_walk,
+            );
+        }
+        Ok(can_walk)
     }
     fn levitation_amplifier(&mut self) -> Result<Option<i32>> {
         Ok(self.player.status.levitation)
@@ -209,6 +218,21 @@ impl LivingAirWorld for MotionWorld<'_, '_, '_> {
     }
     fn effective_gravity(&mut self) -> Result<f64> {
         living_motion::effective_gravity(self)
+    }
+    fn redirected_gravity(&self, gravity: f64) -> Option<Vec3> {
+        // Player.travel restores vertical motion during creative flight. A
+        // sideways acceleration would escape that restore and steer the flyer.
+        let p = &*self.player;
+        if p.flying || p.spectator || p.is_passenger {
+            return None;
+        }
+        crate::entity_rules::gravity_override(
+            self.loop_context,
+            p.entity_id as u32,
+            || "minecraft:player",
+            p.position,
+            gravity,
+        )
     }
     fn y(&self) -> f64 {
         self.player.position.y

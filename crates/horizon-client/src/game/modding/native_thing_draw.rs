@@ -174,6 +174,20 @@ pub(in crate::game) fn post_listened() -> bool {
     LISTENED.get().1
 }
 
+/// Whether `render_non_living_post` is still to be asked about entity `id`.
+pub(in crate::game) fn post_awaits(id: u32) -> bool {
+    DRAWN.with_borrow(|drawn| drawn.as_ref().is_some_and(|d| d.state.id == id))
+}
+
+/// Gives what entity `id`'s post hook draws the outline its drawer resolved after the pre hook.
+pub(in crate::game) fn outline_post(id: u32, rgb: u32) {
+    DRAWN.with_borrow_mut(|drawn| {
+        if let Some(drawn) = drawn.as_mut().filter(|d| d.state.id == id) {
+            drawn.draw.outline = Some(rgb);
+        }
+    });
+}
+
 impl Game<'_> {
     /// Asks the mods' `render_non_living_pre` about the entity a drawer is about to draw, `thing`,
     /// which is made only when a mod listens. False when one canceled it: the drawer leaves it
@@ -448,7 +462,7 @@ mod tests {
         let log = with_hider("minecraft:oak_boat", |game| {
             boats(game, &["oak", "spruce"], 4.0);
             assert_eq!(frame(game), spruce + 3 * QUAD);
-            assert_eq!(game.entity_shadow_casters(1.0).len(), 1);
+            assert_eq!(game.entity_shadow_casters(1.0).count(), 1);
         });
         assert_eq!(
             log,
@@ -504,7 +518,7 @@ mod tests {
             game.glowing_vertices.get_mut().clear();
             let mut out = whole_frame(game);
             let glowing = game.glowing_vertices.get_mut().len();
-            let casters = game.entity_shadow_casters(1.0).len();
+            let casters = game.entity_shadow_casters(1.0).count();
             let item = out.split_off(flames.len()).len();
             // The flames come first in the frame, whoever listens.
             let shown = out.as_chunks::<4>().0.iter();

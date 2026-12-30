@@ -84,7 +84,9 @@ def parse_snbt(text):
         if token == '{':
             out = {}
             while tokens[pos] != '}':
-                key = tokens[pos].strip('"\'')
+                key = tokens[pos]
+                if key[0] in ('"', "'") and key[-1] == key[0]:
+                    key = key[1:-1]  # remove the delimiter, not the key's own quote characters
                 assert tokens[pos + 1] == ':', text
                 pos += 2
                 out[key] = value()
@@ -175,6 +177,8 @@ def compare(vanilla, rust, stale=None, excused=None):
             elif excused is not None:
                 excused.add(entry["id"])
         return kept
+    if vanilla.get('state') != rust.get('state'):  # `block_states`: a difference names the block's place in the box
+        return diff(vanilla.get('state'), rust.get('state'))
     kind = harness.compare(vanilla, rust)
     return [(f'<{kind}>', harness.render(vanilla)[:300], harness.render(rust)[:300])] if kind else []
 
@@ -235,16 +239,21 @@ def stack_command(step, pos):
     raise ValueError(how)
 
 
-def sync_op(seed, slot):
+def sync_op(scenario, slot):
     """Both engines' randoms from one state; entity ids are unique in a batch, the same modulo 4 in every slot."""
-    return {'op': 'sync_randoms', 'uniquifier': seed, 'entity_id': 10_000_000 + 10_000 * slot, 'level_seed': seed}
+    seed = scenario['seed']
+    op = {'op': 'sync_randoms', 'uniquifier': seed, 'entity_id': 10_000_000 + 10_000 * slot, 'level_seed': seed}
+    if scenario['family'] == 'player':
+        op['player_seed'] = seed  # what the player throws draws from the player's own random
+    return op
 
 
 STEP_KINDS = frozenset({
     'summon', 'block', 'stack', 'cmd', 'tick', 'dispense', 'sync', 'reload',
     'read_entity', 'read_near', 'read_block',
+    'use', 'break', 'interact', 'click', 'close', 'states', 'read_player',  # the player's (parity_fuzz_player)
 })
-SCENARIO_KEYS = frozenset({'family', 'seed', 'steps', 'player_at'})
+SCENARIO_KEYS = frozenset({'family', 'seed', 'steps', 'player_at', 'look'})
 DEFAULT_CORPUS_DIR = ROOT / 'tools' / 'fuzz_corpus'
 
 
@@ -257,6 +266,9 @@ def render(scenario, slot, *, resync_slots=None):
     def at(offset):
         return f'{x0 + offset[0]} {y0 + offset[1]} {z0 + offset[2]}'
 
+    def place(offset):
+        return [x0 + offset[0], y0 + offset[1], z0 + offset[2]]
+
     def cmd(text, step, record=True):
         op = {'op': 'cmd', 'cmd': text, 'step': step}
         if not record:
@@ -265,16 +277,15 @@ def render(scenario, slot, *, resync_slots=None):
 
     chunk_x, chunk_z = x0 >> 4, z0 >> 4
     chunk = [[chunk_x, chunk_z]]
-    seed = scenario['seed']
     ops = [cmd(f'/forceload add {x0} {z0}', -1, False), {'op': 'wait_chunks', 'chunks': chunk},
            cmd(f'/fill {x0} {y0 - 1} {z0} {x0 + 15} {y0 - 1} {z0 + 15} minecraft:stone', -1, False),
-           sync_op(seed, slot)]
+           sync_op(scenario, slot)]
     player_at = scenario.get('player_at')
     if player_at is not None:
         # A survival player can be targeted. Resistance keeps repeated scenarios from depleting their health.
         ops += [cmd('/gamemode survival @a', -1, False),
                 cmd('/effect give @a minecraft:resistance 10 4 true', -1, False),
-                cmd(f'/tp @a {at(player_at)}', -1, False)]
+                cmd(f'/tp @a {at(player_at)}' + ''.join(f' {angle}' for angle in scenario.get('look') or ()), -1, False)]
     for i, step in enumerate(scenario['steps']):
         kind = step['k']
         if kind == 'summon':
@@ -305,7 +316,7 @@ def render(scenario, slot, *, resync_slots=None):
         elif kind == 'sync':
             # A second sync at the tick a redstone dispenser fires: the ticks since the scenario's own sync leave
             # the engines' randoms apart, so the fire would draw different values (#16834).
-            ops.append(sync_op(seed, next(resync_slots)))
+            ops.append(sync_op(scenario, next(resync_slots)))
         elif kind == 'reload':
             summoned = [uuid_text(uuid_words(slot, s['n'])) for s in scenario['steps'][:i] if s['k'] == 'summon']
             # `allow_chunk_io`: the oracle's ticks have no spare time by default, so `ChunkMap.processUnloads` would
@@ -330,8 +341,27 @@ def render(scenario, slot, *, resync_slots=None):
         elif kind == 'read_block':
             path = f' {step["path"]}' if step.get('path') else ''
             ops.append({**cmd(f'/data get block {at(step["at"])}{path}', i), 'read': True})
+        elif kind == 'read_player':
+            ops.append({**cmd(f'/data get entity @s {step["path"]}', i), 'read': True})
+        elif kind == 'states':
+            ops.append({'op': 'block_states', 'from': place(step['from']), 'to': place(step['to']), 'step': i, 'read': True})
+        elif kind == 'use':
+            ops.append({'op': 'use_block', 'pos': place(step['at']), 'face': step['face'], 'cursor': step['cursor']})
+        elif kind == 'break':
+            ops.append({'op': 'break', 'pos': place(step['at'])})
+        elif kind == 'interact':
+            ops.append({'op': 'entity_interact', 'uuid': uuid_text(uuid_words(slot, step['n'])), 'at': step['at']})
+        elif kind == 'click':
+            ops.append({'op': 'menu_click', 'slot': step['slot'], 'button': step['button'], 'input': step['input']})
+        elif kind == 'close':
+            ops.append({'op': 'close_menu'})
         else:
             raise ValueError(kind)
+    if scenario['family'] == 'player':
+        # The next scenario's player starts with nothing: no open menu, vehicle, items or experience.
+        ops += [{'op': 'close_menu'}, cmd('/ride @s dismount', -1, False), cmd('/clear @s', -1, False),
+                cmd('/item fill entity @s enderchest.* with minecraft:air', -1, False),
+                cmd('/experience set @s 0 levels', -1, False), cmd('/experience set @s 0 points', -1, False)]
     if player_at is not None:
         ops += [cmd('/gamemode creative @a', -1, False),
                 cmd('/effect clear @a minecraft:resistance', -1, False),
@@ -403,6 +433,9 @@ class Runner:
                                 env={**os.environ, 'HORIZON_HARNESS_TIMEOUT': str(30 * len(scenarios) + 600)})
         (batch / 'harness.log').write_text(result.stdout + result.stderr, encoding='utf-8')
         if result.returncode:
+            unknown = re.search(r'command harness: unknown op \w+', result.stdout + result.stderr)
+            if unknown:  # not a finding: this binary is older than the scenario's steps
+                sys.exit(f'{unknown[0]}: build the game from the commit of these tools')
             if len(scenarios) == 1:
                 return [{'crash': (result.stdout + result.stderr)[-2000:]}]
             half = len(scenarios) // 2  # find the scenario that stops the run
@@ -415,14 +448,14 @@ class Runner:
         for scenario, ops in zip(scenarios, rendered):
             entry = {'failures': [], 'invalid': None, 'refused': None, 'reads': [], 'stale': set(), 'excused': set()}
             for op in ops:
-                if op['op'] != 'cmd' or op.get('record') is False:
+                if not harness.records(op):
                     continue
                 vanilla, rust = records[0][position], records[1][position]
                 position += 1
                 step = scenario['steps'][op['step']]
                 if step.get('setup') and not any(result[0] for result in vanilla['results']):
                     # Not invalid: a setup Horizon accepts and vanilla refuses is a difference, compared below.
-                    entry['refused'] = op['cmd']
+                    entry['refused'] = vanilla['cmd']
                 if op.get('guard'):
                     invalid, failure = witness(scenario['family'], op, vanilla, rust)
                     if invalid:
@@ -431,14 +464,14 @@ class Runner:
                         entry['failures'].append(failure)
                     continue
                 if op.get('read'):
-                    entry['reads'].append((op['cmd'], vanilla, rust))
+                    entry['reads'].append((vanilla['cmd'], vanilla, rust))
                 differences = compare(vanilla, rust, entry['stale'], entry['excused'])
                 if differences:
-                    what = subject(scenario, step) if op.get('read') else step.get('subject') or op['cmd'].split()[0]
+                    what = subject(scenario, step) if op.get('read') else step.get('subject') or vanilla['cmd'].split()[0]
                     reloaded = any(s['k'] == 'reload' for s in scenario['steps'][:op['step']])
                     first = normalise(differences[0][0])
                     entry['failures'].append((f'{scenario["family"]}|{what}|{"reloaded" if reloaded else "live"}|{first}',
-                                              op['cmd'], differences))
+                                              vanilla['cmd'], differences))
             out.append(entry)
         assert position == len(records[0]) == len(records[1]), (position, len(records[0]), len(records[1]))
         return out
@@ -516,7 +549,7 @@ def runnable(scenario):
     """A candidate still reads something, and activates a dispenser only where one was placed."""
     steps = scenario['steps']
     placed = {tuple(s['at']) for s in steps if s['k'] == 'block' and s['block'].startswith('dispenser')}
-    return (any(s['k'].startswith('read') for s in steps)
+    return (any(s['k'] == 'states' or s['k'].startswith('read') for s in steps)
             and all(tuple(s['at']) in placed for s in steps if s['k'] == 'dispense'))
 
 
@@ -576,6 +609,11 @@ def validate_scenario(scenario):
         if (not isinstance(player_at, list) or len(player_at) != 3
                 or any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in player_at)):
             raise ValueError('scenario player_at must be a 3-number list')
+    look = scenario.get('look')
+    if look is not None:
+        if (not isinstance(look, list) or len(look) != 2
+                or any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in look)):
+            raise ValueError('scenario look must be a yaw and a pitch')
     return scenario
 
 
@@ -584,8 +622,7 @@ def strip_scenario(scenario):
     if not isinstance(scenario, dict):
         raise ValueError('scenario must be a JSON object')
     clean = {k: scenario[k] for k in ('family', 'seed', 'steps') if k in scenario}
-    if 'player_at' in scenario and scenario['player_at'] is not None:
-        clean['player_at'] = scenario['player_at']
+    clean.update({k: scenario[k] for k in ('player_at', 'look') if scenario.get(k) is not None})
     return validate_scenario(clean)
 
 
@@ -732,6 +769,14 @@ SMOKE = [{'family': 'smoke', 'seed': 1, 'steps': [
     {'k': 'reload'}, {'k': 'read_block', 'at': [7, 0, 7]}, {'k': 'read_entity', 'n': 0}]}]
 
 
+def found_something(record):
+    """Whether a read reached what it looks at. A read of a whole block or entity, and a count of one, give the
+    result 1; a read of one path gives the value or its size, and a box of states has no result."""
+    if 'state' in record:
+        return bool(record['state'])
+    return record['results'][:1] == [[True, 1]] or read_data(record) is not None
+
+
 def main(argv=None, runner_factory=Runner):
     try:
         from . import parity_fuzz_scenarios as families
@@ -769,7 +814,7 @@ def main(argv=None, runner_factory=Runner):
             sys.exit(1)
         return
     if args.smoke or args.replay:
-        scenarios = SMOKE if args.smoke else load_scenarios(args.replay)
+        scenarios = SMOKE + families.parity_fuzz_player.SMOKE if args.smoke else load_scenarios(args.replay)
     else:
         families.parity_fuzz_data.EDGES = not args.ordinary
         families.prepare(args.family, runner, work)
@@ -782,7 +827,7 @@ def main(argv=None, runner_factory=Runner):
     print(f'{len(scenarios)} scenarios: {len(failing)} diverge, {len(invalid)} invalid, vanilla refused the setup of '
           f'{len(refused)}', flush=True)
     if args.smoke:
-        empty = [cmd for r in results for cmd, vanilla, _ in r.get('reads', []) if vanilla['results'][:1] != [[True, 1]]]
+        empty = [cmd for r in results for cmd, vanilla, _ in r.get('reads', []) if not found_something(vanilla)]
         if failing or invalid or empty:
             sys.exit(f'smoke scenarios diverge: {[s["seed"] for s, _ in failing]} invalid: {invalid} '
                      f'empty reads: {empty}; see {work}')

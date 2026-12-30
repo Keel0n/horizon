@@ -267,7 +267,7 @@ mod tests {
             return;
         }
 
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::runtime_leases::real_tempdir();
         let data = root.path().join("data");
         let install = data.join("target/fast");
         std::fs::create_dir_all(&install).unwrap();
@@ -483,7 +483,7 @@ mod tests {
         if crate::runtime_leases::isolated_test() {
             return;
         }
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::runtime_leases::real_tempdir();
         let install = root.path().join("versions/game");
         std::fs::create_dir_all(&install).unwrap();
         std::fs::write(install.join(".installed"), b"").unwrap();
@@ -675,7 +675,7 @@ mod tests {
         if crate::runtime_leases::isolated_test() {
             return;
         }
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::runtime_leases::real_tempdir();
         let install = root.path().join("install");
         std::fs::create_dir(&install).unwrap();
         std::fs::write(install.join(".installed"), b"").unwrap();

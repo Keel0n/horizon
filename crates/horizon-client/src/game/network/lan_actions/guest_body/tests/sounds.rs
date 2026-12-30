@@ -384,3 +384,229 @@ fn a_guests_step_on_an_overridden_block_is_heard_with_the_mods_sound() {
         );
     });
 }
+
+/// A block and the properties that differ from its default state.
+type Placed = (&'static str, &'static [(&'static str, &'static str)]);
+
+/// Puts `block` at `pos`, with no update to the blocks around it.
+fn put(g: &mut Game<'_>, pos: [i32; 3], (name, props): Placed) {
+    let state = g.pack.assets.registry.default_state(name).unwrap();
+    let state = g.with_props(state, props).unwrap();
+    g.world.set(pos[0], pos[1], pos[2], state).unwrap();
+}
+
+/// What `scene`'s two players, the clicker first, are sent when it uses `block`
+/// with `held`, `beside` being the blocks next to it and above that.
+fn click(
+    (g, clicker, other): &mut (Game<'_>, mpsc::Receiver<Out>, mpsc::Receiver<Out>),
+    block: Placed,
+    beside: [Placed; 2],
+    held: Option<&str>,
+    sneaking: bool,
+) -> [Vec<String>; 2] {
+    let y = FLOOR + 1;
+    put(g, [8, y, 11], block);
+    put(g, [7, y, 11], beside[0]);
+    put(g, [7, y + 1, 11], beside[1]);
+    // Where a piston or a placed block of the click before may be.
+    for x in [6, 9] {
+        put(g, [x, y, 11], ("minecraft:air", &[]));
+    }
+    g.lan.as_mut().unwrap().hub.guests.update(0, |guest| {
+        guest.sneaking = sneaking;
+        guest.inventory[guest.selected] =
+            held.map(|item| horizon_client::items::ItemStack::new(item, 1));
+        let used = play::UseItemOn {
+            hand: 0,
+            pos: [8, y, 11],
+            face: 5,
+            cursor: [1.0, 0.5, 0.5],
+            inside: false,
+            world_border: false,
+            sequence: 1,
+        };
+        guest
+            .inbox
+            .push_back(InboxItem::Packet(S::UseItemOn(used), None));
+    });
+    sounds(g, clicker);
+    sounds(g, other);
+    g.tick_lan_packets();
+    g.with_level(|b, level, ticks| b.run_block_events(level, ticks));
+    g.process_level_events().unwrap();
+    g.tick_lan(false);
+    [clicker, other].map(|rx| {
+        let mut names: Vec<_> = sounds(g, rx)
+            .into_iter()
+            .map(|heard| heard.name.trim_start_matches("minecraft:").to_owned())
+            .collect();
+        names.sort();
+        names
+    })
+}
+
+/// `Level.playSound(player, ...)` leaves the player out, whose own client plays the
+/// sound: a button's, a comparator's and a hand-opened door's. `playSound(null, ...)`
+/// goes to everybody: a lever's (`LeverBlock.useWithoutItem` pulls with a null
+/// player), a cauldron's, and whatever the click sets off around the block.
+#[test]
+#[ignore = "daily"]
+fn a_clicker_is_sent_only_the_sounds_its_own_client_does_not_play() {
+    const AIR: Placed = ("minecraft:air", &[]);
+    const ALONE: [Placed; 2] = [AIR, AIR];
+    const WIRE: [Placed; 2] = [("minecraft:redstone_wire", &[]), AIR];
+    const FLOOR_FACE: &[(&str, &str)] = &[("face", "floor")];
+    const LEVER: Placed = ("minecraft:lever", FLOOR_FACE);
+    const OAK_BUTTON: Placed = ("minecraft:oak_button", FLOOR_FACE);
+    const GATE: Placed = ("minecraft:oak_fence_gate", &[]);
+    const DOOR: Placed = ("minecraft:oak_door", &[]);
+    let iron_door = [
+        ("minecraft:iron_door", &[][..]),
+        ("minecraft:iron_door", &[("half", "upper")][..]),
+    ];
+    let oak_door = [DOOR, ("minecraft:oak_door", &[("half", "upper")])];
+    let piston = [("minecraft:piston", &[("facing", "west")][..]), AIR];
+    let note_block = [("minecraft:note_block", &[][..]), AIR];
+    // The block, what is beside it, the item used, whether the clicker sneaks, the sound
+    // the clicker's own client plays, and the sounds the server sends everybody.
+    type Row<'a> = (
+        Placed,
+        [Placed; 2],
+        Option<&'a str>,
+        bool,
+        &'a [&'a str],
+        &'a [&'a str],
+    );
+    let lever: &[&str] = &["block.lever.click"];
+    let button: &[&str] = &["block.wooden_button.click_on"];
+    let comparator: &[&str] = &["block.comparator.click"];
+    let rows: &[Row<'_>] = &[
+        (LEVER, ALONE, None, false, &[], lever),
+        (LEVER, WIRE, None, false, &[], lever),
+        (OAK_BUTTON, ALONE, None, false, button, &[]),
+        (OAK_BUTTON, WIRE, None, false, button, &[]),
+        (
+            ("minecraft:stone_button", FLOOR_FACE),
+            WIRE,
+            None,
+            false,
+            &["block.stone_button.click_on"],
+            &[],
+        ),
+        (
+            ("minecraft:comparator", &[]),
+            ALONE,
+            None,
+            false,
+            comparator,
+            &[],
+        ),
+        (
+            ("minecraft:comparator", &[("facing", "east")]),
+            WIRE,
+            None,
+            false,
+            comparator,
+            &[],
+        ),
+        (
+            OAK_BUTTON,
+            iron_door,
+            None,
+            false,
+            button,
+            &["block.iron_door.open"],
+        ),
+        (
+            OAK_BUTTON,
+            oak_door,
+            None,
+            false,
+            button,
+            &["block.wooden_door.open"],
+        ),
+        (
+            OAK_BUTTON,
+            piston,
+            None,
+            false,
+            button,
+            &["block.piston.extend"],
+        ),
+        (
+            OAK_BUTTON,
+            note_block,
+            None,
+            false,
+            button,
+            &["block.note_block.harp"],
+        ),
+        (GATE, ALONE, None, false, &["block.fence_gate.open"], &[]),
+        (GATE, WIRE, None, false, &["block.fence_gate.open"], &[]),
+        (
+            ("minecraft:oak_trapdoor", &[]),
+            WIRE,
+            None,
+            false,
+            &["block.wooden_trapdoor.open"],
+            &[],
+        ),
+        (
+            GATE,
+            ALONE,
+            Some("minecraft:redstone_block"),
+            true,
+            &["block.metal.place"],
+            &["block.fence_gate.open"],
+        ),
+        (
+            ("minecraft:cauldron", &[]),
+            ALONE,
+            Some("minecraft:water_bucket"),
+            false,
+            &[],
+            &["item.bucket.empty"],
+        ),
+        (
+            ("minecraft:sweet_berry_bush", &[("age", "3")]),
+            ALONE,
+            None,
+            false,
+            &[],
+            &["block.sweet_berry_bush.pick_berries"],
+        ),
+        (
+            ("minecraft:composter", &[("level", "8")]),
+            ALONE,
+            None,
+            false,
+            &[],
+            &["block.composter.empty"],
+        ),
+        (
+            ("minecraft:candle", &[("lit", "true")]),
+            ALONE,
+            None,
+            false,
+            &[],
+            &["block.candle.extinguish"],
+        ),
+    ];
+    let mut scene = scene();
+    walk_to(&mut scene.0, 10.5);
+    // Clear of the two players' ids: a harvest drops items.
+    scene.0.next_entity = 100;
+    let mut wrong = Vec::new();
+    for &(block, beside, held, sneaking, own, sent) in rows {
+        let mut everything = [own, sent].concat();
+        everything.sort();
+        let [clicker, other] = click(&mut scene, block, beside, held, sneaking);
+        if clicker != sent || other != everything {
+            wrong.push(format!(
+                "{} beside {}: the clicker is sent {clicker:?}, not {sent:?}; the other {other:?}, not {everything:?}",
+                block.0, beside[0].0
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

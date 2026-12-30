@@ -214,7 +214,7 @@ fn routed_lifetime(stop: bool) {
             .spawn()
             .unwrap(),
     );
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let deadline = std::time::Instant::now() + super::ANSWER + std::time::Duration::from_secs(5);
     while !data.join("routed-ready").exists() {
         assert!(
             std::time::Instant::now() < deadline,
@@ -284,6 +284,7 @@ fn routing_actor() {
     if std::env::var("ROUTING_MODE").as_deref() == Ok("launcher") {
         let mut game = Command::new(root.join("install/actor"));
         game.args(["--exact", "run_leases::tests::routing_actor"])
+            // reexec_include_ignored: skip, the engine reads these words in pairs.
             .env("ROUTING_MODE", "game")
             .current_dir(root.join("instances/player"));
         let mut game = crate::launch::wrap(game, &crate::launch::Launch::default()).unwrap();
@@ -314,7 +315,7 @@ fn routing_actor() {
             }
         } else {
             let (mut game, _runtime) = crate::backend::prepare_command(game).unwrap();
-            let mut child = super::spawn(&mut game, false).unwrap();
+            let mut child = super::spawn(&mut game, false, None).unwrap();
             let _ = child.wait();
         }
     } else {
@@ -336,6 +337,87 @@ fn routing_actor() {
             std::thread::yield_now();
         }
     }
+}
+
+/// The launch of an installed game that runs `script`: taken for one that answers the launcher,
+/// but it never does.
+#[cfg(unix)]
+fn silent_game(script: &str) -> Command {
+    use std::os::unix::fs::PermissionsExt;
+    let data = crate::backend::data_dir();
+    let (install, home) = (data.join("install"), data.join("instances/player"));
+    fs::create_dir_all(&install).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    fs::write(install.join(".installed"), "").unwrap();
+    let program = install.join(crate::backend::CLIENT);
+    let capability = horizon_platform::mod_package::holder::CAPABILITY;
+    let capability = std::str::from_utf8(&capability).unwrap();
+    fs::write(&program, format!("#!/bin/sh\n# {capability}\n{script}\n")).unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut game = Command::new(&program);
+    game.current_dir(&home);
+    mark(&mut game, &install);
+    crate::launch::wrap(game, &crate::launch::Launch::default()).unwrap()
+}
+
+/// A game that ends before it answers is reported in the player's language.
+#[cfg(unix)]
+#[test]
+fn a_game_that_ends_while_it_starts_says_so() {
+    if !crate::native_mods::tests::in_own_home(
+        "run_leases::tests::a_game_that_ends_while_it_starts_says_so",
+    ) {
+        return;
+    }
+    let (mut game, _runtime) = crate::backend::prepare_command(silent_game("exit 3")).unwrap();
+    let error = spawn(&mut game, true, None).unwrap_err();
+    let said = crate::i18n::trf(
+        "the game ended while it was starting ({status})",
+        &[("status", "exit status: 3")],
+    );
+    assert!(error.to_string().starts_with(&said), "{error}");
+}
+
+/// Closing the launcher does not wait for a game that has not answered yet: on a Mac the system
+/// may still be checking a new one. The game is ended and its start says so.
+#[cfg(unix)]
+#[test]
+fn closing_gives_up_a_game_that_has_not_answered() {
+    use std::time::{Duration, Instant};
+    if !crate::native_mods::tests::in_own_home(
+        "run_leases::tests::closing_gives_up_a_game_that_has_not_answered",
+    ) {
+        return;
+    }
+    let game = silent_game("echo $$ > \"$0.new\"\nmv \"$0.new\" \"$0.pid\"\nexec sleep 100");
+    let pid = std::path::PathBuf::from(game.get_program()).with_extension("pid");
+    let stop = Arc::new(AtomicBool::new(false));
+    let start = std::thread::spawn({
+        let stop = stop.clone();
+        move || crate::backend::start_game(game, &stop, &std::sync::mpsc::channel().0).err()
+    });
+    let end = Instant::now() + Duration::from_secs(30);
+    let pid = loop {
+        if let Ok(pid) = fs::read_to_string(&pid) {
+            break pid.trim().parse().unwrap();
+        }
+        assert!(
+            Instant::now() < end && !start.is_finished(),
+            "the game never ran"
+        );
+        std::thread::yield_now();
+    };
+    let closing = Instant::now();
+    crate::backend::stop_start(&stop);
+    assert!(
+        closing.elapsed() < ANSWER / 2,
+        "closing waited for the game"
+    );
+    assert!(
+        start.join().unwrap().is_some(),
+        "the start says it was given up"
+    );
+    assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "the game was ended");
 }
 
 #[test]

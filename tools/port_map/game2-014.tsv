@@ -20,7 +20,7 @@ JukeboxBlock.setPlacedBy	port	crates/horizon-client/src/game/blocks/jukebox.rs::
 JukeboxBlock.useWithoutItem	port	crates/horizon-client/src/game/blocks/jukebox.rs::Game::use_jukebox	takes the disc out through eject_record when one is in
 JukeboxBlock.ownSignal	port	crates/horizon-client/src/game/blocks/jukebox.rs::jukebox_signals	15 while a song plays
 JukeboxBlock.getAnalogOutputSignal	port	crates/horizon-client/src/game/blocks/jukebox.rs::jukebox_signals	comparator output of the song
-JukeboxBlock.getTicker	port	crates/horizon-client/src/game/blocks/jukebox.rs::Game::tick_jukebox	ticks only while a song plays
+JukeboxBlock.getTicker	port	crates/horizon-client/src/game/blocks/jukebox.rs::Game::tick_jukebox	the song's tick while it plays, else the playlist container above
 LayeredCauldronBlock.isFull	inline	crates/horizon-client/src/cauldron.rs::interact	the level 3 test that gates bucket filling
 LayeredCauldronBlock.canReceiveStalactiteDrip	port	crates/horizon-world/src/level/speleothem.rs::Sim::cauldron_can_receive	the water cauldron is the rain type here
 LayeredCauldronBlock.handlePrecipitation	port	crates/horizon-world/src/level/tick.rs::Sim::precipitation_tick	rain or snow chance, cycles the level below 3
@@ -113,6 +113,7 @@ MultifaceSpreader.spreadToFace	inline	crates/horizon-world/src/level/bonemeal.rs
 MultifaceSpreader.DefaultSpreaderConfig.stateCanBeReplaced	inline	crates/horizon-world/src/level/bonemeal.rs::Sim::lichen_can_spread_into	air, same block or water source test folded into the lichen target check
 MultifaceSpreader.SpreadConfig.canSpreadFrom	inline	crates/horizon-world/src/level/bonemeal.rs::Sim::lichen_spread_target	from-face test folded into the lichen target search; the sculk form is worldgen/sculk.rs::SculkPatchFeature::can_spread_from
 MultifaceSpreader.SpreadConfig.placeBlock	inline	crates/horizon-world/src/level/bonemeal.rs::Sim::lichen_spread_random	placement folded into the lichen loop; the post-process mark is not kept
+MushroomBlock.canSurvive	port	crates/horizon-world/src/level/survive.rs::Signals::can_survive_class	Use the soil answer or check center support below. Light only affects spreading.
 MushroomBlock.randomTick	port	crates/horizon-world/src/level/tick.rs::Sim::mushroom_random_tick
 MushroomBlock.canSpread	inline	crates/horizon-world/src/level/tick.rs::Sim::mushroom_random_tick	at most four of the same mushroom in the 9x3x9 box, counted in the tick
 MushroomBlock.isValidBonemealTarget	port	crates/horizon-world/src/level/bonemeal.rs::Sim::bonemeal_valid	mushroom arm

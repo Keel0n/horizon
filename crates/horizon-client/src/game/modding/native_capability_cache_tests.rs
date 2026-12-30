@@ -23,7 +23,7 @@ static ASKED: AtomicUsize = AtomicUsize::new(0);
 static SLOTS: AtomicUsize = AtomicUsize::new(0);
 
 /// A handler with nothing in it, of the size the provider was set to when it answered.
-struct Empty(usize);
+pub(super) struct Empty(pub(super) usize);
 impl ResourceHandler<ItemResource> for Empty {
     fn size(&self, _: &mut dyn ServerHost) -> usize {
         self.0

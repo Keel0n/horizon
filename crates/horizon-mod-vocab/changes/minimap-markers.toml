@@ -1,0 +1,3 @@
+ids = ["hook:minimap_markers", "method:Hooks::minimap_markers", "type:MinimapMarker"]
+why = "Adds a client collect hook so any mod can put waypoint markers on the minimap another mod shows. The engine projects, clips, clamps and draws them; the map-owning mod needs no change."
+migrate = "Additive. Push MinimapMarker values from minimap_markers; wasm and native mods rebuild to see the new hook and type."

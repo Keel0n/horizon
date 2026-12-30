@@ -56,6 +56,19 @@ pub trait MaterialSurfaceQueries {
     ) -> Result<usize, DecodeError> {
         self.bind_density(sampler, eager)
     }
+    /// `bind_density_rows` for a density an ore vein only reads in `rows`, its
+    /// lowest and highest y. `eager` is false for one few chunks read at all: a
+    /// provider may then sample it when it is first read.
+    fn bind_vein_density(
+        &mut self,
+        sampler: Arc<dyn horizon_core::density::DensitySampler>,
+        _eager: bool,
+        two_d: bool,
+        revision: i64,
+        _rows: [i32; 2],
+    ) -> Result<usize, DecodeError> {
+        self.bind_density_rows(sampler, true, two_d, revision)
+    }
     /// `revision` is the caller's column (2D roots) or block (3D roots)
     /// update counter, keying the scalar cache like vanilla's
     /// `PrefillableDensityGetter.lastUpdate`.
@@ -133,6 +146,16 @@ impl<T: MaterialSurfaceQueries + ?Sized> MaterialSurfaceQueries for &mut T {
         revision: i64,
     ) -> Result<usize, DecodeError> {
         (**self).bind_density_rows(sampler, eager, two_d, revision)
+    }
+    fn bind_vein_density(
+        &mut self,
+        sampler: Arc<dyn horizon_core::density::DensitySampler>,
+        eager: bool,
+        two_d: bool,
+        revision: i64,
+        rows: [i32; 2],
+    ) -> Result<usize, DecodeError> {
+        (**self).bind_vein_density(sampler, eager, two_d, revision, rows)
     }
     fn density(
         &mut self,
@@ -363,6 +386,32 @@ impl<S: MaterialSurfaceQueries> Context<S> {
         self.secondary
     }
 }
+/// How deep into a solid run a `StoneDepth` condition holds: up to `limit`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DepthRange {
+    offset: i32,
+    add_surface_depth: bool,
+    secondary_depth_range: i32,
+}
+impl DepthRange {
+    /// The greatest depth in range in the context's column.
+    fn limit<S: MaterialSurfaceQueries>(self, context: &mut Context<S>) -> i32 {
+        let surface = if self.add_surface_depth {
+            context.depth
+        } else {
+            0
+        };
+        let secondary = if self.secondary_depth_range == 0 {
+            0
+        } else {
+            (0.0 + ((context.secondary() - -1.0) / (1.0 - -1.0))
+                * (f64::from(self.secondary_depth_range) - 0.0)) as i32
+        };
+        1i32.wrapping_add(self.offset)
+            .wrapping_add(surface)
+            .wrapping_add(secondary)
+    }
+}
 struct Compiled<R: RandomSource> {
     kind: Kind<R>,
     revision: i64,
@@ -387,8 +436,9 @@ enum Kind<R: RandomSource> {
     Not(Box<Compiled<R>>),
 }
 /// What a specialised rule may assume about every position it is applied to
-/// (`CompiledRule::specialize`): its y lies in `low..=high`, and whether it is
-/// at or above the column's preliminary surface level, when known.
+/// (`CompiledRule::specialize`): its y lies in `low..=high`, whether it is at or
+/// above the column's preliminary surface level, when known, and whether it is
+/// known to be deeper into its solid run than every floor `StoneDepth` reaches.
 #[derive(Clone, Copy, Debug)]
 pub struct Facts {
     pub low: i32,
@@ -490,13 +540,28 @@ where
     }
 }
 impl<R: RandomSource> Compiled<R> {
+    /// A provider can fail even when the guarded rule returns no block.
+    fn queries_provider(&self) -> bool {
+        match &self.kind {
+            Kind::Biome(_)
+            | Kind::BiomeIds(_)
+            | Kind::Simple(
+                MaterialCondition::Temperature | MaterialCondition::AbovePreliminarySurface,
+            ) => true,
+            Kind::Not(child) => child.queries_provider(),
+            _ => false,
+        }
+    }
     /// The value `facts` decide for this condition at every position they
     /// cover. Conditions read the position and the world, never change them,
     /// so one decided in advance gives what testing it would.
-    fn decided(&self, facts: Facts) -> Option<bool> {
+    fn decided(&self, facts: Facts, below_floors: bool) -> Option<bool> {
         match &self.kind {
             Kind::Constant(value) => Some(*value),
             Kind::Simple(MaterialCondition::AbovePreliminarySurface) => facts.above_surface,
+            Kind::Simple(MaterialCondition::StoneDepth { ceiling: false, .. }) if below_floors => {
+                Some(false)
+            }
             Kind::Gradient { low, high, .. } => {
                 if facts.high <= *low {
                     Some(true)
@@ -506,19 +571,33 @@ impl<R: RandomSource> Compiled<R> {
                     None
                 }
             }
-            Kind::Not(child) => child.decided(facts).map(|value| !value),
+            Kind::Not(child) => child.decided(facts, below_floors).map(|value| !value),
             _ => None,
         }
     }
     /// The first y of each band its vertical gradients decide differently
-    /// from the band below, and whether the preliminary surface is asked for.
-    fn inputs(&self, starts: &mut Vec<i32>, surface: &mut bool) {
+    /// from the band below, whether the preliminary surface is asked for, and
+    /// the ranges of its floor `StoneDepth` conditions.
+    fn inputs(&self, starts: &mut Vec<i32>, surface: &mut bool, floors: &mut Vec<DepthRange>) {
         match &self.kind {
             // True at and below `low`, random between, false at and above
             // `high`: decided within each band these bound.
             Kind::Gradient { low, high, .. } => starts.extend([low.saturating_add(1), *high]),
             Kind::Simple(MaterialCondition::AbovePreliminarySurface) => *surface = true,
-            Kind::Not(child) => child.inputs(starts, surface),
+            Kind::Simple(MaterialCondition::StoneDepth {
+                offset,
+                add_surface_depth,
+                secondary_depth_range,
+                ceiling: false,
+            }) => {
+                let range = DepthRange {
+                    offset: *offset,
+                    add_surface_depth: *add_surface_depth,
+                    secondary_depth_range: *secondary_depth_range,
+                };
+                floors.push(range);
+            }
+            Kind::Not(child) => child.inputs(starts, surface, floors),
             _ => {}
         }
     }
@@ -773,36 +852,35 @@ impl<R: RandomSource> Compiled<R> {
                 } else {
                     context.stone_above
                 };
-                let surface = if *add_surface_depth { context.depth } else { 0 };
-                let secondary = if *secondary_depth_range == 0 {
-                    0
-                } else {
-                    (0.0 + ((context.secondary() - -1.0) / (1.0 - -1.0))
-                        * (f64::from(*secondary_depth_range) - 0.0)) as i32
+                let range = DepthRange {
+                    offset: *offset,
+                    add_surface_depth: *add_surface_depth,
+                    secondary_depth_range: *secondary_depth_range,
                 };
-                stone
-                    <= 1i32
-                        .wrapping_add(*offset)
-                        .wrapping_add(surface)
-                        .wrapping_add(secondary)
+                stone <= range.limit(context)
             }
             Kind::Gradient { low, high, random } => {
-                let y = context.position.y;
-                if y <= *low {
-                    true
-                } else if y >= *high {
-                    false
-                } else {
-                    let probability = 1.0
-                        + ((f64::from(y) - f64::from(*low)) / (f64::from(*high) - f64::from(*low)))
-                            * (0.0 - 1.0);
-                    f64::from(random.at(context.position).next_float()) < probability
-                }
+                gradient([*low, *high], random, context.position)
             }
             _ => unreachable!("all recursive and gradient definitions are compiled"),
         };
         self.result = Some(result);
         Ok(result)
+    }
+}
+
+/// `VerticalGradientConditionSource`'s test at `position`.
+#[inline]
+fn gradient<P: PositionalRandom>([low, high]: [i32; 2], random: &P, position: BlockPos) -> bool {
+    let y = position.y;
+    if y <= low {
+        true
+    } else if y >= high {
+        false
+    } else {
+        let probability = 1.0
+            + ((f64::from(y) - f64::from(low)) / (f64::from(high) - f64::from(low))) * (0.0 - 1.0);
+        f64::from(random.at(position).next_float()) < probability
     }
 }
 

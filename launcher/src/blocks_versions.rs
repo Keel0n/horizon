@@ -1,6 +1,19 @@
 //! Quick play, joining a friend, and the blocky look's Versions page.
 use super::*;
 
+/// Installed releases that need their own row once the catalog request settles.
+/// Native and imported builds already have dedicated sections.
+fn unlisted_version(releases: &Load<Vec<Release>>, tag: &str) -> bool {
+    if native_mods::is_native(tag) || build_import::is_imported(tag) {
+        return false;
+    }
+    match releases {
+        Load::Loading => false,
+        Load::Ready(list) => !list.iter().any(|r| r.tag == tag),
+        Load::Failed(_) => true,
+    }
+}
+
 impl Launcher {
     /// Join a friend: a code field and Join, which starts the game straight
     /// into the friend's world (errors show in the game).
@@ -75,8 +88,7 @@ impl Launcher {
             )
     }
 
-    /// One installed build made here on the Versions page, a native build or an imported one:
-    /// what it was made from, and Use and Remove.
+    /// An installed build outside the release list, with its source and Use and Remove.
     pub(crate) fn local_build_row(
         &self,
         tag: &str,
@@ -154,12 +166,46 @@ impl Launcher {
             .children(error.map(|e| notice(e, &t)))
     }
 
-    /// The installed builds of one kind made here (`is`: native or imported) under their caption,
-    /// with a notice above them; None when there are none.
-    pub(crate) fn local_builds(
+    /// Both looks keep the same installed builds available to switch to, even offline.
+    pub(super) fn local_build_sections(
+        &self,
+        on_disk: &dyn Fn(&String) -> Option<u64>,
+        cx: &mut Context<Self>,
+    ) -> impl Iterator<Item = Div> {
+        let mut section = |title: &str, is: &dyn Fn(&str) -> bool, note: Option<&str>| {
+            if self.theme.glass {
+                self.glass_local_builds(title, is, note, on_disk, cx)
+            } else {
+                self.local_builds(title, is, note, on_disk, cx)
+            }
+        };
+        [
+            section(tr("Native mod builds"), &native_mods::is_native, None),
+            section(
+                tr("Imported builds"),
+                &build_import::is_imported,
+                Some(tr(
+                    "Unsigned: you picked these programs yourself, and Horizon can't \
+                    check where they came from. Updates never replace them.",
+                )),
+            ),
+            section(
+                tr("On this computer"),
+                &|tag| unlisted_version(&self.releases, tag),
+                Some(tr(
+                    "Not in Horizon's version list right now. You can still play or remove them.",
+                )),
+            ),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    /// The installed builds of one kind under their caption, with an optional notice.
+    fn local_builds(
         &self,
         title: &str,
-        is: fn(&str) -> bool,
+        is: &dyn Fn(&str) -> bool,
         notice_: Option<&str>,
         on_disk: &dyn Fn(&String) -> Option<u64>,
         cx: &mut Context<Self>,
@@ -176,7 +222,7 @@ impl Launcher {
                 .flex()
                 .flex_col()
                 .gap(px(8.))
-                .child(caps(tr(title)).text_color(t.muted))
+                .child(caps(title).text_color(t.muted))
                 .children(notice_.map(|n| notice(n.to_string(), &t)))
                 .children(
                     tags.into_iter()
@@ -193,24 +239,15 @@ impl Launcher {
             &t,
         );
         // Measured again when the installed versions change.
-        if self.disk_for != self.installed {
-            self.disk_for = self.installed.clone();
-            let (tags, tx) = (self.installed.clone(), self.tx.clone());
+        if let Some(tags) = self.disk.request(&self.installed) {
+            let tx = self.tx.clone();
             std::thread::spawn(move || {
-                let disk = tags.into_iter().map(|t| {
-                    let n = backend::disk_use(&t);
-                    (t, n)
-                });
-                let _ = tx.send(Msg::DiskUse(disk.collect()));
+                let (disk, total) = backend::disk_use(&tags);
+                let _ = tx.send(Msg::DiskUse(tags, disk, total));
             });
         }
-        let on_disk = |tag: &String| {
-            let found = self.disk.iter().find(|(t, _)| t == tag);
-            found
-                .filter(|_| self.installed.contains(tag))
-                .map(|(_, n)| *n)
-        };
-        let used: u64 = self.installed.iter().filter_map(on_disk).sum();
+        let on_disk = |tag: &String| self.disk.size(tag);
+        let used = self.disk.total;
         if t.glass {
             return self.glass_versions(&on_disk, used, cx);
         }
@@ -253,25 +290,7 @@ impl Launcher {
                     .child(import),
             )
             .children(self.import_error.clone().map(|e| notice(e, &t)));
-        // Builds made here, not downloaded, are listed apart from the releases.
-        let page = page
-            .children(self.local_builds(
-                "Native mod builds",
-                native_mods::is_native,
-                None,
-                &on_disk,
-                cx,
-            ))
-            .children(self.local_builds(
-                "Imported builds",
-                build_import::is_imported,
-                Some(tr(
-                    "Unsigned: you picked these programs yourself, and Horizon can't \
-                    check where they came from. Updates never replace them.",
-                )),
-                &on_disk,
-                cx,
-            ));
+        let page = page.children(self.local_build_sections(&on_disk, cx));
         let releases = match &self.releases {
             Load::Loading => return page.child(centered(tr("Loading releases…"), &t)),
             Load::Failed(e) => {
@@ -292,108 +311,31 @@ impl Launcher {
             Load::Ready(r) => r,
         };
         // A hundred releases: only the rows near the screen are drawn.
-        enum BlocksRow {
-            Build {
-                index: usize,
-                outdated: bool,
-            },
-            Group {
-                minecraft: String,
-                builds: Vec<usize>,
-                outdated: bool,
-            },
-            Others,
-        }
-        let (rows, hidden_earlier): (Vec<BlocksRow>, bool) =
-            match horizon_launcher::version_groups::groups(releases) {
-                Some(groups) => {
-                    let (groups, hidden) = horizon_launcher::version_groups::filter_for_versions(
-                        groups,
-                        self.settings.show_outdated_versions,
-                        |i| self.keep_version_row(&releases[i].tag),
-                    );
-                    let mut rows = vec![BlocksRow::Group {
-                        minecraft: groups.current.minecraft,
-                        builds: groups.current.builds,
-                        outdated: false,
-                    }];
-                    rows.extend(groups.earlier.into_iter().map(|group| BlocksRow::Group {
-                        minecraft: group.minecraft,
-                        builds: group.builds,
-                        outdated: true,
-                    }));
-                    if !groups.unknown.is_empty() {
-                        rows.push(BlocksRow::Others);
-                        rows.extend(groups.unknown.into_iter().map(|index| BlocksRow::Build {
-                            index,
-                            outdated: true,
-                        }));
-                    }
-                    (rows, hidden)
-                }
-                None => (
-                    (0..releases.len())
-                        .map(|index| BlocksRow::Build {
-                            index,
-                            outdated: false,
-                        })
-                        .collect(),
-                    false,
-                ),
-            };
-        let keep = |row: usize| {
-            let check = |i: usize| {
-                let tag = &releases[i].tag;
-                self.installing.as_ref().is_some_and(|(t, _)| t == tag)
-                    || self.install_error.as_ref().is_some_and(|(t, _)| t == tag)
-                    || self.confirm_remove.as_ref() == Some(tag)
-                    || self.removing.contains(tag)
-            };
-            match &rows[row] {
-                BlocksRow::Build { index, .. } => check(*index),
-                BlocksRow::Group { builds, .. } => builds.iter().copied().any(check),
-                BlocksRow::Others => false,
-            }
-        };
+        use glass_versions::Row;
+        let (rows, hidden_earlier) = self.version_rows(releases);
         let list = self.long_list.clone().column(
             &self.content_scroll.handle,
             rows.len(),
             10.,
-            keep,
+            |row| self.busy_version_row(releases, &rows[row]),
             |row| match &rows[row] {
-                BlocksRow::Build { index, outdated } => self
+                Row::Build {
+                    index, outdated, ..
+                } => self
                     .blocks_release_row(&releases[*index], *outdated, false, &on_disk, cx)
                     .into_any_element(),
-                BlocksRow::Group {
+                Row::Group {
                     minecraft,
                     builds,
                     outdated,
                 } => {
-                    let has_error = builds.iter().any(|&i| {
-                        self.install_error
-                            .as_ref()
-                            .is_some_and(|(t, _)| t == &releases[i].tag)
-                    });
-                    let open = self
-                        .versions_open
-                        .get(minecraft)
-                        .copied()
-                        .unwrap_or(!*outdated || has_error);
-                    let newest = &releases[builds[0]];
-                    let any_installed = builds
-                        .iter()
-                        .any(|&i| self.installed.contains(&releases[i].tag));
-                    let any_in_use = builds.iter().any(|&i| {
-                        self.selected().map(String::as_str) == Some(releases[i].tag.as_str())
-                    });
-                    let subtitle = format!(
-                        "{} · {}",
-                        trf(
-                            "Last updated {date}",
-                            &[("date", &glass_versions::published(&newest.date, ""))],
-                        ),
-                        glass_versions::build_count_label(builds.len()),
-                    );
+                    let glass_versions::GroupHead {
+                        open,
+                        any_installed,
+                        any_in_use,
+                        subtitle,
+                        ..
+                    } = self.version_group(releases, minecraft, builds, *outdated);
                     let status_badge = if *outdated {
                         div()
                             .flex()
@@ -529,7 +471,7 @@ impl Launcher {
                         })
                         .into_any_element()
                 }
-                BlocksRow::Others => div()
+                Row::Others => div()
                     .mt(px(12.))
                     .child(caps(tr("Other builds")).text_color(t.muted))
                     .into_any_element(),
@@ -637,7 +579,7 @@ impl Launcher {
             } else if installed {
                 self.version_actions(&tag, cx).into_any_element()
             } else if release.asset.is_none() {
-                let (line, download) = horizon_launcher::refusals::no_build_card();
+                let (line, download) = horizon_launcher::refusals::no_build_card(release.withdrawn);
                 let line = text(theme::CAPTION).text_color(t.muted).child(line);
                 match download {
                     Some(url) => line
@@ -782,10 +724,37 @@ mod tests {
             date: "2026-12-15".into(),
             time: String::new(),
             asset: None,
+            withdrawn: false,
             prerelease: false,
             nightly: nightly.then(|| "nightly".into()),
             minecraft: Some("26.4".into()),
         }
+    }
+
+    #[test]
+    fn installed_releases_stay_selectable_when_missing_from_the_catalog() {
+        let installed = [
+            "v0.2.0",
+            "v0.1.0",
+            "native-test",
+            "imported-2026-12-15-abcdef0",
+        ];
+        let unlisted = |releases| {
+            installed
+                .into_iter()
+                .filter(|tag| unlisted_version(&releases, tag))
+                .collect::<Vec<_>>()
+        };
+        assert!(unlisted(Load::Loading).is_empty());
+        assert_eq!(
+            unlisted(Load::Failed("offline".into())),
+            ["v0.2.0", "v0.1.0"]
+        );
+        assert_eq!(unlisted(Load::Ready(vec![])), ["v0.2.0", "v0.1.0"]);
+        assert_eq!(
+            unlisted(Load::Ready(vec![release("v0.2.0", "v0.2.0", false)])),
+            ["v0.1.0"]
+        );
     }
 
     #[test]

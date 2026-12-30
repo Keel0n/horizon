@@ -328,7 +328,6 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     /// move, else the world's own (decay, growth, melting).
     pub(crate) fn tick_cause(&self, state: BlockStateId) -> super::change_cause::ChangeCause {
         use super::change_cause::ChangeCause;
-        use super::classes::Class;
         if self.b.instance_of(state, Class::BaseFire) {
             ChangeCause::Fire
         } else if self.b.instance_of(state, Class::PistonBase)
@@ -680,10 +679,11 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     fn big_dripleaf_tick(&mut self, pos: BlockPos, state: BlockStateId) {
         let b = self.b;
         let (next, delay) = match b.table.text(state, b.props.tilt) {
-            _ if self.has_neighbor_signal(pos) => return self.big_dripleaf_reset_tilt(pos, state),
+            tilt if self.has_neighbor_signal(pos) || tilt == "full" => {
+                return self.big_dripleaf_reset_tilt(pos, state);
+            }
             "unstable" => ("partial", 10),
             "partial" => ("full", 100),
-            "full" => return self.big_dripleaf_reset_tilt(pos, state),
             _ => return,
         };
         // setTiltAndScheduleTick: PARTIAL and FULL cause vibrations.
@@ -1236,6 +1236,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     pub(crate) fn sapling_advance_tree(&mut self, pos: BlockPos, state: BlockStateId) {
         self.advance_tree(pos, state);
     }
+    /// `MushroomBlock.randomTick`.
     fn mushroom_random_tick(&mut self, state: BlockStateId, mut pos: BlockPos) {
         let b = self.b;
         if self.rand_int(25) != 0 {
@@ -1258,33 +1259,36 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         }
         let mut offset = self.mushroom_offset(pos);
         for _ in 0..4 {
-            if self.mushroom_can_spread_to(offset) {
+            if self.mushroom_can_spread_to(state, offset) {
                 pos = offset;
             }
             offset = self.mushroom_offset(pos);
         }
-        if self.mushroom_can_spread_to(offset) {
+        if self.mushroom_can_spread_to(state, offset) {
             self.set_block(offset, state, 2);
         }
     }
     /// `MushroomBlock.canSpreadTo` (26.4): empty, and either a light-overriding
     /// ground or light below 13 on a center-supporting ground. Survival itself
     /// (`canSurvive`) no longer asks about light.
-    fn mushroom_can_spread_to(&self, pos: BlockPos) -> bool {
+    fn mushroom_can_spread_to(&self, state: BlockStateId, pos: BlockPos) -> bool {
         if !self.is_empty_block(pos) {
             return false;
         }
         let below = below(pos);
-        if self.b.in_set(
-            self.state(below),
-            &self.b.tags.overrides_mushroom_light_requirement,
-        ) {
-            return true;
-        }
-        if self.raw_brightness(pos, 0) >= 13 {
+        let ground = self.state(below);
+        let overrides_light = self
+            .b
+            .in_set(ground, &self.b.tags.overrides_mushroom_light_requirement);
+        if !overrides_light && self.raw_brightness(pos, 0) >= 13 {
             return false;
         }
-        self.signals().can_support_center(below, Direction::Up)
+        let signals = self.signals();
+        signals
+            .soil_answer(state, ground, below)
+            .unwrap_or_else(|| {
+                overrides_light || signals.can_support_center_on(below, ground, Direction::Up)
+            })
     }
     fn mushroom_offset(&mut self, pos: BlockPos) -> BlockPos {
         let x = self.rand_int(3) - 1;
@@ -1393,7 +1397,11 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             self.set_block_and_update(grow, state);
         }
     }
+    /// `BambooSaplingBlock.growBamboo`.
     pub(crate) fn bamboo_sapling_grow(&mut self, pos: BlockPos) {
+        if !self.signals().can_grow_bamboo_sapling(pos) {
+            return;
+        }
         let b = self.b;
         let bamboo = b.default_of(b.named.bamboo);
         let state = b.table.set_text(bamboo, b.props.leaves, "small");
@@ -1903,11 +1911,13 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     fn copper_stepped(&self, state: BlockStateId, all_the_way: bool) -> Option<BlockStateId> {
         let b = self.b;
         let previous = |name: &str| -> Option<String> {
-            b.read_block_maps(|maps| maps.previous_oxidation(name).map(str::to_owned))
-                .or_else(|| {
-                    let path = Self::copper_previous_name(name.strip_prefix("minecraft:")?)?;
-                    Some(format!("minecraft:{path}"))
-                })
+            if let Some(previous) =
+                b.read_block_maps(|maps| maps.previous_oxidation(name).map(str::to_owned))
+            {
+                return Some(previous);
+            }
+            let path = Self::copper_previous_name(name.strip_prefix("minecraft:")?)?;
+            Some(format!("minecraft:{path}"))
         };
         let start: &str = &b.table.info(b.block(state)).name;
         let name = if all_the_way {
@@ -2031,33 +2041,15 @@ impl Behaviours {
     /// ([`Ticks::begin_handling_tick`]).
     pub fn tick_scheduled<L: LevelAccess + ?Sized>(&self, level: &mut L, ticks: &mut Ticks) {
         let time = level.game_time();
-        {
-            let level_ref: &L = level;
-            if ticks
-                .blocks
-                .begin_tick(time, 65536, |chunk: ChunkPos| {
-                    level_ref.is_ticking_chunk(chunk)
-                })
-                .is_err()
-            {
-                return;
-            }
+        if !Self::scheduled_begin_at(level, ticks, false, time) {
+            return;
         }
         while let Ok(Some(tick)) = ticks.blocks.next_tick() {
             self.sim(level, ticks).run_due_block_tick(tick);
         }
         let _ = ticks.blocks.finish_tick();
-        {
-            let level_ref: &L = level;
-            if ticks
-                .fluids
-                .begin_tick(time, 65536, |chunk: ChunkPos| {
-                    level_ref.is_ticking_chunk(chunk)
-                })
-                .is_err()
-            {
-                return;
-            }
+        if !Self::scheduled_begin_at(level, ticks, true, time) {
+            return;
         }
         while let Ok(Some(tick)) = ticks.fluids.next_tick() {
             self.dispatch_due_fluid_tick(level, ticks, tick, |b, level, ticks, pos, _| {
@@ -2079,17 +2071,22 @@ impl Behaviours {
         ticks: &mut Ticks,
         fluids: bool,
     ) -> bool {
-        let time = level.game_time();
-        let level_ref: &L = level;
+        Self::scheduled_begin_at(level, ticks, fluids, level.game_time())
+    }
+
+    fn scheduled_begin_at<L: LevelAccess + ?Sized>(
+        level: &L,
+        ticks: &mut Ticks,
+        fluids: bool,
+        time: i64,
+    ) -> bool {
         let queue = if fluids {
             &mut ticks.fluids
         } else {
             &mut ticks.blocks
         };
         queue
-            .begin_tick(time, 65536, |chunk: ChunkPos| {
-                level_ref.is_ticking_chunk(chunk)
-            })
+            .begin_tick(time, 65536, |chunk: ChunkPos| level.is_ticking_chunk(chunk))
             .is_ok()
     }
     /// Run the next due tick; false when none is left.

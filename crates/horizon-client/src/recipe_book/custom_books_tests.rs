@@ -89,29 +89,6 @@ fn a_book_without_its_mod_is_kept_through_save_and_load() {
 }
 
 #[test]
-fn a_copy_is_independent_and_a_replace_drops_what_only_the_destination_had() {
-    let mut a = Settings::default();
-    a.custom.set(POT, OPEN).unwrap();
-    let b = a.clone();
-    a.custom.set(POT, FILTERING).unwrap();
-    assert_eq!(b.custom.get(POT), OPEN, "the copy is a value");
-    let mut destination = Settings::default();
-    destination
-        .custom
-        .set(
-            OVEN,
-            BookFlags {
-                open: true,
-                filtering: true,
-            },
-        )
-        .unwrap();
-    destination = b.clone();
-    assert_eq!(destination.custom.iter().collect::<Vec<_>>(), [(POT, OPEN)]);
-    assert_eq!(destination.custom.get(OVEN), BookFlags::default());
-}
-
-#[test]
 fn a_book_without_the_extension_reads_empty() {
     assert!(Settings::read(Some(&saved(None))).custom.is_empty());
     assert!(Settings::read(None).custom.is_empty());

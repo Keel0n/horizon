@@ -3,9 +3,9 @@
 //! recovery that keeps presenting frames for [`HEALTHY_AFTER_RECOVERY`], or a clean exit, removes
 //! it again. The next window client's start ([`take`]) turns a loss with HDR output on into a hold
 //! kept in that file (`Graphics::safe_start`, key `safeStart`): HDR output stays off on that
-//! driver until an HDR mode is chosen or the driver changes. A loss with HDR output off only says
-//! so in the log. Offscreen renderers, split-screen guests, dedicated servers and scripted starts
-//! never write the marker or take it.
+//! driver until an HDR mode is chosen or the driver changes. Two consecutive starts that lose
+//! the same device let Auto try other backends first. Offscreen renderers, split-screen
+//! guests, dedicated servers and scripted starts never write the marker or take it.
 use crate::graphics::{FILE, Graphics, GraphicsApi};
 use std::time::{Duration, Instant};
 
@@ -93,6 +93,11 @@ fn take_watchdog_with_env(
     }
     let marker = dir.join(WATCHDOG_MARKER);
     let text = std::fs::read_to_string(&marker).ok()?;
+    if os == "ios" {
+        // Metal only: there is no other API to hold.
+        let _ = std::fs::remove_file(&marker);
+        return None;
+    }
     let hung = text
         .lines()
         .find_map(|line| line.strip_prefix("api:"))
@@ -130,7 +135,7 @@ fn take_watchdog_with_env(
     );
     g.watchdog_api = Some(next);
     g.watchdog_driver = None;
-    if std::fs::write(&file, g.serialize()).is_ok() {
+    if horizon_core::settings_file::write(&file, &g.serialize()).is_ok() {
         let _ = std::fs::remove_file(&marker);
     }
     Some(next)
@@ -162,53 +167,122 @@ pub fn parse_marker(text: &str) -> Option<Loss> {
     };
     Some(Loss {
         driver: field("driver")?.trim().to_owned(),
-        hdr: field("hdr")?.trim() == "true",
+        hdr: field("hdr")?.trim().parse().ok()?,
     })
 }
 
-/// Takes the [`MARKER`] in `dir` into the settings file there, for a window client's start, and
-/// returns the driver HDR output is held back on: a loss with HDR output on holds it there for
-/// this start even when the file can't be saved, as `hdrFailedStart` does. The marker goes only
-/// once the hold is saved, and stays when the settings file can't be read, so a later start
-/// tries again.
-pub fn take(dir: &std::path::Path) -> Option<String> {
+/// Take the last launch's loss after Settings::load resolved both graphics files. Only a
+/// second failed launch can change Auto's search. A durable HDR hold is not a failure count.
+pub fn take(dir: &std::path::Path, g: &mut Graphics) -> Proof {
+    let auto = g.effective_api() == GraphicsApi::Auto
+        && GraphicsApi::from_env().is_none()
+        && std::env::var_os("WGPU_BACKEND").is_none();
+    let proof = consume(dir, g, auto);
+    *SEARCH.lock().unwrap_or_else(|e| e.into_inner()) = Search {
+        avoid: if auto {
+            g.lost_drivers.clone()
+        } else {
+            Vec::new()
+        },
+        skipped: Vec::new(),
+    };
+    proof
+}
+
+fn consume(dir: &std::path::Path, g: &mut Graphics, auto: bool) -> Proof {
     let marker = dir.join(MARKER);
-    let text = std::fs::read_to_string(&marker).ok()?;
+    let Ok(text) = std::fs::read_to_string(&marker) else {
+        return Proof::default();
+    };
     let Some(loss) = parse_marker(&text) else {
         let _ = std::fs::remove_file(&marker);
-        return None;
+        return Proof::default();
     };
-    if !loss.hdr {
-        log::warn!(
-            "Horizon renderer: the last start lost the graphics device with HDR output off, so HDR output was not the cause"
+    let repeat = auto
+        && text.lines().any(|line| line == "repeat:true")
+        && matches!(
+            loss.driver.split_once(' '),
+            Some(("Vulkan" | "Dx12" | "Gl", _))
         );
-        let _ = std::fs::remove_file(&marker);
-        return None;
+    if loss.hdr {
+        g.safe_start = Some(loss.driver.clone());
     }
-    let file = dir.join(FILE);
-    let settings = match std::fs::read_to_string(&file) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => {
-            log::warn!(
-                "Horizon renderer: the last start lost the graphics device with HDR output on, but {FILE} can't be read ({e}); HDR output is not held back"
-            );
-            return None;
-        }
+    if repeat && !g.lost_drivers.contains(&loss.driver) {
+        g.lost_drivers.push(loss.driver.clone());
+    }
+    let proof = Proof {
+        previous: auto.then(|| loss.driver.clone()),
+        ..Proof::default()
     };
-    log::warn!(
-        "Horizon renderer: the last start lost the graphics device with HDR output on: HDR output is held back on that graphics driver ({})",
-        loss.driver
-    );
-    let mut g = Graphics::parse(&settings);
-    g.safe_start = Some(loss.driver.clone());
-    if std::fs::write(&file, g.serialize()).is_ok() {
-        let _ = std::fs::remove_file(&marker);
+    if loss.hdr || repeat {
+        log::warn!(
+            "Horizon renderer: applying recovery settings after device loss on {}",
+            loss.driver
+        );
+        // Keep a marker we could not persist, including when load returned defaults for
+        // an unreadable file. This window can still use the in-memory recovery settings.
+        if std::fs::read_to_string(dir.join(FILE))
+            .is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)
+            || g.try_save(dir).is_err()
+        {
+            log::warn!("Horizon renderer: could not save recovery settings, keeping the marker");
+            return proof;
+        }
     }
-    Some(loss.driver)
+    let _ = std::fs::remove_file(&marker);
+    proof
+}
+
+/// Like the startup watchdog, the boot renderer and the game share one window search.
+/// A driver change must take effect before opening the device, not one launch later.
+#[derive(Default)]
+struct Search {
+    avoid: Vec<String>,
+    skipped: Vec<String>,
+}
+static SEARCH: std::sync::Mutex<Search> = std::sync::Mutex::new(Search {
+    avoid: Vec::new(),
+    skipped: Vec::new(),
+});
+
+impl Search {
+    fn skip(&mut self, driver: &str) -> bool {
+        if !self.avoid.iter().any(|d| d == driver) {
+            return false;
+        }
+        if !self.skipped.iter().any(|d| d == driver) {
+            self.skipped.push(driver.to_owned());
+        }
+        true
+    }
+
+    /// Keep only failures actually encountered on this machine. If even the last
+    /// backend failed, Auto's final pass had to reuse a deferred device. Start over.
+    fn settle(&mut self, driver: &str) -> &[String] {
+        if self.skipped.iter().any(|d| d == driver) {
+            self.skipped.clear();
+        }
+        self.avoid.clone_from(&self.skipped);
+        &self.skipped
+    }
+}
+
+pub(super) fn skip_after_loss(info: &wgpu::AdapterInfo) -> bool {
+    let mut search = SEARCH.lock().unwrap_or_else(|e| e.into_inner());
+    !search.avoid.is_empty() && search.skip(&super::output::window_driver(info))
 }
 
 impl Graphics {
+    /// An explicit selection, including Auto, releases the current and saved API holds.
+    pub(crate) fn clear_api_holds(&mut self) {
+        self.watchdog_api = None;
+        self.watchdog_driver = None;
+        if !self.lost_drivers.is_empty() {
+            self.lost_drivers.clear();
+            *SEARCH.lock().unwrap_or_else(|e| e.into_inner()) = Search::default();
+        }
+    }
+
     /// Whether the device-loss hold keeps HDR output back on a window whose driver is `driver`.
     pub(crate) fn safe_start_holds_hdr(&self, driver: &str) -> bool {
         self.safe_start.as_deref() == Some(driver)
@@ -226,6 +300,14 @@ impl Graphics {
         {
             self.safe_start = None;
             changed = true;
+        }
+        if !self.lost_drivers.is_empty() {
+            let mut search = SEARCH.lock().unwrap_or_else(|e| e.into_inner());
+            let retained = search.settle(driver);
+            if self.lost_drivers != retained {
+                self.lost_drivers = retained.to_vec();
+                changed = true;
+            }
         }
         if self.watchdog_api.is_some() {
             match self.watchdog_driver.as_deref() {
@@ -252,29 +334,39 @@ pub fn clear(options: &std::path::Path) {
 
 /// Whether this run wrote the [`MARKER`], and when it may go as frames are presented:
 /// [`HEALTHY_AFTER_RECOVERY`] after the recovery. A run never removes another one's.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Proof {
+    previous: Option<String>,
     wrote: bool,
     healthy_at: Option<Instant>,
 }
 impl Proof {
+    /// Only the previous launch counts. Rebuilding the same device twice in this
+    /// process must not manufacture a second failed start.
+    pub fn record(&mut self, marker: &std::path::Path, driver: Option<&str>, hdr: bool) {
+        if let Some(mut text) = loss_text(driver, hdr) {
+            if self.previous.as_deref() == driver {
+                text.push_str("repeat:true\n");
+            }
+            if std::fs::write(marker, text).is_ok() {
+                self.lost();
+            }
+        }
+    }
     /// This run wrote the marker of a device loss.
     pub fn lost(&mut self) {
-        *self = Self {
-            wrote: true,
-            healthy_at: None,
-        };
+        self.wrote = true;
+        self.healthy_at = None;
     }
     pub fn recovered(&mut self, now: Instant) {
         self.healthy_at = Some(now + HEALTHY_AFTER_RECOVERY);
     }
     /// A frame was presented at `now`: true, once, when this run's marker can go.
     pub fn presented(&mut self, now: Instant) -> bool {
-        let due = self.wrote && self.healthy_at.is_some_and(|at| now >= at);
-        if due {
-            *self = Self::default();
+        if self.previous.is_some() && !self.wrote && self.healthy_at.is_none() {
+            self.recovered(now);
         }
-        due
+        self.healthy_at.is_some_and(|at| now >= at) && self.exit()
     }
     /// The run ends cleanly: true when it has a marker of its own to remove.
     pub fn exit(&mut self) -> bool {
@@ -308,6 +400,7 @@ mod tests {
         };
         assert_eq!(parse_marker(&text), Some(loss));
         assert_eq!(parse_marker("driver:x\n"), None);
+        assert_eq!(parse_marker("driver:x\nhdr:fal"), None);
     }
 
     /// A loss with HDR output on is saved as a hold on its driver, keeping the file's other
@@ -317,13 +410,17 @@ mod tests {
         let dir = scratch("take");
         let marker = dir.join(MARKER);
         std::fs::write(&marker, loss_text(Some(NV), false).unwrap()).unwrap();
-        assert_eq!(take(&dir), None);
+        let mut g = Graphics::default();
+        consume(&dir, &mut g, true);
+        assert_eq!(g.safe_start, None);
         assert!(!marker.exists());
         assert!(!dir.join(FILE).exists());
 
         std::fs::write(dir.join(FILE), "hdrFailedStart:other\n").unwrap();
         std::fs::write(&marker, loss_text(Some(NV), true).unwrap()).unwrap();
-        assert_eq!(take(&dir).as_deref(), Some(NV));
+        let mut g = Graphics::load(&dir);
+        consume(&dir, &mut g, true);
+        assert_eq!(g.safe_start.as_deref(), Some(NV));
         assert!(!marker.exists());
         let saved = Graphics::parse(&std::fs::read_to_string(dir.join(FILE)).unwrap());
         assert_eq!(saved.safe_start.as_deref(), Some(NV));
@@ -331,14 +428,130 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn only_consecutive_failed_starts_on_the_same_driver_defer_it_in_auto() {
+        let dir = scratch("second_loss");
+        let marker = dir.join(MARKER);
+        let mut g = Graphics::default();
+        let mut first = Proof::default();
+        first.record(&marker, Some(NV), true);
+        first.record(&marker, Some(NV), true);
+        let mut second = consume(&dir, &mut g, true);
+        assert!(g.lost_drivers.is_empty());
+        assert_eq!(g.safe_start.as_deref(), Some(NV));
+        let now = Instant::now();
+        second.presented(now);
+        second.presented(now + HEALTHY_AFTER_RECOVERY);
+        second.record(&marker, Some(NV), false);
+        let mut third = consume(&dir, &mut g, true);
+        assert!(
+            g.lost_drivers.is_empty(),
+            "a healthy start broke the streak"
+        );
+        third.record(&marker, Some(NV_NEW), false);
+        let mut fourth = consume(&dir, &mut g, true);
+        assert!(g.lost_drivers.is_empty(), "updated driver");
+        fourth.record(&marker, Some(NV_NEW), false);
+        consume(&dir, &mut g, true);
+        assert!(!marker.exists());
+        let saved = Graphics::parse(&std::fs::read_to_string(dir.join(FILE)).unwrap());
+        assert_eq!(saved.effective_api(), GraphicsApi::Auto);
+        let mut search = Search {
+            avoid: saved.lost_drivers,
+            skipped: Vec::new(),
+        };
+        assert!(!search.skip(NV));
+        assert!(search.skip(NV_NEW));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_defers_each_failed_device_until_it_runs_out_of_alternatives() {
+        let dir = scratch("all_backends");
+        let mut run = Proof::default();
+        for (driver, expected) in [
+            ("Vulkan gpu", vec!["Vulkan gpu"]),
+            (NV, vec!["Vulkan gpu", NV]),
+            ("Gl gpu", vec!["Vulkan gpu", NV, "Gl gpu"]),
+        ] {
+            for _ in 0..2 {
+                run.record(&dir.join(MARKER), Some(driver), false);
+                run = consume(&dir, &mut Graphics::load(&dir), true);
+            }
+            assert_eq!(Graphics::load(&dir).lost_drivers, expected);
+        }
+        let mut search = Search {
+            avoid: Graphics::load(&dir).lost_drivers,
+            ..Default::default()
+        };
+        assert!(search.skip("Vulkan gpu"));
+        assert!(search.skip(NV));
+        assert!(search.skip("Gl gpu"));
+        assert!(search.settle("Vulkan gpu").is_empty());
+        assert!(!search.skip("Vulkan gpu"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_deferred_discrete_gpu_leaves_the_integrated_gpu_on_the_same_api_available() {
+        use super::super::surface_setup::{AdapterChoice, pick_adapter};
+        let mut search = Search {
+            avoid: vec![NV.to_owned()],
+            ..Default::default()
+        };
+        let choices = [
+            (NV, wgpu::DeviceType::DiscreteGpu),
+            ("Dx12 integrated", wgpu::DeviceType::IntegratedGpu),
+        ]
+        .map(|(driver, kind)| AdapterChoice {
+            kind,
+            presents: true,
+            tried: search.skip(driver),
+        });
+        assert_eq!(pick_adapter(&choices, false), Some(1));
+        assert_eq!(search.settle("Dx12 integrated"), [NV]);
+    }
+
+    #[test]
+    fn an_options_preference_prevents_the_auto_fallback() {
+        let dir = scratch("manual");
+        let path = dir.join("options.txt");
+        std::fs::write(
+            &path,
+            format!(
+                "version:{}\npreferredGraphicsBackend:vulkan\n",
+                horizon_world::DATA_VERSION
+            ),
+        )
+        .unwrap();
+        std::fs::write(dir.join(FILE), "graphicsApi:auto\n").unwrap();
+        std::fs::write(
+            dir.join(MARKER),
+            format!("driver:{NV}\nhdr:false\nrepeat:true\n"),
+        )
+        .unwrap();
+        let mut g = crate::settings::Settings::load(&path).horizon;
+        take(&dir, &mut g);
+        assert_eq!(g.effective_api(), GraphicsApi::Vulkan);
+        assert!(g.lost_drivers.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A settings file that can't be read (a folder in its place, on every system) is left
-    /// alone, nothing is held, and the marker stays for a later start.
+    /// alone. Recovery works in memory and the marker stays for a later start.
     #[test]
     fn an_unreadable_settings_file_keeps_the_marker() {
         let dir = scratch("unreadable");
         std::fs::create_dir(dir.join(FILE)).unwrap();
-        std::fs::write(dir.join(MARKER), loss_text(Some(NV), true).unwrap()).unwrap();
-        assert_eq!(take(&dir), None);
+        std::fs::write(
+            dir.join(MARKER),
+            format!("driver:{NV}\nhdr:true\nrepeat:true\n"),
+        )
+        .unwrap();
+        let mut g = Graphics::default();
+        consume(&dir, &mut g, true);
+        assert_eq!(g.safe_start.as_deref(), Some(NV));
+        assert_eq!(g.lost_drivers, [NV]);
         assert!(dir.join(MARKER).exists());
         assert!(dir.join(FILE).is_dir());
         let _ = std::fs::remove_dir_all(&dir);
@@ -442,6 +655,14 @@ mod tests {
         let after_linux = Graphics::parse(&std::fs::read_to_string(dir.join(FILE)).unwrap());
         assert_eq!(after_linux.api, GraphicsApi::Auto);
         assert_eq!(after_linux.watchdog_api, Some(GraphicsApi::OpenGl));
+
+        // iOS has no other API: nothing is held, and the marker goes.
+        Graphics::default().save(&dir);
+        std::fs::write(dir.join(WATCHDOG_MARKER), "api:auto\n").unwrap();
+        assert_eq!(take_watchdog_with_env(&dir, "ios", false), None);
+        let after_ios = Graphics::parse(&std::fs::read_to_string(dir.join(FILE)).unwrap());
+        assert_eq!(after_ios.watchdog_api, None);
+        assert!(!dir.join(WATCHDOG_MARKER).exists());
 
         // HORIZON_GRAPHICS_API override skips both marking and stepping down the file setting.
         arm_watchdog_dir(&dir);

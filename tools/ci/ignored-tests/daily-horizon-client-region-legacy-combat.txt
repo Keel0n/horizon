@@ -1,0 +1,2 @@
+# The server's 1.8.9 combat rule applies in its regions, new ones too.
+horizon-client game::regions::legacy_combat_tests::hits_in_a_region_follow_the_servers_combat_rule lib daily resources

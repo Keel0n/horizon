@@ -23,7 +23,7 @@ use super::Game;
 use super::region_map::RegionId;
 use super::region_tasks::let_go;
 use horizon_client::bossbar::{BarOp, BossBars};
-use horizon_client::command_storage::{CommandStorage, StorageOp};
+use horizon_client::command_storage::{CommandStorage, StorageOp, StorageOrders};
 use horizon_client::scoreboard::Scoreboard;
 use horizon_client::scoreboard::sync::{self as board_sync, BoardOp};
 use horizon_core::fast_hash::FxHashMap;
@@ -39,21 +39,28 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 pub(super) struct ScoreOps {
     pub board: Vec<BoardOp>,
     pub storage: Vec<StorageOp>,
+    storage_orders: StorageOrders,
     pub bars: Vec<BarOp>,
 }
 
 impl ScoreOps {
     fn is_empty(&self) -> bool {
-        self.board.is_empty() && self.storage.is_empty() && self.bars.is_empty()
+        self.board.is_empty()
+            && self.storage.is_empty()
+            && self.storage_orders.is_empty()
+            && self.bars.is_empty()
+    }
+
+    fn apply_storage(&self, storage: &mut CommandStorage) {
+        self.storage_orders
+            .apply_with_values(storage, &self.storage);
     }
 
     fn apply(&self, board: &mut Scoreboard, storage: &mut CommandStorage, bars: &mut BossBars) {
         for op in &self.board {
             board_sync::apply(board, op);
         }
-        for op in &self.storage {
-            storage.apply(op);
-        }
+        self.apply_storage(storage);
         for op in &self.bars {
             bars.apply(op);
         }
@@ -207,7 +214,7 @@ impl Game<'_> {
                     .for_each(|op| board_sync::apply(&mut b, op));
             }
             if storage {
-                ops.storage.iter().for_each(|op| st.apply(op));
+                ops.apply_storage(&mut st);
             }
             if bars {
                 ops.bars.iter().for_each(|op| bb.apply(op));
@@ -235,6 +242,7 @@ impl Game<'_> {
         let ops = ScoreOps {
             board: board_sync::diff(base_board, &self.score.board),
             storage: base_storage.diff(&self.score.storage),
+            storage_orders: base_storage.order_changes(&self.score.storage),
             bars: base_bars.diff(&self.bosses.bars),
         };
         if ops.is_empty() {
@@ -290,11 +298,11 @@ impl Game<'_> {
         let global = Arc::clone(&self.regions.global);
         let prev = global.scores.snapshot();
         let board = match &prev {
-            Some(p) if *p.board == self.score.board => Arc::clone(&p.board),
+            Some(p) if p.board.same_snapshot(&self.score.board) => Arc::clone(&p.board),
             _ => Arc::new(self.score.board.clone()),
         };
         let storage = match &prev {
-            Some(p) if p.storage.same_contents(&self.score.storage) => Arc::clone(&p.storage),
+            Some(p) if p.storage.same_snapshot(&self.score.storage) => Arc::clone(&p.storage),
             _ => Arc::new(self.score.storage.clone()),
         };
         let bars = match &prev {

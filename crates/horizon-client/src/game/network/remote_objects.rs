@@ -106,6 +106,9 @@ impl Game<'_> {
             stand.previous_body_yaw = head_yaw;
             stand.head_yaw = head_yaw;
             stand.previous_head_yaw = head_yaw;
+            // And its `absSnapTo` takes the packet's pitch: a server's camera looks along it.
+            stand.pitch = pitch.clamp(-90.0, 90.0);
+            stand.previous_pitch = stand.pitch;
             self.armor_stands.push(stand);
         } else if kind == "minecraft:item_frame" || kind == "minecraft:glow_item_frame" {
             self.item_frames.push(ItemFrame {
@@ -186,6 +189,7 @@ impl Game<'_> {
                     velocity: Vec3::ZERO,
                     rotation: [yaw, pitch],
                     previous_rotation: [yaw, pitch],
+                    on_ground: false,
                     age: 0,
                     dimensions_override: None,
                     render_bounds_override: None,
@@ -282,7 +286,10 @@ impl Game<'_> {
                 }
             } else if let Some(a) = self.armor_stands.iter_mut().find(|a| a.id == id) {
                 match (index, value) {
-                    (0, Value::Byte(flags)) => a.invisible = flags & 0x20 != 0,
+                    (0, Value::Byte(flags)) => {
+                        a.fire_ticks = i32::from(flags & 1);
+                        a.invisible = flags & 0x20 != 0;
+                    }
                     // Entity.DATA_CUSTOM_NAME and DATA_CUSTOM_NAME_VISIBLE.
                     (2, Value::OptText(name)) => {
                         a.custom_name = name.as_ref().map(horizon_client::entity_nbt::name_text);
@@ -304,6 +311,11 @@ impl Game<'_> {
                         a.marker = flags & 16 != 0;
                     }
                     _ => {}
+                }
+            } else if let Some(d) = self.dropped.iter_mut().find(|d| d.id == id) {
+                // Entity.DATA_SHARED_FLAGS_ID's on-fire bit.
+                if let (0, Value::Byte(flags)) = (index, value) {
+                    d.fire_ticks = i32::from(flags & 1);
                 }
             } else if let Some(c) = self.cushions.iter_mut().find(|c| c.id == id) {
                 // Cushion.DATA_COLOR (DyeColor, a byte-backed id).
@@ -335,7 +347,7 @@ impl Game<'_> {
                     (11, Value::Id(state)) => {
                         c.custom_display = (*state > 0).then(|| {
                             horizon_client::entity_nbt::state_to_nbt(
-                                self.pack.assets.registry,
+                                &self.pack.assets.registry,
                                 horizon_world::registry::BlockStateId(*state as u32),
                             )
                         });
@@ -607,8 +619,9 @@ impl Game<'_> {
         self.paintings.clear();
         self.orbs.clear();
         self.resident_entities.general.rows.clear();
-        // The next level gives its mobs ids of its own.
+        // The next level gives its entities ids of its own.
         *self.distant_mobs.get_mut() = Default::default();
+        *self.distant_entities.get_mut() = Default::default();
         // A new session's server owns the maps again: per-map mod data from the
         // previous one is not this server's, and the next server's packets own
         // what their ids name (`ClientLevel` starts over the same way).
@@ -618,6 +631,16 @@ impl Game<'_> {
     }
 
     pub(super) fn remove_remote_object(&mut self, id: u32) {
+        self.remove_remote_vanilla_object(id);
+        let rows = &mut self.resident_entities.general.rows;
+        if !rows.is_empty() {
+            rows.retain(|row| row.id != id);
+        }
+    }
+
+    /// The packet path filters the resident general rows once for the whole
+    /// batch; a single object replacement above must still retire its old row.
+    pub(super) fn remove_remote_vanilla_object(&mut self, id: u32) {
         self.text_displays.remove(&(id as i32));
         self.interactions.remove(&(id as i32));
         self.ominous_spawners.retain(|s| s.id != id);
@@ -640,10 +663,6 @@ impl Game<'_> {
         self.item_frames.retain(|f| f.id != id);
         self.paintings.retain(|p| p.id != id);
         self.bolts.retain(|b| b.id != id);
-        self.resident_entities
-            .general
-            .rows
-            .retain(|row| row.id != id);
     }
 }
 
@@ -711,5 +730,20 @@ mod tests {
         assert!((yaw - 370.0).abs() < 1e-3, "{yaw}");
         // No steps left: the yaw is left alone.
         assert_eq!(lerp_yaw_step(5.0, 90.0, 0), 5.0);
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_new_level_reusing_an_id_does_not_start_it_out_far() {
+        crate::game::native_entity_refs::tests::with_client_game(|game| {
+            let far = |game: &mut Game<'_>, blocks: f64| {
+                let far = game.distant_entities.get_mut();
+                far.is_far(7, blocks * blocks, 16)
+            };
+            assert!(far(game, 19.0));
+            assert!(far(game, 17.0), "stays far inside the margin");
+            game.clear_remote_objects();
+            assert!(!far(game, 17.0), "another entity's answer is gone");
+        });
     }
 }

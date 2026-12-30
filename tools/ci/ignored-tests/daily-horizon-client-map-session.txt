@@ -1,0 +1,2 @@
+# handleLogin starts a new ClientLevel with no maps; a Respawn carries them over.
+horizon-client game::remote::map_session_tests::a_login_forgets_the_last_worlds_maps_and_a_respawn_keeps_them lib daily resources

@@ -63,9 +63,9 @@ impl Game<'_> {
             .collect();
         let mut taken = Vec::new();
         for item_id in near.into_iter().rev() {
-            let (_, take_before) = self.guest_touch_item_inner(conn, uuid, item_id, listens);
-            if let Some(before) = take_before {
-                taken.push((item_id, before));
+            let (_, taken_amount) = self.guest_touch_item_inner(conn, uuid, item_id, listens);
+            if let Some(amount) = taken_amount {
+                taken.push((item_id, amount));
             }
         }
         // Entity.take: the clients play the pickup sound themselves
@@ -89,18 +89,21 @@ impl Game<'_> {
         item_id: u32,
     ) -> u32 {
         let listens = mod_api::__private::listened(mod_api::HookId::ItemPickedUp);
-        let (count, take_before) = self.guest_touch_item_inner(conn, uuid, item_id, listens);
-        if let Some(before) = take_before
+        let (count, taken_amount) = self.guest_touch_item_inner(conn, uuid, item_id, listens);
+        if let Some(amount) = taken_amount
             && let Some(host) = self.lan.as_ref()
         {
             host.hub
-                .take_item(item_id as i32, entity_id, before as i32, position);
+                .take_item(item_id as i32, entity_id, amount as i32, position);
         }
         count
     }
 
-    /// One resident item entity pickup for guest `conn`: returns `(count_taken, take_before)`
-    /// where `take_before` is `Some(before)` when the caller should send `TakeItemEntity`.
+    /// One resident item entity pickup for guest `conn`: returns `(count_taken, taken_amount)`
+    /// where `taken_amount` is `Some(amount)` when the caller should send `TakeItemEntity`:
+    /// when the whole stack fit, with the count taken (less than the stack when a mod left
+    /// some). When only part fits, vanilla's `Inventory.add` answers false, so
+    /// `ItemEntity.playerTouch` sends, awards and triggers nothing.
     fn guest_touch_item_inner(
         &mut self,
         conn: u32,
@@ -140,6 +143,7 @@ impl Game<'_> {
         let Some(rest) = self.as_guest_here(conn, |g| g.native_pickup_insert(&stack)) else {
             return (0, None);
         };
+        let partial = rest.is_some();
         // Where the entity is and what it holds once the pickup is told: `None` when a mod
         // removed it.
         let after = match rest {
@@ -199,14 +203,16 @@ impl Game<'_> {
                 picked
             }
         };
-        self.as_guest_here(conn, |g| {
-            // `ItemEntity.playerTouch` awards and tells `orgCount`, the stack
-            // before `Inventory.add`, not the amount that fit.
-            g.award_stat("picked_up", &kind, before as i32);
-            if let Some(thrower) = thrower {
-                g.trigger_thrown_picked_up_by_player(&picked, thrower);
-            }
-        });
+        if !partial {
+            self.as_guest_here(conn, |g| {
+                // `ItemEntity.playerTouch` awards and tells `orgCount`, the stack
+                // before `Inventory.add`.
+                g.award_stat("picked_up", &kind, before as i32);
+                if let Some(thrower) = thrower {
+                    g.trigger_thrown_picked_up_by_player(&picked, thrower);
+                }
+            });
+        }
         if let Some(observation) = observation {
             self.provenance_player_after(
                 observation,
@@ -214,7 +220,7 @@ impl Game<'_> {
                 None,
             );
         }
-        (count, after.is_some().then_some(before))
+        (count, (after.is_some() && !partial).then_some(count))
     }
 
     /// `Player.aiStep` touching arrows in the guest's box grown by (1, 0.5, 1):

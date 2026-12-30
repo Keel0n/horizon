@@ -1948,3 +1948,393 @@ fn pooled_buffers_go_to_the_requests_they_fit() {
     assert_eq!(take_fitting(&mut pool, 1).capacity(), 8);
     assert_eq!(take_fitting(&mut pool, 1).capacity(), 0);
 }
+
+#[test]
+fn a_pooled_buffer_is_not_zeroed_again_after_a_shorter_use() {
+    let mut context = SamplerContext::default();
+    let mut lend = |size: usize, value: Option<f32>| -> Vec<f32> {
+        context
+            .with_buffer(size, |_, buffer| {
+                if let Some(value) = value {
+                    buffer.fill(value);
+                }
+                Ok(buffer.to_vec())
+            })
+            .unwrap()
+    };
+    assert_eq!(lend(8, Some(3.0)), [3.0; 8]);
+    assert_eq!(lend(2, Some(5.0)), [5.0; 2]);
+    // The longer request finds what the longer use left, not fresh zeros.
+    assert_eq!(lend(8, None), [5.0, 5.0, 3.0, 3.0, 3.0, 3.0, 3.0, 3.0]);
+}
+
+/// What an earlier volume left in the pooled buffers never reaches a later one's values.
+#[test]
+fn stale_pooled_buffers_do_not_change_sampled_volumes() {
+    let noise = |seed: i64| -> Arc<dyn DensitySampler> {
+        Arc::new(NoiseSampler {
+            noise: Arc::new(PerlinNoise::new(&mut LegacyRandom::new(seed))),
+            xz_scale: 0.07,
+            y_scale: 0.11,
+        })
+    };
+    let interpolated = |seed: i64| -> Arc<dyn DensitySampler> {
+        Arc::new(InterpolatedSampler::new(noise(seed), 4, 8).unwrap())
+    };
+    let choice: Arc<dyn DensitySampler> = Arc::new(RangeChoiceSampler {
+        input: interpolated(0),
+        min_inclusive: -0.1,
+        max_exclusive: 0.2,
+        when_in_range: Arc::new(LerpSampler {
+            alpha: noise(1),
+            first: DensityValue::Sampler(interpolated(2)),
+            second: DensityValue::Constant(0.25),
+        }),
+        when_out_of_range: noise(3),
+    });
+    let sampler = BinarySampler {
+        left: Arc::new(CachingDensitySampler::new(0, choice).unwrap()),
+        right: Arc::new(SliceSampler {
+            input: noise(4),
+            axes: SliceAxes::Y(0),
+        }),
+        operation: BinaryOp::Add,
+    };
+    let mut pooled = SamplerContext::cached();
+    pooled.scratch = [7, 300, 5000, 40_000]
+        .map(|length| vec![f32::NAN; length])
+        .into();
+    pooled.cache_buffers = vec![vec![f32::NAN; 20_000]];
+    for sizes in [
+        [16, 128, 16],
+        [4, 8, 4],
+        [5, 49, 5],
+        [16, 72, 16],
+        [1, 1, 1],
+        [16, 128, 16],
+    ] {
+        let volume = DensityVolume::new(sizes, [-16, -64, 32], [1; 3]).unwrap();
+        let mut expected = vec![0.0; volume.size()];
+        sampler
+            .sample_volume(&mut SamplerContext::cached(), &mut expected, volume)
+            .unwrap();
+        let mut actual = vec![f32::NAN; volume.size()];
+        sampler
+            .sample_volume(&mut pooled, &mut actual, volume)
+            .unwrap();
+        assert!(expected.iter().all(|value| value.is_finite()));
+        assert_same_bits(&actual, &expected, format_args!("{sizes:?}"));
+    }
+}
+
+/// A branch or right operand known to be one value gives the bits that sampling it gives, in
+/// the values and in what a failure leaves behind.
+#[test]
+fn uniform_operands_match_sampled_ones_bit_for_bit() {
+    /// One value per Y, or a failure after writing them.
+    #[derive(Debug)]
+    struct Column(Vec<f32>, bool);
+    impl DensitySampler for Column {
+        fn sample_value(&self, _: &mut SamplerContext, p: [i32; 3]) -> Result<f32, SampleError> {
+            Ok(self.0[p[1] as usize % self.0.len()])
+        }
+        fn sample_volume(
+            &self,
+            context: &mut SamplerContext,
+            buffer: &mut [f32],
+            volume: DensityVolume,
+        ) -> Result<(), SampleError> {
+            visit(volume, |index, position| {
+                buffer[index] = self.sample_value(context, position)?;
+                Ok(())
+            })?;
+            if self.1 {
+                return Err(SampleError::ZeroGradientPeriod);
+            }
+            Ok(())
+        }
+    }
+    /// Hides `uniform_value`, so the value is sampled into a buffer.
+    #[derive(Debug)]
+    struct Sampled(Arc<dyn DensitySampler>);
+    impl DensitySampler for Sampled {
+        fn sample_value(&self, c: &mut SamplerContext, p: [i32; 3]) -> Result<f32, SampleError> {
+            self.0.sample_value(c, p)
+        }
+        fn sample_volume(
+            &self,
+            context: &mut SamplerContext,
+            buffer: &mut [f32],
+            volume: DensityVolume,
+        ) -> Result<(), SampleError> {
+            self.0.sample_volume(context, buffer, volume)
+        }
+    }
+    let edges = [
+        0.0,
+        -0.0,
+        f32::from_bits(1),
+        -1.0,
+        1.5,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+        f32::from_bits(0xffc0_1234),
+        -0.25,
+        1.0e30,
+    ];
+    let column = |step: usize, fails: bool| -> Arc<dyn DensitySampler> {
+        let values = (0..edges.len() * step).map(|y| edges[y / step]).collect();
+        Arc::new(Column(values, fails))
+    };
+    let far = StructureBounds::new([1000; 3], [1010; 3]);
+    let mut uniform: Vec<Arc<dyn DensitySampler>> = vec![
+        Arc::new(ContextBoundSampler::new(WorldField::Beardifier)),
+        Arc::new(ContextBoundSampler::new(WorldField::BlendAlpha)),
+        Arc::new(Beardifier::default()),
+        Arc::new(Beardifier::new(Vec::new(), Vec::new(), far)),
+    ];
+    uniform.extend(edges.map(|value| Arc::new(ConstantSampler(value)) as Arc<dyn DensitySampler>));
+    let mut context = SamplerContext::default();
+    let mut compare = |known: &dyn DensitySampler, sampled: &dyn DensitySampler, case: &str| {
+        for sizes in [[1, 1, 1], [1, 7, 1], [2, 49, 3], [2, 64, 1], [3, 131, 2]] {
+            let volume = DensityVolume::new(sizes, [0; 3], [1; 3]).unwrap();
+            let (mut actual, mut expected) = (vec![19.0; volume.size()], vec![19.0; volume.size()]);
+            assert_eq!(
+                known.sample_volume(&mut context, &mut actual, volume),
+                sampled.sample_volume(&mut context, &mut expected, volume),
+                "{case} {sizes:?}"
+            );
+            assert_same_bits(&actual, &expected, format_args!("{case} {sizes:?}"));
+        }
+    };
+    for value in uniform {
+        assert!(
+            value
+                .uniform_value(
+                    &SamplerContext::default(),
+                    DensityVolume::new([4; 3], [0; 3], [1; 3]).unwrap()
+                )
+                .is_some()
+        );
+        let hidden: Arc<dyn DensitySampler> = Arc::new(Sampled(value.clone()));
+        for operation in [
+            BinaryOp::Add,
+            BinaryOp::Subtract,
+            BinaryOp::Multiply,
+            BinaryOp::Divide,
+            BinaryOp::Minimum {
+                right_min: f32::NEG_INFINITY,
+            },
+            BinaryOp::Maximum {
+                right_max: f32::INFINITY,
+            },
+        ] {
+            let sampler = |right: &Arc<dyn DensitySampler>| BinarySampler {
+                left: column(1, false),
+                right: right.clone(),
+                operation,
+            };
+            compare(
+                &sampler(&value),
+                &sampler(&hidden),
+                &format!("{operation:?} {value:?}"),
+            );
+        }
+        // Selectors that start in range and out of it, stay on one side, and are never in range.
+        for (min, max) in [
+            (-1.0, 1.5),
+            (0.5, 2.0),
+            (f32::NEG_INFINITY, 1.0e38),
+            (0.0, 0.0),
+        ] {
+            for fails in [false, true] {
+                let sampler = |uniform: &Arc<dyn DensitySampler>, inside: bool| {
+                    let sampled = column(3, fails);
+                    let (when_in_range, when_out_of_range) = if inside {
+                        (uniform.clone(), sampled)
+                    } else {
+                        (sampled, uniform.clone())
+                    };
+                    RangeChoiceSampler {
+                        input: column(1, false),
+                        min_inclusive: min,
+                        max_exclusive: max,
+                        when_in_range,
+                        when_out_of_range,
+                    }
+                };
+                for inside in [false, true] {
+                    compare(
+                        &sampler(&value, inside),
+                        &sampler(&hidden, inside),
+                        &format!("[{min}, {max}) {inside} {fails} {value:?}"),
+                    );
+                }
+            }
+        }
+    }
+    // Where a structure reaches the volume, the density varies and is sampled.
+    let near = StructureBounds::new([3; 3], [9; 3]);
+    let volume = DensityVolume::new([4; 3], [0; 3], [1; 3]).unwrap();
+    let beardifier = Beardifier::new(Vec::new(), Vec::new(), near);
+    assert_eq!(beardifier.uniform_value(&context, volume), None);
+}
+
+#[test]
+fn a_masked_choice_samples_each_branch_only_where_it_is_chosen() {
+    use std::sync::Mutex;
+    /// A noise that keeps the masks it is asked for and spoils every other value.
+    #[derive(Debug)]
+    struct Masked(NoiseSampler, Mutex<Vec<Vec<u64>>>);
+    impl DensitySampler for Masked {
+        fn sample_value(&self, c: &mut SamplerContext, p: [i32; 3]) -> Result<f32, SampleError> {
+            self.0.sample_value(c, p)
+        }
+        fn sample_volume(
+            &self,
+            context: &mut SamplerContext,
+            buffer: &mut [f32],
+            volume: DensityVolume,
+        ) -> Result<(), SampleError> {
+            self.0.sample_volume(context, buffer, volume)
+        }
+        fn sample_needed(
+            &self,
+            context: &mut SamplerContext,
+            buffer: &mut [f32],
+            volume: DensityVolume,
+            needed: &[u64],
+        ) -> Result<(), SampleError> {
+            self.0.sample_volume(context, buffer, volume)?;
+            let size_y = volume.sizes()[1];
+            for (index, value) in buffer.iter_mut().enumerate() {
+                if (needed[index / size_y] >> (index % size_y)) & 1 == 0 {
+                    *value = f32::NAN;
+                }
+            }
+            self.1.lock().unwrap().push(needed.to_vec());
+            Ok(())
+        }
+    }
+    let [selector, inside, outside]: [Arc<Masked>; 3] = std::array::from_fn(|seed| {
+        let noise = NoiseSampler {
+            noise: Arc::new(PerlinNoise::new(&mut LegacyRandom::new(seed as i64))),
+            xz_scale: 0.07,
+            y_scale: 0.11,
+        };
+        Arc::new(Masked(noise, Mutex::default()))
+    });
+    let (min, max) = (-0.1, 0.4);
+    let choice = |outside: Arc<dyn DensitySampler>| RangeChoiceSampler {
+        input: selector.clone(),
+        min_inclusive: min,
+        max_exclusive: max,
+        when_in_range: inside.clone(),
+        when_out_of_range: outside,
+    };
+    let constant = -7.0;
+    let choices = [
+        choice(outside.clone()),
+        choice(Arc::new(ConstantSampler(constant))),
+    ];
+    let mut context = SamplerContext::default();
+    let mut starts_inside = [false; 2];
+    for origin in 0..24 {
+        let minimum = [origin * 64, -64, origin * -48];
+        let volume = DensityVolume::new([5, 49, 5], minimum, [4, 8, 4]).unwrap();
+        // A different part of each column, down to none of it.
+        let needed: Vec<u64> = (0..25)
+            .map(|column: u64| (((1_u64 << 49) - 1) >> (column * 2)) & !(column & 5))
+            .collect();
+        let all = [&selector, &inside, &outside].map(|leaf| {
+            let mut values = vec![0.0; volume.size()];
+            leaf.0
+                .sample_volume(&mut context, &mut values, volume)
+                .unwrap();
+            values
+        });
+        let in_range = |index: usize| all[0][index] >= min && all[0][index] < max;
+        let chosen = |in_range_bits: bool| -> Vec<u64> {
+            (needed.iter().enumerate())
+                .map(|(column, &needed)| {
+                    (0..49)
+                        .filter(|y| in_range(column * 49 + y) == in_range_bits)
+                        .fold(0_u64, |bits, y| bits | (1 << y))
+                        & needed
+                })
+                .collect()
+        };
+        for (kind, choice) in choices.iter().enumerate() {
+            for leaf in [&selector, &inside, &outside] {
+                leaf.1.lock().unwrap().clear();
+            }
+            let mut actual = vec![19.0; volume.size()];
+            choice
+                .sample_needed(&mut context, &mut actual, volume, &needed)
+                .unwrap();
+            for (index, value) in actual.iter().enumerate() {
+                if (needed[index / 49] >> (index % 49)) & 1 == 0 {
+                    continue;
+                }
+                let expected = match (in_range(index), kind) {
+                    (true, _) => all[1][index],
+                    (false, 0) => all[2][index],
+                    (false, _) => constant,
+                };
+                assert_eq!(value.to_bits(), expected.to_bits(), "{minimum:?} {index}");
+            }
+            assert_eq!(
+                selector.1.lock().unwrap().as_slice(),
+                std::slice::from_ref(&needed)
+            );
+            assert_eq!(*inside.1.lock().unwrap(), [chosen(true)]);
+            if kind == 0 {
+                assert_eq!(*outside.1.lock().unwrap(), [chosen(false)]);
+            }
+        }
+        starts_inside[usize::from(in_range(0))] = true;
+    }
+    // Both branches were the first cell's branch somewhere.
+    assert_eq!(starts_inside, [true; 2]);
+}
+
+#[test]
+fn masked_choice_ignores_failures_outside_requested_cells() {
+    let bad = Arc::new(GradientSampler::new(
+        Axis::X,
+        TilingMode::Repeat,
+        0,
+        0,
+        0.0,
+        1.0,
+    ));
+    let choice = RangeChoiceSampler {
+        input: Arc::new(GradientSampler::new(
+            Axis::Y,
+            TilingMode::ClampToEdge,
+            0,
+            1,
+            0.0,
+            1.0,
+        )),
+        min_inclusive: 0.5,
+        max_exclusive: 1.5,
+        when_in_range: Arc::new(ConstantSampler(7.0)),
+        when_out_of_range: bad,
+    };
+    let volume = DensityVolume::new([2, 2, 1], [0; 3], [1; 3]).unwrap();
+    let mut context = SamplerContext::default();
+    let mut result = [0.0; 4];
+    choice
+        .sample_needed(&mut context, &mut result, volume, &[0, 2])
+        .unwrap();
+    assert_eq!(result[3], 7.0);
+    choice
+        .sample_needed(&mut context, &mut result, volume, &[0, 0])
+        .unwrap();
+    assert_eq!(
+        choice.sample_needed(&mut context, &mut result, volume, &[0, 1]),
+        Err(SampleError::ZeroGradientPeriod)
+    );
+}

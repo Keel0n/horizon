@@ -476,14 +476,14 @@ impl Game<'_> {
             }
         }
     }
-    /// A component argument as JSON with its selectors resolved.
+    /// A component argument as JSON, resolved against the source.
     fn component_json(&mut self, ctx: &Context, name: &str) -> R<Comp> {
         let Some(Arg::Str(json)) = ctx.get(name) else {
             return Ok(sb::literal(""));
         };
         let value: Comp =
             serde_json::from_str(json).map_err(|e| err("argument.component.invalid", &[&e]))?;
-        Ok(self.resolve_component(value))
+        self.resolve_component(value)
     }
 
     /// Names of the online players in a boss bar's set, in join order.

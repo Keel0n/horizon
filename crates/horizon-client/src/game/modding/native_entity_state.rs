@@ -93,6 +93,14 @@ impl Game<'_> {
         }
     }
 
+    /// A player's pose and `getScale`, on either side. None for any other entity.
+    pub(super) fn native_player_pose_and_scale(&self, entity: EntityRef) -> Option<(Pose, f32)> {
+        match self.native_own_state_body(entity)? {
+            Body::Player(p) => Some((p.pose, p.scale)),
+            _ => None,
+        }
+    }
+
     fn native_target_body(&self, target: Target) -> Option<Body<'_>> {
         Some(match target {
             Target::Player => Body::Player(self.player.as_ref()?),
@@ -117,9 +125,13 @@ impl Game<'_> {
         })
     }
     /// Whether the entity crouches (`Entity.isCrouching`: the crouching
-    /// pose).
+    /// pose, or a fox's own flag).
     pub(super) fn entity_is_crouching(&self, entity: EntityRef) -> Option<bool> {
-        Some(self.entity_pose(entity)? == "crouching")
+        Some(match self.native_own_state_body(entity)? {
+            Body::Player(p) => player_pose(p.pose) == "crouching",
+            Body::Mob(m) => m.is_crouching(),
+            Body::Other => false,
+        })
     }
     /// Whether the entity sits, by its own vanilla test (`Mob::sitting`),
     /// on either side. `None` for kinds without a sitting test (players
@@ -154,7 +166,8 @@ impl Game<'_> {
     }
     /// Whether the entity is on fire (`Entity.isOnFire`): not fire-immune, not
     /// overridden false (`WitherSkull`, `ShulkerBullet`), and either burning
-    /// (`fire_ticks > 0`) or carrying the client's synced on-fire flag.
+    /// (`fire_ticks > 0`) or carrying the client's synced on-fire flag. A
+    /// charged blaze is on fire too (`Blaze.isOnFire`).
     /// Every entity kind answers on a server; on a remote client, only the
     /// local player's own fire state is available (`None` for any other entity).
     pub(super) fn entity_is_on_fire(&self, entity: EntityRef) -> Option<bool> {
@@ -165,6 +178,9 @@ impl Game<'_> {
             }
             let p = self.player.as_ref()?;
             return Some(p.fire_ticks > 0 || self.remote.as_ref().is_some_and(|r| r.own_on_fire));
+        }
+        if let Target::Mob(id) = target {
+            return Some(self.mobs.iter().find(|m| m.id == id)?.is_on_fire_by_type());
         }
         Some(self.read_entity_base(target)?.is_on_fire())
     }
@@ -275,13 +291,19 @@ impl Game<'_> {
             | Target::Trident(id) => id,
             _ => return None,
         };
-        Some(self.portals.entities.get(&id).map_or(0, |p| p.cooldown))
+        Some(
+            self.portals
+                .level
+                .entities
+                .get(&id)
+                .map_or(0, |p| p.cooldown),
+        )
     }
     /// `Entity.setPortalCooldown`: writes the value `entity_portal_cooldown`
     /// reads, where that read keeps it — the level's portal state for the
     /// kinds its portal walk carries (mobs, items, experience orbs, boats,
-    /// minecarts, primed TNT, fireworks, tridents, arrows and the thrown
-    /// items and fireballs a chunk saves). Server-only; a negative value or a
+    /// minecarts, primed TNT, fireworks, tridents, arrows and the other
+    /// projectiles a chunk saves). Server-only; a negative value or a
     /// client-side write is refused. A positive value blocks portal entry on
     /// the next tick (and is refilled while the entity stands in a portal);
     /// 0 lets it enter at once. The write refuses a player, an acting guest,
@@ -308,7 +330,7 @@ impl Game<'_> {
                 {
                     return false;
                 }
-                self.portals.entities.entry(id).or_default().cooldown = ticks;
+                self.portals.level.entities.entry(id).or_default().cooldown = ticks;
                 true
             }
             Some(Target::Mob(id))
@@ -319,7 +341,7 @@ impl Game<'_> {
             | Some(Target::Tnt(id))
             | Some(Target::Rocket(id))
             | Some(Target::Trident(id)) => {
-                self.portals.entities.entry(id).or_default().cooldown = ticks;
+                self.portals.level.entities.entry(id).or_default().cooldown = ticks;
                 true
             }
             _ => false,
@@ -520,6 +542,17 @@ impl Game<'_> {
             return false;
         };
         self.update_entity_base(target, |state| state.glowing = glowing)
+    }
+    /// `Creeper.getSwelling`: see `EntitiesHost::entity_creeper_swelling`.
+    pub(super) fn entity_creeper_swelling(&self, entity: EntityRef, partial: f32) -> Option<f32> {
+        let Target::Mob(id) = self.native_entity_read_target(entity)? else {
+            return None;
+        };
+        let mob = self
+            .mobs
+            .iter()
+            .find(|m| m.id == id && m.species() == Species::Creeper)?;
+        Some(horizon_client::mobs::render::creeper_swelling(mob, partial))
     }
     /// Explodes an entity now, as its own explosion would: primed TNT explodes where it
     /// stands with its power (`PrimedTnt.explode`), and a creeper is lit and explodes at once
@@ -813,7 +846,7 @@ impl Game<'_> {
     }
     /// Locates a live mob by id without scanning `self.mobs` when the resident
     /// table or client mob index already points to its row.
-    fn native_mob_by_id(&self, id: u32) -> Option<&Mob> {
+    pub(super) fn native_mob_by_id(&self, id: u32) -> Option<&Mob> {
         use horizon_client::join_seq::residency::Kind;
         if let Some(at) = self
             .resident_entities
@@ -941,7 +974,19 @@ fn eye_fluid(water: bool, lava: bool) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{
+        native_client_session::tests::logged_client,
+        native_entity_refs::tests::{with_client_game, with_game},
+        native_guest_turn_tests::with_guests,
+    };
     use super::*;
+    use horizon_client::{
+        entities::ArmorStand,
+        items::ItemStack,
+        projectiles::{Projectile, ProjectileKind},
+    };
+    use horizon_core::geometry::Vec3;
+    use mod_api::{MainHand, WorldEpoch};
 
     /// The reads' order: highest first, water before lava in a tie, an untouched fluid left
     /// out even with a height, and nothing for an entity in neither.
@@ -968,7 +1013,6 @@ mod tests {
 
     #[test]
     fn main_hand_maps_vanilla_arm_ids() {
-        use mod_api::MainHand;
         assert_eq!(crate::game::lan::main_hand(0), MainHand::Left);
         assert_eq!(crate::game::lan::main_hand(1), MainHand::Right);
         assert_eq!(crate::game::lan::main_hand(2), MainHand::Left);
@@ -978,14 +1022,10 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_client_reads_the_main_arm_the_server_sent() {
-        use super::super::native_client_session::tests::logged_client;
-        use super::super::native_entity_refs::tests::with_client_game;
-        use horizon_core::geometry::Vec3;
         use horizon_protocol::{
             entity_data::{Value, serializer},
             packets::play::{self, Clientbound as C},
         };
-        use mod_api::MainHand;
 
         with_client_game(|game| {
             let _server = logged_client(game);
@@ -1024,11 +1064,11 @@ mod tests {
             }))
             .unwrap();
             // A player AddEntity is refused until player info registers its
-            // UUID in the roster (`tab_players`).
+            // UUID in the roster (`tab_players`), and with the client's own (42).
             game.handle_packet(C::PlayerInfoUpdate(play::PlayerInfoUpdate {
                 actions: 1,
                 entries: vec![play::PlayerInfo {
-                    uuid: 42,
+                    uuid: 44,
                     name: Some("Remote".into()),
                     listed: Some(false),
                     ..Default::default()
@@ -1037,7 +1077,7 @@ mod tests {
             .unwrap();
             game.handle_packet(C::AddEntity(play::AddEntity {
                 id: 42,
-                uuid: 42,
+                uuid: 44,
                 kind: player_kind,
                 position: [2.0, 64.0, 1.0],
                 velocity: [0.0, 0.0, 0.0],
@@ -1104,10 +1144,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_server_reads_the_reported_main_hand_and_the_left_handed_flag() {
-        use super::super::native_guest_turn_tests::with_guests;
-        use horizon_core::geometry::Vec3;
-        use mod_api::MainHand;
-
         with_guests(|game| {
             let guest_entity_id = game.lan.as_ref().unwrap().hub.guests[0].entity_id as u32;
             let guest_ref = game.entity(guest_entity_id).unwrap();
@@ -1169,8 +1205,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn mob_setters_update_stored_state() {
-        use super::super::native_entity_refs::tests::with_game;
-        use horizon_core::geometry::Vec3;
         with_game(|game| {
             game.options.dedicated = Some(Vec::new());
             let kind = game
@@ -1206,8 +1240,6 @@ mod tests {
     }
 
     fn with_player(test: impl FnOnce(&mut Game<'_>, EntityRef)) {
-        use super::super::native_entity_refs::tests::with_game;
-        use horizon_core::geometry::Vec3;
         with_game(|game| {
             game.options.dedicated = Some(Vec::new());
             game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
@@ -1220,11 +1252,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn fire_ticks_reads_supported_entities_and_refuses_others() {
-        use horizon_client::entities::ArmorStand;
-        use horizon_client::items::ItemStack;
-        use horizon_core::geometry::Vec3;
-        use mod_api::WorldEpoch;
-
         with_player(|game, player| {
             game.player.as_mut().unwrap().fire_ticks = 0;
             assert_eq!(player.fire_ticks(game), Some(0));
@@ -1271,12 +1298,8 @@ mod tests {
     #[ignore = "daily"]
     fn tick_count_reads_supported_entities_and_refuses_others() {
         use super::super::minecarts::{CartKind, Minecart};
-        use super::super::native_guest_turn_tests::with_guests;
         use horizon_client::entities::ExperienceOrb;
-        use horizon_client::items::ItemStack;
         use horizon_client::lan::guest::SavedBody;
-        use horizon_core::geometry::Vec3;
-        use mod_api::WorldEpoch;
 
         with_guests(|game| {
             game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
@@ -1411,16 +1434,12 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn portal_cooldown_reads_simulated_kinds_and_refuses_others() {
-        use super::super::native_guest_turn_tests::with_guests;
         use super::super::{
             Dim, FallingBlock, boats::Boat, fireworks::Rocket, minecarts::CartKind,
             minecarts::Minecart, trident::ThrownTrident,
         };
-        use horizon_client::entities::{ArmorStand, ExperienceOrb};
-        use horizon_client::items::ItemStack;
-        use horizon_client::projectiles::{Projectile, ProjectileKind};
-        use horizon_core::{geometry::Vec3, position::BlockPos};
-        use mod_api::WorldEpoch;
+        use horizon_client::entities::ExperienceOrb;
+        use horizon_core::position::BlockPos;
 
         with_guests(|game| {
             // Players keep their own state: in place during their turn, beside the hub otherwise.
@@ -1494,6 +1513,12 @@ mod tests {
             let arrow = game.creatures.projectiles[0].id;
             game.add_projectile(Projectile::new(ProjectileKind::Snowball, Vec3::ZERO, None));
             let snowball = game.creatures.projectiles[1].id;
+            game.add_projectile(Projectile::new(
+                ProjectileKind::WindCharge,
+                Vec3::ZERO,
+                None,
+            ));
+            let charge = game.creatures.projectiles[2].id;
             game.rockets
                 .push(Rocket::remote(44, Vec3::ZERO, Vec3::ZERO));
             game.tridents
@@ -1508,6 +1533,7 @@ mod tests {
                 (tnt, 300),
                 (arrow, 2),
                 (snowball, 2),
+                (charge, 2),
                 (44, 2),
                 (45, 2),
             ] {
@@ -1526,7 +1552,8 @@ mod tests {
                 .unwrap();
             game.next_entity += 1;
             let falling = game.next_entity;
-            game.falling.push(FallingBlock {
+            game.falling.push(Box::new(FallingBlock {
+                random: FallingBlock::initial_random().0,
                 on_ground: false,
                 support: Default::default(),
                 attachment_lifetime: Default::default(),
@@ -1551,21 +1578,14 @@ mod tests {
                 damage: horizon_client::falling_block::Damage::falling(false, false),
                 saved: None,
                 size_answer: None,
-            });
+            }));
             let falling = game.entity(falling).unwrap();
             assert_eq!(falling.portal_cooldown(game), Some(25));
 
-            // No portal cooldown: an armor stand, a wind charge, a stale handle, a parked level.
+            // No portal cooldown: an armor stand, a stale handle, a parked level.
             game.armor_stands.push(ArmorStand::new(46, Vec3::ZERO, 0.0));
             let stand = game.entity(46).unwrap();
             assert_eq!(stand.portal_cooldown(game), None);
-            game.add_projectile(Projectile::new(
-                ProjectileKind::WindCharge,
-                Vec3::ZERO,
-                None,
-            ));
-            let charge = game.entity(game.creatures.projectiles[2].id).unwrap();
-            assert_eq!(charge.portal_cooldown(game), None);
             let stale = EntityRef::new(WorldEpoch::new(mob.epoch().get() + 1), mob.id());
             assert_eq!(stale.portal_cooldown(game), None);
             game.enter_level(Dim::Nether).unwrap();
@@ -1578,10 +1598,7 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn portal_cooldown_write_blocks_entry_and_counts_down() {
-        use super::super::native_entity_refs::tests::with_game;
         use horizon_client::chunk::Chunk;
-        use horizon_client::motion::PlayerMotion;
-        use horizon_core::geometry::Vec3;
         use std::sync::Arc;
 
         with_game(|game| {
@@ -1590,7 +1607,7 @@ mod tests {
                 .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
             game.settings.simulation_distance = 4;
             game.settings.render_distance = 12;
-            let registry = game.pack.assets.registry;
+            let registry = &game.pack.assets.registry;
             let stone = registry.default_state("minecraft:stone").unwrap();
             let portal = registry.default_state("minecraft:nether_portal").unwrap();
             let zombie = game
@@ -1669,8 +1686,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn portal_cooldown_write_is_refused_for_an_acting_guest() {
-        use super::super::native_guest_turn_tests::with_guests;
-
         with_guests(|game| {
             let host = game.lan.as_mut().unwrap();
             host.play.entry(12).or_default().portal.cooldown = 7;
@@ -1695,9 +1710,8 @@ mod tests {
     #[ignore = "daily"]
     fn portal_cooldown_write_is_refused_for_a_falling_block() {
         use super::super::FallingBlock;
-        use super::super::native_entity_refs::tests::with_game;
         use horizon_client::nether_portal::PortalState;
-        use horizon_core::{geometry::Vec3, position::BlockPos};
+        use horizon_core::position::BlockPos;
 
         with_game(|game| {
             let state = game
@@ -1708,7 +1722,8 @@ mod tests {
                 .unwrap();
             game.next_entity += 1;
             let id = game.next_entity;
-            game.falling.push(FallingBlock {
+            game.falling.push(Box::new(FallingBlock {
+                random: FallingBlock::initial_random().0,
                 on_ground: false,
                 support: Default::default(),
                 attachment_lifetime: Default::default(),
@@ -1733,7 +1748,7 @@ mod tests {
                 damage: horizon_client::falling_block::Damage::falling(false, false),
                 saved: None,
                 size_answer: None,
-            });
+            }));
             let falling = game.entity(id).unwrap();
             assert!(!falling.set_portal_cooldown(game, 40));
             assert_eq!(
@@ -1753,8 +1768,6 @@ mod tests {
     #[ignore = "daily"]
     fn portal_cooldown_write_is_refused_on_a_client() {
         use super::super::execution_role::ExecutionRole;
-        use super::super::native_entity_refs::tests::with_game;
-        use horizon_core::geometry::Vec3;
         use horizon_protocol::connection::Pipe;
 
         with_game(|game| {
@@ -1783,9 +1796,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn portal_cooldown_write_reaches_an_item() {
-        use super::super::native_entity_refs::tests::with_game;
-        use horizon_client::items::ItemStack;
-
         with_game(|game| {
             game.spawn_item(ItemStack::new("minecraft:stone", 1), [0.0; 3], [0.0; 3], 0);
             let item = game.entity(game.dropped[0].id).unwrap();
@@ -1797,10 +1807,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn portal_cooldown_write_reaches_an_arrow() {
-        use super::super::native_entity_refs::tests::with_game;
-        use horizon_client::projectiles::{Projectile, ProjectileKind};
-        use horizon_core::geometry::Vec3;
-
         with_game(|game| {
             game.add_projectile(Projectile::new(
                 ProjectileKind::Arrow {
@@ -1820,19 +1826,13 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn portal_cooldown_write_is_refused_for_a_non_portal_projectile() {
-        use super::super::native_entity_refs::tests::with_game;
-        use horizon_client::projectiles::{Projectile, ProjectileKind};
-        use horizon_core::geometry::Vec3;
-
         with_game(|game| {
-            game.add_projectile(Projectile::new(
-                ProjectileKind::WindCharge,
-                Vec3::ZERO,
-                None,
-            ));
-            let charge = game.entity(game.creatures.projectiles[0].id).unwrap();
-            assert!(!charge.set_portal_cooldown(game, 40));
-            assert_eq!(charge.portal_cooldown(game), None);
+            // A drowned's trident: no chunk saves it and no portal sends it on.
+            let kind = ProjectileKind::Trident { critical: false };
+            game.add_projectile(Projectile::new(kind, Vec3::ZERO, None));
+            let trident = game.entity(game.creatures.projectiles[0].id).unwrap();
+            assert!(!trident.set_portal_cooldown(game, 40));
+            assert_eq!(trident.portal_cooldown(game), None);
         });
     }
 
@@ -1858,8 +1858,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn guest_no_gravity_write_updates_server_state() {
-        use super::super::native_guest_turn_tests::with_guests;
-
         with_guests(|game| {
             let guest = game.entity(12).unwrap();
             game.as_guest(12, |game| {
@@ -1876,9 +1874,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn dropped_item_no_gravity_reads_writes_and_stops_falling() {
-        use horizon_client::items::ItemStack;
-        use mod_api::WorldEpoch;
-
         with_player(|game, _player| {
             let start_y = 10.0;
             game.spawn_item(
@@ -1933,7 +1928,6 @@ mod tests {
     #[ignore = "daily"]
     fn secondary_use_reads_reachable_client_handles_and_keeps_server_flags() {
         use super::super::execution_role::ExecutionRole;
-        use horizon_core::geometry::Vec3;
         use horizon_protocol::connection::Pipe;
 
         use winit::keyboard::KeyCode;
@@ -1962,7 +1956,7 @@ mod tests {
                 Some(false),
                 "live secondary use, not last tick's body flag"
             );
-            let stale = EntityRef::new(mod_api::WorldEpoch::new(0), 7);
+            let stale = EntityRef::new(WorldEpoch::new(0), 7);
             assert_eq!(stale.is_shift_key_down(game), None);
             game.remote.as_mut().unwrap().logged_in = false;
             assert!(game.local_player().is_none());
@@ -1982,11 +1976,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn client_fluid_reads_use_cached_local_and_tracked_bodies() {
-        use super::super::{
-            native_client_session::tests::logged_client,
-            native_entity_refs::tests::with_client_game,
-        };
-        use horizon_core::geometry::Vec3;
         use horizon_protocol::packets::play;
 
         with_client_game(|game| {
@@ -2047,7 +2036,7 @@ mod tests {
             let host = &*game as &dyn mod_api::ClientHost;
             assert_eq!(stand.fluid_heights(host), None);
             assert_eq!(stand.eye_fluid(host), None);
-            let stale = EntityRef::new(mod_api::WorldEpoch::new(0), 15);
+            let stale = EntityRef::new(WorldEpoch::new(0), 15);
             assert_eq!(stale.fluid_heights(host), None);
             assert_eq!(stale.eye_fluid(host), None);
             game.handle_packet(play::Clientbound::RemoveEntities(play::RemoveEntities {
@@ -2071,11 +2060,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn ticks_frozen_reads_synced_client_values_and_keeps_server_values() {
-        use super::super::{
-            native_client_session::tests::logged_client,
-            native_entity_refs::tests::with_client_game,
-        };
-        use horizon_core::geometry::Vec3;
         use horizon_protocol::entity_data::Value;
         use horizon_protocol::packets::play;
 
@@ -2103,7 +2087,7 @@ mod tests {
             assert_eq!(local.ticks_frozen(host), Some(45));
             assert_eq!(zombie.ticks_frozen(host), Some(90));
             assert_eq!(stand.ticks_frozen(host), None);
-            let stale = EntityRef::new(mod_api::WorldEpoch::new(0), 15);
+            let stale = EntityRef::new(WorldEpoch::new(0), 15);
             assert_eq!(stale.ticks_frozen(host), None);
 
             // Local prediction thaws the local player between packets (the
@@ -2153,8 +2137,6 @@ mod tests {
     #[test]
     fn non_body_piston_reaction_and_hanging_kind_follow_vanilla_and_general_catalog() {
         use super::super::entity::Entity as _;
-        use horizon_client::entities::ArmorStand;
-        use horizon_core::geometry::Vec3;
         use mod_api::PushReaction;
 
         // Consumed by tools/test_entity_piston_parity.py, in oracle order.
@@ -2248,9 +2230,6 @@ mod tests {
         use super::super::general::{
             GeneralEntityRecord, GeneralTypeEnvelope, with_test_general_catalog,
         };
-        use super::super::native_entity_refs::tests::with_game;
-        use horizon_client::entities::ArmorStand;
-        use horizon_core::geometry::Vec3;
         use mod_api::PushReaction;
 
         let default_decl = mod_api::__private::GeneralEntityTypeDeclaration {
@@ -2462,6 +2441,7 @@ mod tests {
                         position: [4.5, 64.0, 4.5],
                         velocity: [0.0; 3],
                         rotation: [0.0, 0.0],
+                        on_ground: false,
                         uuid,
                         base: Default::default(),
                         custom_name: None,
@@ -2473,7 +2453,7 @@ mod tests {
                         },
                         passengers: Vec::new(),
                     };
-                    game.load_general_tree(record.to_tag(), None).unwrap();
+                    game.load_general_tree(record.to_tag(), &mut None).unwrap();
                     game.resident_entities.general.rows.last().unwrap().id
                 };
                 let pushable_id = load_row(game, "testmod:pushable", [1, 2, 3, 4]);
@@ -2492,7 +2472,7 @@ mod tests {
                 assert_eq!(anchored.is_hanging(game), Some(false));
 
                 // Stale handle (wrong epoch) returns None.
-                let stale = EntityRef::new(mod_api::WorldEpoch::new(0), 40);
+                let stale = EntityRef::new(WorldEpoch::new(0), 40);
                 assert_eq!(stale.piston_push_reaction(game), None);
                 assert_eq!(stale.is_hanging(game), None);
 
@@ -2517,30 +2497,8 @@ mod detonate_tests {
         with_game(|game| {
             game.options.dedicated = Some(Vec::new());
             let id = game.take_entity_id();
-            game.tnts.push(super::super::tnt::PrimedTnt {
-                ticks: 0,
-                attachment_lifetime: Default::default(),
-                rotation: [0.0, 0.0],
-                join: Default::default(),
-                id,
-                position: Vec3::ZERO,
-                previous: Vec3::ZERO,
-                velocity: Vec3::ZERO,
-                fuse: 80,
-                on_ground: false,
-                support: Default::default(),
-                in_water: false,
-                stuck: Vec3::ZERO,
-                fall_distance: 0.0,
-                owner: None,
-                guest: None,
-                primer: None,
-                no_gravity: false,
-                power: 4.0,
-                used_portal: false,
-                block_state: None,
-                size_answer: None,
-            });
+            let (tnt, _) = super::super::tnt::PrimedTnt::new_with_uuid(id, Vec3::ZERO);
+            game.tnts.push(tnt);
             game.native_joins_flush(false, 0);
             game.native_joins_flush(false, 0);
             let id = game.tnts.last().unwrap().id;
@@ -2562,6 +2520,78 @@ mod detonate_tests {
 }
 
 #[cfg(test)]
+mod creeper_swelling_tests {
+    use super::super::{
+        native_client_session::tests::logged_client,
+        native_entity_refs::tests::{with_client_game, with_game},
+    };
+    use horizon_client::mobs::{Mob, Species};
+    use horizon_core::geometry::Vec3;
+
+    /// Entities 41, a creeper, and 43, a zombie, are in `game`.
+    fn check(game: &mut super::super::Game<'_>) {
+        let entity = game.entity(41).unwrap();
+        assert_eq!(game.entity_creeper_swelling(entity, 1.0), Some(0.0));
+        let mob = game
+            .mobs
+            .iter_mut()
+            .find(|m| m.species() == Species::Creeper)
+            .unwrap();
+        (mob.max_swell, mob.previous_swell, mob.swell) = (30, 13, 15);
+        assert_eq!(game.entity_creeper_swelling(entity, 0.5), Some(0.5));
+        let zombie = game.entity(43).unwrap();
+        assert_eq!(game.entity_creeper_swelling(zombie, 1.0), None);
+        game.mobs.clear();
+        assert_eq!(game.entity_creeper_swelling(entity, 1.0), None);
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn entity_creeper_swelling_reads_a_creeper_on_the_server() {
+        with_game(|game| {
+            for (id, name) in [(41, "minecraft:creeper"), (43, "minecraft:zombie")] {
+                let kind = game.res.mob_types().get(name).unwrap().clone();
+                game.mobs.push(Mob::new(id, kind, Vec3::ZERO, 0.0));
+            }
+            check(game);
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn entity_creeper_swelling_reads_a_creeper_on_a_client() {
+        use horizon_protocol::packets::play::{self, Clientbound as C};
+
+        with_client_game(|game| {
+            let _server = logged_client(game);
+            for (id, name) in [(41, "minecraft:creeper"), (43, "minecraft:zombie")] {
+                let kind = game
+                    .remote
+                    .as_ref()
+                    .unwrap()
+                    .builtin
+                    .get("minecraft:entity_type")
+                    .and_then(|ids| ids.id(name))
+                    .unwrap();
+                game.handle_packet(C::AddEntity(play::AddEntity {
+                    id,
+                    uuid: id as u128,
+                    kind,
+                    position: [1.0, 64.0, 1.0],
+                    velocity: [0.0, 0.0, 0.0],
+                    pitch: 0,
+                    yaw: 0,
+                    head_yaw: 0,
+                    data: 0,
+                }))
+                .unwrap();
+            }
+            check(game);
+        });
+    }
+}
+
+#[cfg(test)]
 mod fuse_tests {
     use super::super::native_entity_refs::tests::with_game;
     use horizon_core::geometry::Vec3;
@@ -2572,30 +2602,8 @@ mod fuse_tests {
         with_game(|game| {
             game.options.dedicated = Some(Vec::new());
             let id = game.take_entity_id();
-            game.tnts.push(super::super::tnt::PrimedTnt {
-                ticks: 0,
-                attachment_lifetime: Default::default(),
-                rotation: [0.0, 0.0],
-                join: Default::default(),
-                id,
-                position: Vec3::ZERO,
-                previous: Vec3::ZERO,
-                velocity: Vec3::ZERO,
-                fuse: 80,
-                on_ground: false,
-                support: Default::default(),
-                in_water: false,
-                stuck: Vec3::ZERO,
-                fall_distance: 0.0,
-                owner: None,
-                guest: None,
-                primer: None,
-                no_gravity: false,
-                power: 4.0,
-                used_portal: false,
-                block_state: None,
-                size_answer: None,
-            });
+            let (tnt, _) = super::super::tnt::PrimedTnt::new_with_uuid(id, Vec3::ZERO);
+            game.tnts.push(tnt);
             game.native_joins_flush(false, 0);
             game.native_joins_flush(false, 0);
             let id = game.tnts.last().unwrap().id;
@@ -2656,6 +2664,39 @@ mod pose_tests {
     use horizon_core::geometry::Vec3;
     use horizon_protocol::entity_data::{Value, serializer};
     use mod_api::{EntityRef, Pose, WorldEpoch};
+
+    /// Some types override what these reads name: a charged blaze is on fire
+    /// though it is fire-immune, a fox crouches by its own flag and keeps its
+    /// pose, and a panda is aggressive by its gene, whatever the mob flag says.
+    #[test]
+    #[ignore = "daily"]
+    fn fire_crouch_and_anger_follow_the_types_that_answer_for_themselves() {
+        with_game(|game| {
+            for (id, kind) in [(43, "blaze"), (44, "fox"), (45, "panda")] {
+                let kind = game.res.mob_types()[&*format!("minecraft:{kind}")].clone();
+                game.mobs.push(Mob::new(id, kind, Vec3::ZERO, 0.0));
+            }
+            let reads = |game: &crate::game::Game<'_>| {
+                let entity = |id| game.entity(id).unwrap();
+                [
+                    entity(43).is_on_fire(game),
+                    entity(44).is_crouching(game),
+                    game.mob(entity(45)).unwrap().is_aggressive(game),
+                ]
+                .map(Option::unwrap)
+            };
+            game.mobs[0].fire_ticks = 100;
+            game.mobs[2].ai.aggressive = true;
+            assert_eq!(reads(game), [false; 3]);
+            game.mobs[0].fire_ticks = 0;
+            game.mobs[0].extra.flag = true;
+            game.mobs[1].extra.ints[0] |= horizon_client::mobs::fox::CROUCHING;
+            game.mobs[2].ai.aggressive = false;
+            game.mobs[2].extra.variant = horizon_client::mobs::panda::AGGRESSIVE;
+            assert_eq!(reads(game), [true; 3]);
+            assert_eq!(game.entity(44).unwrap().pose(game), Some("standing"));
+        });
+    }
 
     #[test]
     #[ignore = "daily"]

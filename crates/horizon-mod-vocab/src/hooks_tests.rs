@@ -2,6 +2,50 @@ use super::*;
 use crate::testing::FakeHost;
 
 #[test]
+fn minimap_collect_bounds_the_payload_before_the_next_listener() {
+    use std::sync::Mutex;
+    struct Many;
+    #[mod_api::__subscriptions]
+    impl Hooks for Many {
+        fn minimap_markers(&self, _: &dyn ClientHost, event: &mut MinimapMarkersEvent) {
+            let mut marker = MinimapMarker::new([1.0, 2.0]);
+            marker.sprite = Some("s".repeat(257));
+            event.markers.push(marker.clone());
+            marker.sprite = None;
+            marker.dimension = Some("d".repeat(257));
+            event.markers.push(marker.clone());
+            marker.dimension = None;
+            marker.label = "🦀".repeat(100);
+            event.markers.extend(vec![marker; 1100]);
+        }
+    }
+    struct Next(Arc<Mutex<Vec<MinimapMarker>>>);
+    #[mod_api::__subscriptions]
+    impl Hooks for Next {
+        fn minimap_markers(&self, _: &dyn ClientHost, event: &mut MinimapMarkersEvent) {
+            *self.0.lock().unwrap() = event.markers.clone();
+            event.markers.clear();
+        }
+    }
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut markers = Vec::new();
+    testing::with_dispatch(
+        vec![
+            ModEntry::new("many", Box::new(Many)),
+            ModEntry::new("next", Box::new(Next(seen.clone()))),
+        ]
+        .into(),
+        || {
+            dispatch_minimap_markers(&FakeHost::new(), &mut markers);
+        },
+    );
+    let mut expected = MinimapMarker::new([1.0, 2.0]);
+    expected.label = "🦀".repeat(24);
+    assert_eq!(*seen.lock().unwrap(), vec![expected; 256]);
+    assert_eq!(markers, *seen.lock().unwrap());
+}
+
+#[test]
 fn chat_line_exposes_text_conversion_failure() {
     // This function must type-check for every client host, so callers can
     // propagate a refused text conversion instead of losing the error.
@@ -1111,6 +1155,44 @@ fn entity_leave_level_carries_the_reason_and_the_item_stack() {
 }
 
 #[test]
+fn enabled_client_body_listeners_determine_which_packet_types_need_encoding() {
+    struct Selected;
+    #[mod_api::__subscriptions]
+    impl Hooks for Selected {
+        #[listener(packets = "minecraft:ping")]
+        fn client_packet_body(&self, _: &mut dyn ClientHost, _: &mut ClientPacketBodyEvent<'_>) {}
+    }
+    struct Empty;
+    #[mod_api::__subscriptions]
+    impl Hooks for Empty {
+        #[listener(packets = [])]
+        fn client_packet_body(&self, _: &mut dyn ClientHost, _: &mut ClientPacketBodyEvent<'_>) {}
+    }
+    struct All;
+    #[mod_api::__subscriptions]
+    impl Hooks for All {
+        fn client_packet_body(&self, _: &mut dyn ClientHost, _: &mut ClientPacketBodyEvent<'_>) {}
+    }
+    let mods = vec![
+        ModEntry::new("pings", Box::new(Selected)),
+        ModEntry::new("none", Box::new(Empty)),
+        ModEntry::new("recorder", Box::new(All)),
+    ];
+    testing::with_dispatch(mods.into(), || {
+        let ping = Identifier::parse("minecraft:ping").unwrap();
+        let chunk = Identifier::parse("minecraft:level_chunk_with_light").unwrap();
+        assert!(__private::client_packet_body_listened(&chunk));
+        assert!(__private::set_mod_enabled("recorder", false));
+        assert!(!__private::client_packet_body_listened(&chunk));
+        assert!(__private::client_packet_body_listened(&ping));
+        assert!(__private::set_mod_enabled("pings", false));
+        assert!(!__private::client_packet_body_listened(&ping));
+        assert!(__private::set_mod_enabled("recorder", true));
+        assert!(__private::client_packet_body_listened(&chunk));
+    });
+}
+
+#[test]
 fn serverbound_packet_body_packet_selection_filters_only_matching_listeners() {
     use std::sync::{Arc, Mutex};
     type Heard = Arc<Mutex<Vec<(&'static str, Vec<u8>, bool)>>>;
@@ -1242,18 +1324,27 @@ fn packet_selection_follows_cfg_gated_listeners() {
     }
 
     let sign_update = ClientPacket::new(Identifier::parse("minecraft:sign_update").unwrap(), None);
-    let movement =
-        ClientPacket::new(Identifier::parse("minecraft:move_player_rot").unwrap(), None);
-    testing::with_dispatch(vec![ModEntry::new("platform", Box::new(Platform))].into(), || {
-        #[cfg(windows)]
-        assert!(crate::runtime::serverbound_packet_body_listened(&movement));
-        #[cfg(windows)]
-        assert!(!crate::runtime::serverbound_packet_body_listened(&sign_update));
-        #[cfg(not(windows))]
-        assert!(crate::runtime::serverbound_packet_body_listened(&sign_update));
-        #[cfg(not(windows))]
-        assert!(!crate::runtime::serverbound_packet_body_listened(&movement));
-    });
+    let movement = ClientPacket::new(
+        Identifier::parse("minecraft:move_player_rot").unwrap(),
+        None,
+    );
+    testing::with_dispatch(
+        vec![ModEntry::new("platform", Box::new(Platform))].into(),
+        || {
+            #[cfg(windows)]
+            assert!(crate::runtime::serverbound_packet_body_listened(&movement));
+            #[cfg(windows)]
+            assert!(!crate::runtime::serverbound_packet_body_listened(
+                &sign_update
+            ));
+            #[cfg(not(windows))]
+            assert!(crate::runtime::serverbound_packet_body_listened(
+                &sign_update
+            ));
+            #[cfg(not(windows))]
+            assert!(!crate::runtime::serverbound_packet_body_listened(&movement));
+        },
+    );
 }
 
 #[test]
@@ -1282,18 +1373,27 @@ fn an_unfiltered_cfg_gated_listener_on_another_platform_hears_every_packet() {
     }
 
     let sign_update = ClientPacket::new(Identifier::parse("minecraft:sign_update").unwrap(), None);
-    let movement =
-        ClientPacket::new(Identifier::parse("minecraft:move_player_rot").unwrap(), None);
-    testing::with_dispatch(vec![ModEntry::new("platform", Box::new(Platform))].into(), || {
-        #[cfg(windows)]
-        assert!(crate::runtime::serverbound_packet_body_listened(&movement));
-        #[cfg(windows)]
-        assert!(!crate::runtime::serverbound_packet_body_listened(&sign_update));
-        #[cfg(not(windows))]
-        assert!(crate::runtime::serverbound_packet_body_listened(&sign_update));
-        #[cfg(not(windows))]
-        assert!(crate::runtime::serverbound_packet_body_listened(&movement));
-    });
+    let movement = ClientPacket::new(
+        Identifier::parse("minecraft:move_player_rot").unwrap(),
+        None,
+    );
+    testing::with_dispatch(
+        vec![ModEntry::new("platform", Box::new(Platform))].into(),
+        || {
+            #[cfg(windows)]
+            assert!(crate::runtime::serverbound_packet_body_listened(&movement));
+            #[cfg(windows)]
+            assert!(!crate::runtime::serverbound_packet_body_listened(
+                &sign_update
+            ));
+            #[cfg(not(windows))]
+            assert!(crate::runtime::serverbound_packet_body_listened(
+                &sign_update
+            ));
+            #[cfg(not(windows))]
+            assert!(crate::runtime::serverbound_packet_body_listened(&movement));
+        },
+    );
 }
 
 #[test]

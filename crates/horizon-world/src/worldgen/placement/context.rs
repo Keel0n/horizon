@@ -66,6 +66,17 @@ pub trait PlacementContext {
         }
         self.block_state(position).map(Some)
     }
+    /// `section_block` for the blocks of one column from `low` up, all inside
+    /// the build height, read faster than one by one. `false`, with `states`
+    /// unspecified, when the world can't, or when a `set_section_block` in the
+    /// column could change how another of its blocks reads.
+    fn section_column(
+        &mut self,
+        _low: [i32; 3],
+        _states: &mut [crate::registry::BlockStateId],
+    ) -> Result<bool, PlacementQueryError> {
+        Ok(false)
+    }
     /// Raw LevelChunkSection write: no heightmap, light, POI or neighbor effects.
     fn set_section_block(
         &mut self,
@@ -73,6 +84,31 @@ pub trait PlacementContext {
         _state: crate::registry::BlockStateId,
     ) -> Result<(), PlacementQueryError> {
         Err(PlacementQueryError::Unavailable)
+    }
+    /// `set_section_block` for `len` blocks from `low` up, which `section_column`
+    /// read as `old`.
+    fn set_section_run(
+        &mut self,
+        [x, y, z]: [i32; 3],
+        len: i32,
+        _old: crate::registry::BlockStateId,
+        state: crate::registry::BlockStateId,
+    ) -> Result<(), PlacementQueryError> {
+        (y..y + len).try_for_each(|y| self.set_section_block([x, y, z], state))
+    }
+    /// Gives each block marked in `rows[y][z]`, bit `x` from `low`, the block `choose` answers
+    /// for its state, as `set_section_block` where `ensure_can_write` allows it. Returns whether
+    /// it answered for any; `None`, with nothing written, when the world can't. `choose` must
+    /// not answer for air, nor with it.
+    fn replace_section_rows(
+        &mut self,
+        _low: [i32; 3],
+        _rows: &[[u32; 32]],
+        _choose: &mut dyn FnMut(
+            crate::registry::BlockStateId,
+        ) -> Option<crate::registry::BlockStateId>,
+    ) -> Result<Option<bool>, PlacementQueryError> {
+        Ok(None)
     }
     /// ChunkAccess.setBlockState(pos, state, false) in generation (a
     /// ProtoChunk write with its heightmaps, no neighbour or block-entity

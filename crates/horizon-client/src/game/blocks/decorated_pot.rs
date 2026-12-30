@@ -80,6 +80,8 @@ impl Game<'_> {
             ])
         });
         tag = horizon_client::block_entity_nbt::canonical(&tag)?;
+        // A pot from a loaded chunk keeps its compound as saved until it is used.
+        self.clean_saved_stack(&mut tag, "item");
         if let Tag::Compound(map) = &mut tag {
             map.remove(&"keepPacked".into());
         }
@@ -96,6 +98,7 @@ impl Game<'_> {
             }
         }
         let mut tag = horizon_client::block_entity_nbt::canonical(&input)?;
+        self.clean_saved_stack(&mut tag, "item");
         if let Tag::Compound(map) = &mut tag {
             map.remove(&"keepPacked".into());
         }
@@ -297,6 +300,110 @@ mod provenance_tests {
                     StackId::NONE
                 }));
             }
+        });
+    }
+}
+
+#[cfg(test)]
+mod saved_stack_tests {
+    /// Vanilla 26.4.1: `/setblock ~ ~ ~ decorated_pot{item:{id:"minecraft:stone",count:2,
+    /// components:{"minecraft:max_stack_size":64,"minecraft:custom_data":{keep:881}}}}`, then
+    /// `/data get block ~ ~ ~ item` shows only the `custom_data` component.
+    #[test]
+    #[ignore = "daily"]
+    fn a_pots_loaded_stack_drops_the_components_its_items_prototype_has() {
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            game.build_registries();
+            game.set_allow_commands(true);
+            let chunk = horizon_client::chunk::Chunk::empty(0, 0);
+            game.world.chunks.insert((0, 0), std::sync::Arc::new(chunk));
+            game.block_ticks
+                .add_empty_chunk(horizon_core::position::ChunkPos::new(0, 0))
+                .unwrap();
+            assert!(game.run_command("setblock 1 64 1 minecraft:decorated_pot"));
+            let parse = |snbt: &str| horizon_core::nbt::parse_snbt(snbt).unwrap().0;
+            game.set_pot_data([1, 64, 1], &parse(r#"{item:{id:"minecraft:stone",count:2,components:{"minecraft:max_stack_size":64,"minecraft:custom_data":{keep:881}}}}"#)).unwrap();
+            let pot = game.pot_data([1, 64, 1]).unwrap();
+            assert_eq!(
+                pot.get("item").and_then(|item| item.get("components")),
+                Some(&parse(r#"{"minecraft:custom_data":{keep:881}}"#))
+            );
+            // The tracked identity of a stack inside the pot's stack stays with it.
+            for key in ["minecraft:container", ":container"] {
+                let container =
+                    r#"[{slot:0,item:{id:"minecraft:diamond",count:1,"horizon:stack_id":77L}}]"#;
+                let mut pot = parse(&format!(
+                    r#"{{item:{{id:"minecraft:shulker_box",count:1,components:{{max_stack_size:1,"{key}":{container}}}}}}}"#
+                ));
+                assert!(game.clean_saved_stack(&mut pot, "item"));
+                assert_eq!(
+                    pot.get("item").and_then(|item| item.get("components")),
+                    Some(&parse(&format!(r#"{{"{key}":{container}}}"#)))
+                );
+            }
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_pot_drops_empty_book_content_even_without_another_default() {
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            game.build_registries();
+            let parse = |snbt: &str| horizon_core::nbt::parse_snbt(snbt).unwrap().0;
+            let mut pot = parse(
+                r#"{item:{id:"minecraft:writable_book",count:1,components:{"minecraft:writable_book_content":{}}}}"#,
+            );
+            assert!(game.clean_saved_stack(&mut pot, "item"));
+            assert_eq!(
+                pot,
+                parse(r#"{item:{id:"minecraft:writable_book",count:1}}"#)
+            );
+            assert!(!game.clean_saved_stack(&mut pot, "item"));
+        });
+    }
+
+    /// The same pot from a chunk on disk: the chunk's next save writes the stack
+    /// as `ItemStack.CODEC` read it, though nobody used the pot.
+    #[test]
+    #[ignore = "daily"]
+    fn a_chunk_saved_again_writes_its_pots_stack_without_those_components() {
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            game.build_registries();
+            game.set_allow_commands(true);
+            let chunk = horizon_client::chunk::Chunk::empty(0, 0);
+            game.world.chunks.insert((0, 0), std::sync::Arc::new(chunk));
+            game.block_ticks
+                .add_empty_chunk(horizon_core::position::ChunkPos::new(0, 0))
+                .unwrap();
+            assert!(game.run_command("setblock 1 64 1 minecraft:decorated_pot"));
+            let parse = |snbt: &str| horizon_core::nbt::parse_snbt(snbt).unwrap().0;
+            let saved = parse(
+                r#"{id:"minecraft:decorated_pot",x:1,y:64,z:1,item:{id:"minecraft:stone",count:2,components:{"minecraft:max_stack_size":64,"minecraft:custom_data":{keep:881}}}}"#,
+            );
+            super::spill::put_saved_entity(&mut game.world, [1, 64, 1], saved);
+            // The second record belongs to this list even with a stale saved x.
+            assert!(game.run_command("setblock 2 64 1 minecraft:decorated_pot"));
+            let second = parse(
+                r#"{id:"minecraft:decorated_pot",x:18s,y:64,z:1,item:{id:"minecraft:stone",count:3,components:{max_stack_size:64}}}"#,
+            );
+            super::spill::put_saved_entity(&mut game.world, [2, 64, 1], second);
+            game.world.loaded_chunks = vec![(0, 0, false)];
+            game.clean_loaded_stacks();
+            let chunk = &game.world.chunks[&(0, 0)];
+            let root =
+                horizon_client::save::encode(chunk, &game.pack.assets.registry, game.res.biomes());
+            let Some(horizon_core::nbt::Tag::List(pots)) = root.tag.get("block_entities") else {
+                panic!("the chunk keeps its block entities");
+            };
+            assert_eq!(pots.len(), 2);
+            assert_eq!(
+                pots[1].get("item"),
+                Some(&parse(r#"{id:"minecraft:stone",count:3}"#))
+            );
+            assert_eq!(
+                pots[0].get("item").and_then(|item| item.get("components")),
+                Some(&parse(r#"{"minecraft:custom_data":{keep:881}}"#))
+            );
         });
     }
 }

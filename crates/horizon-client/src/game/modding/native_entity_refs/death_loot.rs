@@ -163,9 +163,6 @@ impl Game<'_> {
         };
 
         let effective_seed = seed.filter(|&s| s != 0).unwrap_or(saved_seed);
-        let world_seed = self.level.seed;
-        let place = self.loot_place_at(origin, None);
-
         let causing_id = causing_target
             .and_then(|t| self.network_entity_id(t))
             .unwrap_or(0);
@@ -181,36 +178,8 @@ impl Game<'_> {
             direct: direct_id,
             position: source_pos,
         };
-        let enchanted_loot = mod_api::__private::listened(mod_api::HookId::EnchantedEntityLoot)
-            .then(|| LivingRef::new(entity));
-
-        let rolled = horizon_world::loot::with_native_loot_place(place, || match enchanted_loot {
-            Some(living) => {
-                let mut rolls = crate::game::loot_rolls::ListenedRolls::new(self, living, &hurt);
-                drops::roll_entity_table(
-                    &loot,
-                    world_seed,
-                    &table_id,
-                    &params,
-                    &mut rolls,
-                    effective_seed,
-                )
-            }
-            None => {
-                let mut rolls = drops::PlainRolls {
-                    sequences: &mut self.rand_sequences,
-                    level_random: &mut self.world.random,
-                };
-                drops::roll_entity_table(
-                    &loot,
-                    world_seed,
-                    &table_id,
-                    &params,
-                    &mut rolls,
-                    effective_seed,
-                )
-            }
-        });
+        let living = Some(LivingRef::new(entity));
+        let rolled = self.roll_death_table(living, &hurt, &table_id, &params, effective_seed);
 
         let stacks = rolled
             .iter()
@@ -226,7 +195,7 @@ impl Game<'_> {
         Ok(stacks)
     }
 
-    fn player_luck_for(&mut self, guest: Option<u32>) -> f32 {
+    pub(in crate::game) fn player_luck_for(&mut self, guest: Option<u32>) -> f32 {
         let read_own = |g: &mut Self| {
             g.player
                 .as_mut()
@@ -239,7 +208,7 @@ impl Game<'_> {
         read_own(self)
     }
 
-    fn death_loot_entity(&mut self, target: Target) -> Option<LootEntity> {
+    pub(in crate::game) fn death_loot_entity(&mut self, target: Target) -> Option<LootEntity> {
         match target {
             Target::Mob(id) => self
                 .mobs

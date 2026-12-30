@@ -3,7 +3,8 @@
 `horizon-server` hosts a Minecraft Java Edition 26.4.1 server with Horizon's own game as the engine: one native
 program, no Java, one settings file, a command line, and a web panel. Vanilla 26.4.1 clients and Horizon clients
 can join it. This page covers what works on `main` today and says plainly what doesn't yet. The design and the
-plan are in [server.md](server.md).
+plan are in [server.md](server.md). For a home server on Proxmox VE, see the
+[unprivileged LXC setup](proxmox.md).
 
 ## Before you start
 
@@ -16,7 +17,8 @@ plan are in [server.md](server.md).
   does: players already seen (kept in `usercache.json`), then Mojang's profile service. In online mode a name
   with no account is refused. So you can whitelist friends before they first join. On an offline server,
   `horizon-server whitelist add` always writes the offline UUID, the one the player joins with, also while
-  the server runs (it writes the entry and the game reloads the list): the console's own `whitelist add`
+  the server runs (it writes the entry and the game reloads the list), and so does the control API's
+  `whitelist/add`: the console's own `whitelist add`
   takes the account's UUID when someone owns that name, as vanilla does, and that player is then refused.
 - **An offline server** (`online_mode = false`) never checks accounts: anyone who reaches it can join under
   any name. Keep it on your LAN or a tailnet (Tailscale, ZeroTier), or share it only with friends you trust.
@@ -33,8 +35,8 @@ plan are in [server.md](server.md).
 - **Movement checks and chunk pacing** (release v2026.10.17.16 and newer). The server pulls back players who
   move too fast ("moved too quickly"), as vanilla does, and sends chunks as fast as each client acknowledges
   them.
-- **No Docker image is published.** You build it yourself from the repository (below). Publishing an image
-  needs the project owner.
+- **No Docker image is published.** You build it yourself from the repository (below). The [official image proposal](https://github.com/horizon-rust/horizon/issues/19271)
+  needs council approval.
 - Nothing of Mojang's is downloaded or shipped. The server reads the game files you prepare from your own copy
   of Minecraft 26.4.
 
@@ -84,8 +86,8 @@ set `HORIZON_GAME_BUILD_ID` to the full commit hash of that archive before build
 You still need the prepared game files in step 2.
 
 **On a board with 8 GB or less** (a Raspberry Pi, for example), the second command can run out of memory. The release
-profile builds `horizon-client-lib` and `horizon-client` with thin LTO and one codegen unit, and one `rustc` for them
-took up to about 7 GB. With several jobs and the default 2 GB of swap, the kernel kills it (`signal: 9`,
+profile builds `horizon-client-lib` and `horizon-client` with thin LTO, and one `rustc` for them took up to
+about 7 GB. With several jobs and the default 2 GB of swap, the kernel kills it (`signal: 9`,
 `Out of memory: Killed process ... (rustc)` in `dmesg`). Build the engine with one job and a temporary swap file:
 
 ```sh
@@ -115,7 +117,7 @@ from there too.
 ## 2. Prepare the game files
 
 Horizon reads Minecraft's data from your own copy of the game. You need Minecraft Java Edition 26.4.1, played
-once from the official launcher on this computer, a Java 25 runtime, and the 26.4 `server.jar`: it's the
+once from the official launcher on this computer, a Java 25 runtime, and the 26.4.1 `server.jar`: it's the
 `downloads.server.url` in your launcher's `versions/26.4.1/26.4.1.json`. Then:
 
 ```sh
@@ -266,6 +268,12 @@ resources = ""               # the prepared game files; empty: resources/ here, 
 restart_on_crash = true
 low_memory = false           # true: less memory, slightly slower ticks (see below)
 parallel_tick = false        # true: the tick shares its work among helper threads; "auto": it decides (see below)
+
+[launch]                     # your own commands around the game (see "Your own start commands" below)
+before = ""
+wrapper = ""
+after = ""
+env = ""
 
 [backups]
 path = "backups"             # backup folder: relative to the server folder, or an absolute path on another drive
@@ -671,8 +679,9 @@ for a kick, only the reason `multiplayer.disconnect.server_shutdown` is held; ba
 player as they are.
 
 It is not a general proxy: one game, the one this server runs, and no routing (for several servers, see
-[#7484](https://github.com/horizon-rust/horizon/issues/7484)). Clients of an older release (`accept_older_clients`)
-can't join through it. The game's own port is private: a login that doesn't come from the proxy is refused.
+[#7484](https://github.com/horizon-rust/horizon/issues/7484)). With `accept_older_clients` on, the proxy translates
+for clients of an older release and tells the game which release each one is on. The game's own port is private: a
+login that doesn't come from the proxy is refused.
 
 The server restarts the game by itself if it crashes: after 5 s, then waiting longer each time, up to 5
 minutes. It keeps the crash report and gives up after 5 crashes in 10 minutes, and `status` says why.
@@ -1053,8 +1062,8 @@ docker run -d --name horizon -p 25565:25565 --stop-timeout 180 \
 - Manage it with `docker exec horizon horizon-server status` (and `cmd`, `backup`, `logs`, ...).
   `docker stop` saves and stops cleanly; `--stop-timeout 180` gives it the time.
 - The panel stays on 127.0.0.1 inside the container.
-- The image still carries ALSA and udev libraries because the game links them, even though a server never plays
-  a sound. A smaller engine without them is planned.
+- The image builds the headless engine without audio or controller support. Reuse the `horizon-data`
+  volume and the read-only game files when replacing the container.
 
 ## 10. How fast is it
 
@@ -1075,6 +1084,36 @@ a Ryzen 5 5600X, with 0 to 100 players walking, exploring and standing around sp
   4 to 14 times the Java servers', at the cost of its tick (17.7 TPS with 25 explorers).
 
 For more than 100 active players, give it more cores.
+
+### Your own start commands: `[launch]`
+
+```toml
+[launch]
+before = "./sync-config.sh"      # a shell command (cmd on Windows) before every start
+wrapper = "nice -n 5"            # a program the game runs through
+after = "./upload-backup.sh"     # a shell command each time the game has ended
+env = "RUST_BACKTRACE=1 NOTE='two words'"
+```
+
+`horizon-server` runs them itself, in the server folder, so they also run when it starts the game again after a
+crash and when it starts at login. In the launcher they are on the server's **Settings** tab. Their output goes to
+the server's log, and they get `HORIZON_SERVER_DIR` and the variables in `env`.
+
+- **`before`**: the game starts only if it succeeds. If it fails, `horizon-server` ends with an error. It runs before
+  `server.toml` is read for that start, so it can change the file. Stopping the server ends it.
+- **`wrapper`**: the game's command line goes after its words. It must stay until the game ends, and pass on its
+  input and output. A path such as `./wrap.sh` is in the server folder. RAM and CPU in the status are the wrapper's,
+  unless it becomes the game as `nice` does. A Windows script must not end with `pause`: the server
+  would wait 2 minutes for it at every stop. It can't be used with `[mod_http]`.
+- **`after`**: `HORIZON_SERVER_EXIT` is `stopped`, `restarted` or `crashed`. The next start waits for it. Stopping the
+  server lets it finish; a second stop ends it, and a forced stop skips it. A service manager ends the server 3 minutes
+  after it asked it to stop, this command included.
+
+Backups hold `server.toml` as it is, so anyone who can download one from the panel can read these settings: keep
+passwords in a file the command reads, not here.
+
+Whoever can edit `server.toml` can run programs as the server's account, so check it in a server folder you got
+from someone else. The control API and the web panel can't change these settings, and show them as `(set)`.
 
 ### Less memory: `low_memory`
 
@@ -1179,6 +1218,7 @@ The environment variables still override it: `HORIZON_PARALLEL_TICK=0` keeps eve
 `HORIZON_REGION_THREADS=0` keep the older parallel tick without regions (`HORIZON_REGIONS=1` is what `enabled = true` sets).
 On Linux, `HORIZON_SERVER_QUOTA_CPUS=1` constrains dedicated region workers to the process's available parallelism,
 picking distinct allowed cores before SMT siblings to reduce the risk that busy workers exhaust a CPU quota ahead of the coordinator.
+If this would pin all region workers to one CPU, Horizon ignores the option and logs why.
 
 #### What changes with regions on
 
@@ -1410,6 +1450,20 @@ handed over in memory. It joins that region a tick or two later, or, while a sav
 part of it. It is lost if the region it left writes its old chunk in that time and the server is killed before the new
 region has saved. That gap is accepted: closing it would mean writing every crossing entity out as data. All this is
 about a killed server (`kill -9`, a crash); a power cut with `sync-chunk-writes=false` can lose more.
+
+**Entities with items.** A chest minecart, a llama with a pack, a dropped stack or anything else that has items on it
+is followed from chunk to chunk. When it has moved since it was last written, the entity records of its old and its new
+chunk are changed by one job, before either chunk is written again or unloads. An entity that walked into another
+region is written by the region it is in now, a tick or two after it joined; if the region it left writes its old chunk
+before that, there is a gap as above. What this guarantees: when both records are in one region file, they reach the
+disk with one write of its header, and if one record cannot be written neither is. The exception is a record too large
+for the region file, which has a file of its own (`c.<chunk x>.<chunk z>.mcc`) that is replaced just before the header:
+with such a chunk the move can be left half done, as with two files. Records in two region files are written one after
+the other, so a server killed or a disk failing in between can leave the move half done, and what was moving can be
+lost. A record that cannot be read and must not be replaced (see below) stays as it is. The log says so when a write
+fails, and it is tried again; without automatic saves (`save-off`) the next `save-all` does it. The guarantee is for
+that one job: while the disk refuses writes, a later save of either chunk is written on its own, as before. A power cut
+with `sync-chunk-writes=false` can lose more. Entities that go through a portal are not part of this yet.
 
 **Damaged entity records.** When a chunk's record in `entities/r.X.Z.mca` is damaged (cut off, does not unpack, or has no
 list of entities), the chunk loads without the entities it had, and the next save that has an entity there replaces the

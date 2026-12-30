@@ -156,6 +156,7 @@ fn a_mob_has_its_own_renderer_scale() {
 fn a_sleeping_player_lies_along_the_bed() {
     let mut m = player();
     // In a bed whose head is to the north.
+    m.extra.avatar_pose = horizon_client::pose::Pose::Sleeping;
     m.extra.ints[1] = 1;
     let down = model_down(step(&m));
     assert!(down.y.abs() < 1.0e-4, "the body lies flat: {down}");

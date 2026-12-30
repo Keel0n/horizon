@@ -14,6 +14,13 @@ use horizon_client::{
 use mod_api::__private::game::*;
 use mod_api::{MenuRef, MenuReplace};
 
+/// Final contents of a native menu during its close callback. No live slot handles.
+pub(super) struct ClosingMenu {
+    uuid: u128,
+    window: i32,
+    items: Vec<Option<ItemStack>>,
+}
+
 /// The inventory slot (0..9 the hotbar, 9..36 the rest) a click on `slot`
 /// of a native menu of `size` slots landed on, when it is the player's
 /// inventory below the menu (`ChestMenu`: the menu's slots, then the
@@ -147,22 +154,43 @@ impl Game<'_> {
             return None;
         }
         self.close_for_open(conn, replace);
-        let host = self.lan.as_mut()?;
-        let window = if acting {
-            let index = host.hub.guests.connection_index(conn)?;
-            let mut swap = |guest: &mut horizon_client::lan::guest::Guest| {
-                std::mem::swap(&mut self.inventory, &mut guest.inventory);
-                std::mem::swap(&mut self.carried, &mut guest.carried);
-            };
-            host.hub.guests.update_nameless(index, &mut swap);
-            let result = open(host);
-            host.hub.guests.update_nameless(index, swap);
-            result?
-        } else {
-            open(host)?
-        };
+        let window = self.open_with_own_items(conn, open)?;
         self.player_menu_opening(conn);
         Some(window)
+    }
+
+    /// Runs `open`, which sends a menu's first contents, over the player's own items.
+    pub(in crate::game) fn open_with_own_items(
+        &mut self,
+        conn: u32,
+        open: impl FnOnce(&mut LanHost) -> Option<i32>,
+    ) -> Option<i32> {
+        let index = self.guest_index(conn)?;
+        self.with_own_items(index, open)?
+    }
+
+    /// Runs `f` with the items of the guest at `index` (inventory, armor, off hand and cursor)
+    /// in their record. In their own turn those are in the game's fields, and the record keeps
+    /// the outer player's. `f` has only the host, so no game callback runs while they are lent.
+    pub(in crate::game) fn with_own_items<R>(
+        &mut self,
+        index: usize,
+        f: impl FnOnce(&mut LanHost) -> R,
+    ) -> Option<R> {
+        let host = self.lan.as_mut()?;
+        if self.lan_acting != Some(host.hub.guests.get(index)?.conn) {
+            return Some(f(host));
+        }
+        let mut swap = |guest: &mut horizon_client::lan::guest::Guest| {
+            std::mem::swap(&mut self.inventory, &mut guest.inventory);
+            std::mem::swap(&mut self.armor, &mut guest.armor);
+            std::mem::swap(&mut self.offhand, &mut guest.offhand);
+            std::mem::swap(&mut self.carried, &mut guest.carried);
+        };
+        host.hub.guests.update_nameless(index, &mut swap);
+        let result = f(host);
+        host.hub.guests.update_nameless(index, swap);
+        Some(result)
     }
     /// [`Self::open_menu`] for a hopper's menu (`minecraft:hopper`, 5 slots).
     pub(super) fn open_hopper_menu(
@@ -270,6 +298,20 @@ impl Game<'_> {
             window
         }))
     }
+    pub(super) fn closing_slots(&self, uuid: u128, window: i32) -> Option<&[Option<ItemStack>]> {
+        let closed = self.native_lifecycle.closing_menu.as_ref()?;
+        (closed.uuid == uuid && closed.window == window).then_some(&closed.items)
+    }
+
+    /// Read the final contents of this callback's menu, even if the player has left.
+    pub(super) fn closed_menu_contents(
+        &self,
+        uuid: u128,
+        window: i32,
+    ) -> Option<Vec<Option<ItemStack>>> {
+        Some(self.closing_slots(uuid, window)?.to_vec())
+    }
+
     /// The native menu the player has open as window `window`, for its slots;
     /// None for another window, a menu the game opened, or a player not here.
     pub(super) fn menu(&self, uuid: u128, window: i32) -> Option<MenuRef> {
@@ -298,6 +340,9 @@ impl Game<'_> {
         if self.remote.is_some() {
             return Err(MenuItemsRefusal::Client);
         }
+        if self.closing_slots(uuid, window).is_some() {
+            return Err(MenuItemsRefusal::NotOpen);
+        }
         let conn = self.native_conn(uuid).ok_or(MenuItemsRefusal::NoPlayer)?;
         let mut icons = self.menu_icons(items);
         let host = self.lan.as_mut().ok_or(MenuItemsRefusal::NoPlayer)?;
@@ -315,12 +360,12 @@ impl Game<'_> {
     /// Closes the player's native menu (a `native_menu_closed` follows).
     pub(super) fn close_menu(&mut self, uuid: u128) {
         if let Some(conn) = self.native_conn(uuid)
-            && let Some(host) = self.lan.as_mut()
-            && host
-                .hub
-                .guest(conn)
-                .and_then(|g| g.menu.as_ref())
-                .is_some_and(|m| m.slots == horizon_client::lan::menu::Slots::Native)
+            && let Some(menu) = self
+                .lan
+                .as_ref()
+                .and_then(|host| host.hub.guest(conn)?.menu.as_ref())
+            && menu.slots == horizon_client::lan::menu::Slots::Native
+            && self.closing_slots(uuid, menu.window).is_none()
         {
             self.guest_close_menus_and_tell(conn);
         }
@@ -467,13 +512,16 @@ impl Game<'_> {
 
     /// The clicks on and closings of native menus the hub collected, each
     /// told to the mods with the hub in `self.lan`, no player's state
-    /// swapped in.
+    /// swapped in. A look at a menu's places asked for by such a look is
+    /// the next run's, so every run ends.
     pub(super) fn run_native_menu_events(&mut self) {
+        let mut later = Vec::new();
         loop {
             let Some(host) = self.lan.as_mut() else {
                 return;
             };
             if host.hub.native_menu_events.is_empty() {
+                host.hub.native_menu_events = later;
                 return;
             }
             match host.hub.native_menu_events.remove(0) {
@@ -489,13 +537,47 @@ impl Game<'_> {
                         self.native_menu_clicked(uuid, window, slot, button, mode);
                     }
                 }
-                NativeMenuEvent::Closed { uuid, window } => {
-                    self.menu_places_closed(uuid, window);
-                    self.native_menu_closed(uuid, window);
+                NativeMenuEvent::Closed {
+                    uuid,
+                    window,
+                    items,
+                } => {
+                    // A new menu with the same number owns its own backing.
+                    let reused = host
+                        .hub
+                        .packet_recipient(uuid)
+                        .and_then(|guest| guest.menu.as_ref())
+                        .is_some_and(|live| live.window == window);
+                    if !reused {
+                        self.menu_places_closed(uuid, window);
+                    }
+                    let previous = self.native_lifecycle.closing_menu.replace(ClosingMenu {
+                        uuid,
+                        window,
+                        items,
+                    });
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        self.native_menu_closed(uuid, window);
+                    }));
+                    self.native_lifecycle.closing_menu = previous;
+                    if let Err(panic) = result {
+                        std::panic::resume_unwind(panic);
+                    }
                 }
                 // A write to a backed menu's storage (arismoko/horizon#3385): its slots looked at again.
                 NativeMenuEvent::PlacesChanged { uuid, window } => {
-                    self.menu_places_changed(uuid, window)
+                    let before = host.hub.native_menu_events.len();
+                    self.menu_places_changed(uuid, window);
+                    if let Some(host) = self.lan.as_mut() {
+                        let events = &mut host.hub.native_menu_events;
+                        let asked = events.split_off(before.min(events.len()));
+                        for event in asked {
+                            match event {
+                                NativeMenuEvent::PlacesChanged { .. } => later.push(event),
+                                _ => events.push(event),
+                            }
+                        }
+                    }
                 }
             }
         }

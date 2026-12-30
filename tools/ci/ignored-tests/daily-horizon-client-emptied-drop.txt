@@ -1,0 +1,1 @@
+horizon-client game::remote::tests::an_emptied_dropped_item_reads_no_stack lib daily resources

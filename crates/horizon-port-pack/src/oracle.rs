@@ -4,7 +4,7 @@
 //! them. Carry-over uses them in place of guesses: a block's template is the
 //! vanilla block of the same class and states whose shapes and sounds match
 //! best, and the declared properties are the mod's own numbers.
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -13,13 +13,17 @@ use std::{
 
 #[derive(Debug, Deserialize)]
 pub struct Facts {
+    /// The namespaces the oracle exported, those with no block or item included.
+    #[serde(default)]
+    pub namespaces: BTreeSet<String>,
     pub blocks: BTreeMap<String, Block>,
     pub items: BTreeMap<String, Item>,
     #[serde(default)]
     pub tags: Tags,
-    /// The mods' recipes NeoForge loaded: those whose `neoforge:conditions` passed.
+    /// The mods' recipes NeoForge loaded: those whose `neoforge:conditions` passed. `None` when
+    /// the facts file doesn't say.
     #[serde(default)]
-    pub recipes: BTreeMap<String, serde::de::IgnoredAny>,
+    pub recipes: Option<BTreeMap<String, serde::de::IgnoredAny>>,
     /// The game's items' default components (`items.json`), so item ports leave out what their template has.
     #[serde(skip)]
     pub vanilla_items: BTreeMap<String, Value>,
@@ -276,11 +280,16 @@ impl Block {
     /// (it is abstract); glazed terracotta adds the least to it, and faces the player when placed.
     /// Nor a plain `BaseRailBlock` (abstract too): the plain rail is the one that adds nothing to
     /// it but curves, and only a rail with its states (curves included) matches it.
+    /// Nor a plain `DirectionalBlock` (abstract): it adds nothing to `Block` but the name of its `facing`,
+    /// and every vanilla block on it does something of its own, so a plain block is the template.
     fn template_class(&self) -> String {
         let class = self.vanilla_class();
         match class.strip_prefix(VANILLA_PACKAGE) {
             Some(c) if c.ends_with("HorizontalDirectionalBlock") => {
                 class.replace("HorizontalDirectionalBlock", "GlazedTerracottaBlock")
+            }
+            Some(c) if c.ends_with(".DirectionalBlock") => {
+                class.replace("DirectionalBlock", "Block")
             }
             Some(c) if c.ends_with(".BaseRailBlock") => class.replace("BaseRailBlock", "RailBlock"),
             _ => class.to_owned(),
@@ -428,10 +437,13 @@ pub struct Choice {
     pub differences: Vec<String>,
 }
 
-/// A content block's shape table (`shapes`, `collision_shapes`) giving every state of `block` the
-/// boxes `of` reads: only the properties the boxes depend on, the commonest boxes as the default.
-fn shape_table(block: &Block, of: fn(&State) -> &Value) -> Value {
-    let states: Vec<(Vec<(&str, &str)>, &Value)> = block
+/// A content block's table (`shapes`, `collision_shapes`, `state_light`) giving every state of
+/// `block` the value `of` reads: only the properties it depends on, the commonest as the default.
+fn state_table<'a, T: Copy + PartialEq + Serialize>(
+    block: &'a Block,
+    of: fn(&'a State) -> T,
+) -> Value {
+    let states: Vec<(Vec<(&str, &str)>, T)> = block
         .states
         .iter()
         .map(|(key, s)| {
@@ -441,13 +453,13 @@ fn shape_table(block: &Block, of: fn(&State) -> &Value) -> Value {
             )
         })
         .collect();
-    // Each tuple of the properties' values with its boxes; `None` when one tuple has two shapes.
+    // Each tuple of the properties' values with its value; `None` when one tuple has two.
     let tuples = |names: &[&str]| {
-        let mut out: BTreeMap<String, &Value> = BTreeMap::new();
-        for (state, boxes) in &states {
+        let mut out: BTreeMap<String, T> = BTreeMap::new();
+        for (state, given) in &states {
             let value = |name: &&str| state.iter().find(|(k, _)| k == name).map(|(_, v)| *v);
             let key = names.iter().filter_map(value).collect::<Vec<_>>().join(",");
-            if *out.entry(key).or_insert(boxes) != *boxes {
+            if *out.entry(key).or_insert(*given) != *given {
                 return None;
             }
         }
@@ -461,8 +473,8 @@ fn shape_table(block: &Block, of: fn(&State) -> &Value) -> Value {
         }
     }
     let mut values = tuples(&names).unwrap_or_default();
-    let count = |boxes: &Value| values.values().filter(|v| **v == boxes).count();
-    let Some(default) = values.values().copied().max_by_key(|v| count(v)) else {
+    let count = |given: T| values.values().filter(|v| **v == given).count();
+    let Some(default) = values.values().copied().max_by_key(|v| count(*v)) else {
         return Value::Null;
     };
     values.retain(|_, v| *v != default);
@@ -486,6 +498,13 @@ fn same(a: &Value, b: &Value) -> bool {
     }
 }
 
+impl State {
+    /// The light the state gives. A content block with more than 15, the game's brightest, is refused.
+    fn light(&self) -> u8 {
+        self.emission.min(15)
+    }
+}
+
 impl Facts {
     pub fn read(path: &Path) -> Result<Facts, String> {
         let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -494,7 +513,8 @@ impl Facts {
 
     /// The vanilla block that best stands in for `id`: the same vanilla
     /// class and states, then the most states with the same outline and
-    /// collision, then the same sounds, set type, wood type and hardness.
+    /// collision, then the same way of opening, then the same sounds, set type,
+    /// wood type and hardness.
     /// `None` when no vanilla block has its class and states.
     pub fn template(&self, id: &str, allowed: &dyn Fn(&str) -> bool) -> Option<Choice> {
         let block = self.blocks.get(id)?;
@@ -539,7 +559,8 @@ impl Facts {
             let same_set = match (&block.block_set_type, &v.block_set_type) {
                 (Some(a), Some(b)) => {
                     (a.name == b.name) as i64 * 2
-                        + (a.can_open_by_hand == b.can_open_by_hand) as i64 * 8
+                        // Worth more than the same sound (100): it is what the block does.
+                        + (a.can_open_by_hand == b.can_open_by_hand) as i64 * 20
                 }
                 _ => 0,
             };
@@ -556,6 +577,7 @@ impl Facts {
                 + same_set * 10
                 + (block.wood_type.is_some() && block.wood_type == v.wood_type) as i64 * 20
                 + (td.hardness == ours.hardness) as i64 * 5
+                + (td.requires_tool == ours.requires_tool) as i64 * 3
                 + (td.map_color_id == ours.map_color_id) as i64;
             if best.is_none_or(|(s, n, _)| score > s || (score == s && name < n)) {
                 best = Some((score, name, v));
@@ -596,7 +618,7 @@ impl Facts {
                 "explosion_resistance".into(),
                 json!(block.explosion_resistance),
             );
-            properties.insert("light".into(), json!(s.emission));
+            properties.insert("light".into(), json!(s.light()));
             properties.insert("requires_tool".into(), json!(s.requires_tool));
             properties.insert("friction".into(), json!(block.friction));
             // 26.3's MapColor ids end at 61; the game refuses the whole mod for one past them.
@@ -642,26 +664,34 @@ impl Facts {
         let theirs = t.by_key();
         let (mut outlines, mut collisions) = (false, false);
         let mut varying = BTreeSet::new();
-        let first = ours.map(|s| (s.hardness, s.emission, s.requires_tool, s.map_color_id));
+        let first = ours.map(|s| (s.hardness, s.requires_tool, s.map_color_id));
         for (k, s) in block.by_key() {
             let Some(v) = theirs.get(&project(&k, &t.properties)) else {
                 continue;
             };
             outlines |= v.outline != s.outline;
             collisions |= v.collision != s.collision;
-            if Some((s.hardness, s.emission, s.requires_tool, s.map_color_id)) != first {
-                varying.insert("per-state hardness, light or map colour");
+            if Some((s.hardness, s.requires_tool, s.map_color_id)) != first {
+                varying.insert("per-state hardness or map colour");
             }
         }
         let mut shapes = Map::new();
         if outlines {
-            shapes.insert("shapes".into(), shape_table(block, |s| &s.outline));
+            shapes.insert("shapes".into(), state_table(block, |s| &s.outline));
             // A declared outline is the collision too, unless that is declared.
             collisions = block.states.values().any(|s| s.collision != s.outline);
         }
         if collisions {
-            let table = shape_table(block, |s| &s.collision);
+            let table = state_table(block, |s| &s.collision);
             shapes.insert("collision_shapes".into(), table);
+        }
+        // `light` is one number for the whole block: a lamp's default state would leave it dark.
+        if block
+            .states
+            .values()
+            .any(|s| ours.is_some_and(|o| o.light() != s.light()))
+        {
+            shapes.insert("state_light".into(), state_table(block, State::light));
         }
         differences.extend(varying.into_iter().map(str::to_owned));
         if block.custom_class() {
@@ -904,6 +934,35 @@ mod tests {
             .unwrap();
         assert_eq!(tile.template, "minecraft:stone");
         assert_eq!(tile.differences[0], "sounds: no vanilla block has them");
+    }
+
+    /// A metal door that opens by hand sounds like the iron one, which does not: what a hand can do
+    /// comes before the sound, and the sound is then said to differ. A wooden one, which needs no
+    /// pickaxe, is further off than copper.
+    #[test]
+    fn a_door_that_opens_by_hand_is_no_iron_door() {
+        let class = ["net.minecraft.world.level.block.DoorBlock"];
+        let door = |sound: &str, set: &str, by_hand: bool| {
+            let shape = json!([[0, 0, 0, 1, 1, 0.1875]]);
+            let mut b = block(&class, json!({}), json!({"": state(5.0, sound, shape)}));
+            b["block_set_type"] = json!({"name": set, "can_open_by_hand": by_hand});
+            b["states"][""]["requires_tool"] = json!(sound != "wood");
+            b
+        };
+        let facts: Facts = serde_json::from_value(json!({
+            "blocks": {
+                "minecraft:iron_door": door("metal", "iron", false),
+                "minecraft:acacia_door": door("wood", "acacia", true),
+                "minecraft:copper_door": door("copper", "copper", true),
+                "m:door": door("metal", "metal", true),
+                "m:locked_door": door("metal", "gold", false),
+            },
+            "items": {}
+        }))
+        .unwrap();
+        let template = |id: &str| facts.template(id, &|_: &str| true).unwrap().template;
+        assert_eq!(template("m:door"), "minecraft:copper_door");
+        assert_eq!(template("m:locked_door"), "minecraft:iron_door");
     }
 
     /// The oracle runs 1.21.1, whose chain 26.3 renamed: a chain-like block
@@ -1287,6 +1346,65 @@ mod tests {
         assert_eq!(shapes("m:cube"), json!({}));
     }
 
+    /// A block that is lit in some of its states declares the light of each, by the properties it
+    /// depends on; one that shines alike in all of them needs no table.
+    #[test]
+    fn light_that_depends_on_the_state_is_declared_per_state() {
+        let class = "net.minecraft.world.level.block.Block";
+        let s = |light: u8| {
+            let mut state = state(2.0, "wood", json!([[0, 0, 0, 1, 1, 1]]));
+            state["emission"] = json!(light);
+            state
+        };
+        let props = json!({"lit": ["true", "false"], "waterlogged": ["true", "false"]});
+        let lamp = |wet: u8| {
+            json!({"lit=false,waterlogged=false": s(0), "lit=false,waterlogged=true": s(0),
+                "lit=true,waterlogged=false": s(15), "lit=true,waterlogged=true": s(wet)})
+        };
+        let facts: Facts = serde_json::from_value(json!({
+            "blocks": {
+                "minecraft:oak_planks": block(&[class], json!({}), json!({"": s(0)})),
+                "m:hearth": block(&["m.Hearth", class], props.clone(), lamp(15)),
+                "m:torch": block(&["m.Torch", class], props, lamp(0)),
+                "m:glow": block(&["m.Glow", class], json!({}), json!({"": s(9)})),
+                "m:glare": block(&["m.Glare", class], json!({"lit": ["true", "false"]}),
+                    json!({"lit=false": s(16), "lit=true": s(200)})),
+                "m:flash": block(&["m.Flash", class], json!({"lit": ["true", "false"]}),
+                    json!({"lit=false": s(0), "lit=true": s(16)})),
+            },
+            "items": {}
+        }))
+        .unwrap();
+        let choice = |id: &str| facts.template(id, &|_| true).unwrap();
+        let light = |id: &str, key: &str| {
+            let table = &choice(id).shapes["state_light"];
+            table["values"]
+                .get(key)
+                .unwrap_or(&table["default"])
+                .clone()
+        };
+        assert_eq!(
+            choice("m:hearth").shapes["state_light"]["properties"],
+            json!(["lit"])
+        );
+        assert_eq!(
+            (light("m:hearth", "true"), light("m:hearth", "false")),
+            (json!(15), json!(0))
+        );
+        assert_eq!(
+            choice("m:torch").shapes["state_light"],
+            json!({"properties": ["lit", "waterlogged"], "values": {"true,false": 15}, "default": 0})
+        );
+        let glow = choice("m:glow");
+        assert!(!glow.shapes.contains_key("state_light"));
+        assert_eq!(glow.properties["light"], json!(9));
+        // Nothing is brighter than 15, and the game refuses a block that says so.
+        let glare = choice("m:glare");
+        assert!(!glare.shapes.contains_key("state_light"));
+        assert_eq!(glare.properties["light"], json!(15));
+        assert_eq!(light("m:flash", "true"), json!(15));
+    }
+
     /// A block whose own properties no vanilla block of its class has takes the
     /// vanilla block of that class sharing the most of its properties, and
     /// declares the rest (#21831): an ore with a `lit` flag, a pillar with a
@@ -1320,6 +1438,9 @@ mod tests {
                 "m:bridge": block(&["m.Bridge", horizontal],
                     json!({"facing": ["north", "south"], "joined": ["false", "true"]}),
                     json!({"facing=north,joined=false": s(1.0), "facing=south,joined=true": s(1.0)})),
+                "m:post": block(&["m.Post", "net.minecraft.world.level.block.DirectionalBlock"],
+                    json!({"facing": ["north", "up"], "waterlogged": ["false", "true"]}),
+                    json!({"facing=north,waterlogged=false": s(3.0), "facing=up,waterlogged=true": s(3.0)})),
                 "m:bad": block(&["m.Bad", ore[0]], json!({"Mode": ["A"]}), json!({"Mode=A": s(3.0)})),
             },
             "items": {}
@@ -1352,6 +1473,17 @@ mod tests {
             json!({"joined": {"type": "boolean"}})
         );
         assert_eq!(bridge.properties["push_reaction"], "PUSH_PULL");
+        // Nor a plain directional one, which faces up and down too.
+        let post = facts.template("m:post", &any).unwrap();
+        assert_eq!(post.template, "minecraft:stone");
+        assert_eq!(
+            Value::Object(post.state_properties),
+            json!({"facing": {"type": "enum", "values": ["north", "up"]}, "waterlogged": {"type": "boolean"}})
+        );
+        assert_eq!(
+            Value::Object(post.default_state),
+            json!({"facing": "north", "waterlogged": "false"})
+        );
         // A name the content format cannot spell is still left out.
         assert_eq!(facts.template("m:bad", &any), None);
     }

@@ -93,15 +93,22 @@ impl Game<'_> {
                 || boat_passes
                 || cart_passes
                 || cushion_passes;
-            // An empty frame can pass on the main hand and accept the off-hand item.
-            if response.is_none() && frame_passes.is_none() && hand == Hand::Off && !passes {
+            // An empty frame can pass on the main hand and accept the off-hand item. So can any
+            // object while the main hand's item cools down.
+            if response.is_none()
+                && frame_passes.is_none()
+                && hand == Hand::Off
+                && !passes
+                && !self.with_hand(Hand::Main, |g| g.held_on_cooldown())
+            {
                 return false;
             }
             self.send_interact(&pick, hand_id(hand), sneaking);
             if let Some(done) = self.entity_interaction(hand, hit.id) {
                 return done;
             }
-            if passes {
+            // MultiPlayerGameMode.interact: an item on cooldown passes once the packet is sent.
+            if passes || self.with_hand(hand, |g| g.held_on_cooldown()) {
                 return false;
             }
             // Minecart.interact resets the passenger's easing baseline on
@@ -133,6 +140,10 @@ impl Game<'_> {
             self.send_interact(&pick, hand_id(hand), sneaking);
             if let Some(done) = self.entity_interaction(hand, id) {
                 return done;
+            }
+            // MultiPlayerGameMode.interact: as for the objects above.
+            if self.with_hand(hand, |g| g.held_on_cooldown()) {
+                return false;
             }
             // Player.interactOn: another player passes, and so does a mob
             // the held item means nothing to: the item is used instead.
@@ -433,13 +444,10 @@ impl Game<'_> {
             let reacts = result.consumes_action();
             // ArmorStandItem.useOn runs in startPrediction before the packet
             // goes out (the server may spawn the stand at once).
-            let stand_fits = item_used
-                && held
-                    .as_ref()
-                    .is_some_and(|s| &*s.item == "minecraft:armor_stand")
-                && held
-                    .as_ref()
-                    .is_some_and(|s| self.armor_stand_spawn(&hit, s).is_some());
+            let stand_fits = held
+                .as_ref()
+                .filter(|s| item_used && &*s.item == "minecraft:armor_stand")
+                .map(|s| self.armor_stand_spawn(&hit, s).is_some());
             let cursor = [
                 (hit.point[0] - f64::from(hit.pos[0])) as f32,
                 (hit.point[1] - f64::from(hit.pos[1])) as f32,
@@ -519,6 +527,12 @@ impl Game<'_> {
                 if result.should_swing() && block_answer != Some(Answer::SuccessServer) {
                     self.with_hand(hand, Game::swing_arm);
                 }
+            } else if item_used
+                && held_block
+                && held.as_ref().is_some_and(|s| self.places_on_fluid(s))
+            {
+                // PlaceOnFluidBlockItem.useOn passes so the client sends UseItem.
+                return false;
             } else if item_used && held.as_ref().is_some_and(|s| &*s.item == "minecraft:brush") {
                 // BrushItem.useOn: brushing starts here (CONSUME, no swing); the
                 // server brushes and the dust is this client's own.
@@ -533,11 +547,13 @@ impl Game<'_> {
                 // ends, so the other hand (a torch) is never tried.
                 self.with_hand(hand, Game::swing_arm);
                 return true;
-            } else if stand_fits {
-                // ArmorStandItem.useOn on a client level: SUCCESS once the
-                // stand fits, before the server spawns it. This hand swings
-                // and the click ends.
-                self.with_hand(hand, Game::swing_arm);
+            } else if let Some(fits) = stand_fits {
+                // ArmorStandItem.useOn on a client level: SUCCESS (swing) once
+                // the stand fits, before the server spawns it, else FAIL.
+                // Either ends the click.
+                if fits {
+                    self.with_hand(hand, Game::swing_arm);
+                }
                 return true;
             } else if let Some(stack) = held.as_ref().filter(|_| item_used).filter(|s| {
                 horizon_client::block_entity_item::is_spawn_egg(s, world_items!(self).get(&s.item))
@@ -548,6 +564,18 @@ impl Game<'_> {
                 // a second mob from the fluid ray. ItemStack.useOn's adventure
                 // predicate was checked before selecting this phase.
                 if self.spawn_egg_allowed(stack) {
+                    self.with_hand(hand, Game::swing_arm);
+                }
+                return true;
+            } else if let Some(stack) = held
+                .as_ref()
+                .filter(|_| item_used)
+                .filter(|s| crate::game::minecarts::CartKind::from_id(&s.item).is_some())
+            {
+                // MinecartItem.useOn on a client level: SUCCESS (swing) on a rail, or FAIL for
+                // another block or an item that makes no cart. Either ends the click.
+                let rail = self.rail(None, hit.pos[0], hit.pos[1], hit.pos[2]);
+                if rail.is_some() && self.cart_item_kind(stack).is_some() {
                     self.with_hand(hand, Game::swing_arm);
                 }
                 return true;
@@ -572,6 +600,20 @@ impl Game<'_> {
                 // `use_tool` returns PASS and the click falls through to other
                 // item handlers, block placement, or the off hand.
                 self.with_hand(hand, Game::swing_arm);
+                return true;
+            } else if item_used
+                && held.as_ref().is_some_and(|s| {
+                    world_items!(self)
+                        .get(&s.item)
+                        .is_some_and(|i| i.cushion_color.is_some())
+                })
+            {
+                // CushionItem.useOn on a client level: SUCCESS (swing) once
+                // `canBePlacedAt` holds, before the server's own checks, else
+                // FAIL. Either ends the click.
+                if self.cushion_spawn(&hit).is_some() {
+                    self.with_hand(hand, Game::swing_arm);
+                }
                 return true;
             } else if let Some(stack) = held.as_ref().filter(|_| item_used)
                 && &*stack.item == "minecraft:potion"
@@ -618,44 +660,24 @@ impl Game<'_> {
                 self.with_hand(hand, Game::swing_arm);
                 return true;
             }
-            if item_used && held_block {
-                let consumable = held
-                    .as_ref()
-                    .and_then(|stack| self.items().get(&stack.item).cloned())
-                    .filter(|info| info.consumable.is_some());
-                let placed = if reacts {
-                    None
+            if item_used
+                && held_block
+                && let Some(stack) = &held
+            {
+                if let Some(placed) = self.remote_can_place(&hit, stack) {
+                    self.predict_held_block(hand, stack, &placed, seq);
                 } else {
-                    held.as_ref()
-                        .and_then(|stack| self.remote_can_place(&hit, stack))
-                };
-                // BlockItem.useOn: a consumable that could not be placed is used
-                // (Item.use), which the server does for this same packet. CONSUME
-                // does not swing, and a full player's FAIL still ends the click.
-                // Adventure's can_place_on leaves the placing to the server.
-                if !reacts
-                    && placed.is_none()
-                    && self.may_build()
-                    && let Some(info) = &consumable
-                {
-                    self.with_hand(hand, |g| g.start_eating(info));
-                }
-                if let Some(placed) = &placed {
-                    self.predict_place(placed, seq);
-                    if let Some(stack) = &held {
-                        let pos = placed.0;
-                        self.apply_predicted_item([pos.x, pos.y, pos.z], stack);
-                        self.with_hand(hand, |g| {
-                            g.consume_placed_item(&*stack.item == "minecraft:powder_snow_bucket");
-                        });
+                    // BlockItem.useOn: a consumable that could not be placed is used.
+                    // A full player's FAIL still ends the click.
+                    if self.may_build()
+                        && let Some(info) = self.items().get(&stack.item).cloned()
+                    {
+                        self.with_hand(hand, |g| g.start_eating(&info));
                     }
-                } else if let Some(r) = self.remote.as_mut() {
-                    // BlockItem.place plays its sound only once the block is set: the
-                    // server's resend of the target it refused is no placement.
-                    r.placing = None;
-                }
-                if placed.is_some() {
-                    self.with_hand(hand, Game::swing_arm);
+                    if let Some(r) = self.remote.as_mut() {
+                        // A resend of the refused target plays no placement sound.
+                        r.placing = None;
+                    }
                 }
                 // BlockItem.place returns FAIL when placement is rejected:
                 // stop this click without trying the item or the other hand.

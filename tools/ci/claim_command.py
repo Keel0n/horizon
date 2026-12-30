@@ -32,7 +32,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import nightly_set as ns  # noqa: E402  (the same trusted reviewers and owner)
+import nightly_set as ns  # noqa: E402  (the same trusted reviewers and council)
 
 PREFIX = "🤖 Claims: "
 MAX_CLAIMS = 8
@@ -85,7 +85,7 @@ def parse(body: str) -> Command | None:
 
 def is_team(actor: ns.Actor, reviewers: ns.Reviewers) -> bool:
     """A council member, or a listed reviewer while the list isn't paused. By numeric ID, never by login."""
-    return ns.is_owner(actor) or (reviewers.listed(actor.id) and not reviewers.paused)
+    return ns.on_council(actor.id) or (reviewers.listed(actor.id) and not reviewers.paused)
 
 
 def assignees(issue: dict) -> list[str]:
@@ -128,26 +128,38 @@ def gh(*args: str, check: bool = True, stdin: str | None = None) -> str:
     return r.stdout.strip() if r.returncode == 0 else ""
 
 
+# The same eligibility fields for the initial listing and the fresh read before releasing a claim.
+CLAIM_ELIGIBILITY = """
+fragment ClaimEligibility on Issue {
+  number
+  state
+  assignees(first: 10) { nodes { login } }
+  closedByPullRequestsReferences(first: 10, includeClosedPrs: false) { nodes { number } }
+  timelineItems(last: 100, itemTypes: [ASSIGNED_EVENT, CROSS_REFERENCED_EVENT]) {
+    nodes {
+      __typename
+      ... on AssignedEvent { createdAt actor { login } assignee { ... on User { login } } }
+      ... on CrossReferencedEvent { source { ... on PullRequest { number state } } }
+    }
+  }
+}"""
+
 ASSIGNED_ISSUES = """
 query($owner: String!, $name: String!, $cursor: String) {
   repository(owner: $owner, name: $name) {
     issues(first: 50, states: OPEN, filterBy: {assignee: "*"}, after: $cursor) {
       pageInfo { hasNextPage endCursor }
-      nodes {
-        number
-        assignees(first: 10) { nodes { login } }
-        closedByPullRequestsReferences(first: 10, includeClosedPrs: false) { nodes { number } }
-        timelineItems(last: 100, itemTypes: [ASSIGNED_EVENT, CROSS_REFERENCED_EVENT]) {
-          nodes {
-            __typename
-            ... on AssignedEvent { createdAt actor { login } assignee { ... on User { login } } }
-            ... on CrossReferencedEvent { source { ... on PullRequest { number state } } }
-          }
-        }
-      }
+      nodes { ...ClaimEligibility }
     }
   }
-}"""
+}""" + CLAIM_ELIGIBILITY
+
+ASSIGNED_ISSUE = """
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    issue(number: $number) { ...ClaimEligibility }
+  }
+}""" + CLAIM_ELIGIBILITY
 
 
 CLAIMED_ISSUES = """
@@ -259,6 +271,12 @@ class Api:
                 return out
             cursor = page["pageInfo"]["endCursor"]
 
+    def assigned_issue(self, n: int) -> dict | None:
+        owner, name = self.repo.split("/")
+        raw = gh("api", "graphql", "-f", f"owner={owner}", "-f", f"name={name}", "-F", f"number={n}",
+                 "-f", f"query={ASSIGNED_ISSUE}")
+        return json.loads(raw)["data"]["repository"]["issue"]
+
 
 def run(api, cmd: Command, actor: ns.Actor, number: int, reviewers: ns.Reviewers, now: datetime) -> str | None:
     """Does the command; returns the comment to post, or None when a 👍 says it. Raises Refused for a refusal.
@@ -364,11 +382,19 @@ def release(api, now: datetime, dry_run: bool) -> list[tuple[int, str]]:
     done = []
     for issue in api.assigned_issues():
         for login in stale_claims(issue, now):
-            done.append((issue["number"], login))
+            n = issue["number"]
+            if not dry_run:
+                # The listing can be old: a person may have linked a PR or reassigned the issue
+                # since then. Recheck each original candidate, not any new candidate in the fresh read.
+                current = api.assigned_issue(n)
+                if (current is None or current.get("state") != "OPEN"
+                        or login.lower() not in {who.lower() for who in stale_claims(current, now)}):
+                    continue
+            done.append((n, login))
             if dry_run:
                 continue
-            api.unassign(issue["number"], login)
-            api.comment(issue["number"],
+            api.unassign(n, login)
+            api.comment(n,
                         f"{PREFIX}released @{login}'s claim: {STALE.days} days without an open pull request that links "
                         f"this issue. `/claim` again when you pick it back up (a draft pull request with "
                         f"`Fixes #{issue['number']}` keeps the claim).")

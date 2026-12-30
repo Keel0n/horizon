@@ -16,16 +16,21 @@ sys.path.append(str(Path(__file__).resolve().parents[2]))
 from tools import release_train  # noqa: E402
 
 # The root workspace's manifest and toolchain files: the launcher's path crates inherit from them.
-ROOT_RUST = {"Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "rustfmt.toml", "clippy.toml"}
+ROOT_RUST = {"Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "rustfmt.toml", "clippy.toml", ".clippy.toml",
+             "rust-toolchain"}
 # The check itself: a change to it runs it. install_rust.sh sets the job up (needs_rust already counts it: tools/ shell).
 LAUNCHER_CHECK = {".github/workflows/ci.yml", "tools/ci/rust_changes.py", "tools/release_train.py",
                   "tools/ci/install_rust.sh"}
+# Cargo reads the parent configuration and the launcher's local mimalloc patch.
+LAUNCHER_CHECK_PREFIXES = (*release_train.LAUNCHER_PATHS, ".cargo/", "third_party/libmimalloc-sys/")
+# Verification builds integration tests and reads their fixtures.
+LAUNCHER_CHECK_IGNORED = ("launcher/docs/",)
 
 
 # The Python under tools/ and tests/: verify's Python steps and the parity jobs run it, and no Rust build or test reads
 # it (Rust does read tools/ci/*.sh, so those still count). This script and the
 # module it imports decide whether Rust runs at all, so a change to them runs it.
-RUST_DECIDES = {"tools/ci/rust_changes.py", "tools/release_train.py"}
+RUST_DECIDES = {"tools/ci/rust_changes.py", "tools/ci/scope_history.py", "tools/release_train.py"}
 
 
 # Files needs_rust's rules would skip that Rust compiles in (include_str!, include_bytes!, include!), each with the
@@ -52,14 +57,32 @@ def with_embedders(paths):
     return [embedder for path in paths for embedder in (path, *EMBEDDED.get(path, ()))]
 
 
+WGPU_HAL = "third_party/wgpu-hal/"
+
+# The modding book's examples are a root-workspace member under docs/ (horizon-modding-examples, with the
+# wasm-hello and wasm-widgets mods nested in it), so the docs skips must not swallow them: they compile
+# against the mod API, and horizon-client even builds src/worldgen.rs in by #[path]. The rest of docs/ is
+# prose and assets no Rust build reads (EMBEDDED above aside).
+MODDING_EXAMPLES = "docs/modding/examples/"
+
+
 def needs_rust(paths):
-    return needs_rust_alone(with_embedders(paths))
+    # The vendored library tests live in verify-test, even for a README-only change there.
+    return needs_rust_alone(with_embedders(paths)) or any(path.startswith(WGPU_HAL) for path in paths)
+
+
+def needs_wgpu_hal(changes):
+    # Dropping the patch deletes the manifest too. Other deletions still need the crate's tests.
+    if ("D", WGPU_HAL + "Cargo.toml") in changes:
+        return False
+    # A missing diff has status "?" and a synthetic Cargo.lock path.
+    return any(status == "?" or path.startswith(WGPU_HAL) for status, path in changes)
 
 
 def needs_rust_alone(paths):
     """needs_rust without EMBEDDED."""
     return any(not (
-        path.startswith("docs/") or path.endswith(".md")
+        path.startswith("docs/") and not path.startswith(MODDING_EXAMPLES) or path.endswith(".md")
         or path.startswith(("tools/", "tests/")) and path.endswith(".py") and path not in RUST_DECIDES
     ) for path in paths)
 
@@ -78,8 +101,8 @@ def needs_server_build(paths):
 
 def needs_launcher(paths):
     return any(path in ROOT_RUST or path in LAUNCHER_CHECK or (
-        path.startswith(tuple(release_train.LAUNCHER_PATHS))
-        and not path.startswith(tuple(release_train.LAUNCHER_IGNORED))
+        path.startswith(LAUNCHER_CHECK_PREFIXES)
+        and not path.startswith(LAUNCHER_CHECK_IGNORED)
         and not path.endswith(".md")
     ) for path in with_embedders(paths))
 
@@ -94,16 +117,45 @@ def needs_windows_wasm_cache(paths):
                for path in paths)
 
 
-# Stands for "everything changed" when no diff can be computed: a root manifest every check and shard selector
-# treats as touching all of them.
+# The native and wasm mod pair (tools/ci/extension_pair.sh): the mod API with its macros and generator, both mod runtimes,
+# the package format, `cargo horizon-mod`, what the core hash of a wasm mod reads, and the block entity types the test
+# makes. Every push to main runs it, for the crates below these.
+EXTENSION_PAIR_PREFIXES = ("crates/horizon-mod-", "crates/cargo-horizon-mod/", "crates/horizon-guest-stack/", ".cargo/")
+EXTENSION_PAIR_FILES = {".github/workflows/ci.yml", "tools/ci/rust_changes.py", "tools/ci/extension_pair.sh",
+                        "tools/ci/rust-version", "crates/horizon-core/src/nbt.rs",
+                        "crates/horizon-client-core/src/block_entity_types.rs", *ROOT_RUST}
+
+
+def needs_extension_pair(paths):
+    return any(path in EXTENSION_PAIR_FILES
+               or path.startswith(EXTENSION_PAIR_PREFIXES) and needs_rust_alone([path])
+               for path in with_embedders(paths))
+
+
+ANDROID_CHECK = {".github/workflows/android-arm64.yml", ".github/workflows/ci.yml",
+                 "tools/ci/rust_changes.py", "tools/ci/rust-version"}
+ANDROID_CHECK_PREFIXES = ("crates/horizon-threads/", "crates/horizon-system/", "crates/horizon-client-input/",
+                          "crates/horizon-client-render/", "crates/horizon-client/", "crates/horizon-client-lib/",
+                          "crates/horizon-client-debug/", "crates/horizon-client-services/", ".cargo/", "third_party/")
+
+
+def needs_android(paths):
+    # Focus pull requests on the checked crates and build configuration. Main checks the full selection.
+    return any(path in ROOT_RUST or path in ANDROID_CHECK
+               or path.startswith(ANDROID_CHECK_PREFIXES) and needs_rust_alone([path])
+               for path in with_embedders(paths))
+
+
+# Every check and shard selector treats this root manifest as "everything changed" when the diff is unavailable
+# or unreadable.
 UNKNOWN_CHANGE = "Cargo.lock"
 
 
 def needs_tooling(changes):
     paths = [path for _, path in changes]
     return needs_rust(paths) or any(
-        path.startswith(("tools/", "tests/", ".github/", "docs/modding/", "roadmap/"))
-        or path in {"README.md", "ROADMAP.md", "docs/README.md"}
+        path.startswith(("tools/", "tests/", ".github/", "docs/modding/"))
+        or path in {"README.md", "docs/README.md"}
         # Tests check linked target existence, even when they do not read its contents.
         or status != "M"
         for status, path in changes
@@ -113,9 +165,11 @@ def needs_tooling(changes):
 # What the mod API check (tools/check_mod_api_unchanged.py, verify's `mod API` part) reads: the game module and
 # the generator's crates, the check itself and the surface report beside it, and what decides the set of crates it walks
 # (manifests and the lockfile; the unknown-change stand-in is Cargo.lock). The generator also reads every `#[replaceable]` function in a lower crate, so a
-# changed Rust file under crates/ that mentions the attribute, before or after, counts too (mentions_replaceable).
-# horizon-game-discovery finds the native hook files the generator reads (hook_targets.rs).
-MOD_API_PREFIXES = ("crates/horizon-client/src/game/", "crates/horizon-mod-", "crates/horizon-game-discovery/")
+# changed Rust file under crates/ that mentions the attribute, before or after, counts too (mentions).
+# horizon-game-discovery finds the native hook files the generator reads (hook_targets.rs). The book examples
+# (MODDING_EXAMPLES) compile against the API the check guards, so a change to them runs it too.
+MOD_API_PREFIXES = ("crates/horizon-client/src/game/", "crates/horizon-mod-", "crates/horizon-game-discovery/",
+                    MODDING_EXAMPLES)
 # The network NBT's tag ids and limits are in the core hash every wasm mod is checked by; the other core inputs live in
 # crates/horizon-mod-*.
 MOD_API_FILES = {"crates/horizon-client/src/game.rs", "crates/horizon-client/src/entry.rs",
@@ -137,17 +191,49 @@ SHARED_SOURCES = {"horizon_client_lib": "horizon_client"}
 PATHS_PER_GREP = 200
 
 
-def mentions_replaceable(base, head, paths):
-    """Whether any of the Rust files `paths` has the word `replaceable` in `base` or in `head`. Fail closed: a git
-    error counts as a mention."""
+def mentions(pattern, base, head, paths):
+    """Whether any of the files `paths` matches the extended regular expression `pattern` in `base` or in `head`.
+    Fail closed: a git error counts as a match."""
     for start in range(0, len(paths), PATHS_PER_GREP):
         chunk = paths[start:start + PATHS_PER_GREP]
         for revision in (base, head):
-            found = subprocess.run(["git", "grep", "-q", "-e", "replaceable", revision, "--", *chunk],
+            found = subprocess.run(["git", "grep", "-qE", "-e", pattern, revision, "--", *chunk],
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
             if found.returncode != 1:
                 return True
     return False
+
+
+# The macOS leg of ci.yml's native-clippy. Linux lint compiles the same crates without macOS's own code, so a pull
+# request needs the leg when it changes a Rust file that names a platform, before or after, or what every crate is
+# built with. Over 2026-12-18 to 12-24 the leg ran 4,311 times and reported nothing that Linux lint or the Windows
+# leg, which every Rust change still runs, had not. Code that only macOS code calls can change without naming a
+# platform: main's pushes always run the leg.
+MACOS_LINT_CHECK = {".github/workflows/ci.yml", "tools/ci/rust_changes.py", "tools/ci/rust-version", *ROOT_RUST}
+# The last part is a line of a cfg written over several: git grep matches line by line.
+PLATFORM_CODE = (r"target_(os|vendor|family|env|arch|endian)|macos|cfg.*[^a-z_](unix|windows)([^a-z_]|$)"
+                 r"|^ *((any|all|not)\()*(unix|windows)[),]*$")
+# Modules macOS builds and Linux lint may not, whose platform only the file declaring them names. Kept exact by
+# tests/test_ci_rust_changes.py, which finds every such declaration in crates/.
+MACOS_MODULES = {
+    "crates/horizon-client/src/game/interface/pad/hardware/steam_sdl/macos.rs",
+    "crates/horizon-mod-package/src/local_control/windows.rs",
+    "crates/horizon-mod-package/src/local_control/windows_tests.rs",
+    "crates/horizon-narrator/src/speech/mac.rs",
+    "crates/horizon-simd/src/neon/nibble.rs",
+    "crates/horizon-simd/src/wasm/nibble.rs",
+    "crates/horizon-threads/src/file_acl.rs",
+}
+
+
+def needs_macos_lint(paths, names_platform=lambda rust_files: True):
+    """Whether a pull request runs native-clippy on macOS. `names_platform` answers for the changed Rust files."""
+    paths = with_embedders(paths)
+    if any(path in MACOS_LINT_CHECK or path in MACOS_MODULES or path.startswith((".cargo/", "third_party/"))
+           or path.endswith(("Cargo.toml", "build.rs")) for path in paths):
+        return True
+    rust_files = [path for path in paths if path.endswith(".rs")]
+    return bool(rust_files) and names_platform(rust_files)
 
 
 def declared_internals(*revisions):
@@ -228,6 +314,7 @@ def selections(changes):
 def changed_entries(base, head):
     # Disable rename folding: retain both deleted and added paths, including source moved into docs.
     command = ["git", "diff", "--name-status", "--no-renames", "-z", f"{base}...{head}", "--"]
+    failure = "no diff"
     for fetch_base in (False, True):
         # The event's base can be newer than the checked-out history (main moved on): fetch it once.
         if fetch_base:
@@ -235,10 +322,14 @@ def changed_entries(base, head):
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         diff = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False)
         if diff.returncode == 0:
-            fields = diff.stdout.decode("utf-8").split("\0")[:-1]
+            try:
+                fields = diff.stdout.decode("utf-8").split("\0")[:-1]
+            except UnicodeDecodeError:
+                failure = "non-UTF-8 path in diff"
+                break
             return list(zip(fields[::2], fields[1::2]))
     # Never an error and never "nothing changed": assume everything did.
-    print(f"rust_changes: no diff for {base}...{head}; treating everything as changed", file=sys.stderr)
+    print(f"rust_changes: {failure} for {base}...{head}; treating everything as changed", file=sys.stderr)
     return [("?", UNKNOWN_CHANGE)]
 
 
@@ -264,7 +355,12 @@ if __name__ == "__main__":
         print(f"required={str(needs(paths)).lower()}")
         print(f"server_build={str(needs_server_build(paths)).lower()}")
         if not args.launcher:
-            mod_api = needs_mod_api(paths, lambda files: mentions_replaceable(args.base, args.head, files),
+            mod_api = needs_mod_api(paths, lambda files: mentions("replaceable", args.base, args.head, files),
                                     declared_internals(args.base, args.head))
+            print(f"wgpu_hal={str(needs_wgpu_hal(changes)).lower()}")
             print(f"mod_api={str(mod_api).lower()}")
+            print(f"extension_pair={str(needs_extension_pair(paths)).lower()}")
             print(f"windows_wasm_cache={str(needs_windows_wasm_cache(paths)).lower()}")
+            print(f"android={str(needs_android(paths)).lower()}")
+            macos = needs_macos_lint(paths, lambda files: mentions(PLATFORM_CODE, args.base, args.head, files))
+            print(f"macos_lint={str(macos).lower()}")

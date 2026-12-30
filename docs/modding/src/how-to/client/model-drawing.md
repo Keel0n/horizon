@@ -11,6 +11,36 @@ every face (`with_color`, alpha below `0xFF` draws translucent) and a `hidden_fa
 mobs and kept/spinning renderers use their CPU routes; groups are a world-drawing facility,
 not another renderer.
 
+## Looking up a block state's model keys
+
+A resource pack inspector can show every model the targeted block might draw.
+For example, an oak fence with a single east connection has a post and a rotated
+side. If a pack gives the side three weighted alternatives, the inspector can
+list all three. Native and Wasm client mods can pass the exact `BlockState`
+directly, without picking a random variant.
+
+```rust,ignore
+fn choices(host: &dyn mod_api::ClientHost, state: mod_api::BlockState)
+    -> Result<Vec<mod_api::BakedModelAlternative>, mod_api::ModelError>
+{
+    host.render_assets().block_state_model_keys(state)
+}
+```
+
+For a `variants` entry, all alternatives have `part == 0`. For `multipart`, only
+matching parts appear, numbered from zero in file order. Each part's alternatives
+stay together, in order, even when two have the same `model`, `rotations` (XYZ
+quarter turns) and `uv_lock`. Compare `weight` within a single part. A weight of
+three makes a choice three times as likely as one with a weight of one.
+`choice.key()` gives the corresponding `BakedModelKey::Variant` used by the
+native bake visitor below.
+
+A multipart state that matches no parts returns an empty list. An unknown state,
+a state without a model binding or a missing selected model returns
+`ModelError::UnknownModel` for the whole lookup. You can read the current bake in
+`model_baking_completed`, during setup or in the world. A pack being prepared
+stays invisible until publication. Refresh saved answers after a successful reload.
+
 ## Bake-time standalone forms
 
 `standalone_models` contract version 2 keeps `event.models: &mut Vec<String>` for plain
@@ -280,6 +310,132 @@ if draw.block_entity(state, &entity) {
   drew (a vanilla block entity among them), and for a call from inside such a draw: a block
   entity that draws itself stops there.
 
+## A mob posed in the world
+
+A block entity, mob or player submit hook draws a living entity that is not in the level with
+`draw.draw_living(&entity, pose)`: the mob in a display cage, a statue, a figure on a stand. A world
+hook (`submit_custom_geometry`, `render_level_stage`) draws one with
+`draw.draw_living(&entity, &placement)`. `entity` is the `GuiEntity` a screen takes ([which
+entity](entities-in-screens.md#which-entity)): a new entity of a type with its data, or an entity
+of the client's level.
+
+```rust,ignore
+// in `block_entity_submit`: a zombie that turns in its cage
+let age = draw.game_time() as f32 % 24_000.0 + draw.partial();
+let pose = LivingPose::facing(age * 3.0)
+    .looking(age * 3.0 + 20.0, 10.0) // the head's own yaw and pitch
+    .walking(age * 0.4, 0.6) // how far the walk has come, and how wide the legs swing
+    .aged(age); // what idle movement follows
+draw.push();
+draw.translate([0.5, 0.1, 0.5]); // its feet
+draw.scale([0.4; 3]);
+if let Err(refused) = draw.draw_living(&GuiEntity::kind("minecraft:zombie"), Some(pose)) {
+    log::debug!("no mob drawn: {refused}");
+}
+draw.pop();
+
+// in `submit_custom_geometry`: a hologram of an entity of the level, as it moves
+let twin = WorldLiving::new([100.5, 70.0, -20.5]).scaled(2.0).lit(LightCoords::FULL_BRIGHT);
+draw.draw_living(&GuiEntity::existing(target), &twin)?;
+```
+
+- It is drawn as the world draws its type: a mod's renderer or the type's model, what it wears
+  and holds, then the layers mods added. It has no name tag, shadow, flames, outline or
+  cosmetics, and `render_living_pre`, `render_living_post`, `render_living_tint` and
+  `render_worn_equipment` are not asked about it.
+- `LivingPose` is the whole of its movement. Yaws are Minecraft's, `0` south. Without a pose an
+  entity of the level stands as it does this frame, and a new one stands still facing south.
+- Under a block entity's draw it takes the current pose stack, `set_light`, `set_shade` and
+  `unlit`. `set_glint` is for the draw's own models: give the mob enchanted armour instead. A draw
+  that called `keep` keeps the mob as it stood.
+- In the world it takes the level's light at the block of `origin` unless `lit` names another,
+  and a shader pack shades it as an entity of its type. One out of view costs no geometry. A view
+  draws up to `WORLD_LIVING_LIMIT`.
+- The game keeps the 64 entities it made last by type and data, so drawing the same ones every
+  frame makes each once. More than that with data of their own are made again each frame.
+
+A refused call draws nothing and says why:
+
+| `LivingDrawError` | When |
+|---|---|
+| `Entity(cause)` | the entity can't be made or found, by the [cause a screen names](entities-in-screens.md#refusals) |
+| `BadPose` | a number is not finite, an age is below `0`, or a scale is not above `0` |
+| `Nested` | the call is from inside such an entity, by its renderer or a layer |
+| `CapacityExceeded` | the view or the draw is full |
+
+## Before and after a vanilla block entity draws
+
+A client mod can hide or replace a single chest and draw extra geometry on the others.
+In `Hooks::register`, attach a `BlockEntityPart` to each block you want to draw.
+A part on `minecraft:chest` covers both halves of a double chest, each at its own position.
+Register separately for `minecraft:trapped_chest` or for each sign or banner block you need.
+
+```rust,ignore
+use mod_api::{
+    BlockEntityPart, BlockPart, ClientHost, Flow, Hooks, Registrar, RegistrationContext,
+    RenderBlockEntityPostEvent, RenderBlockEntityPreEvent,
+};
+
+#[derive(Default)]
+struct Chests;
+struct Chest;
+
+#[mod_api::horizon_mod]
+impl Hooks for Chests {
+    fn register(&self, r: &mut dyn Registrar, _: &RegistrationContext) {
+        let chest = r.block_key("minecraft:chest");
+        r.block_entity_part_on_block(chest, Chest);
+    }
+}
+
+#[mod_api::horizon_part]
+impl BlockPart for Chest {}
+
+#[mod_api::horizon_part]
+impl BlockEntityPart for Chest {
+    fn render_block_entity_pre(
+        &self, _: &dyn ClientHost, event: &mut RenderBlockEntityPreEvent<'_>,
+    ) -> Flow {
+        if event.pos == [3, 64, 1] {
+            // Draw a replacement with event.draw here, or leave this chest invisible.
+            return Flow::Cancel;
+        }
+        Flow::Continue
+    }
+
+    fn render_block_entity_post(
+        &self, _: &dyn ClientHost, event: &mut RenderBlockEntityPostEvent<'_>,
+    ) {
+        // A small marker above the lid, facing south.
+        event.draw.quad(
+            "block/white_concrete",
+            [[0.4, 1.2, 0.5], [0.4, 1.0, 0.5], [0.6, 1.0, 0.5], [0.6, 1.2, 0.5]],
+            [0., 0., 16., 16.],
+            0x00ffff,
+        );
+    }
+}
+```
+
+Both events have the block name, `pos`, the current `BlockState` and an optional `BlockEntityRef`
+for reading the live record. The renderer can draw from a state alone, including a ghost block.
+Each phase starts with a fresh pose at the lower north-west corner, in blocks, with that position's
+light. A canceled pre draw keeps its geometry and skips the stock draw and the post event for that
+frame. It leaves the world's data and interactions alone.
+
+The hooks follow the world renderer after its visibility checks. They cover a chest's whole model,
+a banner's pole, cloth and patterns, and the text on a sign. They also cover separate draws such
+as items on shelves or campfires, a vault's display item, a spawner's mob and a loaded beacon's
+beam. The sign board and a bed in 26.4.1 are terrain models. To hide a state's terrain, set
+`event.hidden = true` in `block_render_visibility` on a `BlockPart` and call
+`refresh_render_visibility` when the answer changes. To hide its block entity too, return
+`Flow::Cancel` from `RenderBlockEntityPre` without drawing a replacement.
+
+Selected models are submitted every frame they draw. Their stock geometry stays out of the
+section and still-head caches so a mod can change its answer each frame. `draw.keep()` has
+no effect here. Cache warmups, inventory previews, nested draws, unloaded distant beams and
+debug overlays do not fire these hooks. Use `block_entity_submit` for your own block entities.
+
 ## Before and after a living entity draws
 
 Each mob and player in view gets the render hook pair once a frame, NeoForge's
@@ -305,12 +461,18 @@ renderer has the same order, the renderer in the model's place, so it changes wi
 `draw` starts at the entity's feet, turned with its body (+z the way it faces, +x its left, +y up,
 in blocks), and keeps what each hook draws. Setting `canceled` in a pre hook skips the entity's own
 drawing this frame: its model (or its type's registered renderer), its layers, its name tag, leash and
-glowing outline, and the post hooks. Its shadow and its flames while it burns stay, as in NeoForge. A mod that draws one entity's model of
+glowing outline, and the post hooks. Its shadow and its flames while it burns stay, as in NeoForge
+(hide the flames with `render_entity_flames_pre`, [below](#hiding-an-entitys-flames)). A mod that draws one entity's model of
 its own draws it in `render_living_pre` and cancels; one that draws every entity of a type registers
 a renderer for the type instead; one that wants the name tag then draws it itself, or doesn't cancel.
 Canceling only `render_living_pre` of a player still asks its `render_player_post`. An entity the
 frame culls gets neither hook. The game asks once a frame whether any mod listens to the four (and
 to `render_worn_equipment`), and with none builds nothing for them.
+
+An armour stand in view gets `render_living_pre` and `render_living_post` too, with
+`entity.kind` `minecraft:armor_stand`, `entity.baby` for a small one and a humanoid's `parts`: a pre hook hides
+the parts a mod's gear covers, or cancels the stand's own drawing. `render_worn_equipment` and
+`render_living_tint` aren't asked about it yet.
 
 ## Models the game keeps
 
@@ -323,7 +485,7 @@ the game once instead, and draw it by its handle with the poses of this frame:
 static BODY_TREE: OnceLock<ModelPart> = OnceLock::new();
 static BODY: OnceLock<KeptModel> = OnceLock::new();
 
-fn client_tick_post(&self, host: &mut dyn ClientHost) {
+fn client_tick_post(&self, host: &mut dyn ClientHost, _: &mut ClientTickPostEvent) {
     if BODY_TREE.get().is_none() {
         let tree = build_body(); // a MeshDefinition baked, or host.bake_layer(..)
         let id = Identifier::parse("mymod:guard_body").unwrap();
@@ -346,8 +508,16 @@ if let (Some(model), Some(tree)) = (BODY.get(), BODY_TREE.get()) {
     draw.kept_model(*model, &parts, "entity/villager/villager", 0xFFFFFF);
     draw.kept_model(*model, &parts, "mymod:entity/guard/clothing", 0xFFFFFF);
 } else if let Some(tree) = BODY_TREE.get() {
-    // keep_model refused the tree (or it has not been kept yet): draw the source tree.
-    draw.model_part(tree, "entity/villager/villager", 0xFFFFFF);
+    // Apply the same frame to a copy so the next draw starts from the original pose.
+    let mut posed = tree.clone();
+    let head = posed.get_child_mut("head").unwrap();
+    head.load_pose(head_pose);
+    head.visible = true;
+    let quiver = posed.get_child_mut("body").unwrap().get_child_mut("quiver").unwrap();
+    quiver.load_pose(PartPose::ZERO);
+    quiver.visible = has_bow;
+    draw.model_part(&posed, "entity/villager/villager", 0xFFFFFF);
+    draw.model_part(&posed, "mymod:entity/guard/clothing", 0xFFFFFF);
 }
 ```
 
@@ -370,6 +540,15 @@ if let (Some(model), Some(tree)) = (BODY.get(), BODY_TREE.get()) {
   `model.parts`, more than 256 overrides, or a pose that is not finite. Keeping the same id
   again replaces the tree under the same handle, so an earlier `KeptModel` can carry a stale
   part count: draw with the handle the latest `keep_model` answered.
+- A `ModelPart` crosses to the game as JSON nested at most 32 containers deep, which about a
+  dozen joints in a chain reach (a wasm mod's `keep_model` then faults, which stops the mod;
+  it does not answer an error). For such a rig use
+  `host.keep_model_parts(id, &KeptModelPart::from_tree(&tree))`: the same tree as a flat list,
+  each part naming its parent, with the same `part_index` numbers in a `PartOverride`. You can
+  also build the list yourself (`KeptModelPart::new(parent, pose, polygons)`): the first part
+  is the root, every other part's parent comes before it, and an override's index is the
+  part's place in your list. It refuses with `KeptModelPartsError` (`BadParent`, or `Kept`
+  with a `KeptModelError`).
 - Lifetime: until `free_model` or the game's end. A resource reload, a new renderer, and leaving
   or joining a world keep the model: it holds no texture, and the sprite is looked up by name
   at each draw.
@@ -380,7 +559,7 @@ if let (Some(model), Some(tree)) = (BODY.get(), BODY_TREE.get()) {
 `render_living_post` and `render_player_post` get a humanoid's parts as vanilla posed them this frame (`parts`,
 `HumanoidModel.setupAnim`), read-only, to attach geometry to an arm or the head without
 animating it again. Only `HumanoidMobRenderer`'s families have them (players, zombies and their
-kin, skeletons, piglins); every other mob gets `None`, a cow included, though its model has a
+kin, skeletons, piglins) and armour stands; every other mob gets `None`, a cow included, though its model has a
 head and a body. `PosedParts` is a fixed-size snapshot: `get(part)` or `iter()`. It is taken
 from the vanilla body's own draw, so a part `render_player_pre` hid (below) has `visible` false.
 
@@ -451,6 +630,24 @@ and the off arm is the opposite. Pose the part in the draw context's hand space
 (blocks, +x right, +y up, -z away). Return `Flow::Continue` to keep the default
 held item in addition to the arm you drew.
 
+## Hiding an entity's flames
+
+`render_entity_flames_pre(id, kind, canceled)` is asked before the flames on a burning entity are drawn: mobs, armor
+stands, players (this window's own in third person and in the inventory's preview too), dropped items, arrows, tridents
+and thrown items. Cancel it to leave them out, as a Java mod does with the render state's `displayFireAnimation`:
+
+```rust,ignore
+fn render_entity_flames_pre(&self, _: &dyn ClientHost, event: &mut RenderEntityFlamesPreEvent<'_>) -> Flow {
+    if event.kind == "minecraft:zombie" { Flow::Cancel } else { Flow::Continue }
+}
+```
+
+The inventory's preview of your own player asks separately from the world, so in third person with the inventory open
+the same player is asked twice in a frame: answer both the same way.
+
+Only the flames go: the entity and its shadow are drawn as before and it keeps burning. The fire over the screen in
+first person is `extract_block_screen_effect`'s.
+
 ## A living entity's armour and held items
 
 `render_worn_equipment(entity, equipment)` comes right after `render_living_pre` for every mob
@@ -484,6 +681,22 @@ fn render_worn_equipment(&self, _: &dyn ClientHost, event: &mut RenderWornEquipm
 
 It is a hook of its own rather than a field of `RenderLivingPreEvent` so that wasm mods built
 before it keep loading.
+
+## How long the first-person swing takes to draw
+
+`first_person_swing_duration` lets a viewmodel mod draw the swing slower or faster. It is asked each time
+the local player is to swing, a held attack included. `item_ticks` is the held item's own swing duration;
+`ticks` comes in as vanilla's for this swing, with Haste, Conduit Power and Mining Fatigue applied.
+
+```rust,ignore
+fn first_person_swing_duration(&self, _: &dyn ClientHost, event: &mut FirstPersonSwingDurationEvent<'_>) {
+    // Slower than the item swings, whatever effects the player has.
+    event.ticks = event.item_ticks * 3 / 2;
+}
+```
+
+Only the first-person hand is drawn over it. The swing itself, the player model, what the server and other
+players see, and when hits and digs land stay vanilla's. A value outside 1 to 1200 keeps vanilla's.
 
 ## Unlit drawing
 

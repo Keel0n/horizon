@@ -43,6 +43,7 @@ mod selection;
 pub use rounding::{RoundMode, RoundSampler};
 mod power;
 pub use power::{PowerSampler, compile_constant_exponent};
+mod domain_warp;
 mod slice;
 pub use slice::{SliceAxes, SliceSampler};
 mod spline;
@@ -306,14 +307,19 @@ fn take_fitting(pool: &mut Vec<Vec<f32>>, size: usize) -> Vec<f32> {
     best.map_or_else(Vec::new, |index| pool.swap_remove(index))
 }
 impl SamplerContext {
+    /// Lends `sample` a pooled buffer of `size` values. They are whatever the last use left, so
+    /// `sample` writes every value it reads. The buffer keeps its longest length: cutting it to
+    /// each request would zero the rest again for the next longer one.
     fn with_buffer<T>(
         &mut self,
         size: usize,
         sample: impl FnOnce(&mut Self, &mut [f32]) -> Result<T, SampleError>,
     ) -> Result<T, SampleError> {
         let mut buffer = take_fitting(&mut self.scratch, size);
-        buffer.resize(size, 0.0);
-        let result = sample(self, &mut buffer);
+        if buffer.len() < size {
+            buffer.resize(size, 0.0);
+        }
+        let result = sample(self, &mut buffer[..size]);
         self.scratch.push(buffer);
         result
     }
@@ -524,6 +530,13 @@ pub trait DensitySampler: std::fmt::Debug + Send + Sync {
         })
     }
 
+    /// The one value (bit for bit) that `sample_volume` writes everywhere in `volume`, when
+    /// that is known without sampling and sampling it has no other effect. A caller can then
+    /// use the value itself instead of a buffer filled with it.
+    fn uniform_value(&self, _context: &SamplerContext, _volume: DensityVolume) -> Option<f32> {
+        None
+    }
+
     /// [`Self::sample_volume`] for a caller that reads only the Ys set in `needed`: bit `y` of
     /// `needed[column]`, X/Z columns in buffer order. The other values may differ.
     fn sample_needed(
@@ -542,6 +555,17 @@ pub trait DensitySampler: std::fmt::Debug + Send + Sync {
     /// from another volume over the same lattice. `None` (the default) is the
     /// conservative answer.
     fn pointwise_inputs(&self) -> Option<Vec<&Arc<dyn DensitySampler>>> {
+        None
+    }
+    /// `Some(inputs)` when `sample_volume` over a chunk gives every block the bits it gives over
+    /// a slab of whole `cell`s of that chunk, whenever `inputs` do. An interpolation of that
+    /// cell size answers with no inputs: `sample_slabs` samples its corners once for all slabs.
+    /// `None` (the default) samples the chunk whole; a cache is one, since it keeps the volume.
+    fn slab_inputs<'a>(
+        &'a self,
+        _context: &'a SamplerContext,
+        _cell: [i32; 3],
+    ) -> Option<Vec<&'a dyn DensitySampler>> {
         None
     }
     /// Like [`Self::pointwise_inputs`], within a single [`SamplerContext`] (so world fields
@@ -722,6 +746,13 @@ fn visit(
 #[derive(Clone, Copy, Debug)]
 pub struct ConstantSampler(pub f32);
 impl DensitySampler for ConstantSampler {
+    fn slab_inputs<'a>(
+        &'a self,
+        _: &'a SamplerContext,
+        _: [i32; 3],
+    ) -> Option<Vec<&'a dyn DensitySampler>> {
+        Some(Vec::new())
+    }
     fn cell_range(
         &self,
         _: &SamplerContext,
@@ -739,6 +770,9 @@ impl DensitySampler for ConstantSampler {
     }
     fn sample_value(&self, _: &mut SamplerContext, _: [i32; 3]) -> Result<f32, SampleError> {
         Ok(self.0)
+    }
+    fn uniform_value(&self, _: &SamplerContext, _: DensityVolume) -> Option<f32> {
+        Some(self.0)
     }
     fn sample_volume(
         &self,
@@ -830,6 +864,13 @@ impl GradientSampler {
     }
 }
 impl DensitySampler for GradientSampler {
+    fn slab_inputs<'a>(
+        &'a self,
+        _: &'a SamplerContext,
+        _: [i32; 3],
+    ) -> Option<Vec<&'a dyn DensitySampler>> {
+        Some(Vec::new())
+    }
     fn cell_range(
         &self,
         _: &SamplerContext,

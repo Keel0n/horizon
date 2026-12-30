@@ -82,6 +82,16 @@ fn biomes_come_per_block_from_26_4_and_per_quart_cell_before() {
 }
 
 #[test]
+fn invalid_block_biome_indices_fall_back_per_cell() {
+    let format = ChunkFormat::for_replay(vec![5, 7, 9]);
+    let mut data = vec![2, 2, 1, 2];
+    data.resize(4 + 1024, 0b00_00_10_01); // Indices 1, 2 (invalid), 0, 0 repeated.
+    let mut r = Reader::new(&data);
+    let biomes = format.decode_block_biomes(&mut r, true).unwrap().unwrap();
+    assert!((0..4096).all(|i| biomes.get(i) == [9, 5, 7, 7][i % 4]));
+}
+
+#[test]
 fn replay_local_biomes_do_not_widen_consecutive_direct_sections() {
     // 257 local entries would need nine bits, but the recording uses seven.
     let mut map: Vec<u16> = (0..257).collect();
@@ -331,7 +341,7 @@ fn the_decoder_returns_columns_in_order() {
         let C::LevelChunkWithLight(p) = *packet else {
             panic!("not a chunk packet");
         };
-        let (column, direct) = (column.unwrap(), format.column(&p).unwrap());
+        let (column, direct) = (column.result.unwrap(), format.column(&p).unwrap());
         assert_eq!((column.x, column.z), (x, -3));
         for (cx, y, cz) in [(0, -64, 0), (5, 70, 9), (15, 319, 15)] {
             assert_eq!(column.get(cx, y, cz), 1 + x as u32);
@@ -341,6 +351,51 @@ fn the_decoder_returns_columns_in_order() {
         }
     }
     assert!(matches!(decoder.next(Ingress::Frame), Next::Decoding));
+}
+
+#[test]
+fn queued_column_is_reused_across_equivalent_level_formats() {
+    let overworld = DimensionType::vanilla("minecraft:overworld");
+    let submitted = Arc::new(ChunkFormat::new(&overworld, vec![0, 7, 9], 2));
+    let equivalent = Arc::new(submitted.with_dimension(&overworld));
+    let remapped = Arc::new(ChunkFormat::new(&overworld, vec![0, 11, 9], 2));
+    let states: [i32; 4096] = std::array::from_fn(|i| (i & 3) as i32 + 1);
+    let section = Wire {
+        non_empty: 4096,
+        fluids: 0,
+        states: Paletted::from_values(&states, Wiring::Blocks, 16),
+        biomes: Paletted::from_values(&[1; 4096], Wiring::BlockBiomes, 2),
+    };
+    let buffer = ChunkData::from_sections(&vec![section; 24]);
+    let decoder = ChunkDecoder::new();
+    let cases = [
+        (&equivalent, false, 7, true),
+        (&remapped, false, 11, false),
+        (&equivalent, true, 7, false),
+    ];
+    for (x, (format, stale_generation, biome, reuse)) in cases.into_iter().enumerate() {
+        let mut queued = packet(x as i32, 1);
+        let C::LevelChunkWithLight(p) = &mut *queued else {
+            unreachable!()
+        };
+        p.chunk.buffer = buffer.clone();
+        assert!(decoder.submit(submitted.clone(), queued).is_none());
+        let Next::Ready((packet, decoded)) = decoder.next(Ingress::Tick) else {
+            panic!("the decoder stopped");
+        };
+        let C::LevelChunkWithLight(p) = *packet else {
+            panic!("not a chunk packet");
+        };
+        assert!(decoded.submitted_with(&submitted));
+        assert!(!decoded.submitted_with(&equivalent));
+        // These nonuniform sections do not enter the shared uniform pool.
+        let worker_section = decoded.result.as_ref().unwrap().sections[0].clone();
+        let generation = decoded.generation.wrapping_add(u64::from(stale_generation));
+        let adopted = decoded.into_column(format, generation, &p).unwrap();
+        assert_eq!(Arc::ptr_eq(&adopted.sections[0], &worker_section), reuse);
+        assert_eq!(adopted.get(1, -64, 0), 2);
+        assert_eq!(adopted.biome(1, -64, 0), biome);
+    }
 }
 
 /// Large bursts of chunk packets (e.g. 128 columns arriving together)
@@ -361,7 +416,7 @@ fn the_decoder_handles_large_bursts_in_strict_fifo() {
             panic!("not a chunk packet");
         };
         assert_eq!(p.x, x);
-        let column = column.unwrap();
+        let column = column.result.unwrap();
         assert_eq!((column.x, column.z), (x, -3));
     }
     assert!(matches!(decoder.next(Ingress::Frame), Next::Decoding));
@@ -470,7 +525,7 @@ fn decoder_recovers_after_truncated_packet_and_preserves_fifo_order() {
         let C::LevelChunkWithLight(p) = *pkt else {
             panic!("not a chunk packet");
         };
-        results.push((p.x, col));
+        results.push((p.x, col.result));
     }
     assert_eq!(results[0].0, 0);
     assert_eq!(results[0].1.as_ref().unwrap().get(0, 0, 0), 1);

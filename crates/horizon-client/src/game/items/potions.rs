@@ -73,7 +73,7 @@ pub(super) struct ThrownPotion {
     /// Its entity id once a server's clients track it (0 until then).
     pub(super) id: u32,
     /// The spawn type is independent of the displayed DATA_ITEM_STACK.
-    kind: &'static str,
+    pub(super) kind: &'static str,
     stack: ItemStack,
     /// The position before the last tick, for drawing between ticks.
     pub(super) previous: Vec3,
@@ -348,7 +348,7 @@ pub(super) struct PotionCloud {
     /// `AreaEffectCloud.owner`'s stored UUID (`EntityReference`): the live
     /// `owner`/`guest` it resolves to at load, and again at each dose while
     /// unresolved (the owner may load after the cloud).
-    owner_uuid: Option<[i32; 4]>,
+    pub(super) owner_uuid: Option<[i32; 4]>,
     /// `PotionContents.customColor` is present, even at the base colour:
     /// present is not equal to absent, so the save gate writes it.
     has_custom_color: bool,
@@ -921,6 +921,13 @@ impl PotionState {
     }
 }
 
+/// The drinks whose own effects `Game::drink` gives.
+pub(super) fn is_drink(stack: &ItemStack) -> bool {
+    matches!(
+        &*stack.item,
+        "minecraft:potion" | "minecraft:ominous_bottle"
+    )
+}
 /// The entity type of a thrown potion or bottle.
 fn thrown_kind(kind: &str) -> &'static str {
     match kind {
@@ -962,9 +969,11 @@ impl Game<'_> {
     /// Right-click with a potion, splash/lingering potion or glass bottle.
     pub(super) fn use_potion_item(&mut self, stack: &ItemStack) -> horizon_client::Result<bool> {
         match &*stack.item {
+            // `Item.use`, as for any consumable: nothing without the component, and a
+            // stack with a `food` of its own only for a player who can eat it.
             "minecraft:potion" | "minecraft:ominous_bottle" => {
-                self.start_using_item();
-                Ok(true)
+                let info = self.items().get(&stack.item).cloned();
+                Ok(info.is_some_and(|info| self.start_eating(&info)))
             }
             "minecraft:splash_potion"
             | "minecraft:lingering_potion"
@@ -1040,7 +1049,9 @@ impl Game<'_> {
                     self.fill_held(ItemStack::new("minecraft:dragon_breath", 1));
                     return Ok(true);
                 }
-                let Some(hit) = self.pick_fluid() else {
+                // getPlayerPOVHitResult(level, player, SOURCE_ONLY), as an empty
+                // bucket: a waterlogged block is hit and holds water.
+                let Some(hit) = self.bucket_hit() else {
                     return Ok(false);
                 };
                 // `level.mayInteract` at the ray's block passes the use: spawn
@@ -1140,37 +1151,21 @@ impl Game<'_> {
         Ok(true)
     }
     /// `ItemUtils.createFilledResult`: replace one of the held stack.
-    fn fill_held(&mut self, filled: ItemStack) {
+    pub(super) fn fill_held(&mut self, filled: ItemStack) {
         if self.creative {
-            // Creative keeps its bottle and gains the filled copy only when
-            // it carries none like it (`Inventory.contains`: same item and
-            // components).
-            let contains = self
-                .inventory
-                .iter()
-                .flatten()
-                .chain(self.offhand.iter())
-                .chain(self.armor.iter().flatten())
-                .any(|s| s.same_item_same_components(&filled));
-            if !contains {
-                let _ = self.add_stack_to_inventory(filled);
-            }
+            self.filled_result(filled);
             return;
         }
         self.consume_held();
         if self.held().is_none() {
             *self.held_mut() = Some(filled);
-        } else if let Some(rest) = self.add_stack_to_inventory(filled)
-            && let Some(eye) = self.eye_position()
-        {
-            // `player.drop(stack, false)`.
-            self.throw_from_eyes(rest, eye, false, false);
+        } else {
+            self.add_or_drop(filled);
         }
     }
     /// Drinking a potion while right-click is held; true when handled.
     pub(super) fn tick_drinking(&mut self, slot: usize, ticks: u32, stack: &ItemStack) -> bool {
-        let ominous = &*stack.item == "minecraft:ominous_bottle";
-        if &*stack.item != "minecraft:potion" && !ominous {
+        if !is_drink(stack) {
             return false;
         }
         // the duration the use started with (32, as a mod's Start or Tick left it).
@@ -1201,21 +1196,24 @@ impl Game<'_> {
     /// `PotionItem.finishUsingItem` (and `OminousBottleItem`'s) of `stack` in
     /// `slot`, the use complete: false for anything else.
     pub(super) fn finish_drinking(&mut self, slot: usize, stack: &ItemStack) -> bool {
-        let ominous = &*stack.item == "minecraft:ominous_bottle";
-        if &*stack.item != "minecraft:potion" && !ominous {
+        if !is_drink(stack) {
             return false;
         }
-        let eye = self.eye_position().unwrap_or_default();
         self.using = None;
         self.send_use_item_complete();
+        self.drink(slot, stack);
+        true
+    }
+    /// `Consumable.onConsume` of the potion or ominous bottle `stack` in `slot`.
+    pub(super) fn drink(&mut self, slot: usize, stack: &ItemStack) {
         // Consumable.onConsume: the used statistic and the consume_item
         // trigger, with the stack as drunk (before it shrinks).
         self.award_stat("used", &stack.item, 1);
         self.trigger_item("minecraft:consume_item", stack);
         self.post_entity_event("minecraft:drink", horizon_client::mobs::Who::Player);
-        if ominous {
+        if &*stack.item == "minecraft:ominous_bottle" {
             self.drink_ominous_bottle(slot, stack);
-            return true;
+            return;
         }
         // PotionContents.onConsume: the potion's and the custom effects, at the
         // stack's POTION_DURATION_SCALE, each with its own flags.
@@ -1239,11 +1237,10 @@ impl Game<'_> {
             let bottle = ItemStack::new("minecraft:glass_bottle", 1);
             if self.stack_in(slot).is_none() {
                 *self.stack_in_mut(slot) = Some(bottle);
-            } else if let Some(rest) = self.add_stack_to_inventory(bottle) {
-                self.spawn_item(rest, eye, [0.0, 0.1, 0.0], 40);
+            } else {
+                self.add_or_drop(bottle);
             }
         }
-        true
     }
     /// `Arrow.doPostHurtEffects` and `SpectralArrow.doPostHurtEffects`: the
     /// arrow's item gives its target Glowing (spectral) or its potion contents
@@ -1255,8 +1252,8 @@ impl Game<'_> {
         let from_item = p.arrow.as_ref().map(|a| &a.pickup_item);
         let mut effects: Vec<EffectInstance> = match from_item {
             // SpectralArrow.doPostHurtEffects: Glowing for the arrow's own
-            // (saved) Duration.
-            Some(s) if &*s.item == "minecraft:spectral_arrow" => {
+            // (saved) Duration, whatever item it holds.
+            Some(_) if p.is_spectral_arrow() => {
                 let ticks = p.arrow.as_ref().map_or(200, |a| a.spectral_duration);
                 vec![EffectInstance::new("glowing", ticks, 0)]
             }
@@ -1415,8 +1412,9 @@ impl Game<'_> {
                 }
             }
             EffectAction::Hurt(source, amount) => {
-                let mut canceled = false;
-                if let Some(id) = self.motion.health.damage.id(source)
+                let events_before = p.events.len();
+                let source_id = self.motion.health.damage.id(source);
+                if let Some(id) = source_id
                     && let Ok(o) = p.hurt_caused_by(
                         crate::game::entity::damage_level_of!(self, scoped on player),
                         &self.motion.health,
@@ -1429,11 +1427,11 @@ impl Game<'_> {
                         false,
                     )
                 {
-                    canceled = o.canceled;
                     shoulders_to_remove = o.shoulders_to_remove;
                 }
-
-                self.combat.forget_noted(canceled);
+                let recorded =
+                    super::combat::hit_recorded(p.events.get(events_before..), source_id);
+                self.combat.finish_hit(source, recorded);
             }
             EffectAction::Poison => {
                 if p.health.health() > 1.0
@@ -1901,15 +1899,10 @@ impl Game<'_> {
             for (attr, id, amount, op) in &modifiers {
                 let _ = p.set_modifier_unclamped(attr, id, *amount, op, true);
             }
-            // onAttributeUpdated, once the batch settled: a lost health_boost.
+            // onAttributeUpdated, once the batch settled: a lost health_boost
+            // or absorption.
             let _ = p.clamp_health_to_max();
             self.potions.applied = modifiers;
-        }
-        if let Some(p) = self.player.as_mut()
-            && self.potions.effects.amplifier("absorption").is_none()
-            && p.health.absorption() > 0.0
-        {
-            let _ = p.set_health(0.0, true);
         }
         self.refresh_armor_protection();
         let mut status = self.potions.effects.status();
@@ -2643,12 +2636,14 @@ impl Game<'_> {
                             if (*id == "instant_damage") != inverted {
                                 // HealOrHarmMobEffect.applyInstantaneousEffect: indirectMagic(cloud, owner).
                                 let source = Damage::indirect_magic(owner, at);
+                                let pending = super::mace::swap_dealt_stats(m, (0, 0));
                                 let hurt = m.damage_by(
                                     crate::game::entity::damage_level_of!(self, &attack),
                                     amount(6),
                                     source,
                                     "minecraft:area_effect_cloud",
                                 );
+                                let dealt = super::mace::swap_dealt_stats(m, pending);
                                 if hurt
                                     && owner == Some(Who::Player)
                                     && let Some(uuid) = credit_uuid
@@ -2658,7 +2653,7 @@ impl Game<'_> {
                                     // `remember_mob_player_credit` leaves it,
                                     // so a conversion copies the player, not
                                     // a placeholder.
-                                    m.ai.last_hurt_by_player_ref = Some(uuid);
+                                    m.ai.name_player_hit(uuid);
                                 }
                                 self.settle_creaking_hurt(mob);
                                 if hurt
@@ -2671,9 +2666,7 @@ impl Game<'_> {
                                 // What the mob's Resistance and absorption took goes to the
                                 // cloud's owner, as a projectile's does.
                                 if owner == Some(Who::Player) {
-                                    self.settle_dealt_stats_of(guest);
-                                } else {
-                                    self.settle_dealt_stats(false);
+                                    self.award_shot_stats(guest, dealt);
                                 }
                             } else {
                                 m.heal(&self.loop_context, amount(4));
@@ -2744,7 +2737,7 @@ impl Game<'_> {
                 for z in (at.z - 0.125).floor() as i32..=(at.z + 0.125).floor() as i32 {
                     if let Some(column) = horizon_client::motion::bubble_column_at(
                         &self.world,
-                        self.pack.assets.registry,
+                        &self.pack.assets.registry,
                         self.res.facts(),
                         self.collision,
                         horizon_core::position::BlockPos::new(x, y, z),
@@ -2991,7 +2984,7 @@ impl Game<'_> {
                     attacker: None,
                     player: true,
                     guest,
-                    entity: self.player_entity_id_by_connection(guest).unwrap_or(0),
+                    entity: self.thrower_entity_id(guest).unwrap_or(0),
                 }
             }
             Some(Who::Mob(id)) => PotionOwner {
@@ -3247,12 +3240,14 @@ impl Game<'_> {
                     let harm = (intensity * f64::from(harm) + 0.5) as i32 as f32;
                     let source = Damage::indirect_magic(owner.who(), [at.x, at.y, at.z]);
                     let id = m.id;
+                    let pending = super::mace::swap_dealt_stats(m, (0, 0));
                     let hurt = m.damage_by(
                         crate::game::entity::damage_level_of!(self, scoped),
                         harm,
                         source,
                         "minecraft:splash_potion",
                     );
+                    let dealt = super::mace::swap_dealt_stats(m, pending);
                     self.settle_creaking_hurt(id);
                     if hurt
                         && owner.player
@@ -3269,14 +3264,12 @@ impl Game<'_> {
                         // leaves it, so a conversion copies the player, not
                         // a placeholder.
                         if let Some(m) = self.mobs.iter_mut().find(|m| m.id == id) {
-                            m.ai.last_hurt_by_player_ref = Some(uuid);
+                            m.ai.name_player_hit(uuid);
                         }
                     }
                     // What the mob's Resistance and absorption took goes to the thrower.
                     if owner.player {
-                        self.settle_dealt_stats_of(owner.guest);
-                    } else {
-                        self.settle_dealt_stats(false);
+                        self.award_shot_stats(owner.guest, dealt);
                     }
                 } else {
                     let heal = 4i32.wrapping_shl(amp as u32);
@@ -3639,7 +3632,7 @@ mod tests {
                 (0, 0),
                 std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
             );
-            let registry = game.pack.assets.registry;
+            let registry = &game.pack.assets.registry.clone();
             let mut lift = registry
                 .state(registry.default_state("minecraft:bubble_column").unwrap())
                 .unwrap()
@@ -4022,7 +4015,7 @@ mod tests {
         }
         effect_test_mod();
         super::super::native_entity_refs::tests::with_game(|game| {
-            use horizon_client::{chunk::Chunk, mobs::Who};
+            use horizon_client::chunk::Chunk;
             use std::sync::Arc;
             game.world
                 .chunks
@@ -4366,7 +4359,7 @@ mod tests {
             seed: 0,
             max_players: 2,
             integrated: false,
-            levels: game.level_shapes,
+            levels: game.level_shapes.clone(),
             level_seeds: game.levels.runtime.seeds(),
         };
         game.lan_host(
@@ -5015,72 +5008,66 @@ mod potion_contents_tests;
 mod spectator_potion_tests;
 
 #[cfg(test)]
+#[path = "potions/waterlogged_bottle_tests.rs"]
+mod waterlogged_bottle_tests;
+
+#[cfg(test)]
 #[path = "potions/cloud_dose_order_tests.rs"]
 mod cloud_dose_order_tests;
 
 #[cfg(test)]
-mod mob_absorption_max_tests {
-    use crate::game::{Audio, Game, Options, Progress, Settings, load_resources};
+fn with_effect_game(group: i32, command: Option<&str>, test: impl FnOnce(&mut Game<'_>)) {
     use horizon_client::{chunk::Chunk, motion::PlayerMotion};
-    use horizon_core::{geometry::Vec3, position::ChunkPos};
+    use horizon_core::position::ChunkPos;
+    use std::sync::Arc;
+
+    let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
+    crate::game::resource_load::integrated_test_game!(
+        game,
+        root,
+        std::path::PathBuf::from(std::env::var_os("HORIZON_HOME").unwrap())
+            .join(format!("h{group}-{:?}", std::thread::current().id()))
+    );
+    game.build_registries();
+    game.set_allow_commands(true);
+    game.world
+        .chunks
+        .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+    game.block_ticks
+        .add_empty_chunk(ChunkPos::new(0, 0))
+        .unwrap();
+    assert!(game.run_command("forceload add 0 0"));
+    game.player = Some(PlayerMotion::new(game.motion, Vec3::new(2.5, 200.0, 2.5)).unwrap());
+    game.creative = true;
+    if let Some(command) = command {
+        assert!(game.run_command(command));
+    }
+    game.load_ticking_neighbourhood(0, 0);
+    test(&mut game);
+}
+
+#[cfg(test)]
+fn effect_pig(game: &Game<'_>, group: i32, n: i32) -> usize {
+    let i: Vec<usize> = (0..game.mobs.len())
+        .filter(|&i| game.persist.uuid_of(game.mobs[i].id) == Some([group, 0, 0, n]))
+        .collect();
+    assert_eq!(i.len(), 1, "one live pig with UUID {n}");
+    i[0]
+}
+
+#[cfg(test)]
+mod mob_absorption_max_tests {
+    use crate::game::Game;
+    use horizon_client::effects::EffectInstance;
+    use horizon_client::{chunk::Chunk, motion::PlayerMotion};
+    use horizon_core::geometry::Vec3;
     use std::sync::Arc;
 
     fn with_game(test: impl FnOnce(&mut Game<'_>)) {
-        let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
-        let settings = Settings::default();
-        let loaded = load_resources(
-            horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-            Vec::new(),
-            None,
-            &root,
-            &settings,
-            std::time::Instant::now(),
-            false,
-            crate::game::execution_role::ExecutionRole::IntegratedServer,
-            &Progress::new(),
-            &mut |_, _| unreachable!(),
-        )
-        .unwrap();
-        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-        options.resources = root.clone();
-        options.game_dir = Some(
-            std::path::PathBuf::from(std::env::var_os("HORIZON_HOME").unwrap())
-                .join(format!("h203-{:?}", std::thread::current().id())),
-        );
-        options.execution_role = crate::game::execution_role::ExecutionRole::IntegratedServer;
-        let mut game = Game::new(
-            &loaded.resources,
-            loaded.pack,
-            loaded.gui.unwrap(),
-            options,
-            settings,
-            Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-                root.clone(),
-            )),
-            None,
-        )
-        .unwrap();
-        game.build_registries();
-        game.set_allow_commands(true);
-        game.world
-            .chunks
-            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-        game.block_ticks
-            .add_empty_chunk(ChunkPos::new(0, 0))
-            .unwrap();
-        assert!(game.run_command("forceload add 0 0"));
-        game.player = Some(PlayerMotion::new(game.motion, Vec3::new(2.5, 200.0, 2.5)).unwrap());
-        game.creative = true;
-        assert!(game.run_command("scoreboard objectives add h203 dummy"));
-        game.load_ticking_neighbourhood(0, 0);
-        test(&mut game);
+        super::with_effect_game(203, Some("scoreboard objectives add h203 dummy"), test);
     }
     fn pig(game: &Game<'_>, n: i32) -> usize {
-        let i: Vec<usize> = (0..game.mobs.len())
-            .filter(|&i| game.persist.uuid_of(game.mobs[i].id) == Some([203, 0, 0, n]))
-            .collect();
-        assert_eq!(i.len(), 1, "one live pig with UUID {n}");
-        i[0]
+        super::effect_pig(game, 203, n)
     }
     /// `/attribute ... max_absorption get`, read back through a score.
     fn max_absorption(game: &mut Game<'_>, tag: &str) -> i32 {
@@ -5090,6 +5077,159 @@ mod mob_absorption_max_tests {
         (0..=64)
             .find(|v| game.run_command_quietly(&format!("execute if score #max h203 matches {v}")))
             .unwrap_or(-1)
+    }
+
+    /// The player's golden hearts go with what raised `max_absorption`, not
+    /// with the Absorption effect: with a base of 20 they outlive the effect,
+    /// and a lower maximum cuts them (`LivingEntity.onAttributeUpdated`).
+    #[test]
+    #[ignore = "daily"]
+    fn a_players_absorption_stays_within_its_maximum_without_the_effect() {
+        with_game(|game| {
+            let hearts = |game: &Game<'_>| game.player.as_ref().unwrap().health.absorption();
+            // The end of the player's tick (`LivingEntity.refreshDirtyAttributes`).
+            let tick = |game: &mut Game<'_>| {
+                game.player.as_mut().unwrap().refresh_attributes().unwrap();
+            };
+            let effect_ends = |game: &mut Game<'_>| {
+                game.potions.effects.clear();
+                for _ in 0..3 {
+                    game.apply_effect_status();
+                }
+            };
+            game.reset_entity_residency();
+            crate::game::native_entity_refs::tests::bind_local_player(game, 1, 1);
+            game.apply_effect_status();
+            game.add_player_effect(EffectInstance::new("absorption", 600, 1));
+            assert_eq!(hearts(game), 8.0);
+            effect_ends(game);
+            assert_eq!(hearts(game), 0.0, "the effect's own hearts go with it");
+
+            assert!(game.run_command("attribute @s minecraft:max_absorption base set 20"));
+            game.add_player_effect(EffectInstance::new("absorption", 600, 1));
+            effect_ends(game);
+            assert_eq!(hearts(game), 8.0, "no effect, but room for them");
+
+            assert!(game.run_command("attribute @s minecraft:max_absorption base set 6"));
+            assert_eq!(hearts(game), 8.0, "not before the tick ends");
+            tick(game);
+            assert_eq!(hearts(game), 6.0, "cut to the new maximum");
+            assert!(game.run_command("attribute @s minecraft:max_absorption base reset"));
+            tick(game);
+            assert_eq!(hearts(game), 0.0);
+
+            let modifier = "attribute @s minecraft:max_absorption modifier";
+            assert!(game.run_command(&format!("{modifier} add test:room 6 add_value")));
+            game.add_player_effect(EffectInstance::new("absorption", 600, 1));
+            effect_ends(game);
+            assert_eq!(hearts(game), 6.0, "room for six of the eight");
+            assert!(game.run_command(&format!("{modifier} remove test:room")));
+            tick(game);
+            assert_eq!(hearts(game), 0.0, "gone with the modifier");
+        });
+    }
+
+    /// `LivingEntity.refreshDirtyAttributes` runs once, late in the tick: a maximum that a
+    /// command lowers and another raises again within the tick costs no hearts, one that
+    /// stays lower does. A rider's tick (`Entity.rideTick`) and a spectator's run it too.
+    #[test]
+    #[ignore = "daily"]
+    fn a_guests_hearts_are_cut_at_the_end_of_the_tick() {
+        use crate::game::{commands::Target, living_attributes::AttributeWrite};
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            crate::game::native_player_death::tests::add_guest(game);
+            game.world
+                .chunks
+                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+            let at = Vec3::new(2.5, 200.0, 2.5);
+            game.boats
+                .push(crate::game::boats::Boat::new(71, "oak".into(), at, 0.0));
+            game.next_entity = game.next_entity.max(72);
+            for (name, attribute, absorption) in [
+                ("golden hearts", "minecraft:max_absorption", true),
+                ("health", "minecraft:max_health", false),
+            ] {
+                let base = |game: &mut Game<'_>, value| {
+                    let done = game.write_attribute(
+                        Target::Guest(1),
+                        attribute,
+                        AttributeWrite::Base(value),
+                    );
+                    assert_eq!(done, Some(true));
+                };
+                let hearts = |game: &mut Game<'_>| {
+                    game.as_guest(1, |game| {
+                        let health = &game.player.as_ref().unwrap().health;
+                        if absorption {
+                            health.absorption()
+                        } else {
+                            health.health()
+                        }
+                    })
+                };
+                for (mode, vehicle, spectator) in [
+                    ("on foot", None, false),
+                    ("riding", Some(71), false),
+                    ("spectating", None, true),
+                ] {
+                    let what = format!("{name}, {mode}");
+                    game.lan.as_mut().unwrap().hub.guests.update(0, |guest| {
+                        guest.position = [at.x, at.y, at.z];
+                        guest.vehicle = vehicle;
+                        guest.game_mode = if spectator { 3 } else { 0 };
+                    });
+                    base(game, 20.0);
+                    game.guest_server_tick(1);
+                    game.as_guest(1, |game| {
+                        let player = game.player.as_mut().unwrap();
+                        player.set_health(8.0, absorption).unwrap();
+                    });
+                    base(game, 4.0);
+                    base(game, 20.0);
+                    game.guest_server_tick(1);
+                    assert_eq!(
+                        hearts(game),
+                        Some(8.0),
+                        "{what}: lowered and raised in one tick"
+                    );
+                    base(game, 4.0);
+                    assert_eq!(hearts(game), Some(8.0), "{what}: before the tick ends");
+                    game.guest_server_tick(1);
+                    assert_eq!(hearts(game), Some(4.0), "{what}: after it");
+                    assert_eq!(game.lan.as_ref().unwrap().hub.guests[0].vehicle, vehicle);
+                }
+            }
+        });
+    }
+
+    /// Golden hearts saved under a running Absorption effect are still there
+    /// when the world opens again: the body's equipment goes on before the
+    /// effect's modifier does, and must not cut them.
+    #[test]
+    #[ignore = "daily"]
+    fn saved_absorption_survives_a_new_body_while_its_effect_lasts() {
+        with_game(|game| {
+            game.reset_entity_residency();
+            crate::game::native_entity_refs::tests::bind_local_player(game, 1, 1);
+            game.add_player_effect(EffectInstance::new("absorption", 600, 1));
+            game.player.as_mut().unwrap().set_health(5.0, true).unwrap();
+            game.sync_level();
+            for (effect, hearts) in [(true, 5.0), (false, 0.0)] {
+                game.restore_effects();
+                if !effect {
+                    game.potions.effects.clear();
+                }
+                let mut body = PlayerMotion::new(game.motion, Vec3::ZERO).unwrap();
+                let mut pending = true;
+                body.load_saved_state_once(&mut pending, &game.level)
+                    .unwrap();
+                assert_eq!(body.health.absorption(), 5.0, "as saved");
+                game.player = Some(body);
+                game.equip_new_body();
+                let left = game.player.as_ref().unwrap().health.absorption();
+                assert_eq!(left, hearts, "effect: {effect}");
+            }
+        });
     }
 
     /// Expected values from the official 26.3 server: Absorption adds
@@ -5194,66 +5334,13 @@ mod mob_absorption_max_tests {
 
 #[cfg(test)]
 mod mob_health_boost_tests {
-    use crate::game::{Audio, Game, Options, Progress, Settings, load_resources};
-    use horizon_client::{chunk::Chunk, motion::PlayerMotion};
-    use horizon_core::{geometry::Vec3, position::ChunkPos};
-    use std::sync::Arc;
+    use crate::game::Game;
 
     fn with_game(test: impl FnOnce(&mut Game<'_>)) {
-        let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
-        let settings = Settings::default();
-        let loaded = load_resources(
-            horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-            Vec::new(),
-            None,
-            &root,
-            &settings,
-            std::time::Instant::now(),
-            false,
-            crate::game::execution_role::ExecutionRole::IntegratedServer,
-            &Progress::new(),
-            &mut |_, _| unreachable!(),
-        )
-        .unwrap();
-        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-        options.resources = root.clone();
-        options.game_dir = Some(
-            std::path::PathBuf::from(std::env::var_os("HORIZON_HOME").unwrap())
-                .join(format!("h205-{:?}", std::thread::current().id())),
-        );
-        options.execution_role = crate::game::execution_role::ExecutionRole::IntegratedServer;
-        let mut game = Game::new(
-            &loaded.resources,
-            loaded.pack,
-            loaded.gui.unwrap(),
-            options,
-            settings,
-            Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-                root.clone(),
-            )),
-            None,
-        )
-        .unwrap();
-        game.build_registries();
-        game.set_allow_commands(true);
-        game.world
-            .chunks
-            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-        game.block_ticks
-            .add_empty_chunk(ChunkPos::new(0, 0))
-            .unwrap();
-        assert!(game.run_command("forceload add 0 0"));
-        game.player = Some(PlayerMotion::new(game.motion, Vec3::new(2.5, 200.0, 2.5)).unwrap());
-        game.creative = true;
-        game.load_ticking_neighbourhood(0, 0);
-        test(&mut game);
+        super::with_effect_game(205, None, test);
     }
     fn pig(game: &Game<'_>, n: i32) -> usize {
-        let i: Vec<usize> = (0..game.mobs.len())
-            .filter(|&i| game.persist.uuid_of(game.mobs[i].id) == Some([205, 0, 0, n]))
-            .collect();
-        assert_eq!(i.len(), 1, "one live pig with UUID {n}");
-        i[0]
+        super::effect_pig(game, 205, n)
     }
     fn health(game: &Game<'_>, n: i32) -> f32 {
         game.mobs[pig(game, n)].health
@@ -5447,67 +5534,14 @@ mod mob_health_boost_tests {
 
 #[cfg(test)]
 mod depleted_absorption_tests {
-    use crate::game::{Audio, Game, Options, Progress, Settings, commands::Target, load_resources};
-    use horizon_client::{chunk::Chunk, motion::PlayerMotion};
-    use horizon_core::{geometry::Vec3, position::ChunkPos};
-    use std::sync::Arc;
+    use crate::game::{Game, commands::Target};
 
     fn with_game(test: impl FnOnce(&mut Game<'_>)) {
-        let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
-        let settings = Settings::default();
-        let loaded = load_resources(
-            horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-            Vec::new(),
-            None,
-            &root,
-            &settings,
-            std::time::Instant::now(),
-            false,
-            crate::game::execution_role::ExecutionRole::IntegratedServer,
-            &Progress::new(),
-            &mut |_, _| unreachable!(),
-        )
-        .unwrap();
-        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-        options.resources = root.clone();
-        options.game_dir = Some(
-            std::path::PathBuf::from(std::env::var_os("HORIZON_HOME").unwrap())
-                .join(format!("h204-{:?}", std::thread::current().id())),
-        );
-        options.execution_role = crate::game::execution_role::ExecutionRole::IntegratedServer;
-        let mut game = Game::new(
-            &loaded.resources,
-            loaded.pack,
-            loaded.gui.unwrap(),
-            options,
-            settings,
-            Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-                root.clone(),
-            )),
-            None,
-        )
-        .unwrap();
-        game.build_registries();
-        game.set_allow_commands(true);
-        game.world
-            .chunks
-            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-        game.block_ticks
-            .add_empty_chunk(ChunkPos::new(0, 0))
-            .unwrap();
-        assert!(game.run_command("forceload add 0 0"));
-        game.player = Some(PlayerMotion::new(game.motion, Vec3::new(2.5, 200.0, 2.5)).unwrap());
-        game.creative = true;
-        game.load_ticking_neighbourhood(0, 0);
-        test(&mut game);
+        super::with_effect_game(204, None, test);
     }
     /// The mob in the level with UUID word `n`.
     fn pig(game: &Game<'_>, n: i32) -> usize {
-        let i: Vec<usize> = (0..game.mobs.len())
-            .filter(|&i| game.persist.uuid_of(game.mobs[i].id) == Some([204, 0, 0, n]))
-            .collect();
-        assert_eq!(i.len(), 1, "one live pig with UUID {n}");
-        i[0]
+        super::effect_pig(game, 204, n)
     }
     /// Absorption's remaining ticks on the mob, if it has the effect.
     fn absorption(game: &Game<'_>, i: usize) -> Option<i32> {
@@ -5712,10 +5746,9 @@ mod depleted_absorption_tests {
 mod arrow_contents {
     //! Actual in-memory Game potion paths. No run loop, world load or server startup.
     use super::*;
-    use crate::game::{Audio, Options, Progress, Settings, execution_role, load_resources};
     use horizon_client::chunk::Chunk;
     use serde_json::{Value, json};
-    use std::{path::PathBuf, sync::Arc, time::Instant};
+    use std::{path::PathBuf, sync::Arc};
 
     fn stack(row: &Value) -> ItemStack {
         let mut stack = ItemStack::new("minecraft:tipped_arrow", 1);
@@ -5784,36 +5817,11 @@ mod arrow_contents {
         )
         .unwrap();
         let rows: Vec<Value> = serde_json::from_slice(&std::fs::read(input).unwrap()).unwrap();
-        let settings = Settings::default();
-        let loaded = load_resources(
-            horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-            Vec::new(),
-            None,
-            &root,
-            &settings,
-            Instant::now(),
-            false,
-            crate::game::execution_role::ExecutionRole::IntegratedServer,
-            &Progress::new(),
-            &mut |_, _| unreachable!(),
-        )
-        .unwrap();
-        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-        options.resources = root.clone();
-        options.game_dir = Some(std::env::current_dir().unwrap());
-        options.execution_role = execution_role::ExecutionRole::IntegratedServer;
-        let mut game = Game::new(
-            &loaded.resources,
-            loaded.pack,
-            loaded.gui.unwrap(),
-            options,
-            settings,
-            Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-                root.clone(),
-            )),
-            None,
-        )
-        .unwrap();
+        crate::game::resource_load::integrated_test_game!(
+            game,
+            root,
+            std::env::current_dir().unwrap()
+        );
         game.world
             .chunks
             .insert((0, 0), Arc::new(Chunk::empty(0, 0)));

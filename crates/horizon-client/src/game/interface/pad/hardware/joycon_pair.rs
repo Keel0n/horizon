@@ -191,9 +191,50 @@ pub(super) fn merge(
     out
 }
 
+/// The sideways SDL rows assign the rail buttons to the bumpers and omit ZL/ZR.
+/// hid-nintendo still supplies the four upright buttons as Linux EV_KEY events.
+/// gilrs keeps their native codes in the state even for unmapped buttons.
+pub(super) fn shoulders(out: &mut PadState, half: Half, pressed: impl Iterator<Item = u32>) {
+    let (bumper, side, l_or_r, zl_or_zr) = match half {
+        Half::Left => (Button::LeftBumper, 0, 0x10136, 0x10138), // BTN_TL, BTN_TL2
+        Half::Right => (Button::RightBumper, 1, 0x10137, 0x10139), // BTN_TR, BTN_TR2
+    };
+    out.set(bumper, false);
+    out.triggers[side] = 0.0;
+    for code in pressed {
+        if code == l_or_r {
+            out.set(bumper, true);
+        } else if code == zl_or_zr {
+            out.triggers[side] = 1.0;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paired_linux_shoulders_are_independent_of_the_side_rail_buttons() {
+        let mut left = PadState::default();
+        let mut right = PadState::default();
+        left.set(Button::LeftBumper, true);
+        right.set(Button::RightBumper, true);
+        let mut out = merge(&left, &right, true, true);
+        // Hid-nintendo exposes the rail buttons as the opposite side's shoulder codes.
+        // On the left hold ZL and a rail button. On the right hold only R.
+        shoulders(&mut out, Half::Left, [0x10138, 0x10137].into_iter());
+        shoulders(&mut out, Half::Right, [0x10137].into_iter());
+        assert!(!out.held(Button::LeftBumper));
+        assert!(out.held(Button::RightBumper));
+        assert_eq!(out.triggers, [1.0, 0.0]);
+
+        shoulders(&mut out, Half::Left, [0x10136].into_iter());
+        shoulders(&mut out, Half::Right, [0x10139, 0x10136].into_iter());
+        assert!(out.held(Button::LeftBumper));
+        assert!(!out.held(Button::RightBumper));
+        assert_eq!(out.triggers, [0.0, 1.0]);
+    }
 
     #[test]
     fn identifies_left_and_right_joycons_only() {

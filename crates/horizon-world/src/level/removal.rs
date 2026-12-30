@@ -154,9 +154,27 @@ pub fn drop_item_stack_at<R: RandomSource>(
     out
 }
 
-/// `JukeboxBlockEntity.popOutTheItem`: `Vec3.atLowerCornerWithOffset(pos, 0.5,
-/// 1.01, 0.5).offsetRandomXZ(level.random, 0.7)`.
-pub fn jukebox_pop_position<R: RandomSource>(random: &mut R, pos: BlockPos) -> [f64; 3] {
+/// `JukeboxBlockEntity.popOutTheItem`: in playlist mode
+/// `Vec3.atBottomCenterOf(pos).add(0.0, 2.2F, 0.0)`, over the container above
+/// and without a random draw; otherwise [`pop_above_position`].
+pub fn jukebox_pop_position<R: RandomSource>(
+    random: &mut R,
+    pos: BlockPos,
+    playlist_mode: bool,
+) -> [f64; 3] {
+    if playlist_mode {
+        return [
+            f64::from(pos.x) + 0.5,
+            f64::from(pos.y) + f64::from(2.2f32),
+            f64::from(pos.z) + 0.5,
+        ];
+    }
+    pop_above_position(random, pos)
+}
+
+/// `Vec3.atLowerCornerWithOffset(pos, 0.5, 1.01, 0.5).offsetRandomXZ(level.random,
+/// 0.7)`.
+pub fn pop_above_position<R: RandomSource>(random: &mut R, pos: BlockPos) -> [f64; 3] {
     let dx = f64::from((random.next_float() - 0.5) * 0.7);
     let dz = f64::from((random.next_float() - 0.5) * 0.7);
     [

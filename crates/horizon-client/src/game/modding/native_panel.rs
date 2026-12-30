@@ -30,7 +30,29 @@ const CLASSIC_PAD: f32 = 2.0;
 const CLASSIC_BUTTON: f32 = 20.0;
 
 /// Items a panel may hold.
-const ITEMS: usize = 8192;
+const ITEMS: usize = 65536;
+
+/// The page counter between the arrows: `page/pages` while it fits the room
+/// the arrows leave, the page alone when the full counter would draw over
+/// them (a late page of a full 65536-item list on a narrow panel), and
+/// nothing when even that does not fit.
+pub(super) fn page_counter(
+    page: usize,
+    pages: usize,
+    room: f32,
+    width: impl Fn(&str) -> f32,
+) -> String {
+    let full = format!("{}/{pages}", page + 1);
+    if width(&full) <= room {
+        return full;
+    }
+    let alone = format!("{}", page + 1);
+    if width(&alone) <= room {
+        alone
+    } else {
+        String::new()
+    }
+}
 
 /// The browser's overlay selected while painting its contents.
 pub(super) enum BrowserTooltip {
@@ -59,6 +81,11 @@ pub(super) struct Shown {
     pub(super) owner: Owner,
     /// Which change the panel is from, so the game converts it once.
     pub(super) version: u64,
+    /// The change the items are from: showing recipes leaves it alone, so
+    /// the game does not convert the items again for a recipe page.
+    pub(super) items_version: u64,
+    /// The change the recipes are from, likewise.
+    pub(super) recipes_version: u64,
     pub(super) items: Vec<BrowserStack>,
     pub(super) recipes: Option<RecipePage>,
 }
@@ -72,6 +99,10 @@ pub(super) struct Panel {
     versions: u64,
     /// The items' owner and version they were made from.
     of: Option<(Owner, u64)>,
+    /// The items and recipes versions last converted into stacks and
+    /// pages, so a change to one does not reconvert the other.
+    converted_items: u64,
+    converted_recipes: u64,
     /// The mod's items as stacks; `None` for an item the game doesn't have.
     stacks: Vec<Option<ItemStack>>,
     page: usize,
@@ -147,7 +178,7 @@ impl Panel {
         if let Some(shown) = self.native_of(mod_id, !items.is_empty()) {
             shown.items = items;
             // An empty search result must leave a field to edit the query.
-            self.native_changed(self.searching && !self.sent.is_empty());
+            self.native_changed(self.searching && !self.sent.is_empty(), true);
         }
     }
     /// `native_panel_recipes`.
@@ -156,7 +187,7 @@ impl Panel {
         if let Some(shown) = self.native_of(mod_id, page.is_some()) {
             let returning_to_search = filtering && shown.recipes.is_some() && page.is_none();
             shown.recipes = page;
-            self.native_changed(returning_to_search);
+            self.native_changed(returning_to_search, false);
         }
     }
     /// Mod `mod_id`'s panel, made when it shows something on another's;
@@ -173,6 +204,8 @@ impl Panel {
             self.native = Some(Shown {
                 owner: Owner::Native(mod_id.to_owned()),
                 version: 0,
+                items_version: 0,
+                recipes_version: 0,
                 items: Vec::new(),
                 recipes: None,
             });
@@ -181,11 +214,18 @@ impl Panel {
     }
     /// A native panel changed: a new version, and no panel once it shows
     /// nothing, except while filtering the item list with a non-empty query.
-    fn native_changed(&mut self, keep_search: bool) {
+    /// Only the side that changed (`items`, or the recipes) takes the new
+    /// version, so the other side is not converted again.
+    fn native_changed(&mut self, keep_search: bool, items: bool) {
         self.versions += 1;
         self.transfer_warning = None;
         if let Some(shown) = self.native.as_mut() {
             shown.version = self.versions;
+            if items {
+                shown.items_version = self.versions;
+            } else {
+                shown.recipes_version = self.versions;
+            }
             if shown.items.is_empty() && shown.recipes.is_none() && !keep_search {
                 self.native = None;
             }
@@ -387,8 +427,9 @@ impl Game<'_> {
             self.settings.gui_scale_inputs(),
         ))
     }
-    /// The mod showing a panel, with its items made into stacks once per
-    /// change; none while no mod shows one or no container screen is up.
+    /// The mod showing a panel, with its items made into stacks and its
+    /// recipes into pages, each once per change to that side; none while
+    /// no mod shows one or no container screen is up.
     fn browser_sync(&mut self) -> Option<Owner> {
         if !matches!(self.screen, Screen::Inventory | Screen::Creative) || self.title.is_some() {
             return None;
@@ -396,38 +437,58 @@ impl Game<'_> {
         let disabled = &self.settings.mods.disabled;
         let Some(shown) = self.panel.shown(|id| !disabled.contains(id)) else {
             self.panel.of = None;
+            self.panel.converted_items = 0;
+            self.panel.converted_recipes = 0;
             self.panel.stacks.clear();
             return None;
         };
-        let of = (shown.owner.clone(), shown.version);
-        if self.screen == Screen::Creative && of.0.native_id() != "recipes" {
+        let owner = shown.owner.clone();
+        let (version, items_version, recipes_version) =
+            (shown.version, shown.items_version, shown.recipes_version);
+        if self.screen == Screen::Creative && owner.native_id() != "recipes" {
             return None;
         }
-        if self.panel.of.as_ref() != Some(&of) {
+        // Another mod's panel converts both sides, whatever the versions say.
+        let owner_changed = self
+            .panel
+            .of
+            .as_ref()
+            .is_none_or(|(converted, _)| *converted != owner);
+        let items_changed = owner_changed || self.panel.converted_items != items_version;
+        if items_changed {
             let items = world_items!(self);
             let stacks = shown
                 .items
                 .iter()
                 .map(|s| browser_stack(items, s))
                 .collect();
-            let shown = shown.recipes.clone();
             self.panel.stacks = stacks;
+            self.panel.converted_items = items_version;
+        }
+        if owner_changed || self.panel.converted_recipes != recipes_version {
+            // The page is taken out and put back rather than cloned: at the
+            // recipe cap a copy is the whole page again.
+            let page = self.panel.native.as_mut().and_then(|s| s.recipes.take());
+            let items = world_items!(self);
             // The same title again (the mod updating its buttons) keeps the page.
             let old = self.panel.recipes.take();
-            let atlas = &self.gui.atlas;
-            let names = &self.pack.names;
-            self.panel.recipes = shown.as_ref().map(|shown| {
-                super::native_panel_recipes::Pages::new(
-                    items,
-                    shown,
-                    old,
-                    |id| names.display_item(id),
-                    |text| atlas.font.width(text),
-                )
-            });
-            self.panel.of = Some(of.clone());
+            self.panel.recipes = page
+                .as_ref()
+                .map(|page| super::native_panel_recipes::Pages::new(items, page, old));
+            if let Some(shown) = self.panel.native.as_mut() {
+                shown.recipes = page;
+            }
+            self.panel.converted_recipes = recipes_version;
+        } else if items_changed {
+            // An item-list refresh alone keeps the resolved recipes; only
+            // the tab icons re-resolve against the item table.
+            let items = world_items!(self);
+            if let Some(pages) = self.panel.recipes.as_mut() {
+                pages.refresh_tabs(items);
+            }
         }
-        Some(of.0)
+        self.panel.of = Some((owner.clone(), version));
+        Some(owner)
     }
     /// What the panel shows now.
     fn panel_shown(&self) -> Option<&Shown> {
@@ -653,7 +714,10 @@ impl Game<'_> {
                 square,
                 classic,
             );
-            let text = format!("{}/{pages}", page + 1);
+            let arrow = if square || classic { 20.0 } else { 12.0 };
+            let text = page_counter(page, pages, layout.nav.1 - 2.0 * arrow, |text| {
+                HudBatch::text_width(atlas, text)
+            });
             let w = HudBatch::text_width(atlas, &text);
             let x = (layout.nav.0 + (layout.nav.1 - w) / 2.0).floor();
             batch.text(
@@ -1002,7 +1066,8 @@ impl Game<'_> {
         })
     }
     /// A key `key` (`key.keyboard.r`) went down: over an item on a container
-    /// screen, a native mod's panel hears it as a `Key` event.
+    /// screen, a native mod's panel hears it as a `Key` event; over a fluid
+    /// well of a recipe it hears `KeyOverFluid`.
     pub(super) fn native_panel_key(&mut self, key: &str) {
         if !matches!(self.screen, Screen::Inventory | Screen::Creative)
             || self.title.is_some()
@@ -1013,11 +1078,54 @@ impl Game<'_> {
         let Some(owner) = self.browser_sync() else {
             return;
         };
-        if let Some(stack) = self.mod_browser_pointed() {
-            let key = key.to_owned();
-            self.panel_event(&owner, BrowserEvent::Key { key, stack });
+        let pointed = self.mod_browser_pointed();
+        if let Some(event) = panel_key_event(key, pointed, || self.mod_browser_pointed_fluid()) {
+            self.panel_event(&owner, event);
         }
     }
+    /// The fluid well under the pointer on a recipe panel, for `KeyOverFluid`.
+    fn mod_browser_pointed_fluid(&mut self) -> Option<(u32, u32, mod_api::FluidStack)> {
+        self.panel.recipes.as_ref()?;
+        let cursor = self.cursor.input();
+        let batch = self.browser_batch()?;
+        let layout = self
+            .browser_sync()
+            .and_then(|_| self.browser_layout(&batch))?;
+        fluid_in_area(cursor, layout.area, || self.recipe_pointed_fluid(&layout))
+    }
+}
+
+/// The event a key over the panel fires: `Key` over the pointed item, else
+/// `KeyOverFluid` over the pointed fluid well. The fluid is only looked for
+/// when no item is pointed at, so an item never fires both.
+pub(super) fn panel_key_event(
+    key: &str,
+    pointed: Option<BrowserStack>,
+    fluid: impl FnOnce() -> Option<(u32, u32, mod_api::FluidStack)>,
+) -> Option<BrowserEvent> {
+    if let Some(stack) = pointed {
+        return Some(BrowserEvent::Key {
+            key: key.to_owned(),
+            stack,
+        });
+    }
+    let (recipe, slot, fluid) = fluid()?;
+    Some(BrowserEvent::KeyOverFluid {
+        key: key.to_owned(),
+        recipe,
+        slot,
+        fluid,
+    })
+}
+
+/// The fluid well under the pointer, only inside the panel's area: outside
+/// it a key belongs to the container screen, not the recipe.
+pub(super) fn fluid_in_area(
+    cursor: (f32, f32),
+    area: [f32; 4],
+    fluid: impl FnOnce() -> Option<(u32, u32, mod_api::FluidStack)>,
+) -> Option<(u32, u32, mod_api::FluidStack)> {
+    inside(cursor, area).then(fluid).flatten()
 }
 
 /// A mod's item as a stack: an item the game has, its components read as
@@ -1222,12 +1330,18 @@ mod tests {
         assert_eq!(shown.items, items);
         assert_eq!(shown.recipes, None);
         let first = shown.version;
+        let items_version = shown.items_version;
 
         let tabs = vec![stack("minecraft:crafting_table")];
         let page = RecipePage::new("Oak Planks", tabs.clone(), 0, vec![view()]);
         panel.show_recipes("recipes", page);
         let shown = panel.shown(|_| true).expect("a panel");
         assert_ne!(shown.version, first, "the game converts each change");
+        assert_eq!(
+            shown.items_version, items_version,
+            "showing recipes does not reconvert the items"
+        );
+        assert_eq!(shown.recipes_version, shown.version);
         assert_eq!(shown.items, items);
         let page = shown.recipes.as_ref().expect("a recipe page");
         assert_eq!(
@@ -1237,11 +1351,18 @@ mod tests {
         // Cut as `set-recipes` cuts it: a 9 x 9 grid at most, 81 slots.
         let r = &page.recipes[0];
         assert_eq!((r.width, r.height, r.slots.len()), (5, 1, 30));
-        // At most four results, a chance kept to 0..=100, at most eight fluids.
+        // Six sent results keep six, a chance kept to 0..=100, at most eight fluids.
         let results = r.results.iter().map(|x| (x.stacks.len(), x.chance));
         assert_eq!(
             results.collect::<Vec<_>>(),
-            [(1, None), (1, Some(100.0)), (1, None), (1, None)]
+            [
+                (1, None),
+                (1, Some(100.0)),
+                (1, None),
+                (1, None),
+                (1, None),
+                (1, None)
+            ]
         );
         assert_eq!((r.fluid_inputs.len(), r.fluid_outputs.len()), (8, 1));
         assert_eq!((r.extra_inputs.len(), r.extra_outputs.len()), (8, 1));
@@ -1332,5 +1453,34 @@ mod tests {
         // Non-owner still cannot overwrite an existing search box.
         panel.set_search("other", "diamond");
         assert_eq!(panel.search.as_ref().unwrap().value, "a".repeat(50));
+    }
+
+    /// `show_items` keeps a list past the old 8192 cap, and the whole new cap.
+    #[test]
+    fn show_items_keeps_lists_past_the_old_cap_and_at_the_new_one() {
+        keys();
+        let mut panel = Panel::default();
+        let stone = stack("minecraft:stone");
+        panel.show_items("jei", vec![stone.clone(); 8193]);
+        assert_eq!(
+            panel.shown(|_| true).expect("a panel").items.len(),
+            8193,
+            "8193 items must not be cut to the old 8192 cap"
+        );
+        panel.show_items("jei", vec![stone; 65536]);
+        assert_eq!(
+            panel.shown(|_| true).expect("a panel").items.len(),
+            65536,
+            "the new cap of 65536 items is kept in full"
+        );
+    }
+
+    /// A list past the new item cap still truncates to exactly that cap.
+    #[test]
+    fn show_items_truncates_past_the_new_cap() {
+        keys();
+        let mut panel = Panel::default();
+        panel.show_items("jei", vec![stack("minecraft:stone"); 65537]);
+        assert_eq!(panel.shown(|_| true).expect("a panel").items.len(), 65536);
     }
 }

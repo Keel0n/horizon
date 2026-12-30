@@ -28,6 +28,11 @@ fn tr(key: &str, args: &[&dyn std::fmt::Display]) -> Text {
     }
 }
 
+/// The clock behind `/tick query` does not sample the region workers.
+pub(super) fn tick_query_scope() -> Option<Text> {
+    super::regions::region_threads_on().then(|| tr("horizon.health.tick_query.scope", &[]))
+}
+
 static TICKS: Mutex<Ticks> = Mutex::new(Ticks {
     ticks: VecDeque::new(),
 });

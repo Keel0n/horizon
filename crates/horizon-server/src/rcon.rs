@@ -60,6 +60,8 @@ const MIN_PASSWORD_CHARS: usize = 16;
 /// connection's place stays taken meanwhile, so the most connections at once also bound how fast
 /// passwords can be tried.
 const REFUSED_PAUSE: Duration = Duration::from_secs(1);
+/// The most one write to a client may block: each write, not a whole answer.
+const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 
 struct Settings {
     host: String,
@@ -323,6 +325,9 @@ fn client(
     warn: &dyn Fn(&str),
 ) -> io::Result<()> {
     stream.set_nodelay(true)?;
+    // A peer that never reads would otherwise hold its place for good: once the socket's
+    // buffers fill, a write blocks and the login deadline is never looked at again.
+    stream.set_write_timeout(Some(login.min(SEND_TIMEOUT)))?;
     let deadline = Instant::now() + login;
     let mut authed = false;
     loop {
@@ -524,6 +529,34 @@ mod tests {
             .set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
         stream
+    }
+
+    #[test]
+    fn a_peer_that_never_reads_is_dropped_at_the_write_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        let (done, ended) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let second = Duration::from_secs(1);
+            let run = |_: &str| Ok("x".repeat(CHUNK));
+            let why = client(&mut stream, PASSWORD, second, second, &run, &|_| {});
+            done.send(why.map_err(|error| error.kind())).unwrap();
+        });
+        // Logged in, so there is no login deadline left: only a blocked write can end this.
+        thread::spawn(move || {
+            let _ = peer.write_all(&encode(1, AUTH, PASSWORD));
+            let flood = encode(2, EXEC, "x").repeat(1024);
+            while peer.write_all(&flood).is_ok() {}
+        });
+        let why = ended.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert!(
+            matches!(
+                why,
+                Err(io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
+            ),
+            "{why:?}"
+        );
     }
 
     #[test]

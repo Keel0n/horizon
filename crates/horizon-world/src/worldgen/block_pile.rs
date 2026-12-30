@@ -8,18 +8,18 @@ use super::{
     required,
     state_provider::{BlockStateProvider, StateProviderError},
 };
-use crate::registry::BlockStateId;
+use crate::registry::{BlockStateId, StateSet};
 use horizon_core::{
     geometry::Direction,
     random::{InvalidBound, RandomSource},
 };
-use std::{collections::BTreeSet, sync::Arc};
+use std::sync::Arc;
 
 #[derive(Clone, Debug)]
 pub struct BlockPileFeature {
     provider: BlockStateProvider,
     air: [BlockStateId; 3],
-    paths: Arc<BTreeSet<BlockStateId>>,
+    paths: Arc<StateSet>,
 }
 #[derive(Debug)]
 pub enum BlockPileError<E> {
@@ -42,12 +42,12 @@ impl<E: std::fmt::Display> std::fmt::Display for BlockPileError<E> {
 }
 impl<E: std::error::Error + 'static> std::error::Error for BlockPileError<E> {}
 impl BlockPileFeature {
-    pub fn from_json(json: &str, bindings: &FeatureBlockBindings<'_>) -> Result<Self, DecodeError> {
+    pub fn from_json(json: &str, bindings: &FeatureBlockBindings) -> Result<Self, DecodeError> {
         Self::decode(json, bindings, 0, &mut 65536)
     }
     pub(crate) fn decode(
         json: &str,
-        bindings: &FeatureBlockBindings<'_>,
+        bindings: &FeatureBlockBindings,
         depth: usize,
         remaining: &mut usize,
     ) -> Result<Self, DecodeError> {

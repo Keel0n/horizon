@@ -34,6 +34,7 @@ pub const ENERGY: CapabilityKey<dyn EnergyHandler> = CapabilityKey {
             .map(|_| Box::new(GameEnergy(at)) as Box<dyn EnergyHandler>)
     }),
     fallback: Some(super::long_energy_capability::clamped_block),
+    crossing: None,
     handler: PhantomData,
 };
 
@@ -47,6 +48,7 @@ pub const ITEM_ENERGY: ItemCapabilityKey<dyn EnergyHandler> = ItemCapabilityKey 
     name: "horizon:item_energy",
     default: None,
     fallback: Some(super::long_energy_capability::clamped_item),
+    crossing: None,
     handler: PhantomData,
 };
 
@@ -84,7 +86,9 @@ pub fn move_energy(
     max: u32,
     tx: &Transaction,
 ) -> Result<u32, Overanswered> {
-    let _ = tx;
+    if host.transaction_current().as_ref() != Some(tx) {
+        return Ok(0);
+    }
     let want = max.min(from.amount(host));
     if want == 0 {
         return Ok(0);

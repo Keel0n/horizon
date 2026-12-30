@@ -2,25 +2,25 @@
 //! (external upscalers, OpenXR). All `unsafe` Vulkan/wgpu-hal calls live strictly inside this
 //! module so `horizon-client-render` keeps `#![forbid(unsafe_code)]`.
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 use std::ffi::{CStr, CString};
 use std::sync::{Mutex, OnceLock};
 
 /// Maximum number of extra instance or device extensions accepted from mods.
-#[cfg(any(not(target_os = "macos"), test))]
+#[cfg(any(not(target_vendor = "apple"), test))]
 const MAX_EXTRA_EXTENSIONS: usize = 64;
 /// Maximum byte length of a single Vulkan extension name (`VK_MAX_EXTENSION_NAME_SIZE` is 256).
-#[cfg(any(not(target_os = "macos"), test))]
+#[cfg(any(not(target_vendor = "apple"), test))]
 const MAX_EXTENSION_NAME_BYTES: usize = 256;
 
 /// Device extensions that alter `wgpu-hal` allocator or feature expectations when appended
 /// post-hoc after `physical_device_features` has already been queried
 /// (`third_party/wgpu-hal/src/vulkan/adapter.rs`), unless `wgpu-hal` itself enabled them.
-#[cfg(any(not(target_os = "macos"), test))]
-const DENYLISTED_POSTHOC_DEVICE_EXTENSIONS: &[&str] = &[
-    "VK_KHR_buffer_device_address",
-    "VK_EXT_buffer_device_address",
-];
+///
+/// `VK_KHR_buffer_device_address` is not one: it is opened with its feature
+/// ([`open_vulkan_device_with_extensions`]), as `wgpu-hal` does for ray tracing.
+#[cfg(any(not(target_vendor = "apple"), test))]
+const DENYLISTED_POSTHOC_DEVICE_EXTENSIONS: &[&str] = &["VK_EXT_buffer_device_address"];
 
 /// Callback signature for selecting a Vulkan physical device (`VkPhysicalDevice` as `u64`)
 /// given a raw `VkInstance` (`u64`), e.g. for OpenXR runtime GPU affinity (`#18325`).
@@ -66,14 +66,14 @@ fn granted_lock() -> &'static Mutex<VulkanGranted> {
     GRANTED.get_or_init(|| Mutex::new(VulkanGranted::default()))
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 fn record_granted_instance(exts: Vec<String>) {
     if let Ok(mut guard) = granted_lock().lock() {
         guard.instance_extensions = exts;
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 fn record_granted_device(instance_exts: Vec<String>, device_exts: Vec<String>) {
     if let Ok(mut guard) = granted_lock().lock() {
         if !instance_exts.is_empty() {
@@ -92,7 +92,7 @@ pub fn granted_extensions() -> VulkanGranted {
 /// - Rejects empty strings, embedded NULs, non-ASCII, whitespace, and control characters.
 /// - Rejects names longer than `MAX_EXTENSION_NAME_BYTES`.
 /// - Caps the returned list at `MAX_EXTRA_EXTENSIONS`.
-#[cfg(any(not(target_os = "macos"), test))]
+#[cfg(any(not(target_vendor = "apple"), test))]
 pub(crate) fn validate_extension_names(names: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     for raw in names {
@@ -118,7 +118,7 @@ pub(crate) fn validate_extension_names(names: &[String]) -> Vec<String> {
 
 /// Filter out device extensions that are unsafe to append post-hoc after
 /// `wgpu-hal` has already evaluated `physical_device_features`.
-#[cfg(any(not(target_os = "macos"), test))]
+#[cfg(any(not(target_vendor = "apple"), test))]
 pub(crate) fn filter_posthoc_device_extensions(names: &[String]) -> Vec<String> {
     let validated = validate_extension_names(names);
     let mut out = Vec::with_capacity(validated.len());
@@ -138,7 +138,7 @@ pub(crate) fn filter_posthoc_device_extensions(names: &[String]) -> Vec<String> 
 /// Bounded interning pool for validated, loader/device-offered extension names.
 /// Only extensions that actually exist on the active Vulkan loader or physical device are
 /// interned here, preventing unbounded memory growth from arbitrary mod strings.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 fn intern_offered_cstr(name: &str) -> Option<&'static CStr> {
     static POOL: OnceLock<Mutex<Vec<&'static CStr>>> = OnceLock::new();
     let pool = POOL.get_or_init(|| Mutex::new(Vec::new()));
@@ -158,7 +158,7 @@ fn intern_offered_cstr(name: &str) -> Option<&'static CStr> {
 /// Creates a Vulkan `wgpu::Instance` with validated, loader-offered `extra_instance_extensions`
 /// enabled alongside `wgpu-hal`'s own extensions. Returns `None` when no extra extensions are
 /// requested or if Vulkan instance initialization fails (caller falls back to `wgpu::Instance::new`).
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 pub fn create_vulkan_instance(
     desc: &wgpu::InstanceDescriptor,
     extra_instance_extensions: &[String],
@@ -244,7 +244,7 @@ pub fn create_vulkan_instance(
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub fn create_vulkan_instance(
     _desc: &wgpu::InstanceDescriptor,
     _extra_instance_extensions: &[String],
@@ -254,7 +254,7 @@ pub fn create_vulkan_instance(
 
 /// Returns the raw `VkInstance` handle (`u64`) for a Vulkan `wgpu::Instance`, or `None` on
 /// non-Vulkan backends / macOS.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 pub fn instance_raw_handle(instance: &wgpu::Instance) -> Option<u64> {
     use ash::vk::Handle;
     use wgpu::hal::api::Vulkan;
@@ -263,14 +263,28 @@ pub fn instance_raw_handle(instance: &wgpu::Instance) -> Option<u64> {
     Some(hal.shared_instance().raw_instance().handle().as_raw())
 }
 
-#[cfg(target_os = "macos")]
+/// Returns the swapchain kind resolved for a Vulkan instance, or `None` for another backend.
+#[cfg(not(target_vendor = "apple"))]
+pub fn instance_swapchain_kind(instance: &wgpu::Instance) -> Option<wgpu::VulkanSwapchainKind> {
+    use wgpu::hal::api::Vulkan;
+    // Safety: read-only access to the `wgpu_hal::vulkan::Instance` owned by `instance`.
+    let hal = unsafe { instance.as_hal::<Vulkan>() }?;
+    Some(hal.swapchain_kind())
+}
+
+#[cfg(target_vendor = "apple")]
+pub fn instance_swapchain_kind(_instance: &wgpu::Instance) -> Option<wgpu::VulkanSwapchainKind> {
+    None
+}
+
+#[cfg(target_vendor = "apple")]
 pub fn instance_raw_handle(_instance: &wgpu::Instance) -> Option<u64> {
     None
 }
 
 /// Returns the raw `VkPhysicalDevice` handle (`u64`) for a Vulkan `wgpu::Adapter`, or `None` on
 /// non-Vulkan backends / macOS.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 pub fn adapter_physical_device(adapter: &wgpu::Adapter) -> Option<u64> {
     use ash::vk::Handle;
     use wgpu::hal::api::Vulkan;
@@ -279,7 +293,7 @@ pub fn adapter_physical_device(adapter: &wgpu::Adapter) -> Option<u64> {
     Some(hal.raw_physical_device().as_raw())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub fn adapter_physical_device(_adapter: &wgpu::Adapter) -> Option<u64> {
     None
 }
@@ -289,7 +303,11 @@ pub fn adapter_physical_device(_adapter: &wgpu::Adapter) -> Option<u64> {
 ///
 /// If opening with extra mod extensions fails, falls back to [`crate::open_vulkan_device`] so
 /// `VK_EXT_hdr_metadata` is preserved.
-#[cfg(not(target_os = "macos"))]
+///
+/// `VK_KHR_buffer_device_address`, which vendor SDKs need, comes with its `bufferDeviceAddress`
+/// feature: `wgpu-hal` turns both on with ray queries only, and reads from the extension that
+/// its memory may have device addresses.
+#[cfg(not(target_vendor = "apple"))]
 pub fn open_vulkan_device_with_extensions(
     adapter: &wgpu::Adapter,
     desc: &wgpu::DeviceDescriptor<'_>,
@@ -306,7 +324,11 @@ pub fn open_vulkan_device_with_extensions(
         return res;
     }
 
+    // Vulkan requires the feature wherever the extension is offered.
+    let mut addresses =
+        ash::vk::PhysicalDeviceBufferDeviceAddressFeatures::default().buffer_device_address(true);
     let open = {
+        let mut addresses = Some(&mut addresses);
         // Safety: only read and opened from here; dropped before wgpu takes ownership.
         let hal = unsafe { adapter.as_hal::<Vulkan>() }?;
         let instance = hal.shared_instance().raw_instance();
@@ -339,7 +361,8 @@ pub fn open_vulkan_device_with_extensions(
             return None;
         }
         // Safety: opens the HAL device with `desc`'s features/limits and appends only
-        // validated, offered, non-denylisted extensions without removing wgpu-hal's own.
+        // validated, offered, non-denylisted extensions without removing wgpu-hal's own. The
+        // address feature is chained only where wgpu-hal does not chain it itself.
         unsafe {
             hal.open_with_callback(
                 desc.required_features,
@@ -351,8 +374,15 @@ pub fn open_vulkan_device_with_extensions(
                             args.extensions.push(ash::ext::hdr_metadata::NAME);
                         }
                         for cstr in &extra_cstrs {
-                            if !args.extensions.contains(cstr) {
-                                args.extensions.push(cstr);
+                            if args.extensions.contains(cstr) {
+                                continue;
+                            }
+                            args.extensions.push(cstr);
+                            if *cstr == ash::khr::buffer_device_address::NAME
+                                && let Some(addresses) = addresses.take()
+                            {
+                                let info = std::mem::take(args.create_info);
+                                *args.create_info = info.push_next(addresses);
                             }
                         }
                     },
@@ -397,7 +427,7 @@ pub fn open_vulkan_device_with_extensions(
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub fn open_vulkan_device_with_extensions(
     _adapter: &wgpu::Adapter,
     _desc: &wgpu::DeviceDescriptor<'_>,
@@ -406,7 +436,7 @@ pub fn open_vulkan_device_with_extensions(
     None
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 pub fn record_granted_from_device(device: &wgpu::Device) {
     use wgpu::hal::api::Vulkan;
     // Safety: read-only access while `device` is alive.
@@ -426,14 +456,14 @@ pub fn record_granted_from_device(device: &wgpu::Device) {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub fn record_granted_from_device(_device: &wgpu::Device) {}
 
 /// Extracts raw Vulkan handles for a live Vulkan `wgpu::Device`.
 /// Returns `None` on non-Vulkan backends or macOS.
 ///
 /// The returned handles remain valid only while `device` is alive; mods must never destroy them.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 pub fn device_handles(device: &wgpu::Device) -> Option<VulkanDeviceHandles> {
     use ash::vk::Handle;
     use wgpu::hal::api::Vulkan;
@@ -466,7 +496,7 @@ pub fn device_handles(device: &wgpu::Device) -> Option<VulkanDeviceHandles> {
     })
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub fn device_handles(_device: &wgpu::Device) -> Option<VulkanDeviceHandles> {
     None
 }
@@ -475,7 +505,7 @@ pub fn device_handles(_device: &wgpu::Device) -> Option<VulkanDeviceHandles> {
 /// Returns `None` on non-Vulkan backends or macOS.
 ///
 /// The returned handle remains valid only while `texture` is alive; mods must never destroy it.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 pub fn texture_handle(texture: &wgpu::Texture) -> Option<VulkanTextureHandle> {
     use ash::vk::Handle;
     use wgpu::hal::api::Vulkan;
@@ -489,7 +519,7 @@ pub fn texture_handle(texture: &wgpu::Texture) -> Option<VulkanTextureHandle> {
     })
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub fn texture_handle(_texture: &wgpu::Texture) -> Option<VulkanTextureHandle> {
     None
 }
@@ -527,7 +557,7 @@ mod tests {
     }
 
     #[test]
-    fn denylist_blocks_posthoc_buffer_device_address() {
+    fn denylist_blocks_the_buffer_device_address_without_a_feature_of_its_own() {
         let inputs = vec![
             "VK_KHR_buffer_device_address".to_owned(),
             "VK_EXT_buffer_device_address".to_owned(),
@@ -535,11 +565,14 @@ mod tests {
         ];
         assert_eq!(
             filter_posthoc_device_extensions(&inputs),
-            vec!["VK_KHR_external_memory".to_owned()]
+            vec![
+                "VK_KHR_buffer_device_address".to_owned(),
+                "VK_KHR_external_memory".to_owned()
+            ]
         );
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     #[test]
     fn intern_pool_reuses_static_cstr_pointer() {
         let a = intern_offered_cstr("VK_KHR_external_memory").unwrap();

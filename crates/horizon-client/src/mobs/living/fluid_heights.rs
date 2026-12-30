@@ -1,5 +1,6 @@
 //! A mob's fluid heights and the fluid at its eyes (`Entity.updateFluidHeightAndDoFluidPushing`,
 //! `updateFluidOnEyes`), as its tick reads them over the scene.
+mod fluid_summary;
 use super::super::MobWorld;
 use super::{FlowScene, Fluids};
 use crate::blocks::Fluid;
@@ -74,10 +75,7 @@ impl MobWorld<'_> {
                 (hi.z.ceil_i32() - 1).max(ez),
             ],
         );
-        if !self
-            .world
-            .may_hold(cells.0, cells.1, |s| self.facts.get(s).fluid != Fluid::None)
-        {
+        if !fluid_summary::may_hold_fluid(self.world, self.facts, cells.0, cells.1) {
             return (
                 out,
                 (CurrentAccumulator::default(), CurrentAccumulator::default()),

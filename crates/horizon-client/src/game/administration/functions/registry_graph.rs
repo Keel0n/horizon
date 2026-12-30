@@ -3,6 +3,8 @@
 //! This follows the holder positions in the 26.3 codecs, rather than treating arbitrary strings
 //! in JSON as references. Binding precedes cycle validation (`RegistryDataLoader` and
 //! `ReloadableServerRegistries`); tags obey pack order, `replace`, and optional entries.
+#[path = "registry_graph/cycles.rs"]
+mod cycles;
 #[path = "registry_graph/fields.rs"]
 mod fields;
 
@@ -13,7 +15,7 @@ use horizon_client::{
     mod_content::VANILLA_ENTRIES,
 };
 use horizon_client_core::identifier::parse_identifier;
-use horizon_world::conditions::LoadConditions;
+use horizon_world::conditions::{ItemFacts, LoadConditions};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -165,9 +167,25 @@ struct Graph {
     tags: BTreeMap<Key, Vec<(String, bool)>>,
     /// The content mods' files among the ones above.
     mods: BTreeMap<Key, ModFile>,
+    /// Each contributing mod owns its own range, even when other packs append to the tag.
+    tag_mods: BTreeMap<Key, Vec<ModFile>>,
+    /// What the file of a mod's own pack replaced, lowest first, with its mod file if it was one.
+    under: BTreeMap<Key, Vec<Replaced>>,
+    /// The pack of each definition above that is not the built-in one's.
+    from: BTreeMap<Key, String>,
 }
 
+struct Replaced {
+    from: Option<String>,
+    result: Result<Value, String>,
+    file: Option<ModFile>,
+}
+
+#[derive(Clone)]
 struct ModFile {
+    /// From a pack the mod registered itself, not from the content mods' data.
+    registered: bool,
+    supplied_bytes: bool,
     owner: String,
     path: String,
     /// Where its entries are in the tag's. Empty for a definition. The mods' files of a tag and
@@ -175,17 +193,28 @@ struct ModFile {
     entries: std::ops::Range<usize>,
 }
 
-/// The content mods' data, which the built-in pack serves with vanilla's.
+/// The content mods' data, which the built-in pack serves with vanilla's. The data packs that mods
+/// register themselves are theirs too.
 pub(super) struct ModData<'a> {
     pub source: &'a ResourceSource,
     /// The folder of vanilla's own files, for one a mod's invalid file replaces.
     pub root: &'a std::path::Path,
+    /// The stack's items, which an advancement's load conditions may ask about.
+    pub items: Option<&'a dyn ItemFacts>,
 }
 
 impl ModData<'_> {
+    /// Whether `value` loads. Each kind's own loader judges it the same way: of these, only
+    /// the advancements' (`Tree::load_with`) knows the items.
+    fn allows(&self, conditions: &LoadConditions, key: &Key, value: &Value) -> bool {
+        let items = (self.items).filter(|_| key.registry == Registry::Advancement);
+        conditions.allows_id_with_items(value, key.registry.directory(), &key.id, items)
+    }
+
     fn owner(&self, pack: &DataPack, path: &str) -> Option<String> {
         (pack.id == "vanilla" && self.source.contains(path))
             .then(|| self.source.owner_of(path).unwrap_or("(unknown)").to_owned())
+            .or_else(|| pack.registering_mod().map(str::to_owned))
     }
 
     fn vanilla(&self, path: &str) -> Option<Value> {
@@ -196,16 +225,47 @@ impl ModData<'_> {
 /// What a load leaves out of the content mods' data.
 #[derive(Default)]
 pub(super) struct SkippedFiles {
-    /// The invalid definitions, by `<directory>/<ns>:<path>`, each with the vanilla file it
-    /// replaced.
-    files: BTreeMap<String, Option<Value>>,
+    /// The invalid definitions, by `<directory>/<ns>:<path>`.
+    files: BTreeMap<String, Skipped>,
     /// Slot-source tags and their entries that name nothing.
     slot_tag_entries: BTreeSet<(String, String)>,
     /// The mods' slot sources that stay.
     pub slot_sources: BTreeSet<String>,
 }
 
+#[derive(Default)]
+struct Skipped {
+    /// The file that now counts in its place: a lower pack's, or vanilla's.
+    fallback: Option<Value>,
+    /// How many copies from mods' own packs to take off the top.
+    copies: usize,
+    /// The content mods' file is at fault: no copy under it comes back either.
+    all: bool,
+}
+
 impl SkippedFiles {
+    /// Takes the skipped files out of the content tables' layers, `upper` lying over `lower`.
+    pub(super) fn take_out(
+        &self,
+        lower: &mut BTreeMap<String, Vec<Vec<u8>>>,
+        upper: &mut BTreeMap<String, Vec<Vec<u8>>>,
+    ) {
+        for (key, skipped) in &self.files {
+            for _ in 0..skipped.copies {
+                if upper.get_mut(key).and_then(Vec::pop).is_none() {
+                    lower.get_mut(key).and_then(Vec::pop);
+                }
+            }
+            // A pack above the mods with the same file would have replaced theirs. A pack below
+            // the built-in one does not come back, as below any other file that wins and fails.
+            for files in [&mut *lower, &mut *upper] {
+                if skipped.all || files.get(key).is_some_and(Vec::is_empty) {
+                    files.remove(key);
+                }
+            }
+        }
+    }
+
     pub(super) fn contains(&self, key: &str) -> bool {
         self.files.contains_key(key)
     }
@@ -239,11 +299,13 @@ impl SkippedFiles {
     }
 
     fn restore(&self, directory: &str, values: &mut BTreeMap<String, Value>) {
-        for (key, vanilla) in &self.files {
-            let id = key.strip_prefix(directory).and_then(|id| id.strip_prefix('/'));
-            match (id, vanilla) {
-                (Some(id), Some(vanilla)) => {
-                    values.insert(id.to_owned(), vanilla.clone());
+        for (key, skipped) in &self.files {
+            let id = key
+                .strip_prefix(directory)
+                .and_then(|id| id.strip_prefix('/'));
+            match (id, &skipped.fallback) {
+                (Some(id), Some(fallback)) => {
+                    values.insert(id.to_owned(), fallback.clone());
                 }
                 (Some(id), None) => {
                     values.remove(id);
@@ -291,12 +353,69 @@ fn tag_entries(value: &Value) -> Option<Vec<(String, bool)>> {
         .collect()
 }
 
+/// One file of the registries in a pack: its key and path, whether it could be read, and what it
+/// holds.
+type RegistryFile = (Key, String, bool, Result<Value, String>);
+
+/// `pack`'s files of the registries, parsed on the helpers (there are thousands), in the
+/// listing's order.
+fn read_files(pack: &DataPack) -> Vec<RegistryFile> {
+    let mut files = Vec::new();
+    for registry in Registry::ALL {
+        let elements = registry.directory().to_owned();
+        let tags = format!("tags/{elements}");
+        for (directory, tag) in [(elements, false), (tags, true)] {
+            for path in pack.list_folder(&directory) {
+                if let Some(id) = file_id(&path, &directory) {
+                    files.push((Key { registry, id, tag }, path));
+                }
+            }
+        }
+    }
+    let lanes = horizon_client::parallel::helper_lanes().min(8);
+    horizon_client::parallel::par_map_on(&files, 64, lanes, |part, out| {
+        out.extend(part.iter().map(|(key, path)| {
+            let (read, result) = match pack.source().read(path) {
+                Ok(bytes) => (
+                    true,
+                    serde_json::from_slice::<Value>(&bytes).map_err(|error| error.to_string()),
+                ),
+                Err(error) => (false, Err(error.to_string())),
+            };
+            (key.clone(), path.clone(), read, result)
+        }));
+    })
+}
+
+/// The built-in pack's files of the registries, read while the world is prepared.
+pub(in crate::game) struct PreparedFiles {
+    source: ResourceSource,
+    files: Vec<RegistryFile>,
+}
+
+impl PreparedFiles {
+    pub(in crate::game) fn read(source: &ResourceSource) -> Self {
+        let files = read_files(&DataPack::from_source("vanilla".into(), source.clone()));
+        Self {
+            source: source.clone(),
+            files,
+        }
+    }
+
+    /// Whether these are what reading `pack` now gives.
+    fn of(&self, pack: &DataPack) -> bool {
+        self.source.same_generation(pack.source())
+    }
+}
+
 /// `RegistryDataLoader.load`: read the selected resources and bind their holders before validation.
 /// Includes the same built-in registries as the candidate function library.
 /// A content mod's invalid file is left out and logged instead of refusing the load, and so are its
-/// slot sources in `refused`, which gives why each is invalid.
+/// slot sources in `refused`, which gives why each is invalid. `prepared` stands for reading the
+/// pack it was read from.
 pub(super) fn check(
     packs: &[&DataPack],
+    mut prepared: Option<PreparedFiles>,
     registries: Registries,
     conditions: &LoadConditions,
     mod_data: &ModData<'_>,
@@ -312,6 +431,8 @@ pub(super) fn check(
                 |key: &Key| !filter.hides_resource(key.registry.directory(), &key.id, ".json");
             graph.values.retain(|key, _| visible(key));
             graph.errors.retain(|key, _| visible(key));
+            graph.under.retain(|key, _| visible(key));
+            graph.from.retain(|key, _| visible(key));
             let tag_visible = |key: &Key| {
                 !filter.hides_resource(
                     &format!("tags/{}", key.registry.directory()),
@@ -320,38 +441,19 @@ pub(super) fn check(
                 )
             };
             graph.tags.retain(|key, _| tag_visible(key));
-            graph.mods.retain(|key, _| match key.tag {
-                true => tag_visible(key),
-                false => visible(key),
-            });
+            graph.mods.retain(|key, _| visible(key));
+            graph.tag_mods.retain(|key, _| tag_visible(key));
         }
-        let mut files = Vec::new();
-        for registry in Registry::ALL {
-            let elements = registry.directory().to_owned();
-            let tags = format!("tags/{elements}");
-            for (directory, tag) in [(elements, false), (tags, true)] {
-                for path in pack.list_folder(&directory) {
-                    if let Some(id) = file_id(&path, &directory) {
-                        files.push((Key { registry, id, tag }, path));
-                    }
-                }
+        let files = match prepared.take() {
+            Some(prepared) if prepared.of(pack) => prepared.files,
+            other => {
+                prepared = other;
+                read_files(pack)
             }
-        }
-        // Thousands of files: read and parsed on the helpers, then taken here in the listing's
-        // order.
-        let lanes = horizon_client::parallel::helper_lanes().min(8);
-        let parsed = horizon_client::parallel::par_map_on(&files, 64, lanes, |part, out| {
-            out.extend(part.iter().map(|(_, path)| {
-                pack.source()
-                    .read(path)
-                    .map_err(|error| error.to_string())
-                    .and_then(|bytes| {
-                        serde_json::from_slice::<Value>(&bytes).map_err(|error| error.to_string())
-                    })
-            }));
-        });
-        for ((key, path), result) in files.into_iter().zip(parsed) {
+        };
+        for (key, path, supplied_bytes, result) in files {
             let owner = mod_data.owner(pack, &path);
+            let registered = pack.registering_mod().is_some();
             if key.tag {
                 let Ok(value) = result else {
                     continue;
@@ -363,21 +465,43 @@ pub(super) fn check(
                 let entries = graph.tags.entry(key.clone()).or_default();
                 if value["replace"].as_bool() == Some(true) {
                     entries.clear();
-                    graph.mods.remove(&key);
+                    graph.tag_mods.remove(&key);
                 }
                 let vanilla = value[VANILLA_ENTRIES].as_u64().unwrap_or(0) as usize;
                 let start = entries.len() + vanilla.min(additions.len());
                 entries.extend(additions);
                 if let Some(owner) = owner {
                     let entries = start..entries.len();
-                    let file = ModFile { owner, path, entries };
-                    graph.mods.insert(key, file);
+                    let file = ModFile {
+                        registered,
+                        supplied_bytes,
+                        owner,
+                        path,
+                        entries,
+                    };
+                    graph.tag_mods.entry(key).or_default().push(file);
                 }
                 continue;
+            }
+            if !registered {
+                graph.under.remove(&key);
+            } else if let Some(result) = graph
+                .values
+                .remove(&key)
+                .map(Ok)
+                .or_else(|| graph.errors.remove(&key).map(Err))
+            {
+                graph.under.entry(key.clone()).or_default().push(Replaced {
+                    result,
+                    file: graph.mods.remove(&key),
+                    from: graph.from.remove(&key),
+                });
             }
             match owner {
                 Some(owner) => {
                     let file = ModFile {
+                        registered,
+                        supplied_bytes,
                         owner,
                         path: path.clone(),
                         entries: 0..0,
@@ -391,6 +515,10 @@ pub(super) fn check(
             match result {
                 Ok(value) => {
                     graph.errors.remove(&key);
+                    match pack.id.as_str() {
+                        "vanilla" => graph.from.remove(&key),
+                        id => graph.from.insert(key.clone(), id.to_owned()),
+                    };
                     graph.values.insert(key, value);
                 }
                 Err(error) => {
@@ -410,11 +538,13 @@ pub(super) fn check(
     // uncover a hidden declaration (including an earlier read error).
     graph
         .values
-        .retain(|key, value| conditions.allows_id(value, key.registry.directory(), &key.id));
+        .retain(|key, value| mod_data.allows(conditions, key, value));
     for (id, error) in refused {
         let key = Key::element(Registry::Slots, id.clone());
         graph.values.remove(&key);
-        graph.errors.insert(key, format!("slot_source {id}: {error}"));
+        graph
+            .errors
+            .insert(key, format!("slot_source {id}: {error}"));
     }
     let mut skipped = SkippedFiles::default();
     loop {
@@ -440,7 +570,7 @@ impl Graph {
     /// Takes the required entries that name nothing out of the mods' tags. Vanilla refuses the
     /// load for a missing element and drops the whole tag for a missing or looping nested one.
     fn drop_dangling_mod_entries(&mut self, skipped: &mut SkippedFiles) {
-        if !self.mods.keys().any(|key| key.tag) {
+        if self.tag_mods.is_empty() {
             return;
         }
         // What a tag in a loop holds is only known once the names of nothing are gone.
@@ -449,40 +579,46 @@ impl Graph {
                 false => self.tags.keys().cloned().collect(),
                 true => self.resolve_tags().into_keys().collect(),
             };
-            for (key, file) in self.mods.iter_mut().filter(|(key, _)| key.tag) {
+            for (key, files) in &mut self.tag_mods {
                 let Some(entries) = self.tags.get_mut(key) else {
                     continue;
                 };
-                let kept: Vec<_> = entries[file.entries.clone()]
-                    .iter()
-                    .filter(|(name, required)| {
-                        let nested = name.starts_with('#');
-                        let id = parse_identifier(name.strip_prefix('#').unwrap_or(name));
-                        let found = id.is_some_and(|id| {
-                            let target = Key {
-                                registry: key.registry,
-                                id,
-                                tag: nested,
-                            };
-                            match nested {
-                                true => tags.contains(&target),
-                                false => self.values.contains_key(&target),
+                let mut removed = 0;
+                for file in files {
+                    file.entries.start -= removed;
+                    file.entries.end -= removed;
+                    let kept: Vec<_> = entries[file.entries.clone()]
+                        .iter()
+                        .filter(|(name, required)| {
+                            let nested = name.starts_with('#');
+                            let id = parse_identifier(name.strip_prefix('#').unwrap_or(name));
+                            let found = id.is_some_and(|id| {
+                                let target = Key {
+                                    registry: key.registry,
+                                    id,
+                                    tag: nested,
+                                };
+                                match nested {
+                                    true => tags.contains(&target),
+                                    false => self.values.contains_key(&target),
+                                }
+                            });
+                            if *required && !found {
+                                let ModFile { owner, path, .. } = file;
+                                log::error!(
+                                    "mod {owner}: {path}: entry {name} skipped: it names nothing"
+                                );
+                                skipped.leave_out(key, name);
                             }
-                        });
-                        if *required && !found {
-                            let ModFile { owner, path, .. } = file;
-                            log::error!(
-                                "mod {owner}: {path}: entry {name} skipped: it names nothing"
-                            );
-                            skipped.leave_out(key, name);
-                        }
-                        !*required || found
-                    })
-                    .cloned()
-                    .collect();
-                let end = file.entries.start + kept.len();
-                entries.splice(file.entries.clone(), kept);
-                file.entries.end = end;
+                            !*required || found
+                        })
+                        .cloned()
+                        .collect();
+                    let end = file.entries.start + kept.len();
+                    entries.splice(file.entries.clone(), kept);
+                    removed += file.entries.end - end;
+                    file.entries.end = end;
+                }
             }
         }
     }
@@ -495,11 +631,24 @@ impl Graph {
         conditions: &LoadConditions,
         skipped: &mut SkippedFiles,
     ) -> bool {
-        let before = self.mods.len();
+        let mut left_out = false;
         for (key, problem) in &error.faulty {
-            let Some(ModFile { owner, path, entries }) = self.mods.remove(key) else {
+            let file = if key.tag {
+                self.tag_mods.get_mut(key).and_then(Vec::pop)
+            } else {
+                self.mods.remove(key)
+            };
+            let Some(ModFile {
+                registered,
+                supplied_bytes,
+                owner,
+                path,
+                entries,
+            }) = file
+            else {
                 continue;
             };
+            left_out = true;
             horizon_mod_package::skipped_data::report(&owner, &path, problem);
             if key.tag {
                 if let Some(all) = self.tags.get_mut(key) {
@@ -513,14 +662,45 @@ impl Graph {
             self.errors.remove(key);
             self.values.remove(key);
             let directory = key.registry.directory();
-            let vanilla = (mod_data.vanilla(&path))
-                .filter(|value| conditions.allows_id(value, directory, &key.id));
-            if let Some(value) = &vanilla {
+            let allowed = |value: &Value| mod_data.allows(conditions, key, value);
+            // A mod's own pack gives way to what it replaced. The content mods' data is one
+            // layer with vanilla's, so only vanilla's own file is under it.
+            self.from.remove(key);
+            let fallback = if registered {
+                // A filter may have removed the lower definition. Only restore what
+                // the selected stack actually contained, including a lower parse error.
+                self.under
+                    .get_mut(key)
+                    .and_then(Vec::pop)
+                    .and_then(|below| {
+                        if let Some(pack) = below.from {
+                            self.from.insert(key.clone(), pack);
+                        }
+                        if let Some(file) = below.file {
+                            self.mods.insert(key.clone(), file);
+                        }
+                        match below.result {
+                            Ok(value) => Some(value).filter(allowed),
+                            Err(error) => {
+                                self.errors.insert(key.clone(), error);
+                                None
+                            }
+                        }
+                    })
+            } else {
+                mod_data.vanilla(&path).filter(allowed)
+            };
+            if let Some(value) = &fallback {
                 self.values.insert(key.clone(), value.clone());
             }
-            skipped.files.insert(format!("{directory}/{}", key.id), vanilla);
+            let record = (skipped.files)
+                .entry(format!("{directory}/{}", key.id))
+                .or_default();
+            record.fallback = fallback;
+            record.copies += usize::from(registered && supplied_bytes);
+            record.all |= !registered;
         }
-        self.mods.len() < before
+        left_out
     }
 
     /// `TagLoader.build`: resolve nested tags; missing optional entries contribute no holders.
@@ -621,8 +801,9 @@ impl Graph {
                     faulty.insert(key.clone(), problems.join("; "));
                     errors.extend(problems.into_iter().map(|problem| {
                         let (ns, name) = key.id.split_once(':').expect("canonical resource id");
+                        let pack = self.from.get(key).map_or("vanilla", String::as_str);
                         format!(
-                            "Couldn't parse data file data/{ns}/{}/{name}.json {}{problem}",
+                            "Couldn't parse data file data/{ns}/{}/{name}.json from pack {pack} {}{problem}",
                             key.registry.directory(),
                             key.path()
                         )
@@ -697,6 +878,7 @@ impl Graph {
             );
         }
         let mut acyclic = BTreeSet::new();
+        let mut cycles = cycles::Report::default();
         for root in self
             .values
             .keys()
@@ -705,16 +887,25 @@ impl Graph {
             walk(
                 &graph,
                 root,
-                &root.path(),
-                &mut BTreeSet::new(),
+                None,
+                &mut BTreeMap::new(),
                 &mut acyclic,
-                &mut errors,
-                &mut |key, active| {
+                &mut cycles,
+                &mut |key, active, start| {
                     // One of the mods' files in the loop has to go: the one that closes it, if
                     // any, and a tag, which vanilla and other mods share, only for want of another.
-                    let files = std::iter::once(key).chain(active);
+                    let members = active
+                        .iter()
+                        .filter_map(|(key, depth)| (*depth >= start).then_some(key));
+                    let files = std::iter::once(key).chain(members);
                     let key = files
-                        .filter(|key| self.mods.contains_key(key))
+                        .filter(|key| {
+                            self.mods.contains_key(key)
+                                || self
+                                    .tag_mods
+                                    .get(key)
+                                    .is_some_and(|files| !files.is_empty())
+                        })
                         .min_by_key(|key| key.tag);
                     if let Some(key) = key {
                         faulty.insert(key.clone(), "it refers to itself".to_owned());
@@ -722,14 +913,14 @@ impl Graph {
                 },
             );
         }
-        if errors.is_empty() {
-            Ok(tags)
-        } else {
+        if let Some(report) = cycles.message() {
             Err(Error {
-                lines: errors,
+                lines: vec![report],
                 binding: false,
                 faulty,
             })
+        } else {
+            Ok(tags)
         }
     }
 }
@@ -737,42 +928,39 @@ impl Graph {
 fn walk(
     graph: &BTreeMap<Key, Vec<Edge>>,
     key: &Key,
-    path: &str,
-    active: &mut BTreeSet<Key>,
+    parent: Option<&cycles::Step<'_>>,
+    active: &mut BTreeMap<Key, usize>,
     acyclic: &mut BTreeSet<Key>,
-    errors: &mut Vec<String>,
-    closes_loop: &mut impl FnMut(&Key, &BTreeSet<Key>),
+    cycles: &mut cycles::Report,
+    closes_loop: &mut impl FnMut(&Key, &BTreeMap<Key, usize>, usize),
 ) {
     if acyclic.contains(key) {
         return;
     }
-    active.insert(key.clone());
-    let before = errors.len();
+    active.insert(key.clone(), active.len());
+    let before = cycles.count;
     for edge in &graph[key] {
         if !edge.follow {
             continue;
         }
-        let here = format!("{path}{}", edge.path);
-        if active.contains(&edge.target) {
-            closes_loop(key, active);
-            errors.push(format!(
-                "Found loot table element validation problem in {here}: {} of type minecraft:{} is recursively called",
-                edge.target.display_id(), edge.target.registry.directory(),
-            ));
+        let here = cycles::Step { parent, key, edge };
+        if let Some(&start) = active.get(&edge.target) {
+            closes_loop(key, active, start);
+            cycles.record(&here);
         } else {
             walk(
                 graph,
                 &edge.target,
-                &format!("{here}->{}", edge.target.path()),
+                Some(&here),
                 active,
                 acyclic,
-                errors,
+                cycles,
                 closes_loop,
             );
         }
     }
     active.remove(key);
-    if before == errors.len() {
+    if before == cycles.count {
         acyclic.insert(key.clone());
     }
 }

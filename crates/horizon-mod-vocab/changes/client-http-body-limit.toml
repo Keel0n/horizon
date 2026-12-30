@@ -1,0 +1,3 @@
+ids = ["method:prelude::HttpClientHost::http_get_with_limit"]
+why = "Additive client host method http_get_with_limit(url, token, max_body_kib) -> Result<HttpTicket, HttpRefusal>: http_get with a response body limit of the mod's choosing, up to the existing 8 MiB maximum, so a client mod can read a public feed larger than 1 MiB (#28522)."
+migrate = "Additive. http_get keeps its 1 MiB limit; call ClientHost::http_get_with_limit(url, token, max_body_kib) for a larger response. The limit is brought into 1 to 8192, and the public-address rule and the 10 second deadline are http_get's."

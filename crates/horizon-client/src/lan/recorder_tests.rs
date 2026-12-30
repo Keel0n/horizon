@@ -322,8 +322,12 @@ fn the_writer_sweeps_with_no_window_to_write() {
     let writer = std::thread::spawn(move || write_loop(s, windows, Duration::from_millis(50)));
     let until = Instant::now() + Duration::from_secs(2);
     for name in ["start.acw", "later.acw"] {
-        let path = aged(dir.path(), name, 20 * 24);
-        while path.try_exists().unwrap() {
+        aged(dir.path(), name, 20 * 24);
+        // Windows can deny a metadata lookup while the writer deletes the file.
+        while std::fs::read_dir(dir.path())
+            .unwrap()
+            .any(|entry| entry.unwrap().file_name() == name)
+        {
             assert!(Instant::now() < until, "still present: {name}");
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -1010,6 +1014,7 @@ fn a_turn_of_several_ticks_has_its_whole_way_in_the_box() {
             blatant_speed: 0.25,
         },
         sync: crate::lan::prediction::window::Sync::default(),
+        mod_boxes: Vec::new(),
         server: None,
         over: None,
         turned: Turned {

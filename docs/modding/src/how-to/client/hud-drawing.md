@@ -46,6 +46,20 @@ Use `screen_render_background` to draw between the container panel and its slots
 `screen_render_pre` can cancel stock screen drawing; `screen_render_post` runs after
 tooltips even if Pre cancelled. These are the actual container render stages.
 
+`screen_recipe_book_button_pre` fires immediately before the stock recipe book toggle
+draws, even with the book closed. Use `event.screen.id` and `event.screen.menu` to identify
+the screen. The player's own inventory has no menu id. Server menus report
+`minecraft:crafting`, `minecraft:furnace`, `minecraft:blast_furnace` or `minecraft:smoker`.
+`event.rect` is the toggle's `[x, y, width, height]` in GUI pixels. Draw a replacement there
+with `event.draw` and return `Flow::Cancel` to skip both the normal and highlighted sprites.
+
+The button still toggles the book. To consume a physical mouse press, check
+`event.screen.mouse` against the latest bounds for this screen in
+`screen_mouse_button_pressed_pre` and return `Flow::Cancel` there too. On the stock
+inventory screen, controller presses bypass this hook and still toggle the book.
+Refresh the bounds on every draw as opening the book can move the menu. Discard
+them when the screen changes.
+
 `recipe_book_render` draws on the same batch after the **open stock** recipe book's panel,
 current page and alternatives, before Foreground and deferred tooltips. `event.rect` is
 the panel in GUI pixels (`[x, y, width, height]`); `event.covers_menu` marks the narrow
@@ -249,6 +263,41 @@ In a `gui_paint` buffer the same call is `GuiDraw::Triangles(Vec<[GuiVertex; 3]>
   translation), the whole call is refused and draws nothing.
 - **Wire layout.** `GuiDraw` gained the `Triangles` variant: rebuild wasm mods against the new SDK.
 
+## Rotated and cropped sprites
+
+`DrawContext::sprite_quad(name, corners, uv, tint)` draws a sprite or a live dynamic texture as one
+textured quad. `corners` are its four corners in GUI pixels in order round it, and `uv` gives each
+corner's texture coordinate in sprite units: `[0.0, 0.0]` is the sprite's top left and `[1.0, 1.0]`
+its bottom right. For a GUI sprite every UV must stay in `0.0..=1.0`; a live dynamic texture
+samples UVs with its own sampler (repeat by default). A rotated map tile, a tilted inventory
+preview or a skewed panel is one call.
+
+```rust,ignore
+fn gui_render_post(&self, _: &dyn ClientHost, event: &mut GuiRenderPostEvent<'_>) {
+    let centre = [40.0, 40.0];
+    let (sin, cos) = 45.0f32.to_radians().sin_cos();
+    let corners = [[-16.0, -16.0], [16.0, -16.0], [16.0, 16.0], [-16.0, 16.0]]
+        .map(|[x, y]| [centre[0] + x * cos - y * sin, centre[1] + x * sin + y * cos]);
+    event.batch.sprite_quad(
+        "mymod:map_tile",
+        corners,
+        [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+        None,
+    );
+}
+```
+
+- **Sprites and textures.** The names are those `sprite` takes: GUI sprites, registered atlas sprites
+  and live dynamic textures. A live dynamic texture binds its own texture, so rotating cached tiles
+  needs no pixel copy.
+- **Pose and clip.** The quad follows the current translation / pose and the hook call's clip
+  (`push_clip`) as `triangles` does.
+- **Tint.** `tint` is straight-alpha ARGB (`0xAARRGGBB`) that multiplies every texel; `None` leaves
+  the colours unchanged.
+- **Refusals.** An unknown or freed sprite, a GUI sprite UV outside `0.0..=1.0`, or a corner, UV
+  or translation that is NaN or infinite (before or after translation), returns `false` and
+  draws nothing.
+
 ## Branded loading overlay (native client)
 
 Implement `ModHooks::loading_overlay_style` to change the branded startup,
@@ -282,6 +331,32 @@ show the same overlay with synthetic progress. It returns `false` when a preview
 cannot start, for example when a real reload is underway. Its lifetime is
 bounded; Escape or the controller's Back action dismisses it and returns to the
 underlying settings screen. A preview does not reload resources or save settings.
+
+## Skipping the screen on a dimension change
+
+`level_loading_screen` is asked when a change of dimension is about to show its loading screen. Return
+`Flow::Cancel` and the screen is not drawn: the new level and the HUD show while it loads.
+
+```rust,ignore
+fn level_loading_screen(
+    &self,
+    _host: &mut dyn ClientHost,
+    event: &mut LevelLoadingScreenEvent<'_>,
+) -> Flow {
+    // A network's lobbies are dimensions of one world: keep the view while moving between them.
+    if event.from.starts_with("lobby:") && event.to.starts_with("lobby:") {
+        return Flow::Cancel;
+    }
+    Flow::Continue
+}
+```
+
+Only the drawing changes. The player is held still until the level is ready, the load waits for the
+same things and times out the same way, and the server is sent the same packets. So the player sees
+the level before it can be played in: chunks still arriving, from where the player stands. A key that
+opens a menu does what it does behind the drawn screen, so the menu is seen. It is not asked for
+joining a world, for a respawn or teleport within one dimension, or for a travel into a viewed level,
+which shows no screen.
 
 ## World loading screen (native client)
 
@@ -437,7 +512,57 @@ the timer. Fade times default to 10, 70 and 20 ticks; a negative value in
 `set_title_times(10, 70, 20)` restores the defaults. Read what is showing with
 `client_titles()`.
 
+## Replacing text in the Tab list, sidebar, titles, boss bars and text displays
+
+`drawn_text(kind, text)` is asked for each text just before it is drawn: Tab list names, `list` objective numbers,
+header and footer; the sidebar's title, lines and the number or text beside them; text display entities; the action
+bar; the title and subtitle; and boss bar names. `kind` is
+a `DrawnTextKind`; match it with a `_` arm, more may be added. `text` is a component tree (a name is often a team
+prefix, the name and a suffix), so look in `children` too, and in a translation's `arguments`. A call does not mean the
+text ends up on screen: a spectator's Tab score, or a text display culled at its glyphs, can still be asked about.
+
+```rust
+fn drawn_text(&self, _: &dyn ClientHost, event: &mut DrawnTextEvent<'_>) {
+    fn hide(text: &mut mod_api::Text) {
+        use mod_api::text::TextContent;
+        match &mut text.content {
+            TextContent::Literal(s) => *s = s.replace("Steve", "Alex"),
+            TextContent::Translatable { arguments, .. } => arguments.iter_mut().for_each(hide),
+            _ => {}
+        }
+        text.children.iter_mut().for_each(hide);
+    }
+    hide(event.text);
+}
+```
+
+Column widths, the sidebar's width, a text display's wrapping and its background follow your text. Only the drawing
+changes: `client_tab_list`, `client_sidebar`, `client_display_text`, `client_titles` and `client_boss_bars` still read
+what the server sent, and the list keeps its order. It is asked every frame, so a changed answer shows at once. Chat, name tags and tooltips have hooks of
+their own (`client_chat_received`, `render_name_tag`).
+
 ## Who the Tab list shows
 
 `tab_list_players(entries)` runs while the player list is held up, with every listed player in vanilla's order. Reorder
 `entries` or remove some, and the rows, faces and narration follow. The list still stops at 80 rows.
+
+## Scaling and scrolling a tooltip
+
+`render_tooltip_transform` runs once the positioner has placed a tooltip. `x`, `y`, `width` and `height` are its
+content box (the frame's sprites reach up to 12 further on every side; vanilla's own art paints about 4 of them, a
+resource pack or tooltip style may use all 12); set `scale` to shrink or grow the whole tooltip about `(x, y)` and `offset`
+to move it afterwards. Nothing keeps the result on screen, which is what lets a mod scroll a tooltip taller than the
+screen:
+
+```rust
+fn render_tooltip_transform(&self, _: &dyn ClientHost, event: &mut RenderTooltipTransformEvent<'_>) {
+    // Shrink a tall tooltip towards half size; the wheel reaches what still hangs off.
+    event.scale = (event.screen_height as f32 / (event.height + 8) as f32).clamp(0.5, 1.0);
+    // Where the frame ends on screen: its sprites reach 12 past the box.
+    let bottom = event.y as f32 + (event.height + 12) as f32 * event.scale;
+    let hidden = (bottom - event.screen_height as f32).max(0.0);
+    event.offset[1] = -self.scrolled().min(hidden);
+}
+```
+
+Here `scrolled` is the mod's own count of what `screen_mouse_scrolled_pre` heard while the tooltip showed.

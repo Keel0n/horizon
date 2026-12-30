@@ -393,3 +393,176 @@ fn a_title_score_wildcard_is_the_target_it_is_sent_to() {
     assert_eq!(actionbars, vec!["7".to_owned()]);
     assert_eq!(chats, vec!["7".to_owned()]);
 }
+
+/// `BossBarCommands`, `TeamCommand` and `ScoreboardCommand` read their names
+/// with `ComponentArgument.getResolvedComponent`, so a stored name holds what
+/// `/tellraw` shows for the same component.
+#[test]
+#[ignore = "daily"]
+fn stored_names_resolve_their_nbt_score_and_selector_parts() {
+    use horizon_client::scoreboard::comp_text;
+    let mut resources = None;
+    let mut game = game(&mut resources);
+    for line in [
+        "scoreboard objectives add pts dummy",
+        "scoreboard players set @s pts 5",
+        "data merge storage test:names {n:\"Boss\"}",
+        "summon minecraft:pig 2.5 200.0 0.5 {NoAI:1b}",
+        "execute as @e[type=minecraft:pig] run scoreboard players set @s pts 7",
+        r#"bossbar add test:nbt {"nbt":"n","storage":"test:names"}"#,
+        r#"bossbar add test:score {"score":{"name":"@s","objective":"pts"}}"#,
+        r#"team add red {"nbt":"n","storage":"test:names","plain":true}"#,
+        r#"team modify red prefix {"score":{"name":"@s","objective":"pts"}}"#,
+        r#"execute as @e[type=minecraft:pig] run team modify red suffix {"score":{"name":"*","objective":"pts"}}"#,
+        r#"scoreboard objectives modify pts displayname {"nbt":"n","storage":"test:names"}"#,
+        "summon minecraft:pig 4.5 200.0 0.5 {NoAI:1b}",
+        r#"bossbar add test:pigs {"selector":"@e[type=minecraft:pig]","separator":" | "}"#,
+    ] {
+        assert!(game.run_command(line), "{line}");
+    }
+    let bar = |game: &Game, id: &str| {
+        let bar = game.bosses.bars.get(id);
+        bar.map(|b| comp_text(&b.name).plain())
+    };
+    assert_eq!(bar(&game, "test:nbt").as_deref(), Some("\"Boss\""));
+    assert_eq!(bar(&game, "test:score").as_deref(), Some("5"));
+    assert_eq!(bar(&game, "test:pigs").as_deref(), Some("Pig | Pig"));
+    let team = game.score.board.team("red").expect("the team");
+    assert_eq!(comp_text(&team.display_name).plain(), "\"Boss\"");
+    assert_eq!(comp_text(&team.prefix).plain(), "5");
+    // `ResolutionContext.Builder.withSource`: `*` is the source's entity.
+    assert_eq!(comp_text(&team.suffix).plain(), "7");
+    let objective = game.score.board.objective("pts").expect("the objective");
+    assert_eq!(comp_text(&objective.display_name).plain(), "\"Boss\"");
+    // ScoreContents.findTargetName throws for several entities, so the
+    // command fails and stores nothing.
+    assert!(!game.run_command(
+        r#"bossbar add test:many {"score":{"name":"@e[type=minecraft:pig]","objective":"pts"}}"#
+    ));
+    assert_eq!(bar(&game, "test:many"), None);
+}
+
+/// `BlockDataSource.getData` reads the block at `Coordinates.getBlockPos` of
+/// the command source: absolute, relative to its position, or local to its
+/// rotation.
+#[test]
+#[ignore = "daily"]
+fn an_nbt_block_position_is_relative_to_the_command_source() {
+    let mut resources = None;
+    let mut game = game(&mut resources);
+    game.block_ticks
+        .add_empty_chunk(horizon_core::position::BlockPos::new(0, 0, 0).chunk())
+        .unwrap();
+    for line in [
+        "forceload add 0 0",
+        r#"setblock 0 199 0 chest{Items:[{Slot:0b,id:"minecraft:stone",count:1}]}"#,
+    ] {
+        assert!(game.run_command(line), "{line}");
+    }
+    let stone = "\"minecraft:stone\"";
+    for (execute, block, want) in [
+        ("", "0 199 0", stone),
+        ("", "~ ~-1 ~", stone),
+        ("", "~ ~ ~", ""),
+        ("execute positioned 5 199 5 run ", "~-5 ~ ~-5", stone),
+        (
+            "execute positioned 0.5 199.5 -2.5 rotated 0 0 run ",
+            "^ ^ ^3",
+            stone,
+        ),
+    ] {
+        let line = format!(
+            r#"{execute}title @s actionbar {{"nbt":"Items[0].id","block":"{block}","plain":true}}"#
+        );
+        assert!(game.run_command(&line), "{line}");
+        let shown = game.titles.overlay.as_ref().map(Text::plain);
+        assert_eq!(shown.as_deref(), Some(want), "{line}");
+    }
+}
+
+/// `SignBlockEntity.loadAdditional`: a sign with `allow_op_features` resolves its
+/// lines each time a server level loads it (`resolveLines`): by `/setblock`,
+/// `/data merge`, `/clone` or a placed template. Any other sign keeps them.
+#[test]
+#[ignore = "daily"]
+fn an_op_sign_resolves_its_lines_as_it_loads() {
+    let mut resources = None;
+    let mut game = game(&mut resources);
+    for line in [
+        "scoreboard objectives add pts dummy",
+        "scoreboard players set Holder pts 5",
+        "summon minecraft:pig 0.5 200.0 0.5 {NoAI:1b}",
+    ] {
+        assert!(game.run_command(line), "{line}");
+    }
+    let lines = |game: &Game, x: i32| {
+        let Some(horizon_client::chunk::block_entity::BlockEntity::Sign(sign)) =
+            game.world.block_entities.get(&(x, 200, 3))
+        else {
+            panic!("no sign at {x}");
+        };
+        (
+            sign.front.lines.clone(),
+            sign.front.message(2),
+            sign.back.lines[0].clone(),
+        )
+    };
+    // A selector that doesn't parse stays the component it was.
+    let broken = horizon_client::command::snbt::parse_fully(r#"{selector:"@e[type="}"#).unwrap();
+    let keeps_broken = |game: &Game, x: i32| match game.world.block_entities.get(&(x, 200, 3)) {
+        Some(horizon_client::chunk::block_entity::BlockEntity::Sign(sign)) => {
+            sign.front.message(3) == broken
+        }
+        _ => false,
+    };
+    let text = r#"front_text:{messages:[{selector:"@e[type=pig]"},{score:{name:"Holder",objective:"pts"},color:"red"},"plain",{selector:"@e[type="}]},back_text:{messages:[{score:{name:"Holder",objective:"pts"}},"","",""]}"#;
+    assert!(game.run_command(&format!(
+        "setblock 1 200 3 minecraft:oak_sign{{allow_op_features:1b,{text}}}"
+    )));
+    let (front, third, back) = lines(&game, 1);
+    assert_eq!(front[..3], ["Pig", "5", "plain"]);
+    assert_eq!(third, horizon_core::nbt::Tag::String("plain".into()));
+    assert_eq!(back, "5");
+    assert!(keeps_broken(&game, 1));
+
+    // Without `allow_op_features` the lines stay as they are.
+    assert!(game.run_command(&format!("setblock 2 200 3 minecraft:oak_sign{{{text}}}")));
+    let (front, _, back) = lines(&game, 2);
+    assert_ne!(front[0], "Pig");
+    assert_ne!(front[1], "5");
+    assert_ne!(back, "5");
+
+    // `/data merge` loads the whole sign again: that turns them into text.
+    assert!(game.run_command("data merge block 2 200 3 {allow_op_features:1b}"));
+    let (front, _, back) = lines(&game, 2);
+    assert_eq!(front[..2], ["Pig", "5"]);
+    assert_eq!(back, "5");
+    assert!(keeps_broken(&game, 2));
+
+    // A placed template's sign, too, and its lines can read the sign itself.
+    let text = text.replace(r#","","",""]}"#, r#",{nbt:"id",block:"~ ~ ~"},"",""]}"#);
+    assert!(game.run_command("setblock 3 200 3 minecraft:oak_sign"));
+    let tag = horizon_client::command::snbt::parse_fully(&format!(
+        "{{id:\"minecraft:sign\",allow_op_features:1b,{text}}}"
+    ))
+    .expect("the sign's data");
+    let horizon_core::nbt::Tag::Compound(tag) = tag else {
+        panic!("not a compound");
+    };
+    game.with_level(|_, level, _| {
+        horizon_world::level::LevelAccess::load_block_entity(
+            level,
+            horizon_core::position::BlockPos::new(3, 200, 3),
+            tag,
+        );
+    });
+    game.process_level_events().unwrap();
+    assert_eq!(lines(&game, 3).0[..2], ["Pig", "5"]);
+    assert!(keeps_broken(&game, 3));
+    let Some(horizon_client::chunk::block_entity::BlockEntity::Sign(sign)) =
+        game.world.block_entities.get(&(3, 200, 3))
+    else {
+        panic!("no sign at 3");
+    };
+    assert!(sign.back.lines[1].contains("minecraft:sign"));
+}

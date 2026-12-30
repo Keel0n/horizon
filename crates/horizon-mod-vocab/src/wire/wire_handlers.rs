@@ -85,6 +85,10 @@ handler!(
 );
 handler!(dyn EnergyHandler, "EnergyHandler");
 handler!(dyn LongEnergyHandler, "LongEnergyHandler");
+handler!(dyn ExtensionHandler, "ExtensionHandler");
+handler!(dyn BlockExtensionProvider, "BlockExtensionProvider");
+handler!(dyn ItemExtensionProvider, "ItemExtensionProvider");
+handler!(dyn EntityExtensionProvider, "EntityExtensionProvider");
 handler!(dyn KineticHandler, "KineticHandler");
 handler!(dyn ItemStorage, "ItemStorage");
 handler!(
@@ -126,6 +130,10 @@ handler!(
 handler!(
     dyn ItemCapabilityProvider<dyn LongEnergyHandler>,
     "ItemCapabilityProvider<dyn LongEnergyHandler>"
+);
+handler!(
+    dyn ItemCapabilityProvider<dyn ItemStorage>,
+    "ItemCapabilityProvider<dyn ItemStorage>"
 );
 handler!(
     dyn EntityCapabilityProvider<dyn ResourceHandler<ItemResource>, ()>,

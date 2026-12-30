@@ -5,11 +5,20 @@ use super::Game;
 use horizon_client::legacy_combat;
 
 impl Game<'_> {
+    /// What every game of a server does first in its tick: the server's own (`tick_server_body`) and each region's
+    /// (`tick_region_phases`). A setting read here applies to all of them, whenever the region was made.
+    pub(super) fn begin_game_tick(&mut self) {
+        // The server's legacy combat rule is latched once per tick: a window toggling the
+        // option mid-tick applies from the next one, so one hit keeps one rule.
+        self.legacy_combat
+            .set(horizon_hooks::server_rules::legacy_combat());
+    }
+
     /// Whether the hits this game resolves follow 1.8.9: the server's legacy rules are on and
     /// this game is the server (its own server thread, a LAN host, a dedicated server). The rule
     /// is the server's (`horizon_hooks::server_rules`), not this window's option: a client of a
     /// server never resolves hits, it only shows them. A server latches it once per tick
-    /// (`tick_server_body`), so a rule toggled mid-attack cannot split one hit between 1.8.9's
+    /// (`begin_game_tick`), so a rule toggled mid-attack cannot split one hit between 1.8.9's
     /// damage and 26.3's sweep or knockback.
     pub(super) fn legacy_rules(&self) -> bool {
         self.remote.is_none()
@@ -48,7 +57,7 @@ impl Game<'_> {
         let vanilla_crit = living && legacy_combat::critical(self.legacy_attacker());
         let (mut crit, mut multiplier) = (vanilla_crit, legacy_combat::CRIT);
         if living && (base > 0.0 || enchant > 0.0) {
-            self.native_critical_hit(target_kind, vanilla_crit, &mut crit, &mut multiplier);
+            crit = self.decide_critical_hit(target_kind, vanilla_crit, &mut multiplier);
         }
         let amount = legacy_combat::damage(base, crit.then_some(multiplier), enchant);
         (amount, 1.0, crit, enchant > 0.0)

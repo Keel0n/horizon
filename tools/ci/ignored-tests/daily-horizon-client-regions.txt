@@ -28,6 +28,7 @@ horizon-client game::region_teleport_tests::a_sidebar_sent_as_its_player_changes
 horizon-client game::region_teleport_tests::commands_reach_players_in_other_regions_and_levels_and_the_teleport_table_passes_with_no_landing lib daily resources
 # Saves while regions tick: an autosave that fails is tried again and never ends the server's tick.
 horizon-client game::autosave::autosave_retry_tests::an_autosave_that_finds_a_pass_lifted_is_tried_again_and_ends_no_tick lib daily resources
+horizon-client game::region_saves::tests::landed_pending_save_and_server_resave_survive_retry_failure lib daily resources
 horizon-client game::region_teleport_tests::an_autosave_brings_no_region_home_and_each_region_writes_its_own_chunks_and_entities lib daily resources
 horizon-client game::region_teleport_tests::two_players_walk_together_until_their_regions_merge_and_apart_until_they_split_and_the_world_reopens_whole lib daily resources
 # Each region on its own schedule: a slow region falls behind alone; one that panics or hangs is let go alone.
@@ -102,4 +103,9 @@ horizon-client game::region_teleport_tests::entities_of_a_chunk_the_server_held_
 horizon-client game::region_teleport_tests::a_player_on_claimed_ground_keeps_their_place_while_the_server_stands_still lib daily resources
 horizon-client game::regions::ownership_tests::entities_of_a_chunk_claimed_while_it_unloads_are_saved_with_it lib daily resources
 horizon-client game::regions::ownership_tests::a_read_from_before_the_level_landed_is_not_used_after_it_split_again lib daily resources
+horizon-client game::region_teleport_tests::queued_entities::a_cart_that_rolled_to_another_chunk_is_stored_once_when_one_of_them_unloads lib daily resources
+horizon-client game::region_teleport_tests::queued_entities::a_cart_over_a_regions_border_is_stored_once lib daily resources
+horizon-client game::region_teleport_tests::queued_entities::a_move_that_works_does_not_end_the_retry_of_one_that_failed lib daily resources
+horizon-client game::region_teleport_tests::queued_entities::a_donkey_emptied_after_it_walked_on_is_in_one_record lib daily resources
+horizon-client game::region_teleport_tests::queued_entities::carts_are_stored_once_whatever_moves_unloads_waits_and_fails lib daily resources
 horizon-client game::region_saves::tests::a_refused_player_does_not_hold_the_region_save_open lib daily resources

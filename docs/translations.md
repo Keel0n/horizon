@@ -69,7 +69,14 @@ What the project does not check, the import does:
   language, in either download fails the run before anything is written, and so does an export that is not a flat
   map of key to text, repeats a key, is larger than 4 MiB (no more is read) or holds a string longer than 4,096
   characters; the message names the language and the file. An empty file or `[]` is a language with nothing
-  exported.
+  exported. A download folder that does not exist, holds anything but one `<locale>.json` per language, or (for
+  the approved download) names a language the translations download does not fails the run the same way. A folder
+  that exists but omits a language is different: Crowdin writes no approved file for a language nothing is
+  proofread in, so that language's recorded marks are withdrawn — but only within the one-run cap in the rules
+  below; more than that fails the run and writes nothing, as a partial approved download would look the same.
+  A lang file that exists but does not parse is refused
+  rather than overwritten, and every write is staged beside its target and renamed into place only once all of
+  them are ready.
 - **Untranslated strings.** Crowdin writes the English sentence into a string nobody translated unless the export
   skips them; both downloads ask it to skip (`skip_untranslated_strings`), and the import drops a value that is the
   English text unless the lang file already holds exactly that. A language whose word really is the English one
@@ -178,7 +185,8 @@ get in and where a single wrong string is still reported.
     Myanmar) don't count towards it, everything else in it does, their marks and unassigned code points included;
   - **invisible characters**: none of these the English text lacks: zero-width space, word joiner, line and
     paragraph separators, byte order mark, soft hyphen, combining grapheme joiner, Mongolian vowel separator, Hangul
-    fillers, interlinear annotation controls, tags, noncharacters and private-use characters. A variation selector
+    fillers, Khmer inherent vowels, interlinear annotation controls, invisible operators, deprecated, shorthand and
+    musical format characters, tags, noncharacters and private-use characters. A variation selector
     (Mongolian ones included) only after a character. Joiners (U+200C, U+200D) and direction marks (U+200E, U+200F,
     U+061C) stay allowed;
   - **combining marks**: at most 4 in a row unless the English text has more, a joiner, emoji modifier or other

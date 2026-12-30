@@ -35,6 +35,7 @@ pub(super) fn snapshot(tag: &str) -> Result<Vec<Release>, String> {
         time: String::new(),
         // Only its name counts: its bytes come from the bases, bound to the signature.
         asset: asset.map(|a| (a.to_owned(), 0)),
+        withdrawn: false,
         prerelease: true,
         nightly: Some(tag.to_owned()),
         minecraft: None,

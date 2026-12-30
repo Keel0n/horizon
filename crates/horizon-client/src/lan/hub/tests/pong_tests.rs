@@ -1073,8 +1073,8 @@ fn tiny_relative_moves_arrive_without_drift_across_congestion_changes() {
             );
         }
         match tick % 83 {
-            0..=73 => mob_flow::pace(&mut tracker, &mut out, &mobs, tick, true),
-            74..=78 => mob_flow::pace(&mut tracker, &mut out, &mobs, tick, false),
+            0..=73 => mob_flow::pace(&mut tracker, &mut out, &mobs, tick, true, None),
+            74..=78 => mob_flow::pace(&mut tracker, &mut out, &mobs, tick, false, None),
             _ => mob_flow::flush(&mut tracker, &mut out),
         }
         for body in out {
@@ -1121,7 +1121,7 @@ fn a_held_head_turn_arrives_once_the_mob_holds_still() {
         let mut tracker = Tracker::default();
         for yaw in [1, 2] {
             let mut out = vec![head(yaw)];
-            mob_flow::pace(&mut tracker, &mut out, &mobs, 1, true);
+            mob_flow::pace(&mut tracker, &mut out, &mobs, 1, true, None);
             assert!(out.is_empty());
         }
         let mut out = vec![];
@@ -1130,7 +1130,7 @@ fn a_held_head_turn_arrives_once_the_mob_holds_still() {
         } else {
             for tick in 2..6 {
                 let mut sent = vec![];
-                mob_flow::pace(&mut tracker, &mut sent, &mobs, tick, false);
+                mob_flow::pace(&mut tracker, &mut sent, &mobs, tick, false, None);
                 out.append(&mut sent);
             }
         }
@@ -1162,7 +1162,7 @@ fn a_landing_mobs_zero_velocity_goes_with_its_position_sync() {
     .into();
     let mut tracker = Tracker::default();
     let mut out = vec![stopped.clone(), landed.clone()];
-    mob_flow::pace(&mut tracker, &mut out, &mobs, 1, true);
+    mob_flow::pace(&mut tracker, &mut out, &mobs, 1, true, None);
     // The stop goes at once, ahead of the landing.
     assert_eq!(out.len(), 2);
     assert_eq!(&out[0][..], &stopped[..]);
@@ -1192,7 +1192,7 @@ fn held_turns_and_motion_arrive_within_their_periods_and_a_stop_at_once() {
         .encode()
         .into();
         let mut out = vec![head, motion(1.0)];
-        mob_flow::pace(&mut tracker, &mut out, &mobs, tick, true);
+        mob_flow::pace(&mut tracker, &mut out, &mobs, tick, true, None);
         for body in out {
             if body[..] == motion(1.0)[..] {
                 motions.push(tick);
@@ -1204,7 +1204,7 @@ fn held_turns_and_motion_arrive_within_their_periods_and_a_stop_at_once() {
     let sent = vec![3, 23, 43, 63, 83];
     assert_eq!((motions, heads), (sent.clone(), sent));
     let mut out = vec![motion(0.0)];
-    mob_flow::pace(&mut tracker, &mut out, &mobs, 100, true);
+    mob_flow::pace(&mut tracker, &mut out, &mobs, 100, true, None);
     assert_eq!(out.len(), 1);
     assert_eq!(&out[0][..], &motion(0.0)[..]);
     let mut rest = vec![];
@@ -1232,7 +1232,7 @@ fn a_held_turn_arrives_though_its_own_tick_was_skipped() {
             .encode()
             .into(),
         ];
-        mob_flow::pace(&mut tracker, &mut out, &mobs, tick, true);
+        mob_flow::pace(&mut tracker, &mut out, &mobs, tick, true, None);
         if !out.is_empty() {
             arrived.push(tick);
         }
@@ -1243,6 +1243,7 @@ fn a_held_turn_arrives_though_its_own_tick_was_skipped() {
 #[test]
 fn a_newer_head_angle_drops_the_held_turn() {
     use crate::lan::entity::Tracker;
+    use horizon_protocol::adapter::ServerVersion;
     use horizon_protocol::head_rotation_sync::{self, Head, Message};
     use horizon_protocol::packets::custom_payload::CustomPayload;
     use horizon_protocol::packets::play::{EntityPositionSync, PositionPath, RotateHead};
@@ -1272,14 +1273,27 @@ fn a_newer_head_angle_drops_the_held_turn() {
     })
     .encode()
     .into();
-    for newer in [sync, exact] {
+    // Whether the turn still goes out: before 26.4 the position sync has no head yaw to replace it.
+    for (newer, older, kept) in [
+        (&sync, None, false),
+        (&sync, Some(ServerVersion::V26_4), false),
+        (&sync, Some(ServerVersion::V26_3), true),
+        (&sync, Some(ServerVersion::V1_21_1), true),
+        (&exact, None, false),
+    ] {
         let mut tracker = Tracker::default();
         let mut out = vec![turn.clone()];
-        mob_flow::pace(&mut tracker, &mut out, &mobs, 1, true);
+        mob_flow::pace(&mut tracker, &mut out, &mobs, 1, true, older);
+        assert!(out.is_empty());
         let mut out = vec![newer.clone()];
-        mob_flow::pace(&mut tracker, &mut out, &mobs, 2, true);
-        mob_flow::flush(&mut tracker, &mut out);
-        assert_eq!(out.len(), 1);
+        mob_flow::pace(&mut tracker, &mut out, &mobs, 2, true, older);
+        let mut rest = vec![];
+        mob_flow::flush(&mut tracker, &mut rest);
+        out.append(&mut rest);
         assert_eq!(&out[0][..], &newer[..]);
+        assert_eq!(out.len(), 1 + usize::from(kept), "{older:?}");
+        if kept {
+            assert_eq!(&out[1][..], &turn[..]);
+        }
     }
 }

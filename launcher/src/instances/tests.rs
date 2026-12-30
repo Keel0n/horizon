@@ -394,18 +394,17 @@ fn copying_an_instance_whose_world_the_game_has_open_is_refused() {
     fs::remove_dir_all(&root).unwrap();
 }
 
-/// A duplicate plays the same build as its source: the pin, the channel, the
+/// A duplicate plays the same build as its source: the pin, the
 /// native profile and the launch settings come along — otherwise the copy
 /// defaults to Nightly and opens the just-copied worlds in another build.
 #[test]
-fn a_duplicate_keeps_the_build_pin_channel_and_launch_settings() {
+fn a_duplicate_keeps_the_build_pin_and_launch_settings() {
     let root = scratch("duplicate-pin");
     let (home, data) = (root.join("home"), root.join("data"));
     player_home(&home);
     let source = create_in(&home, &data, "Source", None, None).unwrap();
     edit_in(&home, &data, "Source", |m| {
         m.version = Some("v0.3.0".into());
-        m.channel = Some(Channel::Stable);
         m.native_profile = Some(crate::native_mods::Profile::Optimized);
         m.launch.pre_launch = "echo hi".into();
         m.launch.env.insert("KEY".into(), "value".into());
@@ -414,7 +413,6 @@ fn a_duplicate_keeps_the_build_pin_channel_and_launch_settings() {
     let source = find_in(&list_in(&home, &data), &source.id).unwrap();
     let copy = create_in(&home, &data, "Copy", Some(&source), None).unwrap();
     assert_eq!(copy.version.as_deref(), Some("v0.3.0"));
-    assert_eq!(copy.channel, Channel::Stable);
 
     assert_eq!(copy.launch.pre_launch, "echo hi");
     assert_eq!(
@@ -507,6 +505,66 @@ fn run_in_home(root: &Path, test: &str, key: &str, value: impl AsRef<std::ffi::O
         .status()
         .unwrap()
         .success());
+}
+
+fn ran_in_fresh_home(test: &str, key: &str) -> bool {
+    if std::env::var_os(key).is_some() {
+        return false;
+    }
+    let root = tempfile::tempdir().unwrap();
+    run_in_home(root.path(), test, key, "1");
+    true
+}
+
+#[test]
+fn isolated_selection_leaves_an_unfinished_install_and_player_files_alone() {
+    if std::env::var_os("HORIZON_TEST_ISOLATED_SELECTION").is_none() {
+        let root = tempfile::tempdir().unwrap();
+        run_in_home(
+            root.path(),
+            "instances::tests::isolated_selection_leaves_an_unfinished_install_and_player_files_alone",
+            "HORIZON_TEST_ISOLATED_SELECTION", "1",
+        );
+        return;
+    }
+    let home = backend::game_home().join(OWN).join("example");
+    put(&home.join(horizon_platform::no_ai::FILE), "noAi:true\n");
+    assert!(for_isolated_launch(Some("example")).is_err());
+    put(&home.join(horizon_platform::no_ai::FILE), "noAi:false\n");
+    assert_eq!(for_isolated_launch(Some("example")).unwrap().home, home);
+    put(
+        &home.join("mod-browser/downloads/in-progress/payload"),
+        "untouched",
+    );
+    put(
+        &home.join("mod-browser/pending/moves.json"),
+        r#"[{"new":"mods/new.jar"}]"#,
+    );
+    let before = files(&home);
+    assert!(for_isolated_launch(Some("example")).is_err());
+    backend::Settings {
+        instance: Some("example".into()),
+        ..backend::Settings::default()
+    }
+    .save()
+    .unwrap();
+    assert_eq!(for_control_discovery().unwrap().home, home);
+    assert_eq!(files(&home), before);
+
+    put(&backend::version_dir(NOV_21).join(backend::COMPLETE), "");
+    let handoff = backend::hold_agent_build(NOV_21).unwrap();
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(
+            backend::versions_dir()
+                .join(".locks")
+                .join(format!("{NOV_21}.lock")),
+        )
+        .unwrap();
+    assert!(lock.try_lock().is_err());
+    drop(handoff);
+    lock.try_lock().unwrap();
 }
 
 #[test]
@@ -674,10 +732,10 @@ fn migration_preserves_held_builds_and_is_safe_to_retry_before_settings_save() {
         meta.java = Some(JavaGame::default())
     })
     .unwrap();
-    edit_in(&game, &data, "stable", |meta| {
-        meta.channel = Some(Channel::Stable)
-    })
-    .unwrap();
+    let mut saved: serde_json::Value =
+        serde_json::from_slice(&fs::read(data.join(FILE)).unwrap()).unwrap();
+    saved["instances"]["stable"] = serde_json::json!({"channel":"stable"});
+    fs::write(data.join(FILE), saved.to_string()).unwrap();
 
     let installed = [NOV_22, NOV_21, "v0.2.97"].map(String::from);
     let legacy = format!(r#"{{"selected":"{NOV_21}","following":null}}"#);
@@ -729,14 +787,10 @@ fn migration_keeps_a_legacy_follower_on_latest_as_new_builds_arrive() {
 
 #[test]
 fn a_manual_install_for_java_does_not_create_an_instance_identity() {
-    if std::env::var_os("HORIZON_TEST_JAVA_INSTALL").is_none() {
-        let root = tempfile::tempdir().unwrap();
-        run_in_home(
-            root.path(),
-            "instances::tests::a_manual_install_for_java_does_not_create_an_instance_identity",
-            "HORIZON_TEST_JAVA_INSTALL",
-            "1",
-        );
+    if ran_in_fresh_home(
+        "instances::tests::a_manual_install_for_java_does_not_create_an_instance_identity",
+        "HORIZON_TEST_JAVA_INSTALL",
+    ) {
         return;
     }
     let java = create_java("Java", "26.3").unwrap();
@@ -746,15 +800,77 @@ fn a_manual_install_for_java_does_not_create_an_instance_identity() {
 }
 
 #[test]
-fn pack_play_uses_its_pin_and_refuses_an_unreadable_manifest() {
-    if std::env::var_os("HORIZON_TEST_PACK_PLAY").is_none() {
-        let root = tempfile::tempdir().unwrap();
-        run_in_home(
-            root.path(),
-            "instances::tests::pack_play_uses_its_pin_and_refuses_an_unreadable_manifest",
-            "HORIZON_TEST_PACK_PLAY",
-            "1",
+fn a_registry_pack_copy_cannot_take_over_the_saved_home_or_play() {
+    if ran_in_fresh_home(
+        "instances::tests::a_registry_pack_copy_cannot_take_over_the_saved_home_or_play",
+        "HORIZON_TEST_PACK_COPY_HOME",
+    ) {
+        return;
+    }
+    let game = backend::game_home();
+    player_home(&game);
+    let original = game.join("horizon-packs/cozy");
+    let copy = game.join("horizon-packs/aaa");
+    let id = "pack:cozy";
+    select(id).unwrap();
+    assert_eq!(selected().work, original);
+    put(
+        &copy.join("pack.json"),
+        r#"{"id":"cozy","name":"AAA","version":"1.0.0","sha256":"00","mods":[]}"#,
+    );
+    put(&copy.join("home/saves/Copy/level.dat"), "copy");
+    assert_eq!(selected().work, original);
+    assert_eq!(select(id).unwrap().work, original);
+    assert!(select("AAA").is_err());
+    assert_eq!(for_launch_id(id).unwrap().work, original);
+    assert_eq!(for_launch(None).unwrap().work, original);
+    fs::rename(&original, game.join("saved-outside-packs")).unwrap();
+    assert_ne!(selected().work, copy);
+    assert!(select(id).is_err());
+    assert!(for_launch_id(id).is_err());
+    assert!(for_launch(None).is_err());
+    assert_eq!(pack_for_launch(&copy).unwrap().work, copy);
+}
+
+#[test]
+fn a_copy_is_not_the_fallback_when_the_default_is_hidden() {
+    if ran_in_fresh_home(
+        "instances::tests::a_copy_is_not_the_fallback_when_the_default_is_hidden",
+        "HORIZON_TEST_COPY_FALLBACK",
+    ) {
+        return;
+    }
+    let game = backend::game_home();
+    let packs = game.join("horizon-packs");
+    for (folder, name) in [("aaa", "AAA"), ("cozy", "Cozy")] {
+        put(
+            &packs.join(folder).join("pack.json"),
+            &format!(
+                r#"{{"id":"cozy","name":"{name}","version":"1.0.0","sha256":"00","mods":[]}}"#
+            ),
         );
+        put(&packs.join(folder).join("home/options.txt"), "");
+    }
+    delete(DEFAULT).unwrap();
+    select_id(None).unwrap();
+    assert_eq!(selected().work, packs.join("cozy"));
+    assert_eq!(for_launch(None).unwrap().work, packs.join("cozy"));
+    fs::rename(packs.join("cozy"), game.join("outside")).unwrap();
+    assert_eq!(selected().id, DEFAULT);
+    assert_eq!(for_launch(None).unwrap().id, DEFAULT);
+    assert!(delete(DEFAULT).is_err());
+    assert_eq!(
+        pack_for_launch(&packs.join("aaa")).unwrap().work,
+        packs.join("aaa")
+    );
+}
+
+#[test]
+fn pack_play_uses_its_pin_and_refuses_an_unreadable_manifest() {
+    if ran_in_fresh_home(
+        "instances::tests::pack_play_uses_its_pin_and_refuses_an_unreadable_manifest",
+        "HORIZON_TEST_PACK_PLAY",
+    ) {
         return;
     }
     let game = backend::game_home();
@@ -818,9 +934,7 @@ fn pack_play_uses_its_pin_and_refuses_an_unreadable_manifest() {
 
 #[test]
 fn creating_with_a_stale_pin_does_not_publish_an_instance_or_copy_its_worlds() {
-    if std::env::var_os("HORIZON_TEST_CREATE_PIN").is_none() {
-        let root = tempfile::tempdir().unwrap();
-        run_in_home(root.path(), "instances::tests::creating_with_a_stale_pin_does_not_publish_an_instance_or_copy_its_worlds", "HORIZON_TEST_CREATE_PIN", "1");
+    if ran_in_fresh_home("instances::tests::creating_with_a_stale_pin_does_not_publish_an_instance_or_copy_its_worlds", "HORIZON_TEST_CREATE_PIN") {
         return;
     }
     let game = backend::game_home();
@@ -839,7 +953,6 @@ fn creating_with_a_stale_pin_does_not_publish_an_instance_or_copy_its_worlds() {
             "Family copy",
             Some(&source.id),
             Some(NOV_21.into()),
-            Channel::Nightly,
             downloading,
         )
     };
@@ -859,9 +972,10 @@ fn creating_with_a_stale_pin_does_not_publish_an_instance_or_copy_its_worlds() {
 
 #[test]
 fn installation_edit_refuses_a_deleted_build_unless_a_download_is_ready() {
-    if std::env::var_os("HORIZON_TEST_INSTALLATION_EDIT").is_none() {
-        let root = tempfile::tempdir().unwrap();
-        run_in_home(root.path(), "instances::tests::installation_edit_refuses_a_deleted_build_unless_a_download_is_ready", "HORIZON_TEST_INSTALLATION_EDIT", "1");
+    if ran_in_fresh_home(
+        "instances::tests::installation_edit_refuses_a_deleted_build_unless_a_download_is_ready",
+        "HORIZON_TEST_INSTALLATION_EDIT",
+    ) {
         return;
     }
     let older = backend::version_dir(NOV_21);
@@ -886,6 +1000,21 @@ fn installation_edit_refuses_a_deleted_build_unless_a_download_is_ready() {
     let pending = edit_installation(&instance.id, Some(NOV_21), save).unwrap();
     assert!(pending.java.is_none());
     assert_eq!(pending.version.as_deref(), Some(NOV_21));
+}
+
+#[test]
+fn a_saved_last_run_that_cannot_be_a_time_is_left_out() {
+    let root = scratch("last-run");
+    let (home, data) = (root.join("home"), root.join("data"));
+    fs::create_dir_all(home.join(OWN).join("skyblock")).unwrap();
+    fs::create_dir_all(&data).unwrap();
+    for secs in [u64::MAX, i64::MAX as u64, 253_402_300_800] {
+        let text = format!(r#"{{"instances":{{"skyblock":{{"last_played":{secs}}}}}}}"#);
+        fs::write(data.join(FILE), text).unwrap();
+        let all = list_in(&home, &data);
+        assert_eq!(find_in(&all, "skyblock").unwrap().last_played, None);
+    }
+    fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]
@@ -1240,9 +1369,10 @@ fn default_with_choices() {
 
 #[test]
 fn the_removed_default_comes_back_with_its_version_name_and_launch_options() {
-    if std::env::var_os("HORIZON_TEST_RESTORE").is_none() {
-        let root = tempfile::tempdir().unwrap();
-        run_in_home(root.path(), "instances::tests::the_removed_default_comes_back_with_its_version_name_and_launch_options", "HORIZON_TEST_RESTORE", "1");
+    if ran_in_fresh_home(
+        "instances::tests::the_removed_default_comes_back_with_its_version_name_and_launch_options",
+        "HORIZON_TEST_RESTORE",
+    ) {
         return;
     }
     default_with_choices();
@@ -1371,14 +1501,10 @@ fn migration_pins_a_default_removed_before_it_ran() {
 
 #[test]
 fn play_starts_after_a_deletion_was_cut_off() {
-    if std::env::var_os("HORIZON_TEST_CUT_OFF_DELETE").is_none() {
-        let root = tempfile::tempdir().unwrap();
-        run_in_home(
-            root.path(),
-            "instances::tests::play_starts_after_a_deletion_was_cut_off",
-            "HORIZON_TEST_CUT_OFF_DELETE",
-            "1",
-        );
+    if ran_in_fresh_home(
+        "instances::tests::play_starts_after_a_deletion_was_cut_off",
+        "HORIZON_TEST_CUT_OFF_DELETE",
+    ) {
         return;
     }
     default_with_choices();
@@ -1447,14 +1573,10 @@ fn a_new_instances_id_is_never_the_removed_defaults_name() {
 
 #[test]
 fn deleting_by_id_takes_the_folder_with_exactly_that_id() {
-    if std::env::var_os("HORIZON_TEST_EXACT_ID").is_none() {
-        let root = tempfile::tempdir().unwrap();
-        run_in_home(
-            root.path(),
-            "instances::tests::deleting_by_id_takes_the_folder_with_exactly_that_id",
-            "HORIZON_TEST_EXACT_ID",
-            "1",
-        );
+    if ran_in_fresh_home(
+        "instances::tests::deleting_by_id_takes_the_folder_with_exactly_that_id",
+        "HORIZON_TEST_EXACT_ID",
+    ) {
         return;
     }
     let own = backend::game_home().join(OWN);
@@ -1475,14 +1597,10 @@ fn deleting_by_id_takes_the_folder_with_exactly_that_id() {
 
 #[test]
 fn a_name_two_instances_answer_to_deletes_neither() {
-    if std::env::var_os("HORIZON_TEST_SHARED_NAME").is_none() {
-        let root = tempfile::tempdir().unwrap();
-        run_in_home(
-            root.path(),
-            "instances::tests::a_name_two_instances_answer_to_deletes_neither",
-            "HORIZON_TEST_SHARED_NAME",
-            "1",
-        );
+    if ran_in_fresh_home(
+        "instances::tests::a_name_two_instances_answer_to_deletes_neither",
+        "HORIZON_TEST_SHARED_NAME",
+    ) {
         return;
     }
     let trash = |_: &Path| -> Result<(), String> { panic!("nothing is trashed") };
@@ -1507,14 +1625,10 @@ fn a_name_two_instances_answer_to_deletes_neither() {
 
 #[test]
 fn unreadable_settings_stop_a_deletion_and_are_kept() {
-    if std::env::var_os("HORIZON_TEST_BAD_SETTINGS").is_none() {
-        let root = tempfile::tempdir().unwrap();
-        run_in_home(
-            root.path(),
-            "instances::tests::unreadable_settings_stop_a_deletion_and_are_kept",
-            "HORIZON_TEST_BAD_SETTINGS",
-            "1",
-        );
+    if ran_in_fresh_home(
+        "instances::tests::unreadable_settings_stop_a_deletion_and_are_kept",
+        "HORIZON_TEST_BAD_SETTINGS",
+    ) {
         return;
     }
     default_with_choices();
@@ -1533,14 +1647,10 @@ fn unreadable_settings_stop_a_deletion_and_are_kept() {
 
 #[test]
 fn play_starts_the_default_once_the_last_modpack_is_removed() {
-    if std::env::var_os("HORIZON_TEST_LAST_PACK").is_none() {
-        let root = tempfile::tempdir().unwrap();
-        run_in_home(
-            root.path(),
-            "instances::tests::play_starts_the_default_once_the_last_modpack_is_removed",
-            "HORIZON_TEST_LAST_PACK",
-            "1",
-        );
+    if ran_in_fresh_home(
+        "instances::tests::play_starts_the_default_once_the_last_modpack_is_removed",
+        "HORIZON_TEST_LAST_PACK",
+    ) {
         return;
     }
     let work = modpacks::ports_dir().join("family");
@@ -1772,13 +1882,116 @@ fn switching_what_an_instance_plays_keeps_its_worlds_mods_and_settings() {
 }
 
 #[test]
-fn an_instance_without_a_channel_is_nightly_and_an_unknown_one_too() {
-    let meta: Meta = serde_json::from_str("{}").unwrap();
-    assert_eq!(meta.channel.unwrap_or_default(), Channel::Nightly);
-    let meta: Meta = serde_json::from_str(r#"{"channel":"stable","group":"g"}"#).unwrap();
-    assert_eq!(meta.channel, Some(Channel::Stable));
-    let meta: Meta = serde_json::from_str(r#"{"channel":"beta","group":"g"}"#).unwrap();
-    assert_eq!((meta.channel, meta.group.as_deref()), (None, Some("g")));
+fn legacy_selection_preserves_the_build_played_and_latest_follows_nightlies_after_migration() {
+    let root = tempfile::tempdir().unwrap();
+    let (game, data) = (root.path().join("game"), root.path().join("launcher"));
+    fs::create_dir_all(game.join(OWN).join("family")).unwrap();
+    put(
+        &data.join(FILE),
+        r#"{"instances":{"family":{"channel":"stable","group":"g"},"horizon":{"channel":"beta"}}}"#,
+    );
+    let installed = [NOV_22, "v0.2.97"].map(String::from);
+    let legacy = r#"{"selected":"v0.2.97","following":null}"#;
+    let migrate = || {
+        let mut settings = backend::Settings::parse(legacy);
+        absorb_held_selection_in(&game, &data, &installed, &mut settings).unwrap();
+        settings
+    };
+    migrate();
+    // Interrupted before writing settings. Another save must keep enough to retry.
+    edit_in(&game, &data, "family", |m| m.name = Some("Family".into())).unwrap();
+    let migrated = migrate();
+    migrate_legacy_channels(&data, &installed, migrated.selected.as_deref()).unwrap();
+    let all = list_in(&game, &data);
+    assert_eq!(
+        find_in(&all, DEFAULT).unwrap().version.as_deref(),
+        Some("v0.2.97")
+    );
+    let family = find_in(&all, "family").unwrap();
+    assert_eq!(family.group.as_deref(), Some("g"));
+    assert_eq!(family.version, None);
+    assert_eq!(
+        family.installed_version(&installed, None).as_deref(),
+        Some(NOV_22)
+    );
+    let saved: serde_json::Value =
+        serde_json::from_slice(&fs::read(data.join(FILE)).unwrap()).unwrap();
+    assert!(saved["instances"]["family"].get("channel").is_none());
+}
+
+#[test]
+fn existing_instance_channels_migrate_even_after_global_selection_was_absorbed() {
+    if ran_in_fresh_home(
+        "instances::tests::existing_instance_channels_migrate_even_after_global_selection_was_absorbed",
+        "HORIZON_TEST_INSTANCE_CHANNELS",
+    ) {
+        return;
+    }
+    let data = backend::data_dir();
+    let settings = data.join("settings.json");
+    let store = data.join(FILE);
+    let versions = backend::versions_dir();
+    let home = backend::game_home();
+    for id in ["pinned", "held", "latest"] {
+        fs::create_dir_all(home.join(OWN).join(id)).unwrap();
+    }
+    let world = home.join("saves/Family/level.dat");
+    put(&world, "existing world");
+    let original = format!(r#"{{"instance_versions_migrated":true,"selected":"{NOV_22}"}}"#);
+    put(&settings, &original);
+    let choices = serde_json::json!({"instances": {
+        "horizon": {"channel":"stable"},
+        "pinned": {"channel":"stable", "version":"v0.2.97"},
+        "held": {"channel":"stable", "held":{"on":NOV_21}},
+        "latest": {"channel":"nightly"}
+    }})
+    .to_string();
+    put(&store, &choices);
+    // Nothing may discard the old choice if the installed list cannot be read.
+    put(&versions, "not a directory");
+    assert!(absorb_held_selection().unwrap_err().contains("versions"));
+    assert_eq!(fs::read_to_string(&store).unwrap(), choices);
+    fs::remove_file(versions).unwrap();
+    for tag in [NOV_21, NOV_22, "v0.2.97", "v0.3.0"] {
+        put(&backend::version_dir(tag).join(backend::COMPLETE), "");
+    }
+    // Cleanup between attempts must not discard the build that still needs a pin.
+    assert!(
+        protected_versions(&backend::installed(), &backend::Settings::load())
+            .unwrap()
+            .contains(&"v0.3.0".to_owned())
+    );
+    absorb_held_selection().unwrap();
+    assert_eq!(find(DEFAULT).unwrap().version.as_deref(), Some("v0.3.0"));
+    assert_eq!(find("pinned").unwrap().version.as_deref(), Some("v0.2.97"));
+    let held = find("held").unwrap();
+    assert_eq!(held.version, None);
+    assert_eq!(
+        held.installed_version(&backend::installed(), None)
+            .as_deref(),
+        Some(NOV_21)
+    );
+    assert_eq!(find("latest").unwrap().version, None);
+    assert_eq!(fs::read_to_string(&world).unwrap(), "existing world");
+    assert_eq!(fs::read_to_string(settings).unwrap(), original);
+    // Once the player opts back into Latest, another launch must not repin the release.
+    edit(DEFAULT, |m| m.version = None).unwrap();
+    absorb_held_selection().unwrap();
+    assert_eq!(find(DEFAULT).unwrap().version, None);
+}
+
+#[test]
+fn legacy_release_becomes_a_pin_when_latest_is_a_nightly() {
+    let root = tempfile::tempdir().unwrap();
+    let (game, data) = (root.path().join("game"), root.path().join("launcher"));
+    put(
+        &data.join(FILE),
+        r#"{"instances":{"horizon":{"channel":"stable"}}}"#,
+    );
+    let installed = [NOV_22, "v0.3.0"].map(String::from);
+    let mut settings = backend::Settings::parse(&format!(r#"{{"selected":"{NOV_22}"}}"#));
+    absorb_held_selection_in(&game, &data, &installed, &mut settings).unwrap();
+    assert_eq!(list_in(&game, &data)[0].version.as_deref(), Some("v0.3.0"));
 }
 
 /// An instance pinned to a version that is gone keeps its pin: Play refuses rather than open its
@@ -1794,7 +2007,6 @@ fn a_pinned_version_that_is_gone_stays_unresolved() {
         icon: None,
         group: None,
         version: version.map(String::from),
-        channel: Channel::default(),
         held: Default::default(),
         native_profile: crate::native_mods::Profile::Optimized,
         played: Duration::ZERO,
@@ -2011,4 +2223,24 @@ fn copied_registry_packs_and_a_manual_port_keep_their_pins() {
     }
     assert!(store.instances.is_empty());
     fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn duplicating_a_busy_instance_refuses_without_waiting_for_its_mods() {
+    let root = tempfile::tempdir().unwrap();
+    let (home, data) = (root.path().join("home"), root.path().join("data"));
+    let source = create_in(&home, &data, "Source", None, None).unwrap();
+    let duplicate = || create_in(&home, &data, "Copy", Some(&source), None);
+    std::thread::scope(|scope| {
+        let guard = crate::browser::lock_home(&source.home).unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        scope.spawn(move || {
+            let _ = send.send(duplicate());
+        });
+        let result = receive.recv_timeout(Duration::from_secs(5));
+        drop(guard);
+        assert!(result.unwrap().is_err());
+    });
+    assert!(!list_in(&home, &data).iter().any(|i| i.name == "Copy"));
+    assert_eq!(duplicate().unwrap().name, "Copy");
 }

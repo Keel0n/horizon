@@ -188,6 +188,14 @@ impl Endpoint {
         Ok(Self(Some(Stream(unsafe { File::from_raw_handle(handle) }))))
     }
     pub fn accept(&mut self, deadline: Instant) -> io::Result<Stream> {
+        self.accept_while(deadline, || Ok(()))
+    }
+    /// [`Self::accept`], which also gives up with `waiting`'s error, asked while nobody connects.
+    pub fn accept_while(
+        &mut self,
+        deadline: Instant,
+        mut waiting: impl FnMut() -> io::Result<()>,
+    ) -> io::Result<Stream> {
         let stream = self.0.take().ok_or(io::ErrorKind::NotConnected)?;
         loop {
             check_deadline(deadline)?;
@@ -206,6 +214,7 @@ impl Endpoint {
             {
                 return Err(error);
             }
+            waiting()?;
             pause(deadline)?;
         }
     }

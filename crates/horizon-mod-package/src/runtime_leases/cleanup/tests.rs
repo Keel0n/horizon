@@ -3,7 +3,7 @@ use super::*;
 use crate::runtime_leases::isolated_test as isolated;
 
 fn setup() -> (tempfile::TempDir, Arc<Registry>) {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::runtime_leases::real_tempdir();
     let registry = Registry::with_release(root.path(), Release::Unlock).unwrap();
     (root, registry)
 }

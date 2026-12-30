@@ -1,0 +1,68 @@
+{
+  "files": [
+    {
+      "path": "AGENTS.md",
+      "description": "The repository's rules, including which tests to ask for"
+    },
+    {
+      "path": "CONTRIBUTING.md",
+      "description": "Vanilla first, then better, and when a change doesn't have to be 1:1"
+    },
+    {
+      "path": "docs/layers.md",
+      "description": "Which layer may use which",
+      "scope": [
+        "crates/**"
+      ]
+    },
+    {
+      "path": "docs/server-levels.md",
+      "description": "How the server holds and saves its levels",
+      "scope": [
+        "crates/horizon-client/**",
+        "crates/horizon-server/**",
+        "crates/horizon-world/**"
+      ]
+    },
+    {
+      "path": "docs/world-data.md",
+      "description": "World storage and the upgrades of older worlds",
+      "scope": [
+        "crates/horizon-world/**",
+        "crates/horizon-chunk-*/**"
+      ]
+    },
+    {
+      "path": "docs/api/stability.md",
+      "description": "What a mod built against an older API may rely on",
+      "scope": [
+        "crates/horizon-mod-*/**"
+      ]
+    },
+    {
+      "path": "docs/design-system.md",
+      "description": "How the UI looks and behaves",
+      "scope": [
+        "crates/horizon-client/**",
+        "crates/horizon-client-render/**",
+        "launcher/**"
+      ]
+    },
+    {
+      "path": "docs/hdr-passes.md",
+      "description": "What a render pass must keep with HDR",
+      "scope": [
+        "crates/horizon-client-render/src/gfx.rs",
+        "crates/horizon-client-render/src/gfx/**",
+        "crates/horizon-client-render/src/*.wgsl"
+      ]
+    },
+    {
+      "path": "docs/cleanroom/shader-packs-spec.md",
+      "description": "The only reference for shader pack behaviour",
+      "scope": [
+        "crates/horizon-shaders/**"
+      ]
+    }
+  ]
+}

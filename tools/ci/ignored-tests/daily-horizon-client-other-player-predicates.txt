@@ -1,0 +1,2 @@
+# A predicate on a player who is not in place reads their equipment, effects and slots (#28921).
+horizon-client game::lan_actions::guest_body::tests::other_player_predicates::another_players_equipment_effects_and_slots_are_read lib daily resources

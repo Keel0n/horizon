@@ -64,7 +64,7 @@ impl Palette {
 
 #[derive(Clone)]
 enum Run {
-    Play(String),
+    Play(String, PathBuf),
     Go(Page),
     NewInstance,
     Folder(PathBuf),
@@ -76,6 +76,21 @@ struct Command {
     label: String,
     hint: String,
     run: Run,
+}
+
+/// A row can outlive a refresh. Match its original folder and repeat the
+/// registry uniqueness check before changing selection or starting a game.
+pub(super) fn play_target<'a>(
+    list: &'a [instances::Instance],
+    id: &str,
+    work: &std::path::Path,
+) -> Option<&'a instances::Instance> {
+    let i = list.iter().find(|i| i.id == id && i.work == work)?;
+    match i.kind {
+        InstanceKind::Pack => crate::instances_page::registry_pack_on_home(list, work),
+        InstanceKind::Default | InstanceKind::Own => Some(i),
+        InstanceKind::Port => None,
+    }
 }
 
 impl Launcher {
@@ -106,11 +121,15 @@ impl Launcher {
             .map_or_else(|| "Horizon".to_owned(), |i| i.name.clone());
         let mut all = Vec::new();
         for i in &self.instances.list {
-            if matches!(i.kind, InstanceKind::Default | InstanceKind::Own) {
+            if matches!(i.kind, InstanceKind::Default | InstanceKind::Own)
+                || (i.kind == InstanceKind::Pack
+                    && crate::instances_page::registry_pack_on_home(&self.instances.list, &i.work)
+                        .is_some())
+            {
                 all.push(Command {
                     label: trf("Play {name}", &[("name", &i.name)]),
                     hint: tr("Instance").to_string(),
-                    run: Run::Play(i.id.clone()),
+                    run: Run::Play(i.id.clone(), i.work.clone()),
                 });
             }
         }
@@ -165,15 +184,14 @@ impl Launcher {
     fn palette_run(&mut self, run: Run, window: &mut Window, cx: &mut Context<Self>) {
         self.palette_close(window, cx);
         match run {
-            Run::Play(id) => {
-                let Some(instance) = self.instances.list.iter().find(|i| i.id == id).cloned()
-                else {
+            Run::Play(id, work) => {
+                let Some(instance) = play_target(&self.instances.list, &id, &work).cloned() else {
                     return;
                 };
                 self.select_instance(&instance);
                 self.go(Page::Play);
                 // Play only when the Play button would; otherwise the page says what it needs.
-                let running = self.client.is_some() || self.starting_client.is_some();
+                let running = self.selected_game_busy();
                 let prepared = self.selected().is_some_and(|t| backend::is_prepared(t));
                 if instance.java.is_some() || starts_now(prepared, self.preparing, running) {
                     self.play();
@@ -336,41 +354,44 @@ impl Launcher {
             .max_h(px(h * 0.5))
             .overflow_y_scroll();
         for (i, (c, run)) in list.into_iter().zip(runs).enumerate() {
-            rows = rows.child(
-                div()
-                    .id(("palette-row", i))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(16.))
-                    .h(px(44.))
-                    .px(px(12.))
-                    .rounded(px(12.))
-                    .when(i == index, |d| d.bg(white(0.1)))
-                    .cursor_pointer()
-                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                        if let (true, Some(p)) = (*hovered, this.palette.as_mut()) {
-                            if p.index != i {
-                                p.index = i;
-                                cx.notify();
-                            }
+            let name = c.label.clone();
+            let row = div()
+                .id(("palette-row", i))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(16.))
+                .h(px(44.))
+                .px(px(12.))
+                .rounded(px(12.))
+                .when(i == index, |d| d.bg(white(0.1)))
+                .cursor_pointer()
+                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                    if let (true, Some(p)) = (*hovered, this.palette.as_mut()) {
+                        if p.index != i {
+                            p.index = i;
+                            cx.notify();
                         }
-                    }))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.palette_run(run.clone(), window, cx);
-                        cx.notify();
-                    }))
-                    .child(
-                        ui::text(14., FontWeight::NORMAL, ink::FULL)
-                            .min_w_0()
-                            .truncate()
-                            .child(c.label),
-                    )
-                    .child(
-                        ui::text(13., FontWeight::NORMAL, 0.5)
-                            .flex_none()
-                            .child(c.hint),
-                    ),
+                    }
+                }))
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.palette_run(run.clone(), window, cx);
+                    cx.notify();
+                }))
+                .child(
+                    ui::text(14., FontWeight::NORMAL, ink::FULL)
+                        .min_w_0()
+                        .truncate()
+                        .child(c.label),
+                )
+                .child(
+                    ui::text(13., FontWeight::NORMAL, 0.5)
+                        .flex_none()
+                        .child(c.hint),
+                );
+            rows = rows.child(
+                crate::a11y::control(format!("palette-row-{i}"), row, gpui::Role::ListItem, name)
+                    .aria_selected(i == index),
             );
         }
         if empty {
@@ -382,6 +403,7 @@ impl Launcher {
             );
         }
 
+        let rows = crate::a11y::list("palette-list", rows, tr("Search commands"));
         // The card is glass over the dimmed launcher (`hzl-glass` over the scrim): its piece of
         // the scene under the same dimming, and the plates' 6 % white.
         let card = ui::dialog_plate(20.)
@@ -398,6 +420,7 @@ impl Launcher {
                     .child(crate::pad_nav::viewport_scope(rows)),
             )
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        let card = crate::a11y::dialog("palette", card, tr("Search commands"));
         Some(
             div()
                 .id("palette-scrim")

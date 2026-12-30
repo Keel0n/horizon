@@ -22,13 +22,17 @@ impl Game<'_> {
             yaw: self.yaw,
             pitch: self.pitch,
         }));
-        let Some(info) = self.items().get(&held.item).cloned() else {
+        let Some(mut info) = self.items().get(&held.item).cloned() else {
             return false;
         };
+        // Item.use reads the stack, not its item: a consumable the server gave it or took
+        // from it decides whether a use starts and whether the click ends here.
+        info.consumable = self.consumable(&held);
         // Item.use of an item with none (a fire charge in the air) passes on this client,
         // so a stack the server then sends replaces the held one.
         let gliding = self.player.as_ref().is_some_and(|p| p.fall_flying);
-        let unpredicted = !use_ends_click(&info, gliding);
+        let fluid_placement = info.block.is_some() && self.places_on_fluid(&held);
+        let unpredicted = !fluid_placement && !use_ends_click(&info, gliding);
         if let Some(r) = self.remote.as_mut() {
             r.unpredicted_use[hand_id(hand) as usize] = unpredicted;
         }
@@ -41,19 +45,38 @@ impl Game<'_> {
         if let Some(handled) = self.client_item_interaction(hand, &held) {
             return handled;
         }
+        // PlaceOnFluidBlockItem.use calls BlockItem.useOn directly on its
+        // SOURCE_ONLY hit. A miss falls through to Item.use.
+        if fluid_placement && let Some(hit) = self.with_hand(hand, |g| g.fluid_placement_hit()) {
+            return self.with_player_block_edit(|g| {
+                let Some(placed) = g.preview_block_placement(&hit, &held) else {
+                    if let Some(r) = g.remote.as_mut() {
+                        r.placing = None;
+                    }
+                    return g.with_hand(hand, |g| g.start_eating(&info));
+                };
+                g.predict_held_block(hand, &held, &placed, seq);
+                if g.use_duration(&held) <= 0 {
+                    g.with_hand(hand, |g| g.apply_after_use_components(&held));
+                }
+                true
+            });
+        }
         // a mod's item used over time starts here too, as the server starts it.
         if self.with_hand(hand, |g| g.start_mod_use(&held)) {
             return true;
         }
         // Item.use: Equippable.swapWithEquipmentSlot runs on this client too, so
         // the armor slot and the hand change at once (the server confirms).
-        if crate::game::armor_stands::hand_equip_slot(
-            &held,
-            self.items(),
-            &world_stations!(self).enchantments.entity_tags,
-            self.remote.as_ref().map(|r| &*r.builtin),
-        )
-        .is_some()
+        // Consumable.startConsuming owns the result even when a full player cannot eat.
+        if info.consumable.is_none()
+            && crate::game::armor_stands::hand_equip_slot(
+                &held,
+                self.items(),
+                &world_stations!(self).enchantments.entity_tags,
+                self.remote.as_ref().map(|r| &*r.builtin),
+            )
+            .is_some()
             && let Some(ends) = self.with_hand(hand, |g| g.equip_use(&held))
         {
             return ends;
@@ -153,7 +176,7 @@ impl Game<'_> {
         // (InteractionResult.FAIL): startUseItem tries the other hand, and
         // no cooldown or use animation starts.
         let eating = self.with_hand(hand, |g| g.start_eating(&info));
-        if info.food.is_some() && !eating {
+        if info.consumable.is_some() && !eating {
             return false;
         }
         // A bucket, a glass bottle or a boat with nothing to fill, empty or
@@ -166,7 +189,8 @@ impl Game<'_> {
         // of an item with no use time, and the server's
         // ClientboundCooldownPacket confirms it; one held in use starts it at
         // finishUsingItem (remote_complete_using).
-        if !info.consumable.as_ref().is_some_and(|c| c.ticks() > 0) {
+        // A use that passes starts none.
+        if use_ends_click(&info, gliding) && self.use_duration(&held) <= 0 {
             self.apply_use_cooldown(&held);
         }
         if self.with_hand(hand, |g| g.remote_use_book(&held)) {

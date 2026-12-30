@@ -71,7 +71,7 @@ use std::{
 const HELP: &str = "\
 horizon-bots: load-test bots for a Minecraft Java Edition 26.4.1 server (offline mode, creative)
 
-  --server HOST:PORT     default 127.0.0.1:25565
+  --server HOST:PORT     default 127.0.0.1:25565; an IPv6 host in brackets, [::1]:25565
   --bots N               default 10
   --behaviour B          idle, hotbar, walk, explore, fight, build or mixed (60 % walk, 20 % explore, 20 % idle);
                          default mixed.
@@ -112,6 +112,10 @@ horizon-bots: load-test bots for a Minecraft Java Edition 26.4.1 server (offline
   --attack-rounds N      stop after N rounds of attacks (each hits every target seen so far once);
                          default no limit
   --no-swing             attack without swinging (a kill aura hiding its swing, for the anticheat's tests)
+  --clicks N             swing at the air N times a second, as steadily as whole client ticks allow
+                         (an autoclicker, for the anticheat's tests); default 0, never
+  --click-jitter F       spread the time between two of those clicks by F of it, as a hand does
+                         (0.15: 15 %); default 0
   --reconnect            join again when the connection is lost (a server restart), until the run ends; prints a
                          JSON line when a bot is back in play (\"ready\": it holds every chunk round it) and when it
                          stops being so (\"lost\"), each with the wall-clock time (unix_ms)
@@ -250,6 +254,9 @@ struct Options {
     attack_after: f64,
     attack_rounds: u32,
     no_swing: bool,
+    /// --clicks and --click-jitter.
+    clicks: f64,
+    click_jitter: f64,
     /// --crits: fight bots alternate jumped critical hits and sweeps at a sword's cooldown.
     crits: bool,
     flood: usize,
@@ -297,6 +304,27 @@ struct Options {
     far_dump: Option<String>,
 }
 
+/// `--server`'s host and port: `HOST`, `HOST:PORT`, `[IPV6]:PORT` or an IPv6 address alone. `::1:25565`
+/// is no IPv6 address, so its last part is a port; `::1:2555` is one, so a port needs `[::1]:2555`.
+fn server_address(text: &str) -> Option<(String, u16)> {
+    if !text.starts_with('[')
+        && text.parse::<std::net::Ipv6Addr>().is_err()
+        && let Some((host, port)) = text.rsplit_once(':')
+    {
+        return Some((host.to_owned(), port.parse().ok()?));
+    }
+    horizon_protocol::server_status::split_address(text)
+}
+
+/// The address as `--server` takes it.
+fn address_text(host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
 fn options(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     let mut o = Options {
         host: "127.0.0.1".into(),
@@ -316,6 +344,8 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
         attack_after: 5.0,
         attack_rounds: u32::MAX,
         no_swing: false,
+        clicks: 0.0,
+        click_jitter: 0.0,
         crits: false,
         flood: 100,
         chat_every: 0,
@@ -393,11 +423,14 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
         }
         let value = args.next().ok_or(format!("{arg} needs a value"))?;
         let number = |what: &str| format!("{arg} needs {what}, not {value:?}");
+        // A comparison with NaN is never true: what waits for it would never start, without a word.
+        let from_zero = |what: &str| match value.parse::<f64>() {
+            Ok(n) if n.is_finite() && n >= 0.0 => Ok(n),
+            _ => Err(number(what)),
+        };
         match arg.as_str() {
             "--server" => {
-                let (host, port) = value.rsplit_once(':').unwrap_or((&value, "25565"));
-                o.host = host.into();
-                o.port = port.parse().map_err(|_| number("a port"))?;
+                (o.host, o.port) = server_address(&value).ok_or_else(|| number("HOST:PORT"))?;
             }
             "--bots" => o.bots = value.parse().map_err(|_| number("a number"))?,
             "--behaviour" => o.behaviour = value,
@@ -416,12 +449,30 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
                 }
                 o.survive_at = Some([x, y, z]);
             }
-            "--join-every" => o.join_every = value.parse().map_err(|_| number("seconds"))?,
-            "--seconds" => o.seconds = value.parse().map_err(|_| number("seconds"))?,
-            "--view-distance" => o.view_distance = value.parse().map_err(|_| number("2 to 32"))?,
+            "--join-every" => {
+                o.join_every = value.parse().map_err(|_| number("seconds"))?;
+                if Duration::try_from_secs_f64(o.join_every).is_err() {
+                    return Err(number("0 or more finite seconds"));
+                }
+            }
+            "--seconds" => {
+                o.seconds = value.parse().map_err(|_| number("seconds"))?;
+                if o.seconds > MAX_SECONDS {
+                    return Err(number(&format!("at most {MAX_SECONDS} seconds")));
+                }
+            }
+            "--view-distance" => {
+                o.view_distance = value.parse().map_err(|_| number("2 to 32"))?;
+                if !(2..=32).contains(&o.view_distance) {
+                    return Err(number("2 to 32"));
+                }
+            }
             "--seed" => o.seed = value.parse().map_err(|_| number("a number"))?,
             "--explore-speed" => {
                 o.explore_speed = value.parse().map_err(|_| number("blocks a second"))?;
+                if !o.explore_speed.is_finite() || o.explore_speed <= 0.0 {
+                    return Err(number("positive finite blocks a second"));
+                }
             }
             "--explore-distance" => {
                 o.explore_distance = value.parse().map_err(|_| number("positive blocks"))?;
@@ -458,8 +509,10 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
             "--flood" => o.flood = value.parse().map_err(|_| number("packets a tick"))?,
             "--say-every" => o.chat_every = value.parse().map_err(|_| number("ticks"))?,
             "--attack" => o.attack = Some(value),
-            "--attack-after" => o.attack_after = value.parse().map_err(|_| number("seconds"))?,
+            "--attack-after" => o.attack_after = from_zero("0 or more finite seconds")?,
             "--attack-rounds" => o.attack_rounds = value.parse().map_err(|_| number("a number"))?,
+            "--clicks" => o.clicks = from_zero("0 or more finite clicks a second")?,
+            "--click-jitter" => o.click_jitter = from_zero("a finite share, like 0.15")?,
             "--name" => o.name = value,
             "--report" => o.report = Some(value),
             "--capture" => o.capture = Some(value),
@@ -475,7 +528,7 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
                 }
             }
             "--first-index" => o.first_index = value.parse().map_err(|_| number("a number"))?,
-            "--far-after" => o.far_after = value.parse().map_err(|_| number("seconds"))?,
+            "--far-after" => o.far_after = from_zero("0 or more finite seconds")?,
             "--far-inflight" => {
                 o.far_inflight = value.parse().map_err(|_| number("1 or more"))?;
                 if o.far_inflight == 0 {
@@ -538,7 +591,12 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
                     ));
                 }
             }
-            "--height" => o.height = value.parse().map_err(|_| number("blocks"))?,
+            "--height" => {
+                o.height = value.parse().map_err(|_| number("blocks"))?;
+                if !o.height.is_finite() {
+                    return Err(number("finite blocks"));
+                }
+            }
             "--timer" => {
                 o.timer = value.parse().map_err(|_| number("a speed, like 1.5"))?;
                 if !(o.timer >= 0.1 && o.timer <= 20.0) {
@@ -744,6 +802,8 @@ impl Random {
 /// Vanilla's bare-hand attack speed is 4 a second: a full-strength swing every 20 / 4 ticks.
 /// The farthest `--far`: what a server offers at most (`horizon-lod-distance`, 1024 chunks).
 const FAR_MAX: u32 = 1024;
+/// The longest `--seconds`: a century. The clock can't hold a time much further off.
+const MAX_SECONDS: u64 = 100 * 365 * 24 * 60 * 60;
 
 const ATTACK_COOLDOWN_TICKS: u32 = 5;
 /// How far, in blocks, a fight bot strikes (the survival entity interaction range is 3).
@@ -1838,6 +1898,7 @@ fn run_session(
     }
     let mut sequence = 0;
     let mut rounds = 0;
+    let mut clicker = Clicker::new(o.clicks, o.click_jitter);
     let mut random = Random(o.seed ^ (index as u64).wrapping_mul(0x2545_F491_4F6C_DD1D));
     let mut survival = o
         .survive_at
@@ -2147,6 +2208,11 @@ fn run_session(
                 bot.attacks.fetch_add(1, Ordering::Relaxed);
             }
         }
+        if !bot.configuring.load(Ordering::SeqCst) {
+            for _ in 0..clicker.tick(&mut random) {
+                send(play::Serverbound::Punch(Empty).encode());
+            }
+        }
         tick += 1;
         if o.far > 0 && joined.elapsed().as_secs_f64() >= o.far_after {
             let dump =
@@ -2205,6 +2271,43 @@ fn run_session(
     // A reader left running would take the next connection's bot offline.
     if (fixture || o.reconnect) && reading.join().is_err() {
         *lock(&bot.error) = Some("fixture reader panicked".into());
+    }
+}
+
+/// Clicks at the air (--clicks): the time between two of them is `period` ticks, spread by `jitter` of it.
+struct Clicker {
+    period: f64,
+    jitter: f64,
+    /// Ticks until the next click.
+    next: f64,
+}
+
+impl Clicker {
+    fn new(per_second: f64, jitter: f64) -> Self {
+        // No rate, no click: the next one never comes.
+        let period = if per_second > 0.0 {
+            20.0 / per_second
+        } else {
+            f64::INFINITY
+        };
+        Self {
+            period,
+            jitter,
+            next: period,
+        }
+    }
+
+    /// The clicks of the next client tick.
+    fn tick(&mut self, random: &mut Random) -> u32 {
+        self.next -= 1.0;
+        let mut clicks = 0;
+        while self.next < 0.0 {
+            // The sum of twelve even draws is close to a normal one, of deviation 1 round 6.
+            let spread = (0..12).map(|_| random.unit()).sum::<f64>() - 6.0;
+            self.next += (self.period * (1.0 + self.jitter * spread)).max(0.1);
+            clicks += 1;
+        }
+        clicks
     }
 }
 
@@ -2370,7 +2473,7 @@ fn main() {
         total.report()
     });
     let mut summary = json!({
-        "server": format!("{}:{}", o.host, o.port),
+        "server": address_text(&o.host, o.port),
         "bots": o.bots,
         "behaviour": o.behaviour,
         "seed": o.seed,
@@ -2456,6 +2559,81 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn server_takes_a_name_ipv4_or_ipv6_address_with_or_without_a_port() {
+        for (given, host, port) in [
+            ("127.0.0.1:25570", "127.0.0.1", 25570),
+            ("localhost", "localhost", 25565),
+            ("[::1]:25570", "::1", 25570),
+            ("[::1]", "::1", 25565),
+            ("::1", "::1", 25565),
+            ("::1:25570", "::1", 25570),
+            ("::1:2557", "::1:2557", 25565),
+        ] {
+            let o = options(["--server", given].map(str::to_owned).into_iter())
+                .unwrap_or_else(|e| panic!("{given}: {e}"));
+            assert_eq!((o.host.as_str(), o.port), (host, port), "{given}");
+            // The report's address is one `--server` takes back.
+            let text = address_text(host, port);
+            assert_eq!(server_address(&text), Some((o.host, o.port)), "{text}");
+        }
+        for bad in ["localhost:x", "[::1", "localhost:70000", ""] {
+            assert!(
+                options(["--server", bad].map(str::to_owned).into_iter()).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn times_and_speeds_a_run_cannot_use_are_refused() {
+        let one = |flag: &str, value: &str| {
+            options([flag, value].map(str::to_owned).into_iter())
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        };
+        for (flag, bad) in [
+            ("--join-every", "-1"),
+            ("--join-every", "NaN"),
+            ("--join-every", "inf"),
+            ("--join-every", "1e300"),
+            ("--seconds", "18446744073709551615"),
+            ("--explore-speed", "NaN"),
+            ("--explore-speed", "-22"),
+            ("--explore-speed", "0"),
+            ("--explore-speed", "inf"),
+            ("--view-distance", "-5"),
+            ("--view-distance", "1"),
+            ("--view-distance", "33"),
+            ("--attack-after", "NaN"),
+            ("--far-after", "-1"),
+            ("--clicks", "-12"),
+            ("--clicks", "inf"),
+            ("--click-jitter", "NaN"),
+            ("--height", "NaN"),
+        ] {
+            let error = one(flag, bad).expect_err(&format!("{flag} {bad}"));
+            assert!(error.contains(flag) && error.contains(bad), "{error}");
+        }
+        for (flag, good) in [
+            ("--join-every", "0"),
+            ("--join-every", "0.08"),
+            ("--seconds", "0"),
+            ("--seconds", "31536000"),
+            ("--explore-speed", "0.5"),
+            ("--explore-speed", "200"),
+            ("--view-distance", "2"),
+            ("--view-distance", "32"),
+            ("--attack-after", "0"),
+            ("--far-after", "1.5"),
+            ("--clicks", "0"),
+            ("--click-jitter", "0.15"),
+            ("--height", "-3.5"),
+        ] {
+            one(flag, good).unwrap_or_else(|e| panic!("{flag} {good}: {e}"));
+        }
+    }
 
     #[test]
     fn a_reconnecting_bot_dials_again_after_the_server_drops_it() {
@@ -2590,20 +2768,19 @@ mod tests {
         }
     }
 
-    /// Exercise the production reader over framed connections. Pings are barriers
-    /// so extra ACKs are observable without sleeps or timing guesses.
-    fn check_chunk_acks(ack_rate: Option<f32>, brand: Option<&str>) {
-        let brand = brand.map(str::to_owned);
-        let as_game = brand.as_deref() == Some("horizon");
+    fn local_reader(
+        bot: Arc<Bot>,
+        ack_rate: Option<f32>,
+        brand: Option<String>,
+    ) -> (Connection, thread::JoinHandle<()>) {
         use horizon_protocol::connection::Pipe;
         let (client, server) = Pipe::pair();
         let (reader, writer) = Connection::local(client).split();
-        let mut server = Connection::local(server);
+        let server = Connection::local(server);
         server
             .reader
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
-        let bot = Arc::new(Bot::default());
         bot.online.store(true, Ordering::SeqCst);
         let handle = thread::spawn(move || {
             read(
@@ -2616,6 +2793,15 @@ mod tests {
                 brand,
             )
         });
+        (server, handle)
+    }
+
+    /// Exercise the production reader over framed connections. Pings are barriers
+    /// so extra ACKs are observable without sleeps or timing guesses.
+    fn check_chunk_acks(ack_rate: Option<f32>, brand: Option<&str>) {
+        let brand = brand.map(str::to_owned);
+        let as_game = brand.as_deref() == Some("horizon");
+        let (mut server, handle) = local_reader(Arc::new(Bot::default()), ack_rate, brand);
         for (nonce, size) in [0, 1, 5].into_iter().enumerate() {
             server
                 .send(&raw(ids::play::clientbound::CHUNK_BATCH_START, |_| {}))
@@ -2687,28 +2873,8 @@ mod tests {
     /// A death (SetHealth 0) is answered with a respawn request (ClientCommand action 0); health above 0 is not.
     #[test]
     fn a_bot_respawns_when_its_health_reaches_zero() {
-        use horizon_protocol::connection::Pipe;
-        let (client, server) = Pipe::pair();
-        let (reader, writer) = Connection::local(client).split();
-        let mut server = Connection::local(server);
-        server
-            .reader
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        let bot = Arc::new(Bot::default());
-        bot.online.store(true, Ordering::SeqCst);
-        let watched = bot.clone();
-        let handle = thread::spawn(move || {
-            read(
-                reader,
-                Arc::new(Mutex::new(writer)),
-                bot,
-                false,
-                None,
-                None,
-                None,
-            )
-        });
+        let watched = Arc::new(Bot::default());
+        let (mut server, handle) = local_reader(Arc::clone(&watched), None, None);
         let set_health = |health: f32| {
             play::Clientbound::SetHealth(play::SetHealth {
                 health,
@@ -2986,5 +3152,18 @@ mod tests {
         counters.bytes_out.store(56, Ordering::Relaxed);
         lock(&bot.counters).push(counters);
         assert_eq!((bot.bytes_in(), bot.bytes_out()), (1234, 56));
+    }
+
+    /// --clicks: a steady row keeps its rate to the click, a jittered one keeps it on average, none is none.
+    #[test]
+    fn the_clicker_keeps_its_rate() {
+        let clicks = |rate, jitter| {
+            let mut random = Random(7);
+            let mut clicker = Clicker::new(rate, jitter);
+            (0..2000).map(|_| clicker.tick(&mut random)).sum::<u32>()
+        };
+        assert_eq!(clicks(0.0, 0.0), 0);
+        assert!((1299..=1300).contains(&clicks(13.0, 0.0)));
+        assert!((1260..=1340).contains(&clicks(13.0, 0.15)));
     }
 }

@@ -118,6 +118,9 @@ pub struct Hook {
     /// unwinds is switched off for this hook for the session, and the outputs it had written roll
     /// back to what the game requested (arismoko/horizon#2414 ruling).
     pub isolate: bool,
+    /// A cancel Part hook that asks each Part alone: what one that answers `Flow::Continue`
+    /// changed is undone before the next is asked.
+    pub undo_declined: bool,
     pub scope: Option<PartScope>,
     /// Optional Part trait (`"item"`) that shares this plain global `cancel` hook's `HookId`
     /// when the dispatch key varies by phase.
@@ -142,6 +145,8 @@ pub struct Hook {
     /// and its `HookId` are then known by that name too. If that is the name of a hook that is
     /// still here, this one replaces it: a mod that has both hears this one only.
     pub wire: Option<String>,
+    /// Prefer this subscription over the named hook without changing either wire name.
+    pub replaces: Option<String>,
 }
 
 /// A drawing surface of the game's that drawing hooks get as a trait object (the catalog's
@@ -271,6 +276,7 @@ struct HookEntry {
     prepared: Option<String>,
     stack_count: Option<StackCount>,
     wire: Option<String>,
+    replaces: Option<String>,
     neoforge: Option<serde_json::Value>,
     fabric: Option<serde_json::Value>,
     paper: Option<serde_json::Value>,
@@ -288,6 +294,7 @@ struct ModApiEntry {
     owner: Option<String>,
     collect_validator: Option<String>,
     isolate: Option<bool>,
+    undo_declined: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -385,6 +392,15 @@ impl Hook {
                 error: "isolate is for a global cancel hook".into(),
             });
         }
+        let undo_declined = api.undo_declined.unwrap_or(false);
+        if undo_declined
+            && (api.contract != Contract::Cancel || scope.is_none() || entry.side != Side::Server)
+        {
+            return Err(CatalogError::InvalidHook {
+                hook: name.clone(),
+                error: "undo_declined is for a server cancel hook of a Part".into(),
+            });
+        }
         if let Some(part) = api.part
             && (part != PartKind::Item
                 || api.contract != Contract::Cancel
@@ -416,6 +432,7 @@ impl Hook {
             owner: api.owner,
             collect_validator: api.collect_validator,
             isolate,
+            undo_declined,
             scope,
             part: api.part,
             host: entry.host,
@@ -427,6 +444,7 @@ impl Hook {
             prepared: entry.prepared,
             stack_count: entry.stack_count,
             wire: entry.wire,
+            replaces: entry.replaces,
         })
     }
 }
@@ -676,6 +694,7 @@ impl Declared {
                             "owner",
                             "collect_validator",
                             "isolate",
+                            "undo_declined",
                         ] {
                             if let Some(value) = entry.remove(key) {
                                 api.insert(key.into(), value);
@@ -744,7 +763,23 @@ impl Catalog {
                 Ok((path.display().to_string(), text))
             })
             .collect::<Result<Vec<_>, CatalogError>>()?;
-        Self::parse(&files)
+        let catalog = Self::parse(&files)?;
+        // A single declaration file may be parsed alone by source tooling.
+        // Resolve cross-file subscription preferences only in the full catalog.
+        for hook in &catalog.hooks {
+            if let Some(old) = &hook.replaces
+                && (hook.wire.is_some()
+                    || old == &hook.name
+                    || !catalog.hooks.iter().any(|other| &other.name == old))
+            {
+                return Err(CatalogError::InvalidHook {
+                    hook: hook.name.clone(),
+                    error: "replaces needs another existing hook and cannot rename the wire call"
+                        .into(),
+                });
+            }
+        }
+        Ok(catalog)
     }
 
     pub(crate) fn modules(dir: &Path) -> Result<Vec<String>, CatalogError> {
@@ -873,6 +908,7 @@ impl Hook {
             owner: None,
             collect_validator: None,
             isolate: false,
+            undo_declined: false,
             scope: None,
             part: None,
             host: None,
@@ -884,6 +920,7 @@ impl Hook {
             prepared: None,
             stack_count: None,
             wire: None,
+            replaces: None,
         }
     }
 }
@@ -928,12 +965,6 @@ mod tests {
         let can_eat = find("can_eat");
         assert_eq!(can_eat.contract, Contract::Replace);
         assert_eq!(can_eat.out.as_deref(), Some("can_eat"));
-        assert!(
-            catalog
-                .hooks
-                .iter()
-                .any(|h| h.contract == Contract::Replace)
-        );
         assert!(!catalog.draw_contexts.is_empty());
     }
 
@@ -1339,6 +1370,28 @@ mod stack_count_tests {
         )
         .unwrap();
         assert_eq!(catalog.hooks[0].stack_count, Some(StackCount::Trim));
+    }
+
+    #[test]
+    fn undo_declined_requires_a_server_cancel_hook_of_a_part() {
+        let parse = |arguments: &str| {
+            let declaration = format!(
+                "trait Hooks {{ /// Doc.\n#[hook({arguments}, undo_declined=true)] fn asked(); }}"
+            );
+            Catalog::parse(&[("test.rs".into(), declaration)])
+        };
+        let ok = parse(
+            r#"side="server", contract="cancel", out="handled", scope="block_entity", key="entity""#,
+        )
+        .unwrap();
+        assert!(ok.hooks[0].undo_declined);
+        for bad in [
+            r#"side="server", contract="cancel", out="handled""#,
+            r#"side="client", contract="cancel", out="handled", scope="block_entity", key="entity""#,
+            r#"side="server", contract="replace", out="handled", scope="block_entity", key="entity""#,
+        ] {
+            assert!(parse(bad).is_err(), "expected error for {bad}");
+        }
     }
 
     #[test]

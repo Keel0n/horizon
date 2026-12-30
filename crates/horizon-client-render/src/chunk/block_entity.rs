@@ -206,7 +206,7 @@ pub struct Skull {
 /// with the `skins/<sha1>` sprite it downloads to, and the
 /// `DefaultPlayerSkin` drawn until that sprite is there (steve for a
 /// profile with no id).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Hash)]
 pub struct SkullSkin {
     pub download: Option<(String, String)>,
     /// `ResolvableProfile.nameOrId` when the profile is `Dynamic` (a name or
@@ -299,10 +299,10 @@ pub struct Jukebox {
     /// A clock a save brought back, not playing yet: `setSongWithoutPlaying`
     /// keeps the song and its clock without the sound's level event 1010.
     pub loaded_clock: bool,
-    /// The slot in the playlist container above the last queued disc came
-    /// from (26.4 jukebox playlists). Not saved: a reload starts from the
-    /// container's first slot.
-    pub playlist_slot: Option<usize>,
+    /// `JukeboxBlockEntity.playlistPosition`: the slot in the playlist
+    /// container above the last queued disc came from, saved as
+    /// `playlist_position` whatever number a command gave it.
+    pub playlist_slot: Option<i32>,
 }
 impl Jukebox {
     /// `JukeboxBlockEntity.getTheItem`: the disc it holds.

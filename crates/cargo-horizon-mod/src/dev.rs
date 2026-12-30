@@ -73,6 +73,66 @@ pub(crate) struct NativeProject {
     pub(crate) route: NativeRoute,
 }
 
+/// The first crate of the mod, reached by path from the one in `dir` with the manifest `cargo`,
+/// that would run a build script: it runs on the builder's computer like the root's.
+fn local_build_script(dir: &Path, cargo: &toml::Table) -> Option<PathBuf> {
+    // The SDK's crates: the only folder the staged copy of the mod leaves to the SDK.
+    let sdk = dir.join(".horizon").canonicalize().ok();
+    // `dependency = { workspace = true }` takes its path from here, relative to the root.
+    let inherited = cargo
+        .get("workspace")
+        .and_then(|workspace| workspace.get("dependencies"))
+        .and_then(toml::Value::as_table)
+        .into_iter()
+        .flat_map(|deps| deps.values())
+        .filter_map(|dependency| Some(dir.join(dependency.get("path")?.as_str()?)));
+    let mut inherited: Vec<PathBuf> = inherited.collect();
+    let mut todo = vec![(dir.to_owned(), cargo.clone())];
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some((from, manifest)) = todo.pop() {
+        let mut paths = std::mem::take(&mut inherited);
+        let targets = manifest
+            .get("target")
+            .and_then(toml::Value::as_table)
+            .into_iter()
+            .flat_map(|targets| targets.values())
+            .filter_map(toml::Value::as_table);
+        for table in std::iter::once(&manifest).chain(targets) {
+            let deps = ["dependencies", "dev-dependencies", "build-dependencies"]
+                .iter()
+                .filter_map(|kind| table.get(*kind).and_then(toml::Value::as_table));
+            paths.extend(
+                deps.flat_map(|deps| deps.values())
+                    .filter_map(|dependency| Some(from.join(dependency.get("path")?.as_str()?))),
+            );
+        }
+        for local in paths {
+            // A folder outside the mod is refused where the dependencies are staged.
+            let Ok(real) = local.canonicalize() else {
+                continue;
+            };
+            if sdk.as_ref().is_some_and(|sdk| real.starts_with(sdk)) || !seen.insert(real) {
+                continue;
+            }
+            let Some(manifest) = fs::read_to_string(local.join("Cargo.toml"))
+                .ok()
+                .and_then(|text| text.parse::<toml::Table>().ok())
+            else {
+                continue;
+            };
+            let build = manifest.get("package").and_then(|p| p.get("build"));
+            if build.is_some_and(|v| v.as_bool() != Some(false))
+                || (build.and_then(toml::Value::as_bool) != Some(false)
+                    && local.join("build.rs").is_file())
+            {
+                return Some(local);
+            }
+            todo.push((local, manifest));
+        }
+    }
+    None
+}
+
 impl NativeProject {
     pub(crate) fn read(dir: &Path) -> Result<Self, String> {
         let package = Package::read(dir)?;
@@ -117,6 +177,13 @@ impl NativeProject {
         if has_script {
             return Err(format!(
                 "E_NATIVE_BUILD_SCRIPT: {mod_id} has a build script; remove it and ship generated source in the mod"
+            ));
+        }
+
+        if let Some(local) = local_build_script(dir, &cargo) {
+            return Err(format!(
+                "E_NATIVE_BUILD_SCRIPT: {mod_id}'s crate {} has a build script; remove it and ship generated source in the mod",
+                local.display()
             ));
         }
 
@@ -412,6 +479,23 @@ pub(crate) struct BuiltNative {
     pub(crate) log_path: PathBuf,
     pub(crate) runtime_libraries: Vec<PathBuf>,
     pub(crate) game_binary: PathBuf,
+    // Keep the published library stable until `run` has taken its copy.
+    _publication: std::sync::Arc<fs::File>,
+}
+
+fn native_lock(dir: &Path, name: &str) -> Result<fs::File, String> {
+    fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let path = dir.join(name);
+    let file = fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    file.lock()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(file)
 }
 
 /// Compile the native mod in `dir` against its pinned prebuilt SDK.
@@ -433,9 +517,11 @@ pub(crate) fn build_native(dir: &Path) -> Result<BuiltNative, String> {
     let identity = read_identity(&slices.runtime)?;
     check_identity(&identity, &project.commit, &toolchain)?;
 
-    let out_dir = dir
-        .join("target/horizon-mod/native")
-        .join(&project.commit[..12.min(project.commit.len())]);
+    // Both routes publish the same library and log. Cargo also reuses its target, SDK
+    // merge and wrapper plan, and may initialize the project-wide Cargo.lock.
+    let native = dir.join("target/horizon-mod/native");
+    let publication = native_lock(&native, "build.lock")?;
+    let out_dir = native.join(&project.commit[..12.min(project.commit.len())]);
     fs::create_dir_all(&out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
     let log_path = out_dir.join("build.log");
 
@@ -449,18 +535,22 @@ pub(crate) fn build_native(dir: &Path) -> Result<BuiltNative, String> {
         &toolchain.release,
     );
 
+    let stage = NativeStage::new(&project, &out_dir, &entry)?;
     let library_path = match project.route {
-        NativeRoute::Api => compile_api(
-            &project,
-            &toolchain,
-            &slices,
-            &out_dir,
-            &log_path,
-            &entry,
-            &identity.commit,
-        )?,
+        NativeRoute::Api => {
+            let fingerprint = compute_source_fingerprint(&identity.commit, &entry, &stage.root)?;
+            compile_api(
+                &project,
+                &toolchain,
+                &slices,
+                &out_dir,
+                &log_path,
+                &stage,
+                &fingerprint,
+            )?
+        }
         NativeRoute::Registry => compile_registry(
-            &project, &toolchain, &slices, &identity, &out_dir, &log_path, &entry,
+            &project, &toolchain, &slices, &identity, &out_dir, &log_path, &stage,
         )?,
     };
 
@@ -469,13 +559,14 @@ pub(crate) fn build_native(dir: &Path) -> Result<BuiltNative, String> {
 
     Ok(BuiltNative {
         id: project.manifest.id,
-        version: project.manifest.version.to_string(),
+        version: project.manifest.version,
         commit: identity.commit,
         rustc_version: toolchain.release,
         library_path,
         log_path,
         runtime_libraries,
         game_binary,
+        _publication: publication.into(),
     })
 }
 
@@ -638,34 +729,70 @@ pub(crate) fn api_rustc_args(
     args
 }
 
+struct NativeStage {
+    work: tempfile::TempDir,
+    root: PathBuf,
+    source: PathBuf,
+}
+
+impl NativeStage {
+    fn new(project: &NativeProject, out_dir: &Path, entry: &str) -> Result<Self, String> {
+        let work =
+            tempfile::tempdir_in(out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
+        let root = work.path().join(&project.manifest.id);
+        copy_mod_source(&project.root, &root)?;
+        let source = root.join(&project.lib_path);
+        let source =
+            dunce::canonicalize(&source).map_err(|e| format!("{}: {e}", source.display()))?;
+        let root = dunce::canonicalize(&root).map_err(|e| format!("{}: {e}", root.display()))?;
+        if !source.starts_with(&root) {
+            return Err(format!(
+                "{}: library source outside the staged mod",
+                project.manifest.id
+            ));
+        }
+        let mut text =
+            fs::read_to_string(&source).map_err(|e| format!("{}: {e}", source.display()))?;
+        check_no_forbid_unsafe(&text, &project.manifest.id)?;
+        fs::write(source.with_file_name("__horizon_entry.rs"), entry)
+            .map_err(|e| format!("__horizon_entry.rs: {e}"))?;
+        text.push_str(
+            "\n#[allow(unsafe_code)]\n#[path = \"__horizon_entry.rs\"] mod __horizon_entry;\n",
+        );
+        fs::write(&source, text).map_err(|e| format!("{}: {e}", source.display()))?;
+        Ok(Self { work, root, source })
+    }
+
+    /// The caller holds build.lock. Invalidate before replacing so an interrupted
+    /// publication (or switching to Cargo) can never give rustc a false cache hit.
+    fn publish(&self, library: &Path, fingerprint: Option<&str>) -> Result<(), String> {
+        let built = self.work.path().join(library.file_name().unwrap());
+        let fp_path = library.with_extension("fingerprint");
+        match fs::remove_file(&fp_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {e}", fp_path.display())),
+        }
+        fs::rename(built, library).map_err(|e| format!("{}: {e}", library.display()))?;
+        if let Some(value) = fingerprint {
+            fs::write(&fp_path, value).map_err(|e| format!("{}: {e}", fp_path.display()))?;
+        }
+        Ok(())
+    }
+}
+
 fn compile_api(
     project: &NativeProject,
     toolchain: &Toolchain,
     slices: &sdk_fetch::PrebuiltSdk,
     out_dir: &Path,
     log_path: &Path,
-    entry: &str,
-    commit: &str,
+    stage: &NativeStage,
+    fingerprint: &str,
 ) -> Result<PathBuf, String> {
-    let staged = out_dir.join("staged").join(&project.manifest.id);
-    if staged.exists() {
-        fs::remove_dir_all(&staged).map_err(|e| format!("{}: {e}", staged.display()))?;
-    }
-    copy_mod_source(&project.root, &staged)?;
-    let source = staged.join(&project.lib_path);
-    let mut root = fs::read_to_string(&source).map_err(|e| format!("{}: {e}", source.display()))?;
-    check_no_forbid_unsafe(&root, &project.manifest.id)?;
-    fs::write(source.with_file_name("__horizon_entry.rs"), entry)
-        .map_err(|e| format!("__horizon_entry.rs: {e}"))?;
-    root.push_str(
-        "\n#[allow(unsafe_code)]\n#[path = \"__horizon_entry.rs\"] mod __horizon_entry;\n",
-    );
-    fs::write(&source, &root).map_err(|e| format!("{}: {e}", source.display()))?;
-
     let library = out_dir.join(dylib_name(&project.crate_name));
-    let fingerprint = compute_source_fingerprint(commit, entry, &staged)?;
     let fp_path = library.with_extension("fingerprint");
-    if library.is_file() && fs::read_to_string(&fp_path).ok().as_deref() == Some(&fingerprint) {
+    if library.is_file() && fs::read_to_string(&fp_path).ok().as_deref() == Some(fingerprint) {
         return Ok(library);
     }
 
@@ -674,7 +801,13 @@ fn compile_api(
     let runtime_deps = slices.runtime.join("deps");
     let externs = sdk_externs(&runtime_deps, project)?;
     let search_dirs: Vec<&Path> = vec![&api_deps, &api_host, &runtime_deps, out_dir];
-    let args = api_rustc_args(project, &search_dirs, &externs, out_dir, &source);
+    let args = api_rustc_args(
+        project,
+        &search_dirs,
+        &externs,
+        stage.work.path(),
+        &stage.source,
+    );
 
     let output = Command::new(&toolchain.rustc)
         .args(&args)
@@ -689,7 +822,7 @@ fn compile_api(
             log_path.display()
         ));
     }
-    fs::write(&fp_path, &fingerprint).map_err(|e| format!("{}: {e}", fp_path.display()))?;
+    stage.publish(&library, Some(fingerprint))?;
     Ok(library)
 }
 
@@ -700,7 +833,7 @@ fn compile_registry(
     identity: &PrebuiltIdentity,
     out_dir: &Path,
     log_path: &Path,
-    entry: &str,
+    invocation: &NativeStage,
 ) -> Result<PathBuf, String> {
     let engine = slices
         .engine
@@ -712,22 +845,7 @@ fn compile_registry(
     let whole = out_dir.join("sdk-whole");
     merge_slices(&[&slices.runtime, &slices.api, engine], &whole)?;
 
-    let stage = out_dir.join("stage").join(&project.manifest.id);
-    if stage.exists() {
-        fs::remove_dir_all(&stage).map_err(|e| format!("{}: {e}", stage.display()))?;
-    }
-    copy_mod_source(&project.root, &stage)?;
-
-    let source = stage.join(&project.lib_path);
-    let mut root = fs::read_to_string(&source).map_err(|e| format!("{}: {e}", source.display()))?;
-    check_no_forbid_unsafe(&root, &project.manifest.id)?;
-    fs::write(source.with_file_name("__horizon_entry.rs"), entry)
-        .map_err(|e| format!("__horizon_entry.rs: {e}"))?;
-    root.push_str(
-        "\n#[allow(unsafe_code)]\n#[path = \"__horizon_entry.rs\"] mod __horizon_entry;\n",
-    );
-    fs::write(&source, &root).map_err(|e| format!("{}: {e}", source.display()))?;
-
+    let stage = &invocation.root;
     // Rewrite staged Cargo.toml: drop SDK path deps (injected via RUSTC_WRAPPER) and set crate-type = ["dylib"].
     let mut staged_cargo = project.cargo.clone();
     strip_sdk_dependencies(&mut staged_cargo);
@@ -775,7 +893,7 @@ fn compile_registry(
     let mut cargo = Command::new(&toolchain.cargo);
     cargo
         .arg("metadata")
-        .current_dir(&stage)
+        .current_dir(stage)
         .env("RUSTC", &toolchain.rustc);
     let package = project.cargo["package"]["name"]
         .as_str()
@@ -785,8 +903,6 @@ fn compile_registry(
     let whole_deps = whole.join("deps");
     let externs = sdk_externs(&whole_deps, project)?;
     let link_args = sibling_link_args();
-    let stage_canonical =
-        dunce::canonicalize(&stage).map_err(|e| format!("{}: {e}", stage.display()))?;
     let plan = RustcPlan {
         rustc: toolchain.rustc.clone(),
         target: toolchain.host.clone(),
@@ -794,14 +910,14 @@ fn compile_registry(
         workspace_wrapper: std::env::var_os("RUSTC_WORKSPACE_WRAPPER").map(PathBuf::from),
         search: vec![whole_deps, whole.join("host")],
         native: whole.join("native"),
-        crates: BTreeMap::from([(stage_canonical, CrateBindings { externs, link_args })]),
+        crates: BTreeMap::from([(stage.clone(), CrateBindings { externs, link_args })]),
     };
 
     let plan_path = out_dir.join("rustc-plan.json");
     let adapter = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     let target_dir = out_dir.join("cargo-target");
     let mut cmd = Command::new(&toolchain.cargo);
-    cmd.current_dir(&stage)
+    cmd.current_dir(stage)
         .args([
             "build",
             "--locked",
@@ -843,8 +959,11 @@ fn compile_registry(
             built_dylib.display()
         ));
     }
-    let out_lib = out_dir.join(dylib_name(&project.crate_name));
-    fs::copy(&built_dylib, &out_lib).map_err(|e| format!("{}: {e}", out_lib.display()))?;
+    let name = dylib_name(&project.crate_name);
+    let out_lib = out_dir.join(&name);
+    fs::copy(&built_dylib, invocation.work.path().join(name))
+        .map_err(|e| format!("{}: {e}", out_lib.display()))?;
+    invocation.publish(&out_lib, None)?;
     Ok(out_lib)
 }
 
@@ -973,6 +1092,8 @@ fn compute_source_fingerprint(commit: &str, entry: &str, staged: &Path) -> Resul
     collect_files(staged, staged, &mut files)?;
     files.sort();
     let mut hasher = Sha256::new();
+    // Older registry builds could overwrite the library without removing its API key.
+    hasher.update(b"native-publication-v2\0");
     hasher.update(commit.as_bytes());
     hasher.update(entry.as_bytes());
     for (rel, path) in files {
@@ -1152,6 +1273,10 @@ pub(crate) fn assemble_run_plan(
         fs::copy(project_dir.join(name), content_dest.join(name))
             .map_err(|e| format!("{name}: {e}"))?;
     }
+    let icon = project_dir.join("icon.png");
+    if icon.is_file() {
+        fs::copy(&icon, content_dest.join("icon.png")).map_err(|e| format!("icon.png: {e}"))?;
+    }
     for sub in ["assets", "data"] {
         let src = project_dir.join(sub);
         if src.is_dir() {
@@ -1215,6 +1340,10 @@ pub(crate) fn run_native(
     game_override: Option<&str>,
     extra: &[String],
 ) -> Result<(), crate::RunError> {
+    // Runs reuse the same game and scratch directories. A build may proceed once
+    // the game has its own library, but another run must not remove those files.
+    let _run = native_lock(&dir.join("target/horizon-mod/native"), "run.lock")
+        .map_err(crate::RunError::Build)?;
     let built = build_native(dir).map_err(crate::RunError::Build)?;
     println!("Built native library {}", built.library_path.display());
     println!("Build log: {}", built.log_path.display());
@@ -1227,6 +1356,7 @@ pub(crate) fn run_native(
         built.id,
         plan.scratch_dir.display()
     );
+    drop(built);
     let mut cmd = Command::new(&plan.program);
     cmd.args(&plan.args);
     for (k, v) in &plan.envs {

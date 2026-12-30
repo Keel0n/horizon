@@ -53,7 +53,6 @@ fn failed_enumeration_retains_known_omitted_keys() {
 #[test]
 #[cfg(unix)]
 fn unsafe_unreadable_and_non_utf8_entries_keep_their_names() {
-    use std::os::unix::ffi::OsStringExt;
     let root = root("named-refusals");
     fs::write(root.join("reader/value"), "inside").unwrap();
     fs::create_dir(root.join("reader/directory")).unwrap();
@@ -72,16 +71,21 @@ fn unsafe_unreadable_and_non_utf8_entries_keep_their_names() {
     assert_eq!(refused.len(), 2);
     assert!(refused[OsStr::new("directory")].contains("not a regular file"));
     assert!(refused[OsStr::new("dangling")].starts_with("unsafe or unreadable entry:"));
-    let invalid_key = OsString::from_vec(vec![0xff]);
-    fs::write(root.join("reader").join(&invalid_key), "invalid key").unwrap();
-    refused.clear();
-    let captured = capture_settings_with_report(&root, ["reader"], |_, key, reason| {
-        refused.insert(key.unwrap().to_owned(), reason.to_string());
-    });
-    assert!(!captured.contains_key("reader"));
-    assert_eq!(refused.len(), 4);
-    assert!(refused[&invalid_key].starts_with("package contains a non-UTF-8 key:"));
-    assert!(refused[OsStr::new("value")].starts_with("package contains a non-UTF-8 key:"));
+    // macOS refuses such a file name itself.
+    #[cfg(not(target_os = "macos"))]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let invalid_key = OsString::from_vec(vec![0xff]);
+        fs::write(root.join("reader").join(&invalid_key), "invalid key").unwrap();
+        refused.clear();
+        let captured = capture_settings_with_report(&root, ["reader"], |_, key, reason| {
+            refused.insert(key.unwrap().to_owned(), reason.to_string());
+        });
+        assert!(!captured.contains_key("reader"));
+        assert_eq!(refused.len(), 4);
+        assert!(refused[&invalid_key].starts_with("package contains a non-UTF-8 key:"));
+        assert!(refused[OsStr::new("value")].starts_with("package contains a non-UTF-8 key:"));
+    }
     std::os::unix::fs::symlink(root.join("reader"), root.join("alias")).unwrap();
     let mut scopes = Vec::new();
     let captured = capture_settings_with_report(&root, ["alias"], |mod_id, key, reason| {
@@ -111,6 +115,7 @@ fn published_loop_readers_share_one_immutable_settings_capture() {
         diagnostics.push(report.to_owned());
     });
     let game = LoopContext {
+        prediction_epoch: None,
         side: LoopSide::Server,
         snapshot: Snapshot {
             inputs: load.snapshot.inputs.clone(),

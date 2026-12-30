@@ -9,6 +9,8 @@ use wgpu_sync::{Lazy, MappedMutexGuard, Mutex, MutexGuard, RwLock};
 const CONTEXT_LOCK_TIMEOUT_SECS: u64 = 6;
 
 const EGL_CONTEXT_FLAGS_KHR: i32 = 0x30FC;
+const EGL_CONTEXT_RELEASE_BEHAVIOR_KHR: i32 = 0x2097;
+const EGL_CONTEXT_RELEASE_BEHAVIOR_NONE_KHR: i32 = 0;
 const EGL_CONTEXT_OPENGL_DEBUG_BIT_KHR: i32 = 0x0001;
 const EGL_CONTEXT_OPENGL_ROBUST_ACCESS_EXT: i32 = 0x30BF;
 const EGL_PLATFORM_WAYLAND_KHR: u32 = 0x31D8;
@@ -159,13 +161,19 @@ fn choose_config(
                     // but also on Angle.
                     log::info!("EGL says it can present to the window but not natively",);
                 }
-                // Android emulator can't natively present either.
-                let tier_threshold =
-                    if cfg!(target_os = "android") || cfg!(windows) || cfg!(target_env = "ohos") {
-                        1
-                    } else {
-                        2
-                    };
+                // Android emulator can't natively present either. Horizon patch: nor can NVIDIA's
+                // driver on Linux and FreeBSD, which has no native config at all (#5070).
+                let tier_threshold = if cfg!(any(
+                    target_os = "android",
+                    target_os = "linux",
+                    target_os = "freebsd",
+                    windows,
+                    target_env = "ohos"
+                )) {
+                    1
+                } else {
+                    2
+                };
                 return Ok((config, tier_max >= tier_threshold));
             }
             Ok(None) => {
@@ -181,6 +189,42 @@ fn choose_config(
     Err(crate::InstanceError::new(String::from(
         "unable to find an acceptable EGL framebuffer configuration",
     )))
+}
+
+/// Horizon patch: on X11, NVIDIA's driver only presents to windows of the config's own visual, and the
+/// one [`choose_config`] picks for its alpha isn't the default visual windows have. The config to use
+/// instead; none where `config` is a native one (Mesa), which presents to any window.
+fn config_for_x11_window(
+    egl: &EglInstance,
+    display: khronos_egl::Display,
+    config: khronos_egl::Config,
+    x11: raw_window_handle::XlibDisplayHandle,
+) -> Option<khronos_egl::Config> {
+    let attribute = |config, name| egl.get_config_attrib(display, config, name).ok();
+    if attribute(config, khronos_egl::NATIVE_RENDERABLE)? == khronos_egl::TRUE as khronos_egl::Int {
+        return None;
+    }
+    let visual = unsafe {
+        let lib = libloading::Library::new("libX11.so.6").ok()?;
+        let default_visual: libloading::Symbol<
+            unsafe extern "C" fn(*mut ffi::c_void, ffi::c_int) -> *mut ffi::c_void,
+        > = lib.get(b"XDefaultVisual").ok()?;
+        let visual_id: libloading::Symbol<unsafe extern "C" fn(*mut ffi::c_void) -> ffi::c_ulong> =
+            lib.get(b"XVisualIDFromVisual").ok()?;
+        visual_id(default_visual(x11.display?.as_ptr(), x11.screen)) as khronos_egl::Int
+    };
+    let mut configs = Vec::with_capacity(egl.get_config_count(display).ok()?);
+    let attributes = [
+        khronos_egl::SURFACE_TYPE,
+        khronos_egl::PBUFFER_BIT | khronos_egl::WINDOW_BIT,
+        khronos_egl::RENDERABLE_TYPE,
+        khronos_egl::OPENGL_ES2_BIT,
+        khronos_egl::NONE,
+    ];
+    egl.choose_config(display, &attributes, &mut configs).ok()?;
+    configs
+        .into_iter()
+        .find(|&config| attribute(config, khronos_egl::NATIVE_VISUAL_ID) == Some(visual))
 }
 
 #[derive(Clone, Debug)]
@@ -212,12 +256,17 @@ impl EglContext {
 pub struct AdapterContext {
     glow: Mutex<ManuallyDrop<glow::Context>>,
     egl: Option<EglContext>,
+    multi_draw: Option<super::MultiDrawElementsIndirect>,
 }
 
 unsafe impl Sync for AdapterContext {}
 unsafe impl Send for AdapterContext {}
 
 impl AdapterContext {
+    pub(super) fn multi_draw_elements_indirect(&self) -> Option<super::MultiDrawElementsIndirect> {
+        self.multi_draw
+    }
+
     pub fn is_owned(&self) -> bool {
         self.egl.is_some()
     }
@@ -418,6 +467,7 @@ impl Inner {
         egl: Arc<EglInstance>,
         display: khronos_egl::Display,
         force_gles_minor_version: wgt::Gles3MinorVersion,
+        x11: Option<raw_window_handle::XlibDisplayHandle>,
     ) -> Result<Self, crate::InstanceError> {
         let version = initialize_display(&egl, display)
             .map_err(instance_err("failed to initialize EGL display connection"))?;
@@ -482,6 +532,9 @@ impl Inner {
         }
 
         let (config, supports_native_window) = choose_config(&egl, display, srgb_kind)?;
+        let config = x11
+            .and_then(|x11| config_for_x11_window(&egl, display, config, x11))
+            .unwrap_or(config);
 
         let supports_opengl = if version >= (1, 4) {
             let client_apis = egl
@@ -501,10 +554,6 @@ impl Inner {
         let mut context_attributes = vec![];
         let mut gl_context_attributes = vec![];
         let mut gles_context_attributes = vec![];
-        gl_context_attributes.push(khronos_egl::CONTEXT_MAJOR_VERSION);
-        gl_context_attributes.push(3);
-        gl_context_attributes.push(khronos_egl::CONTEXT_MINOR_VERSION);
-        gl_context_attributes.push(3);
         if supports_opengl && force_gles_minor_version != wgt::Gles3MinorVersion::Automatic {
             log::warn!("Ignoring specified GLES minor version as OpenGL is used");
         }
@@ -530,6 +579,14 @@ impl Inner {
             } else {
                 log::debug!("\tEGL context: -debug");
             }
+        }
+
+        // Horizon patch: the context is released after every use, and by default each
+        // release flushes. There is one context, so its commands stay in order, and submit
+        // and present flush on their own.
+        if display_extensions.contains("EGL_KHR_context_flush_control") {
+            context_attributes.push(EGL_CONTEXT_RELEASE_BEHAVIOR_KHR);
+            context_attributes.push(EGL_CONTEXT_RELEASE_BEHAVIOR_NONE_KHR);
         }
 
         if khr_context_flags != 0 {
@@ -621,13 +678,31 @@ impl Inner {
                 }
             };
 
+            // Horizon patch: the newest core version the driver grants, as on WGL. NVIDIA
+            // returns exactly the version asked for, so 3.3 alone had no indirect draws.
+            let create_desktop_context = || {
+                let mut result = Err(khronos_egl::Error::BadMatch);
+                for (major, minor) in super::GL_VERSIONS {
+                    let mut attributes = vec![
+                        khronos_egl::CONTEXT_MAJOR_VERSION,
+                        major,
+                        khronos_egl::CONTEXT_MINOR_VERSION,
+                        minor,
+                    ];
+                    attributes.extend(&gl_context_attributes);
+                    result = create_context(khronos_egl::OPENGL_API, &attributes);
+                    if result.is_ok() {
+                        break;
+                    }
+                }
+                result
+            };
+
             let result = if supports_opengl {
-                create_context(khronos_egl::OPENGL_API, &gl_context_attributes).or_else(
-                    |gl_error| {
-                        log::debug!("Failed to create desktop OpenGL context: {gl_error}, falling back to OpenGL ES");
-                        create_context(khronos_egl::OPENGL_ES_API, &gles_context_attributes)
-                    },
-                )
+                create_desktop_context().or_else(|gl_error| {
+                    log::debug!("Failed to create desktop OpenGL context: {gl_error}, falling back to OpenGL ES");
+                    create_context(khronos_egl::OPENGL_ES_API, &gles_context_attributes)
+                })
             } else {
                 create_context(khronos_egl::OPENGL_ES_API, &gles_context_attributes)
             };
@@ -959,6 +1034,10 @@ impl crate::Instance for Instance {
             egl,
             display,
             desc.backend_options.gl.gles_minor_version,
+            match desc.display.map(|d| d.as_raw()) {
+                Some(Rdh::Xlib(x11)) => Some(x11),
+                _ => None,
+            },
         )?;
 
         Ok(Instance {
@@ -1045,8 +1124,8 @@ impl crate::Instance for Instance {
         let inner = self.inner.lock();
         inner.egl.make_current();
 
-        let mut gl = unsafe {
-            glow::Context::from_loader_function(|name| {
+        let (mut gl, multi_draw) = unsafe {
+            super::load_glow(|name| {
                 inner
                     .egl
                     .instance
@@ -1085,6 +1164,7 @@ impl crate::Instance for Instance {
                     glow: Mutex::new(gl),
                     // ERROR: Copying owned reference handles here, be careful to not drop them!
                     egl: Some(inner.egl.clone()),
+                    multi_draw,
                 },
                 self.options.clone(),
             )
@@ -1108,12 +1188,13 @@ impl super::Adapter {
         fun: impl FnMut(&str) -> *const ffi::c_void,
         options: wgt::GlBackendOptions,
     ) -> Option<crate::ExposedAdapter<super::Api>> {
-        let context = unsafe { glow::Context::from_loader_function(fun) };
+        let (context, multi_draw) = unsafe { super::load_glow(fun) };
         unsafe {
             Self::expose(
                 AdapterContext {
                     glow: Mutex::new(ManuallyDrop::new(context)),
                     egl: None,
+                    multi_draw,
                 },
                 options,
             )

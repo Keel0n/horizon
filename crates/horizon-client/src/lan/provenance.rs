@@ -353,16 +353,16 @@ impl Hub {
                 }
                 Some((ProvenanceRequester::Guest { conn, uuid }, _)) => {
                     use horizon_protocol::packets::play::{Clientbound, SystemChat};
-                    if let Some(guest) = self.guests.iter().find(|g| {
-                        g.conn == conn && g.placed && g.uuid == uuid && g.permission >= permission
-                    }) && self.ops.contains_key(&uuid)
-                    {
+                    if self.ops.contains_key(&uuid) {
                         for line in report.lines {
                             let text = crate::text::Text::literal(line);
-                            guest.send(&Clientbound::SystemChat(SystemChat {
+                            let packet = Clientbound::SystemChat(SystemChat {
                                 content: super::data::component_nbt(&text.component()),
                                 overlay: false,
-                            }));
+                            });
+                            self.send_to_players(&packet, |to, player, level| {
+                                to == conn && player == uuid && level >= permission
+                            });
                         }
                     }
                 }
@@ -371,27 +371,9 @@ impl Hub {
         }
     }
 
-    pub(super) fn send_operator_alert(
-        &self,
-        content: horizon_core::nbt::Tag,
-        hears: impl Fn(&Guest) -> bool,
-    ) {
-        use horizon_protocol::packets::play::{Clientbound, SystemChat};
-        let packet = Clientbound::SystemChat(SystemChat {
-            content,
-            overlay: false,
-        });
-        for guest in self
-            .guests
-            .iter()
-            .filter(|g| g.placed && g.participates_online() && hears(g))
-        {
-            guest.send(&packet);
-        }
-    }
-
     pub fn drain_provenance_alerts(&mut self) {
         use horizon_core::nbt::Tag;
+        use horizon_protocol::packets::play::{Clientbound, SystemChat};
         let Some(shared) = self.provenance_shared() else {
             return;
         };
@@ -415,10 +397,13 @@ impl Hub {
                 alert.detail,
             );
             log::warn!("{line}");
-            self.send_operator_alert(
-                Tag::compound([("text", Tag::String(line.as_str().into()))]),
-                |guest| self.ops.contains_key(&guest.uuid) && guest.permission >= level,
-            );
+            let packet = Clientbound::SystemChat(SystemChat {
+                content: Tag::compound([("text", Tag::String(line.as_str().into()))]),
+                overlay: false,
+            });
+            self.send_to_players(&packet, |_, uuid, permission| {
+                self.ops.contains_key(&uuid) && permission >= level
+            });
         }
     }
 
@@ -851,11 +836,7 @@ impl<'a> View<'a> {
                 }
             }
         }
-        if let Some(Tag::List(passengers)) = tag.get_mut("Passengers") {
-            for passenger in passengers {
-                self.entity_tree(passenger);
-            }
-        }
+        crate::entity_nbt::for_each_rider(tag, |rider| self.entity_tree(rider));
     }
 
     fn saved_entity_stack(&mut self, uuid: u128, slot: u16, tag: &mut horizon_core::nbt::Tag) {
@@ -1015,6 +996,37 @@ mod report_tests {
             slot: 0,
         }));
         assert_eq!(held[0].item.as_ref(), "minecraft:diamond");
+    }
+
+    #[test]
+    fn mobs_riding_a_mods_entity_are_censused_in_saved_and_ridden_vehicles() {
+        use horizon_core::nbt::Tag;
+        let diamond = crate::save::item_to_nbt(&ItemStack::new("minecraft:diamond", 1));
+        let pig = Tag::compound([
+            ("id", Tag::String("minecraft:pig".into())),
+            ("UUID", Tag::IntArray(vec![0, 0, 0, 2])),
+            ("equipment", Tag::compound([("mainhand", diamond)])),
+        ]);
+        let mut root = Tag::compound([
+            ("id", Tag::String("mymod:robot".into())),
+            ("UUID", Tag::IntArray(vec![0, 0, 0, 1])),
+            ("HorizonMobPassengers", Tag::List(vec![pig])),
+        ]);
+        for ridden in [false, true] {
+            let mut view = View::new(Policy::default(), None, &|_| 1);
+            if ridden {
+                view.saved_vehicle_tree(&mut root);
+            } else {
+                view.saved_entity_tree(&mut root);
+            }
+            let held = view.finish();
+            assert_eq!(held.len(), 1, "in a RootVehicle: {ridden}");
+            assert!(held[0].at.same_slot(Location::Entity {
+                uuid: super::super::playerdata::ints_uuid([0, 0, 0, 2]),
+                slot: 0,
+            }));
+            assert_eq!(held[0].item.as_ref(), "minecraft:diamond");
+        }
     }
 
     #[test]

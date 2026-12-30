@@ -371,7 +371,7 @@ impl Game<'_> {
                     && distance_sqr < m.below_name_distance().powi(2))
                 .then(|| m.extra.description.component())
                 .flatten()
-                .map(|tag| horizon_client::entity_nbt::name_text(&tag).resolve_legacy());
+                .map(|tag| resolve_tag_text(horizon_client::entity_nbt::name_text(&tag)));
                 let is_own = Some(m.id) == own_id;
                 let name_shown = sb::name_shown(team, viewer, view)
                     && (!is_own || !view.is_vehicle)
@@ -435,10 +435,7 @@ impl Game<'_> {
                 {
                     shown = self.player_text(&name, uuid);
                 }
-                let shown = shown.resolve_legacy();
-                let shown = text
-                    .map(|text| Text::untrusted(text).resolve_legacy())
-                    .unwrap_or(shown);
+                let shown = resolve_tag_text(text.map(Text::untrusted).unwrap_or(shown));
                 let mut lines = Vec::new();
                 // EntityRenderer.extractNameTags: the score shows within the
                 // per-entity below-name distance (10 by default), under the name.
@@ -459,7 +456,7 @@ impl Game<'_> {
                             .and_then(|u| self.below_name_text(&uuid_text(*u)))
                     };
                     if let Some(score) = score {
-                        lines.push((score.resolve_legacy(), 0.0));
+                        lines.push((resolve_tag_text(score), 0.0));
                         lift = f64::from(9.0f32 * 1.15 * 0.025);
                     }
                 }
@@ -487,7 +484,8 @@ impl Game<'_> {
             for a in &self.armor_stands {
                 // The camera entity draws nothing, its name included, until the view detaches
                 // (F5): a server that films from an armor stand names it with what to show then.
-                if self.hides_as_camera(a.id) {
+                // One whose `render_living_pre` a mod canceled is named by that mod.
+                if self.hides_as_camera(a.id) || self.render_canceled(a.id) {
                     continue;
                 }
                 if !hooks {
@@ -519,7 +517,7 @@ impl Game<'_> {
                 ) {
                     continue;
                 }
-                let team = self.mob_team(a.id);
+                let team = self.stand_team(a.id);
                 // `ArmorStandRenderer.shouldShowName` overrides the living
                 // entity's rule with `isCustomNameVisible` alone: no team
                 // visibility, no F1, no invisibility.
@@ -550,18 +548,16 @@ impl Game<'_> {
                 let shown = match team {
                     Some(t) => t.formatted_name(name),
                     None => name,
-                }
-                .resolve_legacy();
-                let shown = text
-                    .map(|text| Text::untrusted(text).resolve_legacy())
-                    .unwrap_or(shown);
+                };
+                let shown = resolve_tag_text(text.map(Text::untrusted).unwrap_or(shown));
                 let mut lines = Vec::new();
                 let mut lift = 0.0;
-                let holder = self.persist.uuids.get(&a.id).map(|u| uuid_text(*u));
-                if distance_sqr < a.below_name_distance().powi(2)
-                    && let Some(score) = holder.and_then(|h| self.below_name_text(&h))
+                if has_below_name
+                    && distance_sqr < a.below_name_distance().powi(2)
+                    && let Some(uuid) = self.persist.uuids.get(&a.id)
+                    && let Some(score) = self.below_name_text(&uuid_text(*uuid))
                 {
-                    lines.push((score.resolve_legacy(), 0.0));
+                    lines.push((resolve_tag_text(score), 0.0));
                     lift = f64::from(9.0f32 * 1.15 * 0.025);
                 }
                 lines.push((shown, lift));
@@ -648,7 +644,7 @@ impl Game<'_> {
                                 f64::from(step[2] as f32 * 0.3),
                             ),
                         lines: vec![(
-                            Text::untrusted(text.or(name).unwrap_or_default()).resolve_legacy(),
+                            resolve_tag_text(Text::untrusted(text.or(name).unwrap_or_default())),
                             0.0,
                         )],
                         light: self.world.light(
@@ -993,6 +989,14 @@ impl Game<'_> {
     }
 }
 
+/// Name tags own their text. Keep its spans when there are no legacy codes to resolve.
+fn resolve_tag_text(text: Text) -> Text {
+    match text.resolved() {
+        Cow::Borrowed(_) => text,
+        Cow::Owned(resolved) => resolved,
+    }
+}
+
 /// Use the renderer's camera-relative clip test before measuring or emitting text.
 fn name_tag_in_view(
     frustum: Option<&impl horizon_client::gfx::Cull>,
@@ -1073,11 +1077,9 @@ fn named_by_player_list(players: &[(&Mob, &str)]) -> FxHashSet<u32> {
 /// shortcut: the scale attribute is not in the tag height, add `model_scale`
 /// when tags on scaled players matter.
 pub(super) fn name_tag_at(m: &Mob, alpha: f64) -> glam::DVec3 {
-    glam::DVec3::new(
-        m.previous.x + (m.position.x - m.previous.x) * alpha,
-        m.previous.y + (m.position.y - m.previous.y) * alpha + m.name_tag_height() + 0.5,
-        m.previous.z + (m.position.z - m.previous.z) * alpha,
-    )
+    let mut at = m.render_pose(alpha as f32).origin(glam::DVec3::ZERO);
+    at.y += m.name_tag_height() + 0.5;
+    at
 }
 
 /// Horizon: how far a player's name tag goes up so that it clears the tallest cosmetic drawn on

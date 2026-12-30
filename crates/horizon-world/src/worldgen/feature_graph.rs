@@ -31,7 +31,7 @@ pub enum FeatureDefinition {
     Basic(BasicFeature),
     NeighborSpread {
         provider: super::state_provider::BlockStateProvider,
-        neighbors: std::sync::Arc<std::collections::BTreeSet<crate::registry::BlockStateId>>,
+        neighbors: std::sync::Arc<crate::registry::StateSet>,
         can_replace: super::block_predicate::BlockPredicate,
         attempts: super::value_provider::IntProvider,
         xz_offset: super::value_provider::IntProvider,
@@ -201,14 +201,14 @@ impl PlacedFeatureDefinition {
     }
     pub fn from_json_with_blocks(
         json: &str,
-        blocks: &FeatureBlockBindings<'_>,
+        blocks: &FeatureBlockBindings,
     ) -> Result<Self, DecodeError> {
         Self::decode(json, 0, &mut 65536, &BTreeSet::new(), Some(blocks))
     }
     pub(crate) fn from_catalog_json(
         json: &str,
         empty_tags: &BTreeSet<String>,
-        blocks: Option<&FeatureBlockBindings<'_>>,
+        blocks: Option<&FeatureBlockBindings>,
     ) -> Result<Self, DecodeError> {
         Self::decode(json, 0, &mut 65536, empty_tags, blocks)
     }
@@ -217,7 +217,7 @@ impl PlacedFeatureDefinition {
         depth: usize,
         remaining: &mut usize,
         empty_tags: &BTreeSet<String>,
-        blocks: Option<&FeatureBlockBindings<'_>>,
+        blocks: Option<&FeatureBlockBindings>,
     ) -> Result<Self, DecodeError> {
         visit(depth, remaining)?;
         let object: Object = serde_json::from_str(json)?;
@@ -292,14 +292,14 @@ impl FeatureDefinition {
     }
     pub fn from_json_with_blocks(
         json: &str,
-        blocks: &FeatureBlockBindings<'_>,
+        blocks: &FeatureBlockBindings,
     ) -> Result<Self, DecodeError> {
         Self::decode(json, 0, &mut 65536, &BTreeSet::new(), Some(blocks))
     }
     pub(crate) fn from_catalog_json(
         json: &str,
         empty_tags: &BTreeSet<String>,
-        blocks: Option<&FeatureBlockBindings<'_>>,
+        blocks: Option<&FeatureBlockBindings>,
     ) -> Result<Self, DecodeError> {
         Self::decode(json, 0, &mut 65536, empty_tags, blocks)
     }
@@ -308,7 +308,7 @@ impl FeatureDefinition {
         depth: usize,
         remaining: &mut usize,
         empty_tags: &BTreeSet<String>,
-        blocks: Option<&FeatureBlockBindings<'_>>,
+        blocks: Option<&FeatureBlockBindings>,
     ) -> Result<Self, DecodeError> {
         visit(depth, remaining)?;
         let object: Object = serde_json::from_str(json)?;

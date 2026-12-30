@@ -7,6 +7,7 @@ use crate::{
     enchant::Enchantments,
     items::{ItemStack, Items},
 };
+use horizon_core::identifier::full;
 use horizon_core::random::{RandomSource, XoroshiroRandom, mix_stafford13, seed_from_hash};
 use horizon_world::loot::PackOverlay;
 mod offer;
@@ -175,6 +176,8 @@ pub enum Event {
     Orb(i32),
     /// The villager reached this level (regeneration for 200 ticks).
     LevelUp(i32),
+    /// A level-up rolled the offers from `start` on, which a mod wants to hear.
+    OffersRolled { start: usize },
     /// A level-up recomputed the trading player's special prices.
     OffersRefreshed,
     /// `notifyTradeUpdated`: the merchant says yes (a result) or no, at
@@ -228,6 +231,9 @@ pub struct Session {
     pub ambient_sound_interval: i32,
     /// `Villager.lastTradedPlayer` is set: the TRADE reputation event is due.
     pub last_traded: bool,
+    /// A level-up's offers wait for the mods (`merchant_offers_rolled`): nothing is sold until
+    /// they have been heard.
+    pub unheard: bool,
     pub events: Vec<Event>,
 }
 impl Session {
@@ -251,6 +257,7 @@ impl Session {
             ambient_sound_time: 0,
             ambient_sound_interval: 80,
             last_traded: false,
+            unheard: false,
             events: Vec::new(),
         }
     }
@@ -306,6 +313,7 @@ impl Session {
             self.last_traded = true;
             if can_level_up(self.level) && self.xp >= max_xp(self.level) {
                 self.level += 1;
+                let start = self.offers.len();
                 if let Some(env) = env {
                     let set = env.trades.set_for(&self.profession, self.level);
                     if env.trades.sets.contains_key(&set) {
@@ -315,6 +323,10 @@ impl Session {
                         self.events.push(Event::OffersRefreshed);
                         prices = true;
                     }
+                }
+                if mod_api::__private::listened(mod_api::HookId::MerchantOffersRolled) {
+                    self.unheard = true;
+                    self.events.push(Event::OffersRolled { start });
                 }
                 self.events.push(Event::LevelUp(self.level));
                 pop += 5;
@@ -442,7 +454,7 @@ impl Trades {
             .get(set_id)?
             .get("random_sequence")?
             .as_str()
-            .map(str::to_owned)
+            .map(|id| full(id).into_owned())
     }
     /// Every trade set's random sequence, sorted.
     pub fn sequences(&self) -> Vec<String> {
@@ -537,7 +549,7 @@ pub use horizon_world::loot::ExplorationMap;
 fn int_provider<R: RandomSource>(v: &Value, random: &mut R) -> i32 {
     match v {
         Value::Number(n) => n.as_i64().unwrap_or(0) as i32,
-        Value::Object(o) => match o.get("type").and_then(Value::as_str).unwrap_or("") {
+        Value::Object(o) => match &*full(o.get("type").and_then(Value::as_str).unwrap_or("")) {
             "minecraft:uniform" => {
                 let (min, max) = (
                     o["min"].as_i64().unwrap_or(0) as i32,
@@ -571,7 +583,7 @@ fn int_provider<R: RandomSource>(v: &Value, random: &mut R) -> i32 {
 fn float_provider<R: RandomSource>(v: &Value, random: &mut R) -> f32 {
     match v {
         Value::Number(n) => n.as_f64().unwrap_or(0.0) as f32,
-        Value::Object(o) => match o.get("type").and_then(Value::as_str).unwrap_or("") {
+        Value::Object(o) => match &*full(o.get("type").and_then(Value::as_str).unwrap_or("")) {
             "minecraft:uniform" => {
                 let min = float_provider(&o["min"], random);
                 let max = float_provider(&o["max"], random);
@@ -603,8 +615,9 @@ fn cost<R: RandomSource>(items: &Items, v: &Value, additional: i32, random: &mut
     // contents and stack limits both land on the cost, and the price clamp
     // reads the stack's own limit.
     if let Some(components) = v.get("components") {
-        let (damage, extra) =
-            crate::item_data::decode_components(Some(&crate::scoreboard::json_to_tag(components)));
+        let (damage, extra) = crate::item_data::decode_components(Some(
+            &crate::item_data::components_json_to_tag(components),
+        ));
         stack.damage = damage;
         stack.extra = extra;
     }
@@ -706,7 +719,7 @@ impl Trades {
                 _ => e.list.iter().map(|x| x.id.clone()).collect(),
             }
         };
-        match m["type"].as_str().or(m["function"].as_str()).unwrap_or("") {
+        match &*full(m["type"].as_str().or(m["function"].as_str()).unwrap_or("")) {
             "minecraft:set_enchantments" => {
                 // SetEnchantmentsFunction.run: transmute books with their
                 // count/components intact, then set (rather than upgrade) levels.
@@ -813,7 +826,10 @@ impl Trades {
                     && needs("minecraft:map_id", data.is_some_and(|d| d.map_id.is_some()));
                 if ok {
                     Some((stack, 0))
-                } else if m["on_fail"]["type"] == "minecraft:discard" {
+                } else if m["on_fail"]["type"]
+                    .as_str()
+                    .is_some_and(|k| full(k) == "minecraft:discard")
+                {
                     None
                 } else {
                     Some((stack, 0))
@@ -976,6 +992,26 @@ mod tests {
             )>::new())),
         );
         assert_eq!(o.cost_a_count(&items), 1);
+    }
+
+    /// A trade takes the item a recipe made with the same custom data, numbers and all.
+    #[test]
+    fn a_trade_takes_the_crafted_item_it_names() {
+        let items = Items::for_tests(Default::default());
+        let named = |data: Value| json!({"id": "minecraft:stick", "components": {"minecraft:custom_data": data}});
+        let mut random = sequence_random(1, "cost");
+        for data in [
+            json!({"a": 1}),
+            json!({"a": 0.5}),
+            json!({"a": "x", "b": [300, 0.1]}),
+        ] {
+            let wanted = cost(&items, &named(data.clone()), 0, &mut random);
+            let made = crate::crafting::Template::parse(&named(data.clone())).unwrap();
+            assert!(wanted.test(&made.create()), "{data}");
+        }
+        let wanted = cost(&items, &named(json!({"a": 1})), 0, &mut random);
+        let made = crate::crafting::Template::parse(&named(json!({"a": 2}))).unwrap();
+        assert!(!wanted.test(&made.create()));
     }
 
     /// `TradeCost.toItemCost` builds the payment with the trade's exact
@@ -1357,6 +1393,45 @@ mod enchant_select_tests {
     use super::*;
     use horizon_core::random::{LegacyRandom, RandomSource};
     use serde_json::json;
+
+    /// A trade's number providers and item modifier are read by `Registry.byNameCodec`, so a
+    /// type written without a namespace is `minecraft`'s.
+    #[test]
+    fn a_type_without_a_namespace_is_minecrafts() {
+        let mut random = LegacyRandom::new(1);
+        let count = json!({"type":"binomial","n":{"type":"constant","value":7},"p":1.0});
+        assert_eq!(int_provider(&count, &mut random), 7);
+        let discount = json!({"type":"uniform","min":2.0,"max":2.0});
+        assert_eq!(float_provider(&discount, &mut random), 2.0);
+
+        let items = crate::enchant::tests::sample_items();
+        let e = crate::enchant::tests::sample();
+        let trades = Trades {
+            trades: HashMap::new(),
+            tags: HashMap::new(),
+            sets: HashMap::new(),
+            professions: std::sync::Arc::new(crate::mobs::villager::ResolvedProfessions::vanilla()),
+            potion_tags: HashMap::new(),
+        };
+        let ctx = TradeContext {
+            items: &items,
+            enchantments: &e,
+            variant: "minecraft:plains",
+            origin: [0.0; 3],
+            maps: None,
+        };
+        let filtered = json!({"type":"filtered","item_filter":{"items":"minecraft:stone"},
+            "on_fail":{"type":"discard"}});
+        for discards in [json!({"type":"discard"}), filtered] {
+            let stick = ItemStack::new("minecraft:stick", 1);
+            assert!(
+                trades
+                    .apply_modifier(&ctx, &discards, stick, &mut random)
+                    .is_none(),
+                "{discards}"
+            );
+        }
+    }
 
     #[test]
     fn trade_removed_enchantable_preserves_random() {

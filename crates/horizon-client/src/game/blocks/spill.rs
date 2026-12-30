@@ -245,7 +245,6 @@ impl Pending {
     }
     /// Remember a decorated pot's sherds from its saved block entity.
     pub(super) fn record_saved(&mut self, pos: [i32; 3], tag: &horizon_core::nbt::Tag) {
-        use horizon_core::nbt::Tag;
         if tag.get("id") != Some(&Tag::String("minecraft:decorated_pot".into())) {
             return;
         }
@@ -593,7 +592,6 @@ pub(super) fn saved_entity(
     world: &horizon_client::world::World,
     pos: [i32; 3],
 ) -> Option<horizon_core::nbt::Tag> {
-    use horizon_core::nbt::Tag;
     let saved = world
         .chunks
         .get(&(pos[0] >> 4, pos[2] >> 4))?
@@ -617,7 +615,6 @@ pub(super) fn put_saved_entity(
     pos: [i32; 3],
     tag: horizon_core::nbt::Tag,
 ) {
-    use horizon_core::nbt::Tag;
     world
         .chunks
         .mutate_chunk((pos[0] >> 4, pos[2] >> 4), |chunk| {
@@ -642,7 +639,6 @@ pub(super) fn restore_saved_entity(
     pos: [i32; 3],
     tag: Option<horizon_core::nbt::Tag>,
 ) {
-    use horizon_core::nbt::Tag;
     match tag {
         Some(tag) => put_saved_entity(world, pos, tag),
         None => {
@@ -707,7 +703,7 @@ impl GameLevel<'_> {
     /// An item `atLowerCornerWithOffset(pos, 0.5, 1.01, 0.5).offsetRandomXZ(random,
     /// 0.7)` with the default pickup delay (`ComposterBlock.extractProduce`).
     pub(super) fn pop_above(&mut self, pos: BlockPos, item: std::sync::Arc<str>) {
-        let at = removal::jukebox_pop_position(&mut self.world.random, pos);
+        let at = removal::pop_above_position(&mut self.world.random, pos);
         self.spill.spawns.push(Spawn {
             mint_at: None,
             random: None,
@@ -725,14 +721,17 @@ impl GameLevel<'_> {
         state: BlockStateId,
         table: &'static str,
     ) {
-        let drops = self.items.interact_loot(
-            table,
-            self.registry,
-            state,
-            &mut self.world.random,
-            self.rand_sequences,
-            self.seed,
-        );
+        let place = self.block_loot_place(pos, state);
+        let drops = horizon_world::loot::with_native_loot_place(place, || {
+            self.items.interact_loot(
+                table,
+                self.registry,
+                state,
+                &mut self.world.random,
+                self.rand_sequences,
+                self.seed,
+            )
+        });
         let start = self.spill.spawns.len();
         for stack in drops {
             if &*stack.item != "minecraft:air" && stack.count > 0 {
@@ -746,6 +745,49 @@ impl GameLevel<'_> {
             state,
             table,
         });
+    }
+    /// Where the block `state` at `pos` rolls its loot (`LootParams.Builder` in
+    /// `Block.getDrops`): the block's centre, with the block entity its table may
+    /// copy from, as `Game::block_loot_at` gives a player's break.
+    /// Unlike there, `structures` and `smokey` stay unset, as the level has
+    /// neither to hand: a `location_check` that asks for one is false here.
+    fn block_loot_place(
+        &self,
+        pos: BlockPos,
+        state: BlockStateId,
+    ) -> horizon_world::loot::LootPlace {
+        let key = (pos.x, pos.y, pos.z);
+        let block_entity = match self.world.block_entities.get(&key) {
+            Some(entity) => Some(horizon_client::save::full_block_entity_data(
+                key,
+                entity,
+                &self.facts.get(state).name,
+                self.world.block_entity_source(key),
+                self.world.block_name(key),
+                self.world.block_lock(key),
+            )),
+            None => saved_entity(self.world, [pos.x, pos.y, pos.z]),
+        };
+        let biome = self
+            .world
+            .chunks
+            .get(&(pos.x >> 4, pos.z >> 4))
+            .map(|chunk| {
+                let biome = chunk.biome(pos.x & 15, pos.y, pos.z & 15);
+                self.biomes.get(biome).name.clone()
+            });
+        let at = [pos.x, pos.y, pos.z];
+        let centre = at.map(|v| f64::from(v) + 0.5);
+        // What a mod's block entity adds to the components it collects.
+        let implicit = block_entity
+            .as_ref()
+            .and_then(|_| Game::mod_entity_components_in(self.world, at, || self.api_level));
+        let mut place = self.unpack_place(centre, key, Some(state), biome, block_entity);
+        crate::game::api_values::add_implicit_components(
+            &mut place.block_entity_components,
+            implicit,
+        );
+        place
     }
     /// `Block.dropResources(state, level, pos, blockEntity)`: the block's loot
     /// (from its random sequence, else the level random), with what its block
@@ -788,7 +830,10 @@ impl GameLevel<'_> {
         let entity = self
             .drop_entity
             .filter(|_| self.drop_breaker_at == Some(pos));
-        let drops = self.roll_block_loot(pos, state, entity, roll);
+        let place = self.block_loot_place(pos, state);
+        let drops = horizon_world::loot::with_native_loot_place(place, || {
+            self.roll_block_loot(pos, state, entity, roll)
+        });
         let dropped = self.block_dropped(pos, state, None, tool.as_ref(), drops, None);
         for item in dropped.items {
             if let Some(kept) = self.drop_into.as_mut().filter(|_| machine) {
@@ -848,7 +893,10 @@ impl GameLevel<'_> {
             breaker: entity.is_some(),
             ..Default::default()
         };
-        let mut drops = self.roll_block_loot(pos, state, entity, roll);
+        let place = self.block_loot_place(pos, state);
+        let mut drops = horizon_world::loot::with_native_loot_place(place, || {
+            self.roll_block_loot(pos, state, entity, roll)
+        });
         drops.retain(|stack| &*stack.item != "minecraft:air" && stack.count > 0);
         copied.attach_and_split(self.items, at, drops)
     }
@@ -1123,7 +1171,9 @@ impl GameLevel<'_> {
                             self.jukebox_stopped(pos, old);
                             neighbour_updates += 1;
                         }
-                        let at = removal::jukebox_pop_position(&mut self.world.random, pos);
+                        let playlist = self.behaviours.jukebox_is_in_playlist_mode(&*self, pos);
+                        let at =
+                            removal::jukebox_pop_position(&mut self.world.random, pos, playlist);
                         self.spill.spawns.push(Spawn {
                             mint_at: None,
                             random: None,
@@ -1210,7 +1260,6 @@ impl GameLevel<'_> {
         old: BlockStateId,
         side_effects: bool,
     ) -> bool {
-        use horizon_core::nbt::Tag;
         let chunk_key = (pos.x >> 4, pos.z >> 4);
         let at = |t: &Tag| {
             let int = |k: &str| match t.get(k) {
@@ -1331,12 +1380,17 @@ impl Game<'_> {
         entity: Option<u32>,
         roll: BlockLootRoll<'_>,
     ) -> Vec<ItemStack> {
+        let origin = Some(pos.map(|v| f64::from(v) + 0.5));
+        let keep_empty = roll.keep_empty;
         if mod_api::__private::listened(mod_api::HookId::EnchantedBlockLoot) {
             let at = BlockPos::new(pos[0], pos[1], pos[2]);
             let entity = self.loot_entity_ref(entity);
-            return self.with_level(|_, level, _| level.roll_block_loot(at, state, entity, roll));
+            let mut drops =
+                self.with_level(|_, level, _| level.roll_block_loot(at, state, entity, roll));
+            self.search_drop_maps(&mut drops, origin, keep_empty);
+            return drops;
         }
-        let (items, registry) = (world_items!(self), self.pack.assets.registry);
+        let (items, registry) = (world_items!(self), &self.pack.assets.registry);
         let chunks = &self.world.chunks;
         let location = |condition: &serde_json::Value| {
             loot_location_block(condition, pos, chunks, registry, items)
@@ -1345,13 +1399,15 @@ impl Game<'_> {
             location: Some(&location),
             ..roll
         };
-        items.block_drops(
+        let mut drops = items.block_drops(
             registry,
             state,
             roll,
             &mut self.world.random,
             Some((&mut self.rand_sequences, self.level.seed)),
-        )
+        );
+        self.search_drop_maps(&mut drops, origin, keep_empty);
+        drops
     }
     /// The handle of `LootContextParams.THIS_ENTITY`, by its id.
     pub(in crate::game) fn loot_entity_ref(&self, id: Option<u32>) -> Option<EntityRef> {
@@ -1552,7 +1608,15 @@ impl Game<'_> {
         });
         let existing_dropped = before.as_ref().map(|_| self.provenance_dropped_snapshot());
         let actor = self.provenance_on().then(|| self.block_drop_actor());
+        let mut searched = None;
         for mut s in spill.spawns {
+            // A broken block's ORIGIN, while its drops are still together.
+            if let Some(pos) = s.mint_at {
+                let origin = Some(pos.map(|v| f64::from(v) + 0.5));
+                if !self.search_map_piece(&mut s.stack, origin, &mut searched) {
+                    continue;
+                }
+            }
             if let (Some(actor), Some(pos)) = (actor, s.mint_at) {
                 self.provenance_minted(
                     [&mut s.stack],
@@ -1588,8 +1652,17 @@ mod mod_shulker_break_tests;
 mod double_plant_drop_tests;
 
 #[cfg(test)]
+#[path = "tests/level_break_loot_tests.rs"]
+mod level_break_loot_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use horizon_client::{
+        chunk::Chunk,
+        containers::{ModBlockEntity, ModBlockEntityFields, ModContainer},
+    };
+    use std::sync::Arc;
 
     #[test]
     fn contents_no_drop_took_spill_from_a_mods_box_only() {
@@ -1670,13 +1743,12 @@ mod tests {
     #[ignore = "daily"]
     fn block_drops_draws_before_the_event_and_cancel_empties_the_break() {
         use horizon_core::random::LegacyRandom;
-        use std::sync::Arc;
         crate::game::native_entity_refs::tests::with_game(|game| {
             game.options.dedicated = Some(Vec::new());
             game.world
                 .chunks
                 .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
-            let registry = game.pack.assets.registry;
+            let registry = &game.pack.assets.registry;
             let dirt = registry.default_state("minecraft:dirt").unwrap();
             let ore = registry.default_state("minecraft:diamond_ore").unwrap();
             let pos = BlockPos::new(1, 64, 2);
@@ -1725,11 +1797,8 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_block_entity_part_gives_back_what_it_held_when_removed() {
-        use horizon_client::chunk::Chunk;
-        use horizon_client::containers::{ModBlockEntity, ModBlockEntityFields};
         use mod_api::Holder;
         use mod_platform::__private::part_tests::{HOARD, HOARD_ASKED, game_thread};
-        use std::sync::Arc;
         use std::sync::atomic::Ordering;
         crate::game::native_entity_refs::tests::with_game(|game| {
             let _mods = game_thread();
@@ -1802,9 +1871,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_kept_container_keeps_its_stacks_on_removal_and_an_unmarked_one_scatters() {
-        use horizon_client::chunk::Chunk;
-        use horizon_client::containers::{ModBlockEntity, ModBlockEntityFields, ModContainer};
-        use std::sync::Arc;
         struct Keeper;
         #[mod_api::__subscriptions]
         impl mod_api::Hooks for Keeper {
@@ -1868,11 +1934,8 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_block_entity_removing_itself_in_its_tick_is_not_asked() {
-        use horizon_client::chunk::Chunk;
-        use horizon_client::containers::{ModBlockEntity, ModBlockEntityFields, ModContainer};
         use mod_api::Holder;
         use mod_platform::__private::part_tests::{HOARD, HOARD_ASKED};
-        use std::sync::Arc;
         use std::sync::atomic::Ordering;
         let Some(root) = crate::game::native_entity_refs::tests::declared_part_root(
             "game::spill::tests::a_block_entity_removing_itself_in_its_tick_is_not_asked",
@@ -1936,10 +1999,7 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_kept_block_replaced_in_its_own_tick_drops_nothing() {
-        use horizon_client::chunk::Chunk;
-        use horizon_client::containers::{ModBlockEntity, ModBlockEntityFields, ModContainer};
         use mod_api::HostBlockStates;
-        use std::sync::Arc;
         /// With data `[1]`, it replaces its own block with granite.
         struct Replacer(mod_api::BlockKey);
         #[mod_api::horizon_part]
@@ -2030,8 +2090,7 @@ mod tests {
         });
     }
 
-    use horizon_client::{block_entity_item, item_data, mobs::raider, save};
-    use horizon_core::nbt::Tag;
+    use horizon_client::mobs::raider;
 
     #[test]
     fn a_used_run_is_retold_in_place() {

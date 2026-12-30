@@ -1,0 +1,1 @@
+horizon-client game::native_hooks::register_preset_editors::tests::a_choice_a_preset_editor_saved_is_read_back_in_the_world lib daily resources

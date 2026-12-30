@@ -57,8 +57,10 @@ scaled by its alpha. `WorldDepth::Tested` hides the quads behind nearer world su
 `ThroughWalls` draws them over everything. A pipeline writes depth only when it asks to
 ([Writing depth](#writing-depth)).
 
-The id must be in a namespace your mod owns. There is no per-mod pipeline count cap. A registration
-with an unowned namespace or a duplicate id is logged with the mod's id and dropped.
+Append to `event.pipelines` without changing earlier registrations. Changing or removing one
+invalidates your batch. Each new id must be in a namespace your mod owns. There is no per-mod
+pipeline count cap. A registration with an unowned namespace or a duplicate id is logged with
+the mod's id and dropped.
 
 ### Required or optional
 
@@ -82,7 +84,7 @@ rejects the shader. The game never panics over a pipeline's shader.
 ## 3. Resolve and draw
 
 ```rust,ignore
-fn client_setup(&self, host: &dyn ClientHost, _event: &mut ClientSetupEvent<'_>) {
+fn client_setup(&self, host: &mut dyn ClientHost, _event: &mut ClientSetupEvent) {
     let id = Identifier::parse("example:glow").unwrap();
     *self.glow.lock().unwrap() = host.render_assets().render_pipeline(&id).ok();
 }
@@ -114,11 +116,35 @@ pipeline that cannot be built does.
 
 ## What a pipeline draws, and when
 
-<`pipeline_quads` and `pipeline_screen` work wherever a `WorldDrawContext` is given:
-`submit_custom_geometry` and each `render_level_stage`. Within a stage, pipeline quads draw after
-that stage's plain quads and lines, in the order submitted. Under a shader pack every stage draws
-over the pack's finished picture, before the hand, depth tested against the pack's depth;
-pipeline quads still follow each stage's plain quads.
+`pipeline_quads` and `pipeline_screen` work wherever a `WorldDrawContext` is given:
+`submit_custom_geometry` and each `render_level_stage`. In a direct draw, pipeline quads follow
+that stage's plain quads and lines, in the order submitted. Under a `shaders/` pack that draws
+into blendable `colortex0` with scene depth, a linked program draws at its pack slot. Unlinked
+WGSL quads draw at their stage into the same targets. `AfterLevel` draws over the finished pack
+picture instead.
+
+## Depth bias for decals
+
+A decal on a block face can flicker or disappear as its depth rounds to the far side of the
+face. A small polygon offset keeps the vertices in place.
+
+```rust,ignore
+let decal = RenderPipeline::new(id, fragment, PipelineBlend::Translucent, WorldDepth::Tested)
+    .depth_bias(PipelineDepthBias::new(-1.0, -10).unwrap());
+```
+
+Use OpenGL `glPolygonOffset(factor, units)` order and conventional depth (near = 0).
+`factor` multiplies the maximum absolute depth slope per pixel. `units` adds a whole number
+of device-dependent depth steps. Negative pulls toward the camera, positive pushes
+away. Horizon reverses both signs on reversed-depth targets, so this example corresponds to
+vanilla's reversed-depth `DepthStencilState` scale `1.0` and constant `10`. The constructor
+returns `None` for a non-finite factor or `i32::MIN` units, which cannot be reversed.
+
+Omit the call to keep the selected program's offset. Most programs have none. A linked
+`gbuffers_damagedblock` pulls forward. `.depth_bias(PipelineDepthBias::default())` explicitly
+sets both values to zero, overriding even that offset. Bias applies to rasterized depth before the
+test. The comparison and depth write setting stay the same. A shader that returns an explicit
+depth (including `PipelineSurface`) replaces that rasterized depth.
 
 ## Drawing over the whole view
 
@@ -159,6 +185,41 @@ fn pipeline_fragment(input: PipelineInput) -> vec4<f32> {
 With [`reads_scene_depth`](#reading-the-scene-depth) the shader stops its rays at the terrain. A
 pipeline that [writes depth](#writing-depth) can draw over the view too; the point it returns must
 still lie within the view's depth range, or that fragment draws nothing.
+
+## Shading the hand
+
+A pipeline can also shade vanilla's own first-person geometry. In `render_hand`, name it for the hand
+the hook is asked about:
+
+```rust,ignore
+fn render_hand(&self, _host: &dyn ClientHost, event: &mut RenderHandEvent<'_, '_>) -> Flow {
+    if let Some(tint) = *self.tint.lock().unwrap()
+        && let Err(error) = event.draw.shade_hand(tint)
+    {
+        log::warn!("hand not shaded: {error:?}");
+    }
+    Flow::Continue
+}
+```
+
+```wgsl
+fn pipeline_fragment(input: PipelineInput) -> vec4<f32> {
+    return vec4(input.color.rgb * vec3(1.0, 0.35, 0.35), input.color.a);
+}
+```
+
+It shades that hand's default arm, item and map, not what a mod draws with the same context. The
+function is given `color` (vanilla's colour, with its tint, light and glint), `texel` and `light`, and
+its result takes vanilla's colour's place. The hand keeps its own depth and blending, whatever the
+pipeline registered, and there is no `position` (zero) or `frame.eye`. The pipeline must be a WGSL one
+with no texture, scene depth, buffers or depth writes; otherwise the call answers `Invalid`, as it does
+outside `render_hand`. The last call in a hook wins, and the hook names it again each frame.
+
+A `discard` here cuts a real hole: that fragment leaves no depth either, so a later part of the hand
+behind it can show through.
+
+**Under a shader pack** the call is accepted and not applied: the pack shades the hand itself, so the
+hand looks as it would without the mod.
 
 ## Your own data
 
@@ -452,6 +513,56 @@ holds no depth written from that stage on (what a pipeline wrote at `AfterSky` i
 the terrain). A registration with `writes_depth` and
 `WorldDepth::ThroughWalls` is logged with its mod and dropped, and a file whose
 `pipeline_fragment` returns a colour is refused with a note naming `PipelineSurface`.
+
+## Frame generation
+
+A native mod can make the frames shown between two real ones, with a vendor's library or shaders of its
+own. Horizon keeps the window, the pace and the count; the mod only fills pictures. It replaces two
+functions of `mod_render::render`, both or neither:
+
+- `native_frame_generation_request` runs at the start of each frame. `FrameGenerationRequest::make(n)`
+  asks for `n` frames before this one, up to `MAX_MADE_FRAMES`; the count may change from frame to frame.
+  Not calling it (or `make(0)`) costs nothing: the frame goes to the window directly, and the player's own
+  Frame Generation setting applies as without the mod.
+- `native_frame_generation` runs once the frame is drawn, hand and HUD included. It writes every one of
+  `NativeFrameGeneration::made`, in the order they are shown, then calls `mark_handled()`.
+
+Where a mod asks for frames, Horizon's own generator neither runs nor allocates anything. Without the
+video memory for them, the mod is not asked again until the window's size or output changes, and the
+player's own setting applies meanwhile.
+
+| `NativeFrameGeneration` | |
+| --- | --- |
+| `frame`, `world` | the finished frame, and the same before the hand, screen effects and HUD; `size`, 8 bits, gamma-encoded |
+| `depth`, `motion` | the world's depth (reversed-Z) and per-pixel motion to the last frame, entities included; `render_size` |
+| `made` | the pictures to write, as many as asked for; storage textures where the device can |
+| `projection`, `view_proj`, `reproject`, `camera`, `near`, `far`, `fov_y` | the camera, without jitter |
+| `jitter_clip` | the jitter this frame was drawn with, zero without TAA |
+| `reset` | nothing links this frame to the last: start a new history; what is made is not shown |
+
+Record commands into `encoder`. Raw backend commands go in an encoder of the mod's own, handed over with
+`insert`; never call `queue.submit`. The views stay alive until the graphics card is done with the frame.
+Nothing is asked on the title screen, over a menu that blurs the world, under a `shaders/` pack's own
+post passes, with HDR output, or while a mod bends the world.
+
+```rust,ignore
+fn request(ask: &mut FrameGenerationRequest<'_>) {
+    ask.make(1);
+}
+
+fn generate(frame: &mut NativeFrameGeneration<'_>) {
+    // The simplest generator: the finished frame, shown twice.
+    frame.encoder.copy_texture_to_texture(
+        frame.frame.texture().as_image_copy(),
+        frame.made[0].texture().as_image_copy(),
+        frame.made[0].texture().size(),
+    );
+    frame.mark_handled();
+}
+```
+
+`HORIZON_FRAMEGEN_DEBUG=generated` shows and screenshots only the made frames. F3 adds the frames reaching
+the screen to its first line, and `horizon-ctl` GPU times include the mod's work.
 
 ## Celestial sky geometry
 

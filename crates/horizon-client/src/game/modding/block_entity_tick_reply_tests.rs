@@ -81,7 +81,7 @@ pub(super) fn wasm_mods_beside(probe: Option<&str>) -> Vec<mod_api::ModEntry> {
         }],
     );
     assert!(loaded.refused.is_empty(), "{:?}", loaded.refused);
-    assert_eq!(loaded.mods.len(), 1);
+    assert_eq!(loaded.manifests().len(), 1);
     let mut infos = vec![info];
     infos.extend(probe.map(|id| {
         mod_api::PackageInfo::new(
@@ -94,7 +94,7 @@ pub(super) fn wasm_mods_beside(probe: Option<&str>) -> Vec<mod_api::ModEntry> {
         )
     }));
     loaded.initialize(&infos).unwrap();
-    loaded.mods
+    loaded.into_mods()
 }
 
 #[test]
@@ -243,7 +243,7 @@ fn native_and_compiled_wasm_tick_reply_matrix() {
                         } else {
                             assert_eq!(current.revision().changes(), revision.changes());
                         }
-                        assert_eq!(game.world.modified.contains(&(0, 0)), changed || mode == 3);
+                        assert_eq!(game.world.modified.contains(&(0, 0)), changed);
                         for counter in effects.iter() {
                             assert_eq!(counter.load(Ordering::Relaxed), u32::from(mode == 10));
                         }

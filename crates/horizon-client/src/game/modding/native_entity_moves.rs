@@ -62,7 +62,10 @@ impl Game<'_> {
                     .unwrap_or(false)
             }
             _ => {
-                if self.passenger_vehicle_target(target).is_some() {
+                if self.passenger_vehicle_target(target).is_some()
+                    || matches!(target, Target::General(_))
+                        && self.native_vehicle_id(target).is_some()
+                {
                     return false;
                 }
                 self.native_walk_entity(entity.id())
@@ -174,6 +177,10 @@ impl Game<'_> {
                 // The server already knows about this translation, but not any walking
                 // the client hasn't reported, or a local obstruction the server didn't see.
                 remote.position_sender.displace_baseline(delta);
+                // And the base a relative teleport counts from after a client mod's move.
+                if let Some(base) = remote.local_position_base.as_mut() {
+                    *base = base.add_vector(delta);
+                }
                 if moved.subtract(delta).length_squared() > 1.0e-12 {
                     remote.position_sender.request_position();
                 }
@@ -191,7 +198,7 @@ impl Game<'_> {
         Ok(())
     }
 
-    fn with_displacement_motion<R>(
+    pub(super) fn with_displacement_motion<R>(
         &mut self,
         f: impl FnOnce(&mut MotionWorld<'_, '_, '_>) -> R,
     ) -> R {
@@ -226,7 +233,9 @@ impl Game<'_> {
         let Some(t) = self.teleport_target(entity, pos, rotation) else {
             return false;
         };
-        self.teleport_to(t, pos, rotation, true, false);
+        if !self.teleport_to_relative(t, pos, rotation, [false; 3], true, false) {
+            return false;
+        }
         self.teleport_stops(t);
         true
     }
@@ -255,12 +264,7 @@ impl Game<'_> {
         ) {
             return false;
         }
-        if let Target::Mob(id) = t
-            && self
-                .mobs
-                .iter()
-                .any(|m| m.id == id && m.extra.mount.is_some())
-        {
+        if matches!(t, Target::Mob(_) | Target::General(_)) && self.native_vehicle_id(t).is_some() {
             return false;
         }
         let Some(pos) = self.target_position(t) else {
@@ -271,25 +275,15 @@ impl Game<'_> {
             return false;
         }
         // The mobs that move: this one, if it is a mob, and every mob riding it, however deep.
-        // The walk is bounded by the mob count, not a fixed depth, so a chain the mount API
-        // allows (any acyclic depth) is covered whole; a cycle stops at the bound.
+        // A declared vehicle can sit anywhere between the mob and the root.
         let root = super::native_entities::target_id(t);
         let moved: Vec<u32> = self
             .mobs
             .iter()
             .filter(|m| {
-                let mut at = Some(m.id);
-                for _ in 0..=self.mobs.len() {
-                    if at.is_none() || at == root {
-                        break;
-                    }
-                    at = self
-                        .mobs
-                        .iter()
-                        .find(|r| Some(r.id) == at)
-                        .and_then(|r| r.extra.mount);
-                }
-                at.is_some() && at == root
+                Some(m.id) == root
+                    || (m.extra.mount.is_some()
+                        && self.native_root_vehicle_id(m.id, Target::Mob(m.id)) == root)
             })
             .map(|m| m.id)
             .collect();
@@ -311,7 +305,9 @@ impl Game<'_> {
             })
             .flatten()
         });
-        self.teleport_to(t, to, None, false, false);
+        if !self.teleport_to_relative(t, to, None, [false; 3], false, false) {
+            return false;
+        }
         if let Some(motion) = motion {
             self.restore_transition_motion(t, motion);
         }
@@ -384,7 +380,6 @@ impl Game<'_> {
         use horizon_world::{
             collision_context::{CollisionContext, EntityContextKind},
             collision_exclusions::Excluding,
-            entity_move::MoverType,
             ground_support::{GroundState, find_supporting_block},
         };
         let acting = self.lan_acting == Some(conn);
@@ -449,8 +444,8 @@ impl Game<'_> {
             let step = motion
                 .and_then(|m| m.attribute("minecraft:step_height").ok())
                 .map_or(0.6, |v| v as f32);
-            let mut entities = Vec::new();
-            self.guest_entity_collisions(&mut entities, &mut Vec::new());
+            let mut entities = self.guest_vanilla_colliders().map(|(_, b)| b).collect();
+            self.add_player_mod_boxes(&mut entities, entity_id, None);
             let context = CollisionContext::position(start.y)
                 .with_descending(guest.sneaking)
                 .with_entity_kind(EntityContextKind::Player);
@@ -623,11 +618,18 @@ impl Game<'_> {
     ) -> bool {
         if self.target_level(t) == level {
             let motion = self.transition_motion(t);
-            self.teleport_to(t, pos, rotation, true, false);
+            if !self.teleport_to_relative(t, pos, rotation, [false; 3], true, false) {
+                return false;
+            }
             if let Some(motion) = motion {
                 self.restore_transition_motion(t, motion);
             }
             return true;
+        }
+        // The general tree transfer stores no rotation transition. Do not
+        // claim to apply a requested turn outside the same-level path.
+        if matches!(t, Target::General(_)) && rotation.is_some() {
+            return false;
         }
         self.teleport_across(t, level, pos, rotation, true, TeleportMotion::Keep)
             .unwrap_or(false)
@@ -649,7 +651,11 @@ impl Game<'_> {
                 !r.iter().all(|v| v.is_finite())
                     || !matches!(
                         t,
-                        Target::Player | Target::Guest(_) | Target::Mob(_) | Target::Other(_)
+                        Target::Player
+                            | Target::Guest(_)
+                            | Target::Mob(_)
+                            | Target::Other(_)
+                            | Target::General(_)
                     )
             })
         {
@@ -687,6 +693,16 @@ impl Game<'_> {
                 m.yaw = yaw;
                 m.head_pitch = pitch;
                 m.needs_sync = true;
+                true
+            }
+            Target::General(id) => {
+                let Some(super::entity::EntityHandle::General(i)) = self.native_walk_entity(id)
+                else {
+                    return false;
+                };
+                self.resident_entities.general.rows.update(i, |row| {
+                    row.rotation = [yaw, pitch];
+                });
                 true
             }
             Target::Other(id) => {
@@ -1068,12 +1084,15 @@ fn shift_memories(mem: &mut horizon_client::mobs::villager_brain::Memories, offs
 
 #[cfg(test)]
 mod tests {
+    use super::super::native_entity_refs::tests::with_game;
+    use horizon_client::mobs::Mob;
+    use horizon_core::geometry::Vec3;
+
     #[test]
     #[ignore = "daily"]
     fn physical_move_adds_to_outstanding_player_walk_and_stops_at_a_wall() {
         use super::super::native_entity_refs::tests::with_client_game;
         use horizon_client::{lan::guest::InboxItem, save::WorldPreset, title::WorldOptions};
-        use horizon_core::geometry::Vec3;
         use horizon_protocol::packets::{Empty, configuration::CustomPayload, play};
         use std::time::{Duration, Instant};
 
@@ -1350,13 +1369,24 @@ mod tests {
         });
     }
 
+    fn painting() -> horizon_client::entities::Painting {
+        horizon_client::entities::Painting {
+            attachment_lifetime: Default::default(),
+            join: Default::default(),
+            id: 15,
+            pos: [0, 64, 0],
+            facing: 0,
+            variant: "minecraft:kebab".into(),
+            width: 1,
+            height: 1,
+            check_interval: 0,
+            size_answer: None,
+        }
+    }
+
     #[test]
     #[ignore = "daily"]
     fn moves_and_pushes_a_live_mob() {
-        use super::super::native_entity_refs::tests::with_game;
-        use horizon_client::mobs::Mob;
-        use horizon_core::geometry::Vec3;
-
         with_game(|game| {
             let kind = game
                 .res
@@ -1430,18 +1460,7 @@ mod tests {
             let marker = game.entity(14).unwrap();
             assert_eq!(marker.head_yaw(game), Some(0.0));
             assert!(!marker.set_head_yaw(game, 10.0));
-            game.paintings.push(horizon_client::entities::Painting {
-                attachment_lifetime: Default::default(),
-                join: Default::default(),
-                id: 15,
-                pos: [0, 64, 0],
-                facing: 0,
-                variant: "minecraft:kebab".into(),
-                width: 1,
-                height: 1,
-                check_interval: 0,
-                size_answer: None,
-            });
+            game.paintings.push(painting());
             let painting = game.entity(15).unwrap();
             assert!(!painting.teleport_to(game, [1.0, 64.0, 0.0], None));
             assert!(!painting.set_rotation(game, 30.0, 10.0));
@@ -1451,9 +1470,7 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_move_by_takes_the_riders_the_leash_knot_and_what_the_mob_remembers() {
-        use super::super::native_entity_refs::tests::with_game;
-        use horizon_client::mobs::{Mob, leash::Holder};
-        use horizon_core::geometry::Vec3;
+        use horizon_client::mobs::leash::Holder;
 
         with_game(|game| {
             let kind =
@@ -1606,30 +1623,32 @@ mod tests {
         }
     }
 
+    fn place_wall(game: &mut crate::game::Game<'_>) -> horizon_world::registry::BlockStateId {
+        game.world.chunks.insert(
+            (0, 0),
+            std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+        );
+        let stone = game
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:stone")
+            .unwrap();
+        for y in 64..67 {
+            game.world.set(2, y, 0, stone).unwrap();
+        }
+        stone
+    }
+
     #[test]
     #[ignore = "daily"]
     fn entity_displace_moves_entities_with_collision_no_physics_and_piston_limit() {
-        use super::super::native_entity_refs::tests::with_game;
         use horizon_client::entities::{ArmorStand, Painting};
-        use horizon_client::mobs::Mob;
-        use horizon_core::geometry::Vec3;
         use mod_api::MoveCause;
 
         with_game(|game| {
             game.options.dedicated = Some(Vec::new());
-            game.world.chunks.insert(
-                (0, 0),
-                std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
-            );
-            let stone = game
-                .pack
-                .assets
-                .registry
-                .default_state("minecraft:stone")
-                .unwrap();
-            for y in 64..67 {
-                game.world.set(2, y, 0, stone).unwrap();
-            }
+            place_wall(game);
 
             // Armor stand at x=0.5 (width 0.5 -> half-width 0.25): wall at x=2 stops it at x=1.75 (moved 1.25).
             let mut stand = ArmorStand::new(30, Vec3::new(0.5, 64.0, 0.5), 0.0);
@@ -1765,16 +1784,9 @@ mod tests {
                 None
             );
             game.paintings.push(Painting {
-                attachment_lifetime: Default::default(),
-                join: Default::default(),
                 id: 33,
                 pos: [0, 64, 5],
-                facing: 0,
-                variant: "minecraft:kebab".into(),
-                width: 1,
-                height: 1,
-                check_interval: 0,
-                size_answer: None,
+                ..painting()
             });
             let painting_ref = game.entity(33).unwrap();
             assert_eq!(
@@ -1812,19 +1824,7 @@ mod tests {
                 });
             }
             // Wall at x=2 stops a player (width 0.6 -> half 0.3) at x=1.7 (moved 1.2).
-            game.world.chunks.insert(
-                (0, 0),
-                std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
-            );
-            let stone = game
-                .pack
-                .assets
-                .registry
-                .default_state("minecraft:stone")
-                .unwrap();
-            for y in 64..67 {
-                game.world.set(2, y, 0, stone).unwrap();
-            }
+            let stone = place_wall(game);
             let player_ref = game.entity(12).unwrap();
             let moved = player_ref
                 .displace(game, [3.0, 0.0, 0.0], MoveCause::SelfMovement)
@@ -1926,10 +1926,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn entity_set_body_yaw_targets_living_owners_and_respects_overrides() {
-        use super::super::native_entity_refs::tests::with_game;
-        use horizon_client::mobs::Mob;
-        use horizon_core::geometry::Vec3;
-
         with_game(|game| {
             let zombie_kind = game
                 .res

@@ -17,6 +17,8 @@ mod display_query_tests;
 pub(in crate::game) mod dragon_parts_table;
 #[path = "native_entity_refs/dragon_query.rs"]
 mod dragon_query;
+#[path = "native_entity_refs/roll_loot.rs"]
+mod roll_loot;
 #[cfg(test)]
 #[path = "native_entity_refs/roll_loot_tests.rs"]
 mod roll_loot_tests;
@@ -640,7 +642,10 @@ impl Game<'_> {
         }
         let state = self.world.block(pos[0], pos[1], pos[2]);
         let at = horizon_core::position::BlockPos::new(pos[0], pos[1], pos[2]);
-        Some(self.with_level(|_, level, _| level.block_drops_of(at, state, tool, entity)))
+        let mut drops =
+            self.with_level(|_, level, _| level.block_drops_of(at, state, tool, entity));
+        self.search_drop_maps(&mut drops, Some(pos.map(|v| f64::from(v) + 0.5)), false);
+        Some(drops)
     }
     /// One roll of the world's loot table `table` (`LootTable.getRandomItems`) with `origin` as
     /// ORIGIN, `tool` as TOOL and `entity` as THIS_ENTITY when given: the context
@@ -667,7 +672,7 @@ impl Game<'_> {
             self.native_entity_target(entity)?;
         }
         let place = self.loot_place_at(origin, None);
-        horizon_world::loot::with_native_loot_place(place, || {
+        let mut drops = horizon_world::loot::with_native_loot_place(place, || {
             let this_entity = entity.is_some();
             match world_items!(self).loot_sequence(table) {
                 Some(sequence) => {
@@ -681,7 +686,9 @@ impl Game<'_> {
                     &mut self.world.random,
                 ),
             }
-        })
+        })?;
+        self.search_drop_maps(&mut drops, Some(origin), false);
+        Some(drops)
     }
     /// Set a block through Level.setBlock. Typed errors distinguish stale/unavailable
     /// levels; Ok(false) preserves vanilla's position/no-change refusal.
@@ -913,6 +920,7 @@ impl Game<'_> {
             let changed = b.destroy_block(level, ticks, at, drop);
             (changed, level.drop_into.take().unwrap_or_default())
         });
+        self.search_drop_maps(&mut drops, Some(pos.map(|v| f64::from(v) + 0.5)), false);
         let _ = self.process_level_events();
         if changed && collect && self.provenance_on() {
             use horizon_core::provenance::{Actor, MintSource};
@@ -954,6 +962,7 @@ impl Game<'_> {
             let changed = b.destroy_block_with_entity(level, ticks, at, drop, breaker.is_some());
             (changed, level.drop_into.take().unwrap_or_default())
         });
+        self.search_drop_maps(&mut drops, Some(pos.map(|v| f64::from(v) + 0.5)), false);
         // The primary `block_destroy` event is posted when the queued level events
         // process, with this breaker as its source; the neighbour events the break
         // cascades post sourceless from inside the update, as in vanilla.
@@ -1602,12 +1611,23 @@ mod ray_tests {
 
 #[cfg(test)]
 pub(super) mod tests {
+    use horizon_client::{
+        chunk::Chunk,
+        lan::{Joined, NetConfig, PlayerSender, guest::Guest},
+        mobs::Mob,
+        motion::PlayerMotion,
+    };
+    use horizon_core::{geometry::Vec3, position::BlockPos};
+    use horizon_protocol::connection::Pipe;
+    use mod_api::{Authority, BlockUpdateFlags, LevelRef, WorldEpoch};
+    use std::sync::Arc;
+
     /// Keep guest setup and calls together, preserving libtest identity and panic payloads.
     pub(in crate::game) use horizon_guest_stack::run_on_guest_stack;
 
     /// Resolve a fixture after registration or a late Parts reinstall from its loaded table.
     pub(in crate::game) fn resolve_parts(game: &super::Game<'_>) -> Result<(), String> {
-        crate::game::api_values::resolve_block_definitions(game.pack.assets.registry)?;
+        crate::game::api_values::resolve_block_definitions(&game.pack.assets.registry)?;
         mod_api::__private::resolve_items(game.items().registry_order.iter().map(|id| &**id))
             .map_err(|errors| format!("fixture item keys refused: {errors:?}"))?;
         game.resolve_parts().map_err(|error| error.to_string())
@@ -1642,7 +1662,7 @@ pub(super) mod tests {
             let mut command = std::process::Command::new(std::env::current_exe().unwrap());
             command
                 .args([
-                    "--ignored",
+                    "--include-ignored",
                     "--exact",
                     name,
                     "--nocapture",
@@ -1801,10 +1821,9 @@ pub(super) mod tests {
         for z in center.z - 2..=center.z + 2 {
             for x in center.x - 2..=center.x + 2 {
                 if !game.world.chunks.contains_key(&(x, z)) {
-                    game.world.chunks.insert(
-                        (x, z),
-                        std::sync::Arc::new(horizon_client::chunk::Chunk::empty(x, z)),
-                    );
+                    game.world
+                        .chunks
+                        .insert((x, z), Arc::new(Chunk::empty(x, z)));
                     game.block_ticks
                         .add_empty_chunk(horizon_core::position::ChunkPos::new(x, z))
                         .unwrap();
@@ -1819,8 +1838,8 @@ pub(super) mod tests {
         for x in -4..=4 {
             for z in -4..=4 {
                 if !game.world.chunks.contains_key(&(x, z)) {
-                    let chunk = horizon_client::chunk::Chunk::empty(x, z);
-                    game.world.chunks.insert((x, z), std::sync::Arc::new(chunk));
+                    let chunk = Chunk::empty(x, z);
+                    game.world.chunks.insert((x, z), Arc::new(chunk));
                 }
             }
         }
@@ -1831,10 +1850,9 @@ pub(super) mod tests {
     pub(in crate::game) fn bind_local_player(game: &mut super::Game<'_>, id: u32, uuid: u128) {
         game.next_entity = game.next_entity.max(id);
         let motion = game.motion;
-        let body = game.player.get_or_insert_with(|| {
-            horizon_client::motion::PlayerMotion::new(motion, horizon_core::geometry::Vec3::ZERO)
-                .unwrap()
-        });
+        let body = game
+            .player
+            .get_or_insert_with(|| PlayerMotion::new(motion, Vec3::ZERO).unwrap());
         body.entity_id = i32::try_from(id).expect("fixture entity ID fits the protocol");
         game.level.player_uuid = Some(horizon_client::lan::playerdata::uuid_ints(uuid));
         game.bind_local_player_residency();
@@ -1844,12 +1862,9 @@ pub(super) mod tests {
 
     /// Install the server record backing a fixture's already configured acting body.
     pub(in crate::game) fn bind_acting_guest(game: &mut super::Game<'_>) {
-        use horizon_client::lan::{Joined, NetConfig, PlayerSender, guest::Guest, hub::HubConfig};
+        use horizon_client::lan::hub::HubConfig;
         use horizon_protocol::packets::configuration::ClientInformation;
-        use std::sync::{
-            Arc,
-            atomic::{AtomicI32, AtomicUsize},
-        };
+        use std::sync::atomic::{AtomicI32, AtomicUsize};
         let conn = game.lan_acting.unwrap();
         let id = game.lan_acting_entity.unwrap();
         let uuid = game.lan_acting_uuid.unwrap();
@@ -1880,7 +1895,7 @@ pub(super) mod tests {
                 seed: 0,
                 max_players: 2,
                 integrated: true,
-                levels: game.level_shapes,
+                levels: game.level_shapes.clone(),
                 level_seeds: game.levels.runtime.seeds(),
             },
         )
@@ -1947,6 +1962,50 @@ pub(super) mod tests {
         );
     }
 
+    #[test]
+    #[ignore = "daily"]
+    fn player_gaze_orders_visible_entities_and_stops_at_blocks() {
+        with_game(|game| {
+            game.world
+                .chunks
+                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+            game.player = Some(PlayerMotion::new(game.motion, Vec3::new(4.5, 64.0, 2.5)).unwrap());
+            bind_local_player(game, 11, 123);
+            game.yaw = 0.0;
+            game.pitch = 0.0;
+
+            let kind = game.res.mob_types().get("minecraft:zombie").unwrap();
+            for (id, z) in [(12, 8.5), (13, 4.5)] {
+                game.mobs
+                    .push(Mob::new(id, kind.clone(), Vec3::new(4.5, 64.0, z), 0.0));
+            }
+            let player = game.player(123).unwrap();
+            let hits = |game: &super::Game<'_>| {
+                player
+                    .gaze_hits(game, 10.0)
+                    .unwrap()
+                    .into_iter()
+                    .map(|hit| hit.entity.id())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(hits(game), [13, 12]);
+
+            let stone = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:stone")
+                .unwrap();
+            game.world.set(4, 65, 6, stone).unwrap();
+            assert_eq!(hits(game), [13]);
+
+            game.yaw = 180.0;
+            assert!(player.gaze_hits(game, 2.0).unwrap().is_empty());
+            assert!(player.gaze_hits(game, 4.0).is_none());
+            assert!(player.gaze_hits(game, f64::NAN).is_none());
+        });
+    }
+
     /// Held while a test fixture loads the resources: two loads at once in one process share the mod platform's
     /// phase (`PhaseGuard`'s "scoped phase returns to its declared destination" panicked on one of them).
     pub(in crate::game) fn resource_load_lock() -> std::sync::MutexGuard<'static, ()> {
@@ -1961,7 +2020,6 @@ pub(super) mod tests {
         test: impl FnOnce(&mut super::Game<'_>),
     ) {
         use super::super::{Audio, Game, Options, Progress, Settings, load_resources};
-        use mod_api::Authority;
 
         // Parts registration replaces its metadata snapshot. Finish registration before
         // loading the resource graph, whose registry retains one immutable worker snapshot.
@@ -2027,7 +2085,7 @@ pub(super) mod tests {
         resolve_parts(&game).unwrap();
         // The title's save folder is under the working directory: give each test its own, so a
         // test that saves leaves the checkout clean and parallel tests don't share files.
-        game.save = std::sync::Arc::new(horizon_client::save::SaveDir::new(
+        game.save = Arc::new(horizon_client::save::SaveDir::new(
             saves.path().to_path_buf(),
             horizon_client::save::LevelShape::OVERWORLD,
         ));
@@ -2103,17 +2161,13 @@ pub(super) mod tests {
     #[test]
     #[ignore = "daily"]
     fn block_part_allows_weak_power_in_real_game_level() {
-        use horizon_client::chunk::Chunk;
-        use horizon_core::position::BlockPos;
-        use std::sync::Arc;
-
         mod_platform::__private::part_tests::weak_power_game_thread();
         with_game(|game| {
             game.options.dedicated = Some(Vec::new());
             game.world
                 .chunks
                 .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-            let registry = game.pack.assets.registry;
+            let registry = &game.pack.assets.registry;
             let glass = registry.default_state("minecraft:glass").unwrap();
             let source = registry
                 .resolve(&horizon_world::chunk::BlockState {
@@ -2137,10 +2191,6 @@ pub(super) mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_soil_part_answers_for_the_plants_above_it_in_a_real_game_level() {
-        use horizon_client::chunk::Chunk;
-        use horizon_core::position::BlockPos;
-        use std::sync::Arc;
-
         // The fixture's parts: glass sustains any plant, grass sustains none.
         mod_platform::__private::part_tests::sustain_plant_game_thread();
         with_game(|game| {
@@ -2148,7 +2198,7 @@ pub(super) mod tests {
             game.world
                 .chunks
                 .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-            let registry = game.pack.assets.registry;
+            let registry = &game.pack.assets.registry.clone();
             let state = |name: &str| registry.default_state(name).unwrap();
             let dandelion = state("minecraft:dandelion");
             let survives = |game: &mut super::super::Game<'_>, soil: &str| {
@@ -2175,9 +2225,7 @@ pub(super) mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_block_part_decides_whether_the_tool_harvests() {
-        use horizon_client::{chunk::Chunk, motion::PlayerMotion};
-        use horizon_core::{geometry::Vec3, position::ChunkPos};
-        use std::sync::Arc;
+        use horizon_core::position::ChunkPos;
 
         // The fixture's parts: stone is harvested by any tool, dirt by none.
         mod_platform::__private::part_tests::harvest_game_thread();
@@ -2201,7 +2249,7 @@ pub(super) mod tests {
             game.block_ticks
                 .add_empty_chunk(ChunkPos::new(0, 0))
                 .unwrap();
-            let registry = game.pack.assets.registry;
+            let registry = &game.pack.assets.registry.clone();
             let pos = [5, 63, 4];
             // The dig's progress and the drops of a break by bare hand: (block, its hardness, what
             // vanilla drops by hand, and what the drop is). Vanilla's own rule: a block that
@@ -2253,10 +2301,6 @@ pub(super) mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_block_part_answers_the_digs_progress_from_the_state() {
-        use horizon_client::{chunk::Chunk, motion::PlayerMotion};
-        use horizon_core::geometry::Vec3;
-        use std::sync::Arc;
-
         mod_platform::__private::part_tests::destroy_progress_game_thread();
         with_game(|game| {
             game.player = Some(PlayerMotion::new(game.motion, Vec3::new(4.5, 62.0, 4.5)).unwrap());
@@ -2265,7 +2309,7 @@ pub(super) mod tests {
             game.world
                 .chunks
                 .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-            let registry = game.pack.assets.registry;
+            let registry = &game.pack.assets.registry.clone();
             let pos = [5, 63, 4];
             let lit = |lit: &str| {
                 registry
@@ -2362,14 +2406,11 @@ pub(super) mod tests {
 
     /// A world with block `support` at (5, 64, 5) and a powered lever on its east face.
     fn lever_on(game: &mut super::super::Game<'_>, support: &str) {
-        use horizon_client::chunk::Chunk;
-        use std::sync::Arc;
-
         game.options.dedicated = Some(Vec::new());
         game.world
             .chunks
             .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-        let registry = game.pack.assets.registry;
+        let registry = &game.pack.assets.registry;
         let support = registry.default_state(support).unwrap();
         let lever = registry
             .resolve(&horizon_world::chunk::BlockState {
@@ -2420,9 +2461,7 @@ pub(super) mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_level_fills_a_box_of_biome_cells_and_refuses_whole() {
-        use horizon_client::chunk::Chunk;
         use mod_api::BiomeFillRefusal;
-        use std::sync::Arc;
 
         with_game(|game| {
             game.options.dedicated = Some(Vec::new());
@@ -2467,9 +2506,7 @@ pub(super) mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_level_generates_an_oak_tree_and_refuses_an_unknown_feature() {
-        use horizon_client::chunk::Chunk;
         use mod_api::FeatureRefusal;
-        use std::sync::Arc;
 
         with_game(|game| {
             game.options.dedicated = Some(Vec::new());
@@ -2477,7 +2514,7 @@ pub(super) mod tests {
             game.world
                 .chunks
                 .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-            let registry = game.pack.assets.registry;
+            let registry = &game.pack.assets.registry;
             let grass = registry.default_state("minecraft:grass_block").unwrap();
             game.world.set(0, 63, 0, grass).unwrap();
             let level = game.level(game.dim.id()).unwrap();
@@ -2506,9 +2543,7 @@ pub(super) mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_level_generates_a_structure_and_refuses_an_unknown_one() {
-        use horizon_client::chunk::Chunk;
         use mod_api::StructureRefusal;
-        use std::sync::Arc;
 
         with_game(|game| {
             game.options.dedicated = Some(Vec::new());
@@ -2538,7 +2573,7 @@ pub(super) mod tests {
         with_game(|game| {
             // A server with its stone floor and a bystander fake; the actor is made per call.
             crate::game::native_server::fake_action_tests::fake(game, None, 0);
-            let registry = game.pack.assets.registry;
+            let registry = &game.pack.assets.registry;
             let dirt = registry.default_state("minecraft:dirt").unwrap();
             let copper = registry.default_state("minecraft:copper_block").unwrap();
             game.world.set(-2, 64, 0, dirt).unwrap();
@@ -2607,15 +2642,12 @@ pub(super) mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_level_bone_meals_a_block_and_sets_a_biome_cell() {
-        use horizon_client::chunk::Chunk;
-        use std::sync::Arc;
-
         with_game(|game| {
             game.options.dedicated = Some(Vec::new());
             game.world
                 .chunks
                 .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-            let registry = game.pack.assets.registry;
+            let registry = &game.pack.assets.registry;
             let farmland = registry.default_state("minecraft:farmland").unwrap();
             let wheat = registry.default_state("minecraft:wheat").unwrap();
             let stone = registry.default_state("minecraft:stone").unwrap();
@@ -2655,14 +2687,11 @@ pub(super) mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_level_can_survive_asks_the_blocks_own_rule() {
-        use horizon_client::chunk::Chunk;
-        use std::sync::Arc;
-
         with_game(|game| {
             game.world
                 .chunks
                 .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-            let registry = game.pack.assets.registry;
+            let registry = &game.pack.assets.registry;
             let grass = registry.default_state("minecraft:grass_block").unwrap();
             let stone = registry.default_state("minecraft:stone").unwrap();
             let sapling = registry.default_state("minecraft:oak_sapling").unwrap();
@@ -2763,7 +2792,7 @@ pub(super) mod tests {
                 .unwrap();
             game.world.set(7, 64, 5, repeater).unwrap();
             let block = game.res.behaviours().block(repeater);
-            let at = horizon_core::position::BlockPos::new(7, 64, 5);
+            let at = BlockPos::new(7, 64, 5);
             let state = game.world.block(6, 64, 5);
             assert!(!game.block_ticks.has_block_tick(at, block));
             assert_eq!(
@@ -2812,7 +2841,7 @@ pub(super) mod tests {
                 .unwrap();
             game.world.set(11, 64, 5, comparator).unwrap();
             let block = game.res.behaviours().block(comparator);
-            let at = horizon_core::position::BlockPos::new(11, 64, 5);
+            let at = BlockPos::new(11, 64, 5);
             assert!(!game.block_ticks.has_block_tick(at, block));
             let cake = game.world.block(10, 64, 5);
             assert_eq!(
@@ -2866,7 +2895,7 @@ pub(super) mod tests {
         signal_reader_game_thread();
         with_game(|game| {
             game.options.dedicated = Some(Vec::new());
-            let registry = game.pack.assets.registry;
+            let registry = &game.pack.assets.registry;
             let glass = registry.default_state("minecraft:glass").unwrap();
             let lever = |powered: &str| {
                 registry
@@ -2882,9 +2911,9 @@ pub(super) mod tests {
             // A block-ticking chunk: lit, its neighbours loaded, with its tick list, as
             // loading gives one.
             for (x, z) in (-1..=1).flat_map(|x| (-1..=1).map(move |z| (x, z))) {
-                let mut chunk = horizon_client::chunk::Chunk::empty(x, z);
+                let mut chunk = Chunk::empty(x, z);
                 chunk.lit = true;
-                game.world.chunks.insert((x, z), std::sync::Arc::new(chunk));
+                game.world.chunks.insert((x, z), Arc::new(chunk));
             }
             game.block_ticks
                 .add_empty_chunk(horizon_core::position::ChunkPos::new(0, 0))
@@ -2930,12 +2959,12 @@ pub(super) mod tests {
         tick_neighbours_and_on_place_game_thread();
         with_game(|game| {
             game.options.dedicated = Some(Vec::new());
-            let registry = game.pack.assets.registry;
+            let registry = &game.pack.assets.registry.clone();
             let state = |name: &str| registry.default_state(name).unwrap();
             for (x, z) in (-1..=1).flat_map(|x| (-1..=1).map(move |z| (x, z))) {
-                let mut chunk = horizon_client::chunk::Chunk::empty(x, z);
+                let mut chunk = Chunk::empty(x, z);
                 chunk.lit = true;
-                game.world.chunks.insert((x, z), std::sync::Arc::new(chunk));
+                game.world.chunks.insert((x, z), Arc::new(chunk));
             }
             game.block_ticks
                 .add_empty_chunk(horizon_core::position::ChunkPos::new(0, 0))
@@ -2951,7 +2980,7 @@ pub(super) mod tests {
             ] {
                 game.world.set(pos[0], pos[1], pos[2], state(name)).unwrap();
             }
-            let at = |p: [i32; 3]| horizon_core::position::BlockPos::new(p[0], p[1], p[2]);
+            let at = |p: [i32; 3]| BlockPos::new(p[0], p[1], p[2]);
             let block = |game: &mut super::super::Game<'_>, p: [i32; 3]| {
                 let id = game.world.block(p[0], p[1], p[2]);
                 registry.state(id).unwrap().name.clone()
@@ -2987,13 +3016,10 @@ pub(super) mod tests {
     #[ignore = "daily"]
     fn neighbor_changed_writes_blocks_immediately_and_bounds_recursion() {
         use mod_api::{
-            BlockKey, BlockPart, BlockUpdateFlags, Hooks, LevelWriteHost, ModEntry, Mods,
-            NeighborChangedV2Event, Registrar, RegistrationContext,
+            BlockKey, BlockPart, Hooks, LevelWriteHost, ModEntry, Mods, NeighborChangedV2Event,
+            Registrar, RegistrationContext,
         };
-        use std::sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
         struct ImmediateToggle {
             lamp_pos: [i32; 3],
@@ -3098,7 +3124,7 @@ pub(super) mod tests {
             mod_platform::__private::part_tests::install_parts_fixture(&mods).unwrap();
             with_game(|game| {
                 game.options.dedicated = Some(Vec::new());
-                let registry = game.pack.assets.registry;
+                let registry = &game.pack.assets.registry;
                 let glass = registry.default_state("minecraft:glass").unwrap();
                 let stone = registry.default_state("minecraft:stone").unwrap();
                 let redstone = registry.default_state("minecraft:redstone_block").unwrap();
@@ -3114,7 +3140,7 @@ pub(super) mod tests {
                     .unwrap();
                 let wool_white = registry.default_state("minecraft:white_wool").unwrap();
                 for (x, z) in (-1..=1).flat_map(|x| (-1..=1).map(move |z| (x, z))) {
-                    let mut chunk = horizon_client::chunk::Chunk::empty(x, z);
+                    let mut chunk = Chunk::empty(x, z);
                     chunk.lit = true;
                     game.world.chunks.insert((x, z), Arc::new(chunk));
                 }
@@ -3240,7 +3266,7 @@ pub(super) mod tests {
         });
         mod_platform::__private::part_tests::pathfindable_game_thread();
         with_game(|game| {
-            let registry = game.pack.assets.registry;
+            let registry = &game.pack.assets.registry;
             let asks = |name: &str, kind: PathComputationType| {
                 let state = registry.default_state(name).unwrap();
                 game.res.rest().mob_data.pathfindable(state, kind)
@@ -3268,17 +3294,13 @@ pub(super) mod tests {
     #[test]
     #[ignore = "daily"]
     fn block_part_asks_neighbours_to_update_when_its_block_is_removed() {
-        use horizon_client::chunk::Chunk;
-        use horizon_core::position::BlockPos;
-        use std::sync::Arc;
-
         mod_platform::__private::part_tests::removal_game_thread();
         with_game(|game| {
             game.options.dedicated = Some(Vec::new());
             game.world
                 .chunks
                 .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-            let registry = game.pack.assets.registry;
+            let registry = &game.pack.assets.registry.clone();
             let glass = registry.default_state("minecraft:glass").unwrap();
             let stone = registry.default_state("minecraft:stone").unwrap();
             let lamp_state = |lit: &str| {
@@ -3324,8 +3346,7 @@ pub(super) mod tests {
     /// its old cell is air once the push started. Each scenario has its own `y`, so none meets
     /// the moving blocks of another.
     fn piston_pulls_above(game: &mut super::Game<'_>, y: i32, block: &str, above: &str) -> bool {
-        use horizon_core::position::BlockPos;
-        let registry = game.pack.assets.registry;
+        let registry = &game.pack.assets.registry.clone();
         let state = |name: &str| registry.default_state(name).unwrap();
         let air = state("minecraft:air");
         game.with_level(|b, level, ticks| {
@@ -3369,9 +3390,6 @@ pub(super) mod tests {
     #[test]
     #[ignore = "daily"]
     fn block_parts_decide_what_a_piston_pulls_along() {
-        use horizon_client::chunk::Chunk;
-        use std::sync::Arc;
-
         mod_platform::__private::part_tests::sticky_game_thread();
         with_game(|game| {
             game.options.dedicated = Some(Vec::new());
@@ -3417,16 +3435,14 @@ pub(super) mod tests {
     #[ignore = "daily"]
     fn a_block_part_changes_the_bounce_restitution_an_entity_reads() {
         use horizon_client::block_contact::{Contact, bounce_restitution};
-        use horizon_core::position::BlockPos;
 
         let heard = mod_platform::__private::part_tests::restitution_game_thread();
         crate::game::native_hooks::install_block_contact_hooks();
         with_game(|game| {
-            game.world.chunks.insert(
-                (0, 0),
-                std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
-            );
-            let registry = game.pack.assets.registry;
+            game.world
+                .chunks
+                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+            let registry = &game.pack.assets.registry;
             let state = |name: &str| registry.default_state(name).unwrap();
             let (glass, stone, slime) = (
                 state("minecraft:glass"),
@@ -3467,9 +3483,7 @@ pub(super) mod tests {
     #[test]
     #[ignore = "daily"]
     fn block_part_connects_wire_in_a_real_game_level() {
-        use horizon_client::chunk::Chunk;
-        use horizon_core::{geometry::Direction, position::BlockPos};
-        use std::sync::Arc;
+        use horizon_core::geometry::Direction;
 
         mod_platform::__private::part_tests::redstone_game_thread();
         with_game(|game| {
@@ -3477,7 +3491,7 @@ pub(super) mod tests {
             game.world
                 .chunks
                 .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-            let registry = game.pack.assets.registry;
+            let registry = &game.pack.assets.registry.clone();
             let wire = registry.default_state("minecraft:redstone_wire").unwrap();
             let glass = registry.default_state("minecraft:glass").unwrap();
             let stone = registry.default_state("minecraft:stone").unwrap();
@@ -3503,9 +3517,7 @@ pub(super) mod tests {
     #[test]
     #[ignore = "daily"]
     fn block_part_flips_fence_wall_and_pane_connections_in_a_real_game_level() {
-        use horizon_client::chunk::Chunk;
-        use horizon_core::{geometry::Direction, position::BlockPos};
-        use std::sync::Arc;
+        use horizon_core::geometry::Direction;
 
         mod_platform::__private::part_tests::connection_game_thread();
         with_game(|game| {
@@ -3513,7 +3525,7 @@ pub(super) mod tests {
             game.world
                 .chunks
                 .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-            let registry = game.pack.assets.registry;
+            let registry = &game.pack.assets.registry.clone();
             let state = |name: &str| registry.default_state(name).unwrap();
             let stone = state("minecraft:stone");
             let torch = state("minecraft:torch");
@@ -3550,8 +3562,6 @@ pub(super) mod tests {
     #[ignore = "daily"]
     fn side_guards_agree_across_integrated_dedicated_and_client() {
         use super::super::execution_role::ExecutionRole;
-        use horizon_client::chunk::Chunk;
-        use std::sync::Arc;
         with_game(|game| {
             game.world
                 .chunks
@@ -3585,9 +3595,7 @@ pub(super) mod tests {
     #[test]
     #[ignore = "daily"]
     fn chunk_handles_resolve_loaded_parked_and_stale_levels() {
-        use horizon_client::chunk::Chunk;
-        use mod_api::{Authority, ChunkStatus};
-        use std::sync::Arc;
+        use mod_api::ChunkStatus;
         with_game(|game| {
             let level = game.level(game.dim.id()).unwrap();
             game.world
@@ -3626,9 +3634,7 @@ pub(super) mod tests {
     #[test]
     #[ignore = "daily"]
     fn level_reads_and_writes_use_dimension_build_height() {
-        use horizon_client::chunk::{Chunk, LevelShape};
-        use mod_api::BlockUpdateFlags;
-        use std::sync::Arc;
+        use horizon_client::chunk::LevelShape;
         with_game(|game| {
             game.world.shape = LevelShape::new(0, 128, 128, true, false).unwrap();
             game.world
@@ -3670,8 +3676,7 @@ pub(super) mod tests {
     #[test]
     #[ignore = "daily"]
     fn equipping_mobs_by_hand_keeps_one_complete_stack() {
-        use horizon_client::{items::ItemStack, mobs::Mob};
-        use horizon_core::geometry::Vec3;
+        use horizon_client::items::ItemStack;
         with_game(|game| {
             game.creative = false;
             for (id, kind, item) in [
@@ -3706,8 +3711,7 @@ pub(super) mod tests {
     #[test]
     #[ignore = "daily"]
     fn sulfur_cube_absorbs_one_complete_stack_by_hand_and_pickup() {
-        use horizon_client::{items::ItemStack, mobs::Mob};
-        use horizon_core::geometry::Vec3;
+        use horizon_client::items::ItemStack;
         with_game(|game| {
             game.creative = false;
             let kind = game
@@ -3746,8 +3750,7 @@ pub(super) mod tests {
     #[test]
     #[ignore = "daily"]
     fn shearing_llama_and_happy_ghast_returns_full_body_stacks() {
-        use horizon_client::{items::ItemStack, mobs::Mob};
-        use horizon_core::geometry::Vec3;
+        use horizon_client::items::ItemStack;
         with_game(|game| {
             for (id, kind, item) in [
                 (12, "minecraft:llama", "minecraft:red_carpet"),
@@ -3779,16 +3782,10 @@ pub(super) mod tests {
     #[ignore = "daily"]
     fn acting_guest_handles_resolve_during_guest_turns() {
         use super::super::lan::LanSettings;
-        use horizon_client::{
-            items::ItemStack,
-            lan::{Joined, NetConfig, PlayerSender, guest::Guest, hub::HubConfig},
-        };
+        use horizon_client::{items::ItemStack, lan::hub::HubConfig};
         use horizon_protocol::packets::configuration::ClientInformation;
         use mod_api::{EquipmentSlot, GameMode};
-        use std::sync::{
-            Arc,
-            atomic::{AtomicI32, AtomicUsize},
-        };
+        use std::sync::atomic::{AtomicI32, AtomicUsize};
 
         with_game(|game| {
             let settings = LanSettings {
@@ -3814,7 +3811,7 @@ pub(super) mod tests {
                 seed: 0,
                 max_players: 2,
                 integrated: true,
-                levels: game.level_shapes,
+                levels: game.level_shapes.clone(),
                 level_seeds: game.levels.runtime.seeds(),
             };
             game.lan_host(settings, net, config).unwrap();
@@ -3861,11 +3858,7 @@ pub(super) mod tests {
                 guest.inventory[0] = Some(ItemStack::new("minecraft:stone", 1));
                 host.hub.guests.push(guest);
             }
-            let motion = horizon_client::motion::PlayerMotion::new(
-                game.motion,
-                horizon_core::geometry::Vec3::new(3.0, 64.0, 5.0),
-            )
-            .unwrap();
+            let motion = PlayerMotion::new(game.motion, Vec3::new(3.0, 64.0, 5.0)).unwrap();
             game.lan
                 .as_mut()
                 .unwrap()
@@ -3954,7 +3947,7 @@ pub(super) mod tests {
             assert_eq!((abilities.walk_speed, abilities.fly_speed), (0.2, 0.1));
             assert!(game.player_set_game_mode(player, GameMode::Survival));
             let stale = mod_api::__private::game::player_ref(
-                mod_api::EntityRef::new(mod_api::WorldEpoch::new(0), player.fields().entity.id()),
+                mod_api::EntityRef::new(WorldEpoch::new(0), player.fields().entity.id()),
                 player.uuid(),
             );
             assert!(!game.player_set_game_mode(stale, GameMode::Creative));
@@ -4118,12 +4111,8 @@ pub(super) mod tests {
             assert_eq!(joined(game, true), (0, false, false, true));
             // A remote guest can mount through the same handle path as the acting player.
             let kind = game.res.mob_types().get("minecraft:pig").unwrap().clone();
-            game.mobs.push(horizon_client::mobs::Mob::new(
-                21,
-                kind,
-                horizon_core::geometry::Vec3::ZERO,
-                0.0,
-            ));
+            game.mobs
+                .push(horizon_client::mobs::Mob::new(21, kind, Vec3::ZERO, 0.0));
             let guest = game.entity(12).unwrap();
             let vehicle = game.entity(21).unwrap();
             assert!(game.entity_start_riding(guest, vehicle, true));
@@ -4146,8 +4135,6 @@ pub(super) mod tests {
     #[ignore = "daily"]
     fn entities_in_returns_readable_handles_and_intersects_boxes() {
         use horizon_client::entities::ArmorStand;
-        use horizon_core::geometry::Vec3;
-        use mod_api::{LevelRef, WorldEpoch};
         with_game(|game| {
             let level = game.level(game.dim.id()).unwrap();
             game.armor_stands
@@ -4185,24 +4172,19 @@ pub(super) mod tests {
     #[test]
     #[ignore = "daily"]
     fn connectionless_guest_has_no_transport() {
-        use horizon_client::{
-            lan::{
-                Joined, Lan, NetConfig, PlayerSender,
-                chunks::ChunkEncoder,
-                conn::{Holding, flush_all},
-                data::SyncData,
-                guest::Guest,
-                hub::{Hub, HubConfig},
-            },
-            motion::PlayerMotion,
+        use horizon_client::lan::{
+            Lan,
+            chunks::ChunkEncoder,
+            conn::{Holding, flush_all},
+            data::SyncData,
+            hub::{Hub, HubConfig},
         };
-        use horizon_core::geometry::Vec3;
         use horizon_protocol::packets::{
             configuration::ClientInformation,
             play::{Clientbound, Distance},
         };
         use mod_api::HostTransaction;
-        use std::sync::{Arc, atomic::Ordering};
+        use std::sync::atomic::Ordering;
         with_game(|game| {
             let sync = Arc::new(SyncData::empty());
             let net = NetConfig {
@@ -4884,10 +4866,8 @@ pub(super) mod tests {
     #[test]
     #[ignore = "daily"]
     fn level_sturdy_uses_gameplay_support() {
-        use horizon_client::chunk::Chunk;
+        use mod_api::BlockFace as Face;
         use mod_api::SupportType as Support;
-        use mod_api::{BlockFace as Face, LevelRef, WorldEpoch};
-        use std::sync::Arc;
         with_game(|game| {
             game.world
                 .chunks
@@ -5092,12 +5072,10 @@ pub(super) mod tests {
     #[test]
     #[ignore = "daily"]
     fn level_clip_reads_parked_world_and_refuses_unloaded() {
-        use horizon_client::chunk::Chunk;
         use mod_api::{
             BlockFace as Face, ClipBlock as Block, ClipError, ClipFluid as Fluid, ClipOutcome,
             CollisionContext,
         };
-        use std::sync::Arc;
         with_game(|game| {
             game.world
                 .chunks
@@ -5256,10 +5234,7 @@ pub(super) mod tests {
                 ),
                 Err(ClipError::NonFiniteRay)
             );
-            let stale = mod_api::LevelRef::new(
-                mod_api::WorldEpoch::new(level.epoch().get() + 1),
-                level.dimension(),
-            );
+            let stale = LevelRef::new(WorldEpoch::new(level.epoch().get() + 1), level.dimension());
             assert_eq!(
                 stale.clip_typed(
                     game,
@@ -5367,8 +5342,7 @@ pub(super) mod tests {
     #[test]
     #[ignore = "daily"]
     fn living_attributes_answer_for_mobs_stands_and_the_dragon() {
-        use horizon_client::{entities::ArmorStand, mobs::Mob};
-        use horizon_core::geometry::Vec3;
+        use horizon_client::entities::ArmorStand;
         with_game(|game| {
             let zombie = game
                 .res
@@ -5400,9 +5374,8 @@ pub(super) mod tests {
     #[ignore = "daily"]
     fn level_shapes_use_empty_context() {
         use super::super::{Audio, Game, Options, Progress, Settings, load_resources};
-        use horizon_client::chunk::Chunk;
-        use mod_api::{Authority, BlockShapeKind};
-        use std::{sync::Arc, time::Instant};
+        use mod_api::BlockShapeKind;
+        use std::time::Instant;
 
         let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
         let settings = Settings::default();
@@ -5550,9 +5523,9 @@ pub(super) mod tests {
     #[ignore = "daily"]
     fn level_block_writes_validate_and_change_world() {
         use super::super::{Audio, Game, Options, Progress, Settings, load_resources};
-        use horizon_client::{chunk::Chunk, items::ItemStack};
-        use mod_api::{Authority, BlockUpdateFlags, HostTransaction};
-        use std::{sync::Arc, time::Instant};
+        use horizon_client::items::ItemStack;
+        use mod_api::HostTransaction;
+        use std::time::Instant;
 
         let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
         let settings = Settings::default();
@@ -5776,10 +5749,7 @@ pub(super) mod tests {
             game.level_set_block(level, [0, 10000, 0], stone, flags),
             Ok(false)
         );
-        let stale = mod_api::LevelRef::new(
-            mod_api::WorldEpoch::new(level.epoch().get() + 1),
-            level.dimension(),
-        );
+        let stale = LevelRef::new(WorldEpoch::new(level.epoch().get() + 1), level.dimension());
         assert_eq!(
             game.level_set_block(stale, [0, 64, 0], stone, flags),
             Err(mod_api::LevelWriteError::Stale)
@@ -5928,15 +5898,12 @@ pub(super) mod tests {
     #[test]
     #[ignore = "daily"]
     fn destroy_block_passes_breaker_to_loot_and_game_event() {
-        use horizon_client::chunk::Chunk;
-        use horizon_client::mobs::Mob;
         use horizon_client_core::who::Who;
-        use horizon_core::geometry::Vec3;
         use mod_api::{
-            BlockDropsEvent, BlockUpdateFlags, EnchantedBlockLootEvent, EntityRef, Flow, HookId,
-            Hooks, LevelHost, VanillaGameEventEvent, WorldEpoch,
+            BlockDropsEvent, EnchantedBlockLootEvent, EntityRef, Flow, HookId, Hooks, LevelHost,
+            VanillaGameEventEvent,
         };
-        use std::sync::{Arc, Mutex};
+        use std::sync::Mutex;
 
         struct Capture {
             breakers: Arc<Mutex<Vec<Option<EntityRef>>>>,
@@ -6127,7 +6094,7 @@ pub(super) mod tests {
                 // A resident item breaker keeps its full entity source on the
                 // primary event (cause is the item's id), not a living actor.
                 // The chorus flower's loot table requires `this` to be present.
-                let registry = game.pack.assets.registry;
+                let registry = &game.pack.assets.registry;
                 let end_stone = registry.default_state("minecraft:end_stone").unwrap();
                 let flower = registry.default_state("minecraft:chorus_flower").unwrap();
                 assert_eq!(
@@ -6261,9 +6228,7 @@ pub(super) mod tests {
     #[ignore = "daily"]
     fn a_client_finds_the_entities_it_tracks_and_its_own_player_in_a_box() {
         use super::super::execution_role::ExecutionRole;
-        use horizon_core::geometry::Vec3;
-        use horizon_protocol::connection::Pipe;
-        use mod_api::{Host, LevelRef, WorldEpoch};
+        use mod_api::Host;
         with_game(|game| {
             game.options.execution_role = ExecutionRole::Client;
             game.options.dedicated = None;
@@ -6273,8 +6238,7 @@ pub(super) mod tests {
             remote.logged_in = true;
             remote.entity_id = 7;
             remote.profile = 42;
-            game.player =
-                Some(horizon_client::motion::PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
+            game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
             game.spawn_entity(15, 15, "minecraft:pig", [2.0, 0.0, 0.0], [0.0; 3]);
             game.spawn_entity(16, 16, "minecraft:pig", [40.0, 0.0, 0.0], [0.0; 3]);
             let level = game.level("minecraft:overworld").unwrap();
@@ -6315,8 +6279,6 @@ pub(super) mod tests {
     #[ignore = "daily"]
     fn client_entity_lookups_resolve_high_bit_entity_and_player_ids() {
         use super::super::execution_role::ExecutionRole;
-        use horizon_core::geometry::Vec3;
-        use horizon_protocol::connection::Pipe;
 
         with_game(|game| {
             let player_id: u32 = 0x8000_0007;
@@ -6329,8 +6291,7 @@ pub(super) mod tests {
             remote.logged_in = true;
             remote.entity_id = super::super::entity_id_to_wire(player_id);
             remote.profile = 42;
-            game.player =
-                Some(horizon_client::motion::PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
+            game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
             game.spawn_entity(
                 super::super::entity_id_to_wire(mob_id),
                 u128::from(mob_id),
@@ -6365,14 +6326,10 @@ pub(super) mod tests {
     #[ignore = "daily"]
     fn a_client_lists_another_player_in_the_box_after_the_tracked_entities() {
         use super::super::execution_role::ExecutionRole;
-        use horizon_core::geometry::Vec3;
-        use horizon_protocol::{
-            connection::Pipe,
-            packets::play::{
-                AddEntity, Clientbound as C, PlayerInfo, PlayerInfoUpdate, RemoveEntities,
-            },
+        use horizon_protocol::packets::play::{
+            AddEntity, Clientbound as C, PlayerInfo, PlayerInfoUpdate, RemoveEntities,
         };
-        use mod_api::{Host, LevelRef};
+        use mod_api::Host;
         with_game(|game| {
             game.options.execution_role = ExecutionRole::Client;
             game.options.dedicated = None;
@@ -6388,8 +6345,7 @@ pub(super) mod tests {
                 .unwrap()
                 .id("minecraft:player")
                 .unwrap();
-            game.player =
-                Some(horizon_client::motion::PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
+            game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
             game.spawn_entity(15, 15, "minecraft:pig", [2.0, 0.0, 0.0], [0.0; 3]);
             let add_player = |game: &mut crate::game::Game<'_>, id, uuid, x| {
                 game.handle_packet(C::AddEntity(AddEntity {
@@ -6457,9 +6413,7 @@ pub(super) mod tests {
     #[ignore = "daily"]
     fn a_client_refuses_a_box_with_a_bound_that_is_not_finite_and_swaps_an_inverted_one() {
         use super::super::execution_role::ExecutionRole;
-        use horizon_core::geometry::Vec3;
-        use horizon_protocol::connection::Pipe;
-        use mod_api::{Host, LevelRef};
+        use mod_api::Host;
         with_game(|game| {
             game.options.execution_role = ExecutionRole::Client;
             game.options.dedicated = None;
@@ -6469,8 +6423,7 @@ pub(super) mod tests {
             remote.logged_in = true;
             remote.entity_id = 7;
             remote.profile = 42;
-            game.player =
-                Some(horizon_client::motion::PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
+            game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
             game.spawn_entity(15, 15, "minecraft:pig", [2.0, 0.0, 0.0], [0.0; 3]);
             let level = game.level("minecraft:overworld").unwrap();
             let ids = |host: &dyn Host, level: LevelRef, min, max| {
@@ -6505,9 +6458,8 @@ pub(super) mod tests {
     #[test]
     #[ignore = "daily"]
     fn mob_previous_pose_interpolated_position_and_is_alive() {
-        use horizon_client::mobs::Mob;
-        use horizon_core::{geometry::Vec3, position::ChunkPos};
-        use mod_api::{EntityRef, WorldEpoch};
+        use horizon_core::position::ChunkPos;
+        use mod_api::EntityRef;
         with_game(|game| {
             prepare_entity_ticking_neighborhood(game, ChunkPos::new(0, 0));
             let pig_kind = game
@@ -6570,7 +6522,6 @@ pub(super) mod tests {
     #[ignore = "daily"]
     fn kinds_without_stored_previous_rotation_return_none() {
         use super::super::commands::OtherEntity;
-        use horizon_core::geometry::Vec3;
         with_game(|game| {
             game.others.push(OtherEntity {
                 attachment_lifetime: Default::default(),
@@ -6611,8 +6562,6 @@ pub(super) mod tests {
     #[ignore = "daily"]
     fn client_previous_pose_and_is_alive() {
         use super::super::execution_role::ExecutionRole;
-        use horizon_core::geometry::Vec3;
-        use horizon_protocol::connection::Pipe;
         with_game(|game| {
             game.options.execution_role = ExecutionRole::Client;
             game.options.dedicated = None;
@@ -6622,10 +6571,7 @@ pub(super) mod tests {
             remote.logged_in = true;
             remote.entity_id = 7;
             remote.profile = 42;
-            game.player = Some(
-                horizon_client::motion::PlayerMotion::new(game.motion, Vec3::new(10.0, 64.0, 2.0))
-                    .unwrap(),
-            );
+            game.player = Some(PlayerMotion::new(game.motion, Vec3::new(10.0, 64.0, 2.0)).unwrap());
             game.previous_position = Vec3::new(8.0, 64.0, 2.0);
             game.rope_rot_old = (45.0, -10.0);
             game.yaw = 90.0;
@@ -6656,7 +6602,6 @@ pub(super) mod tests {
     #[ignore = "daily"]
     fn boat_and_stand_previous_rotation_uses_stored_previous_pitch() {
         use horizon_client::entities::ArmorStand;
-        use horizon_core::geometry::Vec3;
         with_game(|game| {
             let mut boat =
                 crate::game::boats::Boat::new(21, "oak".into(), Vec3::new(0.5, 64.0, 0.5), 0.0);
@@ -6679,8 +6624,6 @@ pub(super) mod tests {
     #[test]
     #[ignore = "daily"]
     fn acting_guest_previous_pose_reads_the_guest_record_not_the_outer_player() {
-        use horizon_client::motion::PlayerMotion;
-        use horizon_core::geometry::Vec3;
         with_game(|game| {
             game.player =
                 Some(PlayerMotion::new(game.motion, Vec3::new(102.0, 64.0, 50.0)).unwrap());
@@ -6714,9 +6657,7 @@ pub(super) mod tests {
     #[ignore = "daily"]
     fn level_entity_by_uuid_resolves_in_place_and_refuses_parked_other_and_stale() {
         use crate::game::execution_role::ExecutionRole;
-        use horizon_client::mobs::Mob;
-        use horizon_core::geometry::Vec3;
-        use mod_api::{DimensionKey, EntityUuid, Host, LevelRef, WorldEpoch};
+        use mod_api::{DimensionKey, EntityUuid, Host};
 
         with_game(|game| {
             let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
@@ -6777,7 +6718,7 @@ mod sculk_teleport_tests;
 pub(in crate::game) fn face_sturdy_in(
     world: &horizon_client::world::World,
     behaviours: &horizon_world::level::Behaviours,
-    collision: &horizon_world::block_collision::BlockCollisionRegistry<'_>,
+    collision: &horizon_world::block_collision::BlockCollisionRegistry,
     state: BlockStateId,
     pos: [i32; 3],
     face: BlockFace,

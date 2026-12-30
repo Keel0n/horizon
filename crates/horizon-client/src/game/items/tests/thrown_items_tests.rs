@@ -101,6 +101,7 @@ fn a_death_scatter_takes_the_throwers_random_not_the_levels() {
     let level = game.world.random.state();
     game.drop_inventory(
         [8.5, 70.0, 8.5],
+        Vec::new(),
         &crate::game::creatures::DyingDrops {
             entity: 0,
             kind: "minecraft:player",
@@ -242,6 +243,34 @@ fn a_client_pickup_sound_takes_the_listeners_random() {
             level,
             "the client's orb pickup drew from the level's random"
         );
+    });
+}
+
+/// `ClientPacketListener.handleTakeItemEntity` shrinks a dropped item by the packet's amount and
+/// removes it only when it is empty.
+#[test]
+#[ignore = "daily"]
+fn a_client_shrinks_the_drop_by_the_amount_taken() {
+    with_remote_game(|game| {
+        game.dropped.push(ItemEntity::new(
+            9,
+            ItemStack::new("minecraft:stone", 5),
+            Vec3::new(2.5, 64.0, 2.5),
+            Vec3::ZERO,
+            0.0,
+        ));
+        let take = |amount: i32| {
+            C::TakeItemEntity(play::TakeItemEntity {
+                item: 9,
+                player: 1,
+                amount,
+            })
+        };
+        game.handle_packet(take(2)).unwrap();
+        assert_eq!(game.dropped.len(), 1, "a smaller amount removed the drop");
+        assert_eq!(game.dropped[0].stack.count, 3);
+        game.handle_packet(take(3)).unwrap();
+        assert!(game.dropped.is_empty(), "the last of the stack stays");
     });
 }
 

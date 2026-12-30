@@ -162,7 +162,7 @@ pub fn time(host: &mut dyn TimeHost, id: &str, ctx: &Context) -> R<i32> {
                     "commands.time.query.timeline",
                     &[&timeline, &ticks],
                 ));
-                Ok(ticks as i32)
+                Ok((ticks % i64::from(i32::MAX)) as i32)
             } else {
                 let reps = period.map_or(0, |p| total / p);
                 host.feedback_unbroadcast(Text::tr(

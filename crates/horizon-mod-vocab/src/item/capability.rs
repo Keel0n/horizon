@@ -21,6 +21,9 @@ pub struct CapabilityKey<T: ?Sized + 'static> {
     /// Asked only when neither a provider nor the game answered: another key's answer, adapted
     /// to this one (the 32-bit and 64-bit energy keys' views of each other).
     pub(crate) fallback: Option<fn(&mut dyn ServerHost, BlockSide) -> Option<Capability<T>>>,
+    /// For a key made with [`Self::extension`]: how its providers cross between native and wasm
+    /// mods.
+    pub(crate) crossing: Option<crate::parts::BlockCrossing<T>>,
     pub(crate) handler: PhantomData<fn() -> Box<T>>,
 }
 
@@ -132,19 +135,40 @@ impl<T: ?Sized> Capability<T> {
 }
 
 impl<T: ?Sized + 'static> CapabilityKey<T> {
-    /// A mod's own capability, answered only by the parts registered for it.
+    /// A mod's own capability, answered only by the parts registered for it. Its providers answer
+    /// mods of their own target and wasm group: for a handler trait other mods reach across
+    /// native and wasm, mark the trait `#[mod_api::extension]` and use [`Self::extension`].
     pub const fn new(name: &'static str) -> Self {
         Self {
             name,
             default: None,
             fallback: None,
+            crossing: None,
             handler: PhantomData,
         }
     }
     /// Whether this key's published metadata marks unilateral forwarding to another block safe.
-    /// Unmarked and unknown capabilities are not proxyable.
+    /// Unmarked and unknown capabilities are not proxyable. The built-in transfer keys
+    /// `ITEMS`, `FLUIDS`, `ENERGY`, `ENERGY_LONG` and `STORAGE` arrive marked.
     pub fn is_proxyable(&self, host: &dyn crate::Host) -> bool {
         crate::block_capability_proxyable(host, self.name)
+    }
+}
+
+impl<T: ?Sized + crate::Extension> CapabilityKey<T> {
+    /// A mod's own capability whose handler trait is marked `#[mod_api::extension]`: its
+    /// providers answer mods on both targets, native and wasm, and in every wasm group. A mod on
+    /// the provider's own side calls the handler directly; one on the other side calls it through
+    /// encoded calls the game forwards. Two mods may each write the trait: the trait's name, its
+    /// methods and their types make them one.
+    pub const fn extension(name: &'static str) -> Self {
+        Self {
+            name,
+            default: None,
+            fallback: None,
+            crossing: Some(crate::parts::BlockCrossing::block()),
+            handler: PhantomData,
+        }
     }
 }
 
@@ -166,6 +190,7 @@ pub const ITEMS: CapabilityKey<dyn ResourceHandler<ItemResource>> = CapabilityKe
             .map(|_| Box::new(GameItems(at)) as Box<dyn ResourceHandler<ItemResource>>)
     }),
     fallback: None,
+    crossing: None,
     handler: PhantomData,
 };
 
@@ -280,15 +305,21 @@ impl LevelRef {
         let answer = if let Some((entity_parts, block_parts)) =
             crate::parts::installed_block_providers(table, key.name, kind, block)
         {
-            crate::parts::ask_block_providers_ref(host, entity_parts, block_parts, at, |host| {
-                game = key.default.and_then(|default| default(host, at));
-                game.is_some()
-            })
+            crate::parts::ask_block_providers_ref(
+                host,
+                (&entity_parts, &block_parts),
+                at,
+                key.crossing.as_ref(),
+                |host| {
+                    game = key.default.and_then(|default| default(host, at));
+                    game.is_some()
+                },
+            )
         } else {
             crate::ask_providers(
                 host,
                 |index| table.block_provider(key.name, kind, block, index),
-                crate::BlockProviderOf::get::<T>,
+                |provider| provider.get::<T>(key.crossing.as_ref()),
                 |provider, host| provider.provide(host, at),
                 |host| {
                     game = key.default.and_then(|default| default(host, at));

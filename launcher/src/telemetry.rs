@@ -10,7 +10,11 @@ use horizon_telemetry::scrub::Scrubber;
 use horizon_telemetry::upload::{self, Flush};
 use horizon_telemetry::{outbox, Choices, Consent, Item, Kind, Payload, Source};
 
-use crate::{account::Accounts, backend};
+use crate::{
+    account::Accounts,
+    backend,
+    i18n::{tr, trf},
+};
 
 /// How the data question and Settings open: the switches are off, the ping is on.
 pub const OPENING: &str = "These reports are off until you turn them on. The \"I'm playing\" ping is on until you turn it off.";
@@ -62,9 +66,10 @@ pub fn ping_only_if_allowed(cmd: &mut std::process::Command, allowed: bool) {
     }
 }
 
-/// How many play Horizon now (exact), if the server says.
+/// How many play Horizon now (exact), if the server says. Only reads the number: it sends
+/// nothing about the player, so no switch covers it.
 pub fn playing_now() -> Option<u64> {
-    let endpoint = horizon_telemetry::endpoint()?;
+    let endpoint = horizon_telemetry::count_endpoint()?;
     horizon_telemetry::live::fetch(&endpoint)
         .ok()
         .map(|count| count.playing)
@@ -76,36 +81,6 @@ pub fn stats_url(website: &str) -> Option<String> {
     let site = website.trim().trim_end_matches('/');
     site.starts_with("https://")
         .then(|| format!("{site}/stats"))
-}
-
-/// Sends [`playing_now`] to the window as `Msg::Playing` now and every minute, on its own
-/// thread. Nothing at all when sending is turned off.
-pub fn watch_playing(tx: std::sync::mpsc::Sender<backend::Msg>) {
-    if horizon_telemetry::endpoint().is_none() {
-        return;
-    }
-    std::thread::spawn(move || {
-        while tx.send(backend::Msg::Playing(playing_now())).is_ok() {
-            std::thread::sleep(horizon_telemetry::live::INTERVAL);
-        }
-    });
-}
-
-/// The official server's address from links.json once read (`set_official_server`; empty: none),
-/// the built-in one until then.
-static OFFICIAL_SERVER: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
-
-/// The official server [`watch_official`] asks from now on: `Links::official_server`.
-pub fn set_official_server(address: &str) {
-    *OFFICIAL_SERVER.write().unwrap_or_else(|e| e.into_inner()) = Some(address.trim().to_owned());
-}
-
-fn official_server() -> String {
-    OFFICIAL_SERVER
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
-        .unwrap_or_else(|| crate::server_list::OFFICIAL_ADDRESS.to_owned())
 }
 
 /// A server's players by its server-list status ping, as the game's Multiplayer list sends it
@@ -125,25 +100,6 @@ pub fn server_players(address: &str) -> Option<horizon_telemetry::server_status:
 /// or there is no official server.
 pub fn official_players(address: &str) -> Option<u64> {
     server_players(address).map(|players| players.online)
-}
-
-/// Sends [`official_players`] to the window as `Msg::OfficialPlayers` now and every minute, on
-/// its own thread. Nothing when `HORIZON_TELEMETRY_URL=off` (tests and automated runs) turns the
-/// live count off too.
-pub fn watch_official(tx: std::sync::mpsc::Sender<backend::Msg>) {
-    if horizon_telemetry::endpoint().is_none() {
-        return;
-    }
-    std::thread::spawn(move || {
-        while tx
-            .send(backend::Msg::OfficialPlayers(official_players(
-                &official_server(),
-            )))
-            .is_ok()
-        {
-            std::thread::sleep(horizon_telemetry::live::INTERVAL);
-        }
-    });
 }
 
 pub fn home() -> PathBuf {
@@ -286,7 +242,9 @@ pub fn answer(choices: Choices) -> Result<Consent, String> {
 
 /// [`answer`] for the game folder `main`.
 fn answer_in(main: &Path, choices: Choices) -> Result<Consent, String> {
-    let mut consent = Consent::load(main);
+    // Read the ID only after excluding deletion and the uploader's secret upgrade.
+    let _held = upload::hold_now(main)?.ok_or_else(|| tr("Try again").to_string())?;
+    let mut consent = Consent::load_for_update(main).map_err(|e| e.to_string())?;
     consent.answer(choices);
     consent.save(main).map_err(|e| e.to_string())?;
     outbox::retain_allowed(main);
@@ -298,6 +256,11 @@ fn answer_in(main: &Path, choices: Choices) -> Result<Consent, String> {
 /// waiting, one example of each kind, made on this machine.
 pub fn preview() -> (String, String) {
     let home = home();
+    let held = match upload::hold_now(&home) {
+        Ok(Some(file)) => file,
+        Ok(None) => return (tr("Try again").to_string(), String::new()),
+        Err(e) => return (e, String::new()),
+    };
     gather_profile_outboxes(&home);
     let waiting = outbox::retain_allowed(&home).len();
     if waiting > 0 {
@@ -307,6 +270,7 @@ pub fn preview() -> (String, String) {
         );
         return (what, upload::preview(&home));
     }
+    drop(held);
     let system = with_example_gpu(System::detect_in(Some(&home)));
     let examples = vec![
         Item::new(
@@ -371,6 +335,11 @@ pub fn with_example_gpu(mut system: System) -> System {
     system
 }
 
+fn clear_waiting(home: &Path) -> Result<(), String> {
+    outbox::clear(home).map_err(|e| e.to_string())?;
+    clear_profile_outboxes(home).map_err(|e| e.to_string())
+}
+
 /// "Delete my data": the server deletes everything sent under this install's ID, the waiting
 /// items go (in the main home and every profile's), and the install gets a new ID. If the server can't be reached, refuses (no valid
 /// delete proof registered yet), or sending is turned off so it can't be asked, the ID is kept
@@ -391,7 +360,22 @@ fn delete_my_data_in(
     endpoint: Option<String>,
     delete: impl FnOnce(&str, &str, &str) -> Result<(), String>,
 ) -> Result<String, String> {
-    let mut consent = Consent::load(home);
+    // No batch leaves under the old ID once the server has deleted it.
+    let _held =
+        match upload::hold_now(home) {
+            Ok(Some(held)) => held,
+            Ok(None) => return Err(tr(
+                "Reports are being sent right now, so nothing was deleted. Try again in a moment.",
+            )
+            .into()),
+            Err(e) => {
+                return Err(trf(
+                    "Nothing was deleted, as the uploads could not be paused: {error}",
+                    &[("error", &e)],
+                ))
+            }
+        };
+    let mut consent = Consent::load_for_update(home).map_err(|e| e.to_string())?;
     // An install saved before delete secrets existed gains and keeps one now, so the deletion
     // below presents the same secret its next upload would register. One that cannot be saved
     // here is dropped again rather than presented — this machine may not retain it, so no
@@ -404,14 +388,12 @@ fn delete_my_data_in(
         unsaved_new_secret = true;
     }
     let remote = match endpoint {
-        _ if consent.install_id.is_empty() => {
-            outbox::clear(home).map_err(|e| e.to_string())?;
-            clear_profile_outboxes(home).map_err(|e| e.to_string())?;
+        _ if consent.install_id.is_empty() && consent.pending_delete.is_empty() => {
+            clear_waiting(home)?;
             "Nothing was ever sent from here."
         }
         None => {
-            outbox::clear(home).map_err(|e| e.to_string())?;
-            clear_profile_outboxes(home).map_err(|e| e.to_string())?;
+            clear_waiting(home)?;
             return Err(
                 "Sending is turned off here (HORIZON_TELEMETRY_URL=off), so the server \
                 can't be asked to delete what was sent. Nothing is waiting, and this install keeps \
@@ -429,10 +411,24 @@ fn delete_my_data_in(
             );
         }
         Some(url) => {
-            // The waiting items go only once the server has deleted: clearing them first could
-            // strand the registration this install still needs on a refused deletion.
-            delete(&url, &consent.install_id, &consent.delete_secret).map_err(|e| {
-                if e.starts_with("the server refused") {
+            // Retire the ID on disk *before* asking. If cleanup or the final save fails,
+            // even a new process can only retry deletion, never upload with that ID.
+            let original = consent.clone();
+            if consent.pending_delete.is_empty() {
+                consent.pending_delete = std::mem::take(&mut consent.install_id);
+                consent.save(home).map_err(|e| e.to_string())?;
+            }
+            if let Err(e) = delete(&url, &consent.pending_delete, &consent.delete_secret) {
+                // A refusal may need a batch to register the proof. Only restore an
+                // active ID from this attempt, never one parked by a previous attempt.
+                if !original.install_id.is_empty() {
+                    original.save(home).map_err(|e| e.to_string())?;
+                } else if e.starts_with("the server refused") {
+                    // A legacy ID without registered proof cannot be uploaded again
+                    // to establish it: the previous request may have succeeded.
+                    return Err(format!("{e}. {} · {}", tr("Upload"), tr("Stopped")));
+                }
+                return Err(if e.starts_with("the server refused") {
                     format!(
                         "The server refused the deletion ({e}). Nothing was deleted, and this \
                          install keeps its ID and its waiting items, so it can be asked again \
@@ -440,10 +436,9 @@ fn delete_my_data_in(
                     )
                 } else {
                     format!("The server could not be reached ({e}). Try again later.")
-                }
-            })?;
-            outbox::clear(home).map_err(|e| e.to_string())?;
-            clear_profile_outboxes(home).map_err(|e| e.to_string())?;
+                });
+            }
+            clear_waiting(home)?;
             "The server deleted everything sent from here."
         }
     };
@@ -515,13 +510,6 @@ const ADDRESS_LINES: [(&str, &str); 10] = [
     ("older_server ping for ", " returned"),
 ];
 
-/// The older-server ping lines name the address too: harvested like
-/// [`ADDRESS_LINES`], though the lines themselves are hidden by the term.
-const PING_LINES: [(&str, &str); 2] = [
-    ("older_server ping failed for ", ": "),
-    ("older_server ping for ", " returned"),
-];
-
 /// `text` with the server addresses of [`ADDRESS_LINES`] replaced; the lines stay.
 fn hide_server_addresses(text: &str) -> String {
     let mut out = text.to_owned();
@@ -559,6 +547,10 @@ pub fn scrub_crash_report_for_home(text: &str, game_home: &Path) -> String {
     scrub_crash_report_with(text, &scrubber_for_home(game_home))
 }
 
+fn non_chat_lines(text: &str) -> impl Iterator<Item = &str> {
+    text.lines().filter(|line| !line.contains("[CHAT]"))
+}
+
 fn scrub_crash_report_with(text: &str, scrubber: &Scrubber) -> String {
     // Chat goes the way bug-report logs drop it: the tail is recent lines
     // verbatim, other players' chat included, and a clipboard copy is for
@@ -571,7 +563,7 @@ fn scrub_crash_report_with(text: &str, scrubber: &Scrubber) -> String {
     // tail is then scrubbed as a bug report log is, hosts it names
     // included.
     let mut scrubber = scrubber.clone();
-    for line in text.lines().filter(|l| !l.contains("[CHAT]")) {
+    for line in non_chat_lines(text) {
         if let Some(value) = line.trim_start().strip_prefix("Server: ") {
             let host = bare_host(value.trim());
             if !host.is_empty() {
@@ -581,7 +573,7 @@ fn scrub_crash_report_with(text: &str, scrubber: &Scrubber) -> String {
     }
     let mut masked = String::with_capacity(text.len());
     let mut first = true;
-    for line in text.lines().filter(|l| !l.contains("[CHAT]")) {
+    for line in non_chat_lines(text) {
         if !first {
             masked.push('\n');
         }
@@ -609,13 +601,9 @@ pub fn report_log(text: &str, scrubber: &Scrubber) -> String {
 /// out of the kept tail while a later kick repeating it stays, so the report
 /// body is harvested against a wider tail than the one it keeps.
 fn report_log_harvesting(text: &str, harvest_from: &str, scrubber: &Scrubber) -> String {
-    let kept: Vec<&str> = text.lines().filter(|l| !l.contains("[CHAT]")).collect();
-    let joined = kept.join("\n");
-    let harvest: Vec<&str> = harvest_from
-        .lines()
-        .filter(|l| !l.contains("[CHAT]"))
-        .collect();
-    let harvest = harvest.join("\n");
+    let filtered = |log: &str| non_chat_lines(log).collect::<Vec<_>>().join("\n");
+    let joined = filtered(text);
+    let harvest = filtered(harvest_from);
     named_hosts_scrubber(&harvest, scrubber).scrub(&hide_server_addresses(&joined))
 }
 
@@ -660,21 +648,6 @@ fn named_hosts_scrubber(text: &str, scrubber: &Scrubber) -> Scrubber {
         if after.is_empty() {
             continue;
         }
-        let mut from = 0;
-        while let Some(at) = text[from..].find(before) {
-            let start = from + at + before.len();
-            let line_end = text[start..].find('\n').map_or(text.len(), |i| start + i);
-            let end = text[start..line_end]
-                .find(after)
-                .map_or(line_end, |i| start + i);
-            let host = bare_host(text[start..end].trim());
-            if !host.is_empty() {
-                scrubber = with_host(scrubber, host);
-            }
-            from = end;
-        }
-    }
-    for (before, after) in PING_LINES {
         let mut from = 0;
         while let Some(at) = text[from..].find(before) {
             let start = from + at + before.len();
@@ -808,7 +781,12 @@ pub fn send() -> Flush {
     let home = home();
     match horizon_telemetry::endpoint() {
         Some(url) => {
-            gather_profile_outboxes(&home);
+            // Two launchers must not copy the same profile item into the main queue.
+            match upload::hold_now(&home) {
+                Ok(Some(_held)) => gather_profile_outboxes(&home),
+                Ok(None) => return Flush::Later,
+                Err(e) => return Flush::Failed(e),
+            }
             upload::flush(&home, &url)
         }
         None => Flush::Nothing,

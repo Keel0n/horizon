@@ -13,6 +13,46 @@ fn names_sort_by_time() {
 }
 
 #[test]
+fn exact_backup_name_wins_over_zip_extension_shorthand() {
+    // list_in orders names descending, so the double extension sorts first.
+    let mut backups = [
+        "world.zip.zip",
+        "world.zip",
+        "single.zip",
+        "2026-11-02_00-00-00-snapshot.zip",
+        "2026-11-01_00-00-00-snapshot.zip",
+    ]
+    .map(|name| Backup {
+        name: name.into(),
+        bytes: 1,
+    });
+    let where_ = "backups/";
+    assert_eq!(find_in(&backups, where_, "world").unwrap(), "world.zip");
+    assert_eq!(
+        find_in(&backups, where_, "world.zip.zip").unwrap(),
+        "world.zip.zip"
+    );
+    // An extensionless shorthand still works even if the name contains a dot.
+    assert_eq!(
+        find_in(&backups[..1], where_, "world.zip").unwrap(),
+        "world.zip.zip"
+    );
+    assert_eq!(find_in(&backups, where_, "sing").unwrap(), "single.zip");
+    assert!(find_in(&backups, where_, "2026-11").is_err());
+    assert_eq!(
+        find_in(&backups, where_, "snapshot").unwrap(),
+        "2026-11-02_00-00-00-snapshot.zip"
+    );
+    assert!(find_in(&backups, where_, "missing").is_err());
+    assert!(find_in(&backups, where_, " ").is_err());
+
+    // A precise filename must win, regardless of iteration order.
+    assert_eq!(find_in(&backups, where_, "world.zip").unwrap(), "world.zip");
+    backups.swap(0, 1);
+    assert_eq!(find_in(&backups, where_, "world.zip").unwrap(), "world.zip");
+}
+
+#[test]
 fn files_compressed_at_once_are_the_worlds_files_in_order() {
     let dir = std::env::temp_dir().join(format!(
         "horizon-server-backup-parallel-{}",
@@ -120,6 +160,74 @@ fn a_backup_collision_preserves_finished_and_partial_files() {
     assert_eq!(std::fs::read(&part).unwrap(), b"another backup in progress");
     assert!(!dir.join(DIR).join(&pending).exists());
     assert_eq!(std::fs::read(world.join("level.dat")).unwrap(), b"after");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_backup_refuses_a_read_error_without_replacing_a_good_archive() {
+    let dir = std::env::temp_dir().join(format!(
+        "horizon-server-backup-read-error-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir).unwrap();
+    let config = Config::default();
+    let ops = dir.join("ops.json");
+    std::fs::write(&ops, b"[]").unwrap();
+
+    // Missing optional lists are fine; an existing readable list must be archived.
+    let good = create(&dir, &config, "good.zip").unwrap();
+    let original = std::fs::read(&good).unwrap();
+    let mut zip = ZipArchive::new(File::open(&good).unwrap()).unwrap();
+    let mut bytes = Vec::new();
+    zip.by_name("ops.json")
+        .unwrap()
+        .read_to_end(&mut bytes)
+        .unwrap();
+    assert_eq!(bytes, b"[]");
+    assert!(zip.by_name("whitelist.json").is_err());
+    drop(zip);
+
+    // A directory in place of a list is a deterministic read error, even as root.
+    std::fs::remove_file(&ops).unwrap();
+    std::fs::create_dir(&ops).unwrap();
+    let error = create(&dir, &config, "broken.zip").unwrap_err();
+    assert!(error.contains(&ops.display().to_string()), "{error}");
+    assert!(!dir.join(DIR).join("broken.zip").exists());
+    assert!(!dir.join(DIR).join("broken.zip.part").exists());
+    assert_eq!(std::fs::read(&good).unwrap(), original);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_backup_distinguishes_a_missing_list_from_a_dangling_link() {
+    let dir = std::env::temp_dir().join(format!(
+        "horizon-server-backup-dangling-list-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir).unwrap();
+    let config = Config::default();
+    let ops = dir.join("ops.json");
+    let target = dir.join("linked-list.json");
+    std::os::unix::fs::symlink(&target, &ops).unwrap();
+    let error = create(&dir, &config, "dangling.zip").unwrap_err();
+    assert!(error.contains(&ops.display().to_string()), "{error}");
+    assert!(!dir.join(DIR).join("dangling.zip").exists());
+    assert!(!dir.join(DIR).join("dangling.zip.part").exists());
+
+    // A readable linked list, as before, is included under the settings file's name.
+    std::fs::write(&target, b"[]").unwrap();
+    let path = create(&dir, &config, "linked.zip").unwrap();
+    let mut zip = ZipArchive::new(File::open(path).unwrap()).unwrap();
+    let mut bytes = Vec::new();
+    zip.by_name("ops.json")
+        .unwrap()
+        .read_to_end(&mut bytes)
+        .unwrap();
+    assert_eq!(bytes, b"[]");
+    drop(zip);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

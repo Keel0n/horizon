@@ -1,21 +1,28 @@
-//! `horizon-telemetry-server`: serves on `PORT` (default 8080), keeps its data in
+//! `horizon-telemetry-server`: serves on `HOST`:`PORT` (default 0.0.0.0:8080), keeps its data in
 //! `HORIZON_TELEMETRY_DB` (default `telemetry.sqlite3`), writes the live count and the official
 //! server's down every minute
 //! and does its upkeep every ten minutes.
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use horizon_telemetry_server::{App, Config, router, store::Store};
+use horizon_telemetry_server::{App, Config, listen_address, router, store::Store};
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() {
     let path = std::env::var("HORIZON_TELEMETRY_DB").unwrap_or_else(|_| "telemetry.sqlite3".into());
-    let port: u16 = std::env::var("PORT")
-        .ok()
-        .and_then(|p| p.parse().ok())
-        .unwrap_or(8080);
+    // `HOST`: the address to listen on (127.0.0.1 on the host, where only the Cloudflare Tunnel reaches it).
+    // Read lossily, so a value that isn't Unicode is refused as one that doesn't parse, not taken as unset.
+    let address =
+        listen_address(|name| std::env::var_os(name).map(|v| v.to_string_lossy().into_owned()))
+            .unwrap_or_else(|why| {
+                eprintln!("horizon-telemetry-server: {why}");
+                std::process::exit(1);
+            });
     let store = Store::open(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
-    let config = Config::from_env();
+    let config = Config::from_env().unwrap_or_else(|why| {
+        eprintln!("horizon-telemetry-server: {why}");
+        std::process::exit(1);
+    });
     if let Some(why) = config.client_ip_refusal() {
         eprintln!("horizon-telemetry-server: {why}");
         std::process::exit(1);
@@ -44,7 +51,7 @@ async fn main() {
                 Err(e) => eprintln!("horizon-telemetry-server: upkeep stopped: {e}"),
                 Ok(Ok(_)) => {}
             }
-            // The hub's reports GitHub refused before: their issues, off the async workers.
+            // Game reports GitHub refused before: their issues, off the async workers.
             let filing = upkeep.clone();
             let _ = tokio::task::spawn_blocking(move || filing.file_pending()).await;
         }
@@ -74,22 +81,49 @@ async fn main() {
             }
         }
     });
-    // `HOST`: the address to listen on (127.0.0.1 on the host, where only the Cloudflare Tunnel reaches it).
-    let host: std::net::IpAddr = std::env::var("HOST")
-        .ok()
-        .and_then(|h| h.parse().ok())
-        .unwrap_or(std::net::IpAddr::from([0, 0, 0, 0]));
-    let listener = tokio::net::TcpListener::bind(SocketAddr::new(host, port))
+    let listener = tokio::net::TcpListener::bind(address)
         .await
-        .unwrap_or_else(|e| panic!("{host}:{port}: {e}"));
-    eprintln!("horizon-telemetry-server: listening on {port}, data in {path}");
+        .unwrap_or_else(|e| panic!("{address}: {e}"));
+    // The address bound, not the one asked for: `PORT=0` gets a free port.
+    let bound = listener.local_addr().unwrap_or(address);
+    eprintln!("horizon-telemetry-server: listening on {bound}, data in {path}");
     axum::serve(
         listener,
         router(app).into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(async {
-        let _ = tokio::signal::ctrl_c().await;
-    })
+    .with_graceful_shutdown(stop_requested())
     .await
     .unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// Done at the first request to stop: Ctrl-C, SIGTERM (a service stop, `docker stop`, a deploy
+/// restarting the unit) or SIGHUP (the terminal closing). The requests in flight then finish before
+/// the process ends. The handlers are in place when this returns, not at the future's first poll.
+#[cfg(unix)]
+fn stop_requested() -> impl Future<Output = ()> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let on = |kind| {
+        signal(kind).unwrap_or_else(|e| panic!("horizon-telemetry-server: signal handler: {e}"))
+    };
+    let mut interrupt = on(SignalKind::interrupt());
+    let mut terminate = on(SignalKind::terminate());
+    let mut hangup = on(SignalKind::hangup());
+    async move {
+        tokio::select! {
+            _ = interrupt.recv() => {}
+            _ = terminate.recv() => {}
+            _ = hangup.recv() => {}
+        }
+        // A request that never finishes must not hold the stop. Under `docker stop`'s 10 s.
+        tokio::spawn(async {
+            tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+            std::process::exit(0);
+        });
+    }
+}
+
+/// Done at Ctrl-C: the only stop request there is to wait for off Unix.
+#[cfg(not(unix))]
+async fn stop_requested() {
+    let _ = tokio::signal::ctrl_c().await;
 }

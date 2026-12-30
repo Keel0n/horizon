@@ -432,12 +432,10 @@ impl InterpolatedSampler {
                 let values = tiles.get(key).unwrap();
                 let offset = tiles.coarse.index_of_block(minimum).unwrap();
                 let [_, sy, sz] = tiles.coarse.sizes();
-                let len = coarse.sizes()[1];
-                for (dst, col) in samples
-                    .chunks_exact_mut(len)
-                    .zip([0, sy, sz * sy, (sz + 1) * sy])
-                {
-                    dst.copy_from_slice(&values[offset + col..][..len]);
+                let [_, len, columns] = coarse.sizes();
+                for (i, dst) in samples.chunks_exact_mut(len).enumerate() {
+                    let column = i / columns * sz + i % columns;
+                    dst.copy_from_slice(&values[offset + column * sy..][..len]);
                 }
                 context.tiles = Some(tiles);
             } else if !self.samples_from_lattice(context, samples, coarse)? {
@@ -464,7 +462,7 @@ impl InterpolatedSampler {
     /// cut short), or returns false and leaves it to the general cell path. Each
     /// value comes from the same operations on the same inputs as there: X-lerps
     /// are hoisted outside `local_z` and shared across adjacent coarse Z planes,
-    /// Z-lerps and Y increments are vectorized across coarse levels, and output
+    /// Z-lerps are vectorized across coarse levels, and output
     /// columns are written strictly sequentially along contiguous Y.
     #[cfg(test)]
     fn fill_whole_cells(
@@ -910,6 +908,44 @@ fn compute_increments<S: Simd>(s: S, inc: &mut [f32], val: &[f32], inv_y: f32) {
     }
 }
 
+/// Each eight-block Y cell fits one vector. Carry its upper corner into the
+/// next vector instead of writing and rereading an increment buffer.
+/// As in `PolymorphicUpscaler.fillCellY`, round the step before multiplying
+/// by the local Y offsets. Only a clipped final cell can lack an upper corner.
+#[inline(always)]
+fn expand_y8_column<const CLAMP: bool, S: Simd>(
+    s: S,
+    out_col: &mut [f32],
+    val_buf: &[f32],
+    inv_y: f32,
+) {
+    let (cells, tail) = out_col.as_chunks_mut::<8>();
+    let mut low = F32::splat(s, val_buf[0]);
+    let ramp = F32::load(s, &RAMP_CELL8);
+    let scale = F32::splat(s, inv_y);
+    let mut expand = |high| {
+        let high = F32::splat(s, high);
+        let step = (high - low) * scale;
+        let values = low + step * ramp;
+        low = high;
+        values
+    };
+    for (dst, &high) in cells.iter_mut().zip(&val_buf[1..]) {
+        expand(high).store(dst);
+    }
+    if !tail.is_empty() {
+        let mut last = [0.0; 8];
+        let next = cells.len() + 1;
+        let high = if CLAMP {
+            next.min(val_buf.len() - 1)
+        } else {
+            next
+        };
+        expand(val_buf[high]).store(&mut last);
+        tail.copy_from_slice(&last[..tail.len()]);
+    }
+}
+
 #[inline(always)]
 #[allow(clippy::chunks_exact_to_as_chunks)]
 fn expand_y_cell8<S: Simd>(s: S, out_full: &mut [f32], val: &[f32], inc: &[f32]) {
@@ -1224,6 +1260,10 @@ horizon_simd::kernel! {
                         };
                         let affine_z = y_aligned && !(local_z == 0 && coarse_z_is_one);
                         lerp_z_slice(s, val_buf, near_buf, far_buf, local_z, cell[2], affine_z);
+                        if S::F32_LANES == 8 && cell[1] == 8 {
+                            expand_y8_column::<false, _>(s, out_col, val_buf, inv_y);
+                            continue;
+                        }
                         compute_increments(s, inc_slice, val_buf, inv_y);
                         if full_y > 0 {
                             if cell[1] == 8 {
@@ -1464,6 +1504,12 @@ horizon_simd::kernel! {
 
         let offset_y0 = coarse_min[1].wrapping_sub(vol_min[1]);
         let start_y0 = offset_y0.wrapping_neg().max(0) as usize;
+        let direct_y = S::F32_LANES == 8
+            && cell_y == 8
+            && !y_aligned
+            && offset_y0 == 0
+            && count_y == vol_sizes[1].div_ceil(8)
+            && levels > vol_sizes[1] / 8;
 
         let (near_far, val_inc) = scratch.split_at_mut(levels * 2);
         let (mut near_buf, mut far_buf) = near_far.split_at_mut(levels);
@@ -1543,6 +1589,10 @@ horizon_simd::kernel! {
                             let affine_z = y_aligned && !(z == 0 && coarse_z_is_one);
                             lerp_z_slice(s, val_buf, near_buf, far_ref, z as usize, cell_z, affine_z);
                         }
+                        if direct_y {
+                            expand_y8_column::<true, _>(s, out_col, val_buf, inv_y);
+                            continue;
+                        }
                         if levels > 1 {
                             compute_increments(s, &mut inc_buf[..levels - 1], val_buf, inv_y);
                         }
@@ -1611,6 +1661,17 @@ horizon_simd::kernel! {
     }
 }
 impl DensitySampler for InterpolatedSampler {
+    fn slab_inputs<'a>(
+        &'a self,
+        context: &'a SamplerContext,
+        cell: [i32; 3],
+    ) -> Option<Vec<&'a dyn DensitySampler>> {
+        // Slabs can visit two branches in a different order. A nested
+        // interpolation could then leave a shared cache on a different
+        // lattice, changing a later scalar read.
+        (self.cell_size == cell && (context.caches.is_none() || self.pointwise_input))
+            .then(Vec::new)
+    }
     fn sparse_batch_inputs<'a>(
         &'a self,
         context: &'a SamplerContext,

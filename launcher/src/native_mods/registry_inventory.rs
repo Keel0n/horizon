@@ -29,29 +29,59 @@ pub struct Inventory {
 }
 
 impl Inventory {
-    /// Whether whoever allowed this allowed `other` too: it asks for nothing more.
-    pub(super) fn covers(&self, other: &Self) -> bool {
-        let all = |ours: &[String], theirs: &[String]| theirs.iter().all(|c| ours.contains(c));
-        other.added_crates <= self.added_crates
-            && all(&self.build_scripts, &other.build_scripts)
-            && all(&self.proc_macros, &other.proc_macros)
-    }
-
     pub fn label(&self) -> String {
+        if self.added_crates == 0 {
+            return crate::i18n::tr("Native mod runs its own code while compiling").to_owned();
+        }
         crate::i18n::trf(
             "Native mod adds {count} registry crates",
             &[("count", &self.added_crates.to_string())],
         )
     }
+    /// What the build says when the player declines.
+    pub(super) fn refusal(&self) -> String {
+        if self.added_crates > 0 {
+            return crate::i18n::tr("Registry dependency compilation was not approved").to_owned();
+        }
+        let what = crate::i18n::tr("Compiling the mod's own proc macros was not approved");
+        format!("{what}: {}", self.proc_macros.join(", "))
+    }
     pub fn detail(&self) -> String {
         let none = crate::i18n::tr("None");
         let scripts = self.build_scripts.join(", ");
         let macros = self.proc_macros.join(", ");
+        // With no registry crate, only the mod's own proc macros are being asked about.
+        let what = if self.added_crates == 0 {
+            crate::i18n::tr("The mod brings its own proc macros: native code that runs on this computer during compilation, before the game starts. Declining stops the compilation.")
+        } else {
+            crate::i18n::tr("Registry dependencies are native code. Their build scripts and proc macros run during compilation, before the game starts.")
+        };
         [
-            crate::i18n::tr("Registry dependencies are native code. Their build scripts and proc macros run during compilation, before the game starts.").to_owned(),
-            crate::i18n::trf("Build scripts: {crates}", &[("crates", if self.build_scripts.is_empty() { none } else { &scripts })]),
-            crate::i18n::trf("Proc macros: {crates}", &[("crates", if self.proc_macros.is_empty() { none } else { &macros })]),
-        ].join("\n\n")
+            what.to_owned(),
+            crate::i18n::trf(
+                "Build scripts: {crates}",
+                &[(
+                    "crates",
+                    if self.build_scripts.is_empty() {
+                        none
+                    } else {
+                        &scripts
+                    },
+                )],
+            ),
+            crate::i18n::trf(
+                "Proc macros: {crates}",
+                &[(
+                    "crates",
+                    if self.proc_macros.is_empty() {
+                        none
+                    } else {
+                        &macros
+                    },
+                )],
+            ),
+        ]
+        .join("\n\n")
     }
 }
 
@@ -373,6 +403,30 @@ impl Metadata {
         Ok((shared.into_iter().map(|id| packages[id]).collect(), users))
     }
 
+    /// The proc macros among the crates the mods bring themselves, under `mods`: they run on
+    /// this computer while compiling, so the player is asked as for a registry crate's.
+    pub fn local_macros(&self, mods: &Path) -> Result<Vec<String>, String> {
+        let reachable = self.reachable(false)?;
+        let mods = mods.canonicalize().map_err(|e| e.to_string())?;
+        Ok(self
+            .packages
+            .iter()
+            .filter(|package| {
+                package.source.is_none()
+                    && reachable.contains(package.id.as_str())
+                    && package
+                        .targets
+                        .iter()
+                        .any(|target| target.kind.iter().any(|kind| kind == "proc-macro"))
+                    && package
+                        .manifest_path
+                        .canonicalize()
+                        .is_ok_and(|path| path.starts_with(&mods))
+            })
+            .map(|package| format!("{} {}", package.name, package.version))
+            .collect())
+    }
+
     pub fn inventory(
         &self,
         game: &super::registry_lock::RegistryLock,
@@ -401,8 +455,11 @@ impl Metadata {
                     // built ELF libraries must then prove that the mod and the game need the same
                     // shared library (`registry_runtime::Outputs::system_providers`).
                     let crates_io = horizon_addresses::CARGO_CRATES_IO_SOURCE;
-                    let refusal = format!("Native library {library}: mod package {} {} would compile a second provider of SDK package {} {}; the prebuilt game cannot be relinked with a different provider", package.name, package.version, existing.name, existing.version);
-                    if !cfg!(target_os = "linux")
+                    let refusal = format!(
+                        "Native library {library}: mod package {} {} would compile a second provider of SDK package {} {}; the prebuilt game cannot be relinked with a different provider",
+                        package.name, package.version, existing.name, existing.version
+                    );
+                    if !cfg!(any(target_os = "linux", target_os = "android"))
                         || existing.name != package.name
                         || existing.version != package.version
                         || package.source.as_deref() != Some(crates_io)
@@ -683,7 +740,7 @@ checksum='{}'
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn the_sdks_exact_crates_io_provider_is_compiled_again_for_a_system_only_check() {
         let (inventory, providers) = metadata()
@@ -713,8 +770,8 @@ checksum='{}'
             &[link("native-sys", "2.0.0")],
             &sdk_lock(""),
         );
-        // Outside Linux the exception is off: there is no ELF proof of a shared library.
-        #[cfg(not(target_os = "linux"))]
+        // Outside Linux and Android the exception is off: there is no ELF proof of a shared library.
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
         metadata()
             .inventory(
                 &RegistryLock::default(),
@@ -737,5 +794,20 @@ checksum='{}'
                 "{error}"
             );
         }
+    }
+
+    #[test]
+    fn a_prompt_for_bundled_macros_alone_does_not_speak_of_registry_crates() {
+        let inventory = Inventory {
+            added_crates: 0,
+            build_scripts: Vec::new(),
+            proc_macros: vec!["bundled-derive 1.0.0".into()],
+        };
+        let shown = format!("{}\n{}", inventory.label(), inventory.detail());
+        assert!(!shown.to_lowercase().contains("registry"), "{shown}");
+        assert!(shown.contains("bundled-derive 1.0.0"), "{shown}");
+        let refused = inventory.refusal();
+        assert!(!refused.to_lowercase().contains("registry"), "{refused}");
+        assert!(refused.contains("bundled-derive 1.0.0"), "{refused}");
     }
 }

@@ -372,6 +372,12 @@ mod tests {
                 game.orbs.push(orb(40, 0.5, 3, 0));
                 game.orbs.push(orb(80, 0.5, 3, 1));
                 game.orbs.push(orb(120, 100.5, 3, 0));
+                // Enough for the scans to read the orb grid, where the award has moved
+                // down the list by the time it is absorbed.
+                for i in 0..14 {
+                    game.orbs
+                        .push(orb(200 + i, 200.5 + f64::from(i) * 10.0, 3, 1));
+                }
                 game.next_entity = 159;
                 // Only initial residents take turns; each scan sees hook-awarded residents.
                 let ticking: Vec<_> = game.orbs.iter().map(|orb| orb.join).collect();
@@ -381,7 +387,9 @@ mod tests {
                     }
                 }
                 let left: Vec<(u32, u32)> = game.orbs.iter().map(|o| (o.id, o.count)).collect();
-                assert_eq!(left, [(40, 2), (120, 2)]);
+                let mut expected = vec![(40, 2), (120, 2)];
+                expected.extend((200..214).map(|id| (id, 1)));
+                assert_eq!(left, expected);
             });
         });
     }

@@ -1,0 +1,3 @@
+# An ender pearl goes through portals (#11318), using prepared vanilla resources.
+# PACKAGE TEST TARGET daily REASON, sorted.
+horizon-client game::nether_portal::tests::a_pearl_leaves_through_portals_but_not_the_end_before_its_owners_credits lib daily resources

@@ -291,8 +291,9 @@ fn declared_waterlogged_vegetation_uses_resolved_fluid_for_skylight() {
     );
     let root = resource_root_fixture(&base, Path::new(""), &[m], &scratch.join("cache")).unwrap();
     let assets = Assets::load(&root).unwrap();
-    let registry = assets.registry;
+    let registry = &assets.registry;
     let facts = BlockFacts::load(&root, registry).unwrap();
+    let behaviours = horizon_world::level::Behaviours::load(registry, &root).unwrap();
     let tables = LightTables::load(&root, registry, &facts).unwrap();
     // VegetationBlock checks fluid emptiness independently of the outline;
     // TransparentBlock always passes skylight. Values come from those rules,
@@ -311,6 +312,17 @@ fn declared_waterlogged_vegetation_uses_resolved_fluid_for_skylight() {
         let id = registry.id(&state).unwrap();
         let declared = facts.get(id);
         assert_eq!(declared.waterlogged, wet, "{state:?}");
+        // Block destruction restores the fluid from the world's behaviour table.
+        let replacement = if wet {
+            "minecraft:water"
+        } else {
+            "minecraft:air"
+        };
+        assert_eq!(
+            behaviours.legacy_block(behaviours.fluid(id)),
+            registry.default_state(replacement).unwrap(),
+            "{state:?}"
+        );
         assert_eq!(
             declared.fluid,
             if wet { Fluid::Water } else { Fluid::None },
@@ -384,7 +396,7 @@ fn declared_shapes_reach_render_and_worldgen_occlusion() {
     );
     let root = resource_root_fixture(&base, Path::new(""), &[m], &scratch.join("cache")).unwrap();
     let assets = Assets::load(&root).unwrap();
-    let registry = assets.registry;
+    let registry = &assets.registry;
     let stone = registry.default_state("minecraft:stone").unwrap();
     let full = registry.default_state("testmod:full").unwrap();
     let partial = registry.default_state("testmod:partial").unwrap();

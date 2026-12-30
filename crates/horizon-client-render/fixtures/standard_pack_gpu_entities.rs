@@ -165,7 +165,6 @@ fn fixture(window: Arc<Window>, out: &Path) -> Result<(), Box<dyn std::error::Er
         None,
         None,
         GraphicsApi::Vulkan,
-        false,
         (true, true),
         &client::graphics::Graphics::default(),
         Default::default(),
@@ -198,10 +197,7 @@ fn fixture(window: Arc<Window>, out: &Path) -> Result<(), Box<dyn std::error::Er
         reset: true,
         vertices: 12,
         spans: spans.clone(),
-        parts: vec![SkinPart {
-            matrix: glam::Mat4::IDENTITY.to_cols_array(),
-            normal: glam::Mat3::IDENTITY.to_cols_array(),
-        }],
+        parts: vec![SkinPart::new(glam::Mat4::IDENTITY, glam::Mat3::IDENTITY)],
         ..Default::default()
     };
     for (i, x) in [-1.8, 0.3, -0.7].into_iter().enumerate() {
@@ -572,6 +568,7 @@ fn fixture_frame(hud: &HudBatch) -> Frame<'_> {
         static_block_entities: &[],
         visible_static_block_entity_sections: &[],
         static_block_entity_stats: Default::default(),
+        still_skulls: None,
         entity_motion: &[],
         entity_motion_posed: &[],
         entity_spans: &[],

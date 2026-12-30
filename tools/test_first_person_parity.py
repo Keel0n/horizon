@@ -34,9 +34,9 @@ TOOLS = {'minecraft:diamond_pickaxe minecraft:stone': (8.0, True), 'minecraft:di
 # and ATTACK_SPEED with the main-hand item's modifier (4.0 without one).
 SPEEDS = {'minecraft:diamond_sword': 4.0 + f32(-2.4), 'minecraft:diamond_pickaxe': 4.0 + f32(-2.8),
           'minecraft:diamond_shovel': 4.0 + f32(-3.0), 'minecraft:iron_spear': 4.0 + f32(-2.9473683834075928)}
-# The ATTACK_ANIMATION component's (SwingAnimationType, duration) per item
-# (STAB is type 2; the default is WHACK for 6) and MINIMUM_ATTACK_CHARGE.
-ANIMATIONS = {'minecraft:iron_spear': (2, 19)}
+# The ATTACK_ANIMATION component per item (no item has an INTERACT_ANIMATION
+# of its own; the default is a WHACK for 6) and MINIMUM_ATTACK_CHARGE.
+ANIMATIONS = {'minecraft:iron_spear': {'type': 'stab', 'duration': 19}}
 MINIMUM_CHARGE = {'minecraft:iron_spear': 1.0}
 ITEMS = [None, ['minecraft:diamond_sword', 1], ['minecraft:diamond_pickaxe', 1], ['minecraft:diamond_shovel', 1],
          ['minecraft:dirt', 64], ['minecraft:dirt', 2], ['minecraft:bread', 3], ['minecraft:bow', 1], ['minecraft:shield', 1]]
@@ -60,8 +60,8 @@ def case(steps, creative=False, main=None, off=None, blocks=None, haste=None, fa
                 rust=dict(blocks={k: [lab.fbits(v[0]), v[1]] for k, v in BLOCKS.items()},
                           tools={k: [lab.fbits(v[0]), v[1]] for k, v in TOOLS.items()},
                           attack_speed={k: lab.dbits(v) for k, v in SPEEDS.items()},
-                          attack_animation=dict(ANIMATIONS),
-                          minimum_attack_charge={k: lab.fbits(v) for k, v in MINIMUM_CHARGE.items()}))
+                          minimum_attack_charge={k: lab.fbits(v) for k, v in MINIMUM_CHARGE.items()},
+                          **{'minecraft:attack_animation': ANIMATIONS}))
 
 
 def block_hit(pos, face=1):
@@ -170,9 +170,51 @@ def scenarios():
             steps += [step(('entity', True), ac=1)] + [step()] * 25
         steps += [step(block_hit(TARGETS[0]), ac=1, ad=True)] + [step(block_hit(TARGETS[0]), ad=True)] * 4 + [step()] * 10
         yield case(steps, False, main, blocks=stone)
+    # What a stack itself says of its MINIMUM_ATTACK_CHARGE goes before its
+    # item's (a stack spec's third element as a component patch). Clicks come
+    # faster than most of these charge, so refused ones stand between those
+    # that attack, at the air, an entity and a block.
+    charge, spear = 'minecraft:minimum_attack_charge', 'minecraft:iron_spear'
+    for main in [[spear, 1], [spear, 1, {'!' + charge: {}}], [spear, 1, {charge: 0.25}], [spear, 1, {charge: 0.0}],
+                 ['minecraft:diamond_sword', 1, {charge: 1.0}], ['minecraft:diamond_sword', 1, {charge: 0.6}],
+                 ['minecraft:stick', 1, {charge: 0.5}], ['minecraft:stick', 1, {charge: 1.0}]]:
+        for hit in [('miss',), ('entity', True), block_hit(TARGETS[0])]:
+            steps = [step(hit)] * 25
+            for gap in (0, 1, 2, 3, 4, 5, 7, 9, 12, 15, 18, 19, 20, 24):
+                steps += [step(hit, ac=1, ad=True)] + [step(hit)] * gap
+            for creative in (False, True):
+                yield case(steps, creative, main, blocks=stone)
     # The patched stick pierces in creative too (no block breaking either).
     steps = [step(ac=1)] + [step()] * 6 + [step(block_hit(TARGETS[0]), ac=1, ad=True)] + [step(block_hit(TARGETS[0]), ad=True)] * 4 + [step()] * 10
     yield case(steps, True, ['minecraft:stick', 1, 'piercing'], blocks=stone)
+    yield from swing_cases(stone)
+
+
+def swing_cases(blocks):
+    """The arm swings the way the stack itself says: its ATTACK_ANIMATION for a left click or a block being
+    broken and its INTERACT_ANIMATION for a right click that succeeds, else its item's, else the default.
+    Every type, parts left out, no time at all, one component without the other, and the item's taken away. The
+    last uses take the stack: how it swings is asked before."""
+    attack, interact = 'minecraft:attack_animation', 'minecraft:interact_animation'
+    ways = [{'type': 'none'}, {'type': 'stab', 'duration': 17}, {'type': 'whack', 'duration': 3}, {'duration': 0}, {}]
+    patches = [{attack: a, interact: b} for a, b in zip(ways, ways[1:] + ways[:1])]
+    patches += [{attack: ways[1]}, {interact: ways[1]}, {'!' + attack: {}, '!' + interact: {}}, {}]
+    hits = [('miss',), ('entity', True), block_hit(TARGETS[0])]
+    for patch in patches:
+        for item in ('minecraft:diamond_pickaxe', 'minecraft:iron_spear', 'minecraft:stick'):
+            left = [step()] * 25
+            for hit in hits:
+                left += [step(hit, ac=1, ad=True)] + [step(hit, ad=True)] * 7 + [step(hit)] * 25
+            right = []
+            for result, shrink in [('success', False), ('server', False), ('success', True)]:
+                # An empty main hand leaves the entity and the block to the off hand: 'pass' hands on.
+                for uses in [dict(entity=result, block=result, item=result), dict(entity='pass', block='pass', item=result)]:
+                    for hit in hits:
+                        right += [step(hit, uc=1, uses=uses, shrink=shrink)] + [step(hit)] * 5
+            for creative in (False, True):
+                for haste in (None, 1):
+                    yield case(left + right, creative, [item, 1, patch], blocks=blocks, haste=haste)
+                    yield case(right, creative, None, [item, 1, patch], blocks=blocks, haste=haste)
 
 
 def turning_cases():
@@ -237,14 +279,15 @@ def main():
     scope = ('Real Minecraft.startAttack, continueAttack and startUseItem (with the attack and use part of handleKeybinds and '
              'missTime mirrored in order), MultiPlayerGameMode.startDestroyBlock, continueDestroyBlock, stopDestroyBlock, '
              'destroyBlock and attack, LivingEntity.swing with SwingState and getModifiedSwingDuration under haste and mining '
-             'fatigue, Player.getItemSwapScale and resetAttackStrengthTicker with the ticker lines of Player.tick, and '
+             'fatigue, with the ATTACK_ANIMATION and INTERACT_ANIMATION of the item, of the stack itself and without any, '
+             'Player.getItemSwapScale and resetAttackStrengthTicker with the ticker lines of Player.tick, and '
              'FirstPersonHandsAndItems.tick and itemUsed, on a LocalPlayer shell with a real Inventory, effects and attribute '
              'modifiers, over scripted clicks, held buttons, crosshair targets, item changes and use results. Level effects '
              '(particles, game events), packets and the outcome of using items on blocks, entities and the air are scripted '
              'or absorbed; every vanilla item plays the swap animation unscaled (the scripted spears included, at scale 1.0) '
              'except one scripted case with a no-swap held model; spears are scripted for the piercing guard (a plain spear, '
              'a spear with PIERCING_WEAPON removed and a stick with it patched on), with piercingAttack packet, sound and '
-             'lunge absorbed. Steps also turn the player: the real LocalPlayer.applyInput moves xBob and yBob, the hands\' '
+             'lunge absorbed, and for MINIMUM_ATTACK_CHARGE: the item\'s own, a stack\'s and none. Steps also turn the player: the real LocalPlayer.applyInput moves xBob and yBob, the hands\' '
              'lag behind the view, and rests them while the player does not control the camera.')
     harness.differential(
         'rust-first-person-parity', 'VanillaFirstPersonOracle', 'first_person_probe', make_cases, scope,

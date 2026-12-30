@@ -1,6 +1,6 @@
 //! What 26.4 renamed in data files, for content mods written for 26.3. Only the fields the vanilla
 //! codecs read are followed, so the same words in custom data, names or a mod's own types stay.
-use horizon_assets::resource_source::Resource;
+use horizon_assets::resource_source::{Resource, ResourceSource};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -36,6 +36,21 @@ pub(super) fn update(files: &mut BTreeMap<String, Resource>) {
         .filter_map(|((name, _, file), bytes)| Some((name.clone(), file.with_bytes(bytes?))))
         .collect();
     files.extend(updated);
+}
+
+/// A data pack a mod registered, as [`update`] leaves it: `pack` itself when no file has an old name.
+pub fn with_new_names(pack: ResourceSource) -> ResourceSource {
+    let file = |name: String| (name.clone(), Resource::file(pack.clone(), name));
+    let mut data: BTreeMap<_, _> = pack.list("data/").into_iter().map(file).collect();
+    let old = data.clone();
+    update(&mut data);
+    data.retain(|name, file| old.get(name) != Some(file));
+    if data.is_empty() {
+        return pack;
+    }
+    let mut files: BTreeMap<_, _> = pack.list("").into_iter().map(file).collect();
+    files.extend(data);
+    ResourceSource::layered(files, pack)
 }
 
 /// `bytes`, a file of the registry `kind`, with the new names; none when it has no old one.
@@ -335,6 +350,21 @@ mod tests {
         let term = json!({"type": "minecraft:inverted", "term": {"type": "minecraft:reference",
             "name": "a:b", "neoforge:conditions": when}});
         check("predicate", term.clone(), term);
+    }
+
+    #[test]
+    fn a_registered_packs_old_names_are_rewritten() {
+        let old = r#"{"type":"minecraft:block_state_property","block":"a:b"}"#;
+        let files = [("pack.mcmeta", "{}"), ("data/a/predicate/old.json", old)];
+        let files = files.map(|(name, text)| (name.to_owned(), Resource::bytes(text.into())));
+        let pack = super::with_new_names(ResourceSource::indexed(files.into()));
+        let new: Value =
+            serde_json::from_slice(&pack.read("data/a/predicate/old.json").unwrap()).unwrap();
+        assert_eq!(
+            new,
+            json!({"type": "minecraft:match_block", "blocks": "a:b"})
+        );
+        assert_eq!(pack.read("pack.mcmeta").unwrap(), b"{}");
     }
 
     #[test]

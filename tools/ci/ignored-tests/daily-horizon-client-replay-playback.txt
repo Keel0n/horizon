@@ -26,3 +26,5 @@ horizon-client game::native_replay_tests::replay_open_fails_when_split_players_a
 horizon-client game::native_replay_tests::opening_from_a_single_player_world_queues_prepared_replay_and_failed_entry_reports_failure lib daily resources
 horizon-client game::native_replay_tests::mods_hear_input_key_and_mouse_button_pre_during_a_replay lib daily resources
 horizon-client game::native_replay_tests::a_backward_seek_resets_difficulty_and_packet_opened_screen_backing_state lib daily resources
+horizon-client game::remote::tests::replay_packet_tests::anonymous_players_spawn_from_the_snapshot_and_the_stream lib daily resources
+horizon-client game::remote::tests::replay_packet_tests::rewinding_before_the_recorders_swing_clears_it lib daily resources

@@ -121,7 +121,7 @@ impl Game<'_> {
         self.bind_local_player_residency();
         self.input_player_replaced();
         self.sway = Default::default();
-        self.apply_equipment();
+        self.equip_new_body();
         self.eye = 1.62;
         self.previous_eye = 1.62;
         self.clock.reset();

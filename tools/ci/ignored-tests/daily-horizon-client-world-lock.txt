@@ -1,0 +1,2 @@
+# A world another process has open is refused before its upgrade (#27989); needs prepared client resources.
+horizon-client game::world_loading::tests::an_older_world_open_elsewhere_is_refused_as_it_was lib daily resources

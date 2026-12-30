@@ -1,0 +1,2 @@
+horizon-client game::core_tests::pet_order_tests::a_dyed_collar_plays_the_dye_sound lib daily resources
+horizon-client game::remote_mob_use_tests::the_client_plays_the_dye_sound_for_a_wolfs_collar_and_not_for_a_cats lib daily resources

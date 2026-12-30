@@ -1891,7 +1891,7 @@ fn fill_coordinate(
     needed: Option<&[u64]>,
     index: usize,
 ) -> Result<f32, SampleError> {
-    let mut buffer = context.scratch.pop().unwrap_or_default();
+    let mut buffer = take_fitting(&mut context.scratch, volume.size());
     buffer.resize(volume.size(), 0.0);
     if let Err(error) = sample_with(sampler, context, &mut buffer, volume, needed) {
         context.scratch.push(buffer);
@@ -2016,7 +2016,7 @@ impl SplineSampler {
             if let Some(id) = output_coord {
                 // Move the aliased coordinate into a slot for the
                 // infallible tail; only indices from `index` on are read.
-                let mut buffer = context.scratch.pop().unwrap_or_default();
+                let mut buffer = take_fitting(&mut context.scratch, volume.size());
                 buffer.resize(volume.size(), 0.0);
                 buffer.copy_from_slice(&output[..volume.size()]);
                 slots[id] = Some(buffer);

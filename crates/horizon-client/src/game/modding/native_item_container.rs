@@ -15,9 +15,17 @@ use horizon_core::nbt::Tag;
 const MAX_SLOTS: u32 = 256;
 /// `Container.getMaxStackSize`.
 const CONTAINER_MAX: u32 = 99;
+/// `ShulkerBoxBlockEntity.CONTAINER_SIZE`.
+const SHULKER_BOX_SLOTS: u32 = 27;
 
-/// The slots of one item of `stack`, empty ones included; slots past `size`
-/// are dropped, as the item has no room for them.
+/// Vanilla shulker box items keep 27 slots in `minecraft:container`. Exact ids only, so a
+/// mod item whose id merely ends in `shulker_box` is not captured. A mod `item_container`
+/// registration still wins when it supplies slots.
+fn vanilla_shulker_box_slots(item: &str) -> Option<u32> {
+    horizon_client::containers::is_vanilla_shulker_box_item(item).then_some(SHULKER_BOX_SLOTS)
+}
+
+/// Only the slots currently accessible on one item of `stack`, empty ones included.
 fn contents(stack: &ItemStack, size: u32) -> Vec<Option<ItemStack>> {
     let mut slots = vec![None; size as usize];
     for (slot, item) in stack.data().map_or(&[][..], |d| &d.container[..]) {
@@ -37,15 +45,19 @@ fn one_of(stack: &ItemStack) -> ItemStack {
     one
 }
 
-/// One item of `stack` holding `slots`, its other data kept. An empty item
-/// carries nothing, so it stacks with a new one.
+/// Replace the visible slots of one item. A mod can shrink its container and
+/// later grow it again, so keep the remaining entries at their original indices.
 fn with_contents(stack: &ItemStack, slots: &[Option<ItemStack>]) -> ItemStack {
     let mut one = one_of(stack);
     let data = one.data_mut();
+    let hidden = std::mem::take(&mut data.container)
+        .into_iter()
+        .filter(|(slot, _)| usize::from(*slot) >= slots.len());
     data.container = slots
         .iter()
         .enumerate()
         .filter_map(|(i, s)| Some((i as u8, s.clone().filter(|s| s.count > 0)?)))
+        .chain(hidden)
         .collect();
     // What a server sent for the stack no longer describes it; kept, an
     // emptied item would not stack with a new one.
@@ -180,11 +192,31 @@ impl Game<'_> {
             item,
         )
     }
-    /// The slots a mod gave item `item`, clamped; none for any other item.
-    fn item_container_size(&self, item: &str) -> Option<u32> {
+    /// The slots a mod gave item `item`, clamped; 27 for a vanilla shulker box item;
+    /// none for any other item.
+    fn item_container_size(&self, stack: &ItemStack) -> Option<u32> {
+        let item = &stack.item;
         let mut slots = None;
         self.native_item_container(item, &mut slots);
-        slots.filter(|s| *s >= 1).map(|s| s.min(MAX_SLOTS))
+        let size = slots
+            .filter(|s| *s >= 1)
+            .map(|s| s.min(MAX_SLOTS))
+            .or_else(|| vanilla_shulker_box_slots(item))?;
+        if vanilla_shulker_box_slots(item).is_some()
+            && let Some(data) = stack.data()
+        {
+            // Never overwrite pending loot or discard entries the slot view cannot represent.
+            let mut seen = [false; MAX_SLOTS as usize];
+            if data.other("minecraft:container_loot").is_some()
+                || data.container.iter().any(|(slot, _)| {
+                    u32::from(*slot) >= size
+                        || std::mem::replace(&mut seen[usize::from(*slot)], true)
+                })
+            {
+                return None;
+            }
+        }
+        Some(size)
     }
     /// `Container.getMaxStackSize(stack)`: the container's 99, or the stack's
     /// own limit (its `max_stack_size` component, else the item's) when less.
@@ -209,7 +241,7 @@ impl Game<'_> {
         &self,
         stack: &ItemStack,
     ) -> Option<Vec<Option<ItemStack>>> {
-        let size = self.item_container_size(&stack.item)?;
+        let size = self.item_container_size(stack)?;
         (stack.count > 0).then(|| contents(stack, size))
     }
     /// `ResourceHandler.insert`: as much of `item` as fits into one item of
@@ -226,7 +258,7 @@ impl Game<'_> {
         stack: &ItemStack,
         item: &ItemStack,
     ) -> Option<(u32, ItemStack)> {
-        let size = self.item_container_size(&stack.item);
+        let size = self.item_container_size(stack);
         let fits = self.fits_inside_container_items(item);
         insert_one(stack, size, item, self.item_container_limit(item), fits)
     }
@@ -240,7 +272,7 @@ impl Game<'_> {
         slot: usize,
         item: &ItemStack,
     ) -> Option<(u32, ItemStack)> {
-        let size = self.item_container_size(&stack.item);
+        let size = self.item_container_size(stack);
         let fits = self.fits_inside_container_items(item);
         insert_into(
             stack,
@@ -262,7 +294,7 @@ impl Game<'_> {
         item: &ItemStack,
     ) -> u32 {
         let fits = self
-            .item_container_size(&stack.item)
+            .item_container_size(stack)
             .is_some_and(|size| slot < size as usize)
             && self.fits_inside_container_items(item);
         if fits {
@@ -282,7 +314,7 @@ impl Game<'_> {
         slot: usize,
         max: u32,
     ) -> Option<(Option<ItemStack>, ItemStack)> {
-        let size = self.item_container_size(&stack.item);
+        let size = self.item_container_size(stack);
         extract_one(stack, size, slot, max)
     }
 }
@@ -444,7 +476,7 @@ mod tests {
     fn the_stack_given_stays_and_one_item_comes_back() {
         let stack = bag(3);
         let (moved, one) = insert_one(&stack, Some(1), &of("minecraft:stone", 1), 64).unwrap();
-        assert_eq!((moved, one.count, stack.count), (1, 1, 3));
+        assert_eq!((moved, one.count), (1, 1));
         assert_eq!(stack, bag(3));
     }
 
@@ -467,11 +499,108 @@ mod tests {
     }
 
     #[test]
-    fn slots_past_the_size_are_dropped() {
-        // A mod that shrank its bag after it was filled.
-        let (_, big) = insert_one(&bag(1), Some(3), &of("minecraft:stone", 64 * 3), 64).unwrap();
-        assert_eq!(held(&big, 2).len(), 2);
-        assert_eq!(extract_one(&big, Some(2), 2, 64).unwrap().0, None);
+    fn extracting_while_the_bag_is_smaller_keeps_hidden_slots() {
+        let diamonds = of("minecraft:diamond", 7);
+        let emeralds = of("minecraft:emerald", 5);
+        let (_, big) = insert_into(&bag(1), Some(2), 1, &diamonds, 64).unwrap();
+        let (_, full) = insert_into(&big, Some(2), 0, &emeralds, 64).unwrap();
+        assert_eq!(contents(&full, 1), [Some(emeralds.clone())]);
+        assert_eq!(
+            extract_one(&full, Some(1), 1, 64).unwrap(),
+            (None, full.clone())
+        );
+        assert_eq!(
+            insert_into(&full, Some(1), 1, &diamonds, 64).unwrap(),
+            (0, full.clone())
+        );
+
+        let (taken, rest) = extract_one(&full, Some(1), 0, 64).unwrap();
+        assert_eq!(taken, Some(emeralds));
+        assert_eq!(rest.container(), &[(1, diamonds.clone())]);
+        assert_eq!(contents(&rest, 2), [None, Some(diamonds)]);
+    }
+
+    #[test]
+    fn hidden_slots_survive_a_visible_insert_between_player_saves() {
+        use super::super::native_item_places::tests::guest;
+        use horizon_client::lan::playerdata;
+        use horizon_core::provenance::StackId;
+
+        for active in [false, true] {
+            let world = tempfile::tempdir().unwrap();
+            let reopen = |holder| {
+                let mut player = guest(1);
+                player.inventory[0] = Some(holder);
+                playerdata::save_now_disk(&player, world.path(), active).unwrap();
+                let mut joined = guest(1);
+                assert!(
+                    playerdata::try_load_disk(
+                        &mut joined,
+                        world.path(),
+                        &Default::default(),
+                        None,
+                        active
+                    )
+                    .unwrap()
+                );
+                joined.inventory[0].take().unwrap()
+            };
+            let mut diamonds = of("minecraft:diamond", 7);
+            diamonds.stack_id = StackId::new(1, 42);
+            let emeralds = of("minecraft:emerald", 5);
+            let (_, large) = insert_into(&bag(1), Some(2), 1, &diamonds, 64).unwrap();
+            let small = reopen(large);
+            assert_eq!(small.container(), &[(1, diamonds.clone())]);
+            let (moved, changed) = insert_into(&small, Some(1), 0, &emeralds, 64).unwrap();
+            assert_eq!(moved, 5);
+            let restored = reopen(changed);
+            assert_eq!(
+                restored.container(),
+                &[(0, emeralds), (1, diamonds.clone())]
+            );
+            let (taken, rest) = extract_one(&restored, Some(2), 1, 64).unwrap();
+            let taken = taken.unwrap();
+            assert_eq!(taken, diamonds);
+            assert_eq!(
+                taken.stack_id.raw(),
+                if active { diamonds.stack_id.raw() } else { 0 }
+            );
+            assert_eq!(rest.container().len(), 1);
+        }
+    }
+
+    #[test]
+    fn split_and_merge_holders_keep_each_hidden_stack_once() {
+        let diamonds = of("minecraft:diamond", 7);
+        let mut pair = bag(2);
+        pair.data_mut().container = vec![(255, diamonds.clone())];
+        let chest = of("mymod:chest", 1);
+        let (_, chest) = insert_one(&chest, Some(1), &pair, 64).unwrap();
+        let (single, chest) = extract_one(&chest, Some(1), 0, 1).unwrap();
+        let single = single.unwrap();
+        // An ordinary insert must not top up the matching hidden stack.
+        let (moved, changed) = insert_one(&single, Some(1), &diamonds, 64).unwrap();
+        assert_eq!(moved, 7);
+        assert_eq!(
+            changed.container(),
+            &[(0, diamonds.clone()), (255, diamonds.clone())]
+        );
+        let (_, restored) = extract_one(&changed, Some(1), 0, 7).unwrap();
+        assert_eq!(restored, single);
+        let mut different = restored.clone();
+        different.data_mut().container[0].1.count = 6;
+        assert_eq!(
+            insert_one(&chest, Some(1), &different, 64).unwrap(),
+            (0, chest.clone())
+        );
+        let (moved, merged) = insert_one(&chest, Some(1), &restored, 64).unwrap();
+        assert_eq!(moved, 1);
+        assert_eq!(merged.container(), &[(0, pair)]);
+        let (single, remaining) = extract_one(&merged, Some(1), 0, 1).unwrap();
+        assert_eq!(remaining, chest);
+        let (taken, empty) = extract_one(&single.unwrap(), Some(MAX_SLOTS), 255, 7).unwrap();
+        assert_eq!(taken, Some(diamonds));
+        assert_eq!(empty, bag(1));
     }
 
     #[test]
@@ -500,5 +629,155 @@ mod tests {
         assert_eq!(held(&filled, 2), [(0, "minecraft:stone".into(), 2)]);
         let (_, emptied) = extract_one(&filled, Some(2), 0, 2).unwrap();
         assert_eq!(emptied, stack);
+    }
+
+    fn shulker(item: &str) -> ItemStack {
+        ItemStack::new(item, 1)
+    }
+
+    #[test]
+    fn vanilla_shulker_box_item_ids_are_exact_and_hold_twenty_seven_slots() {
+        const IDS: [&str; 17] = [
+            "minecraft:shulker_box",
+            "minecraft:white_shulker_box",
+            "minecraft:orange_shulker_box",
+            "minecraft:magenta_shulker_box",
+            "minecraft:light_blue_shulker_box",
+            "minecraft:yellow_shulker_box",
+            "minecraft:lime_shulker_box",
+            "minecraft:pink_shulker_box",
+            "minecraft:gray_shulker_box",
+            "minecraft:light_gray_shulker_box",
+            "minecraft:cyan_shulker_box",
+            "minecraft:purple_shulker_box",
+            "minecraft:blue_shulker_box",
+            "minecraft:brown_shulker_box",
+            "minecraft:green_shulker_box",
+            "minecraft:red_shulker_box",
+            "minecraft:black_shulker_box",
+        ];
+        for id in IDS {
+            assert_eq!(vanilla_shulker_box_slots(id), Some(27), "{id}");
+            assert!(
+                mod_api::__private::parts_installation::builtin_item_capability_registered(
+                    mod_api::ITEM_ITEMS.name,
+                    id
+                ),
+                "{id}"
+            );
+            assert!(
+                mod_api::__private::parts_installation::builtin_item_capability_registered(
+                    mod_api::ITEM_STORAGE.name,
+                    id
+                ),
+                "{id}"
+            );
+        }
+        for id in [
+            "minecraft:stone",
+            "minecraft:bundle",
+            "mymod:shulker_box",
+            "minecraft:fake_shulker_box",
+            "other:red_shulker_box",
+        ] {
+            assert_eq!(vanilla_shulker_box_slots(id), None, "{id}");
+            assert!(
+                !mod_api::__private::parts_installation::builtin_item_capability_registered(
+                    mod_api::ITEM_ITEMS.name,
+                    id
+                ),
+                "{id}"
+            );
+            assert!(
+                !mod_api::__private::parts_installation::builtin_item_capability_registered(
+                    mod_api::ITEM_STORAGE.name,
+                    id
+                ),
+                "{id}"
+            );
+        }
+        let empty = shulker("minecraft:shulker_box");
+        assert_eq!(contents(&empty, 27).len(), 27);
+        assert!(contents(&empty, 27).iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn a_shulker_box_inserts_tops_up_refuses_another_item_and_stops_at_the_limit() {
+        let empty = shulker("minecraft:red_shulker_box");
+        let (moved, filled) =
+            insert_into(&empty, Some(27), 4, &of("minecraft:stone", 10), 64).unwrap();
+        assert_eq!(moved, 10);
+        assert_eq!(held(&filled, 27), [(4, "minecraft:stone".into(), 10)]);
+        let (moved, filled) =
+            insert_into(&filled, Some(27), 4, &of("minecraft:stone", 60), 64).unwrap();
+        assert_eq!(moved, 54);
+        assert_eq!(held(&filled, 27), [(4, "minecraft:stone".into(), 64)]);
+        let (moved, same) =
+            insert_into(&filled, Some(27), 4, &of("minecraft:dirt", 1), 64).unwrap();
+        assert_eq!((moved, same), (0, filled.clone()));
+        let (moved, same) =
+            insert_into(&filled, Some(27), 4, &of("minecraft:stone", 1), 64).unwrap();
+        assert_eq!((moved, same), (0, filled));
+    }
+
+    #[test]
+    fn a_shulker_box_extracts_part_all_and_keeps_a_custom_name() {
+        let empty = shulker("minecraft:shulker_box");
+        let (_, filled) = insert_into(&empty, Some(27), 0, &of("minecraft:apple", 20), 64).unwrap();
+        let (taken, rest) = extract_one(&filled, Some(27), 0, 15).unwrap();
+        assert_eq!(taken.map(|t| t.count), Some(15));
+        assert_eq!(held(&rest, 27), [(0, "minecraft:apple".into(), 5)]);
+        let (taken, emptied) = extract_one(&rest, Some(27), 0, 64).unwrap();
+        assert_eq!(taken.map(|t| t.count), Some(5));
+        assert_eq!(emptied, empty);
+        assert_eq!(
+            extract_one(&emptied, Some(27), 0, 1).unwrap(),
+            (None, empty)
+        );
+
+        let mut named = shulker("minecraft:blue_shulker_box");
+        named.data_mut().set_other(
+            "minecraft:custom_name",
+            Some(Tag::String(JavaString::from("Loot"))),
+        );
+        let (_, filled) = insert_into(&named, Some(27), 2, &of("minecraft:stone", 3), 64).unwrap();
+        assert!(
+            filled
+                .data()
+                .and_then(|d| d.other("minecraft:custom_name"))
+                .is_some()
+        );
+        let (_, emptied) = extract_one(&filled, Some(27), 2, 3).unwrap();
+        assert_eq!(emptied, named);
+    }
+
+    #[test]
+    fn a_shulker_box_refuses_another_shulker_and_extracts_a_nested_one_intact() {
+        let empty = shulker("minecraft:shulker_box");
+        let inner = {
+            let (_, boxed) = insert_into(
+                &shulker("minecraft:red_shulker_box"),
+                Some(27),
+                0,
+                &of("minecraft:diamond", 2),
+                64,
+            )
+            .unwrap();
+            boxed
+        };
+        assert_eq!(
+            insert_into(&empty, Some(27), 0, &inner, 1).unwrap(),
+            (0, empty.clone())
+        );
+
+        let mut nested = empty.clone();
+        nested.data_mut().container = vec![(3, inner.clone())];
+        let (taken, rest) = extract_one(&nested, Some(27), 3, 1).unwrap();
+        assert_eq!(taken.as_ref(), Some(&inner));
+        assert_eq!(
+            held(taken.as_ref().unwrap(), 27),
+            [(0, "minecraft:diamond".into(), 2)]
+        );
+        assert_eq!(rest, empty);
     }
 }

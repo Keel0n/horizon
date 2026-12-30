@@ -170,6 +170,78 @@ fn a_change_past_the_simulation_distance_is_sent() {
 
 #[test]
 #[ignore = "daily"]
+fn asking_whether_bone_meal_would_work_grows_nothing() {
+    with_game(|game| {
+        game.options.dedicated = Some(Vec::new());
+        game.world
+            .chunks
+            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+        let registry = &game.pack.assets.registry;
+        let wheat = |age| {
+            registry
+                .id_by_properties("minecraft:wheat", &[("age", age)])
+                .unwrap()
+        };
+        let (young, ripe) = (wheat("0"), wheat("7"));
+        let stone = registry.default_state("minecraft:stone").unwrap();
+        game.world.set(5, 64, 5, young).unwrap();
+        game.world.set(6, 64, 5, ripe).unwrap();
+        game.world.set(7, 64, 5, stone).unwrap();
+        game.world.modified.clear();
+        let level = game.level(game.dim.id()).unwrap();
+        for (x, expected) in [
+            (5, Some(true)),
+            (6, Some(false)),
+            (7, Some(false)),
+            (100_000, None),
+        ] {
+            let valid = level.is_valid_bonemeal_target(game, [x, 64, 5]);
+            assert_eq!(valid, expected, "x = {x}");
+        }
+        // A listener that still sees the ripe wheat the young one has replaced.
+        game.client_block_notice.set(Some(([5, 64, 5], ripe)));
+        assert_eq!(level.is_valid_bonemeal_target(game, [5, 64, 5]), None);
+        game.client_block_notice.set(None);
+        assert_eq!(game.world.block(5, 64, 5), young);
+        assert!(game.world.modified.is_empty());
+    });
+}
+
+/// A client asks through its own host, and as in vanilla leaves a sapling to the server.
+#[test]
+#[ignore = "daily"]
+fn a_client_can_ask_whether_bone_meal_would_work() {
+    let mut resources = None;
+    let mut game = super::viewed_worlds::tests::client(&mut resources);
+    game.world
+        .chunks
+        .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+    let registry = &game.pack.assets.registry;
+    let wheat = |age| {
+        registry
+            .id_by_properties("minecraft:wheat", &[("age", age)])
+            .unwrap()
+    };
+    let sapling = registry.default_state("minecraft:oak_sapling").unwrap();
+    let (young, ripe) = (wheat("0"), wheat("7"));
+    for (x, state) in [(5, young), (6, ripe), (7, sapling)] {
+        game.world.set(x, 64, 5, state).unwrap();
+    }
+    let level = game.level(game.dim.id()).unwrap();
+    let host = &game as &dyn mod_api::ClientHost;
+    for (x, expected) in [
+        (5, Some(true)),
+        (6, Some(false)),
+        (7, Some(false)),
+        (100_000, None),
+    ] {
+        let valid = level.is_valid_bonemeal_target(host, [x, 64, 5]);
+        assert_eq!(valid, expected, "x = {x}");
+    }
+}
+
+#[test]
+#[ignore = "daily"]
 fn bone_meal_on_an_invalid_block_changes_nothing() {
     with_game(|game| {
         game.options.dedicated = Some(Vec::new());
@@ -189,6 +261,40 @@ fn bone_meal_on_an_invalid_block_changes_nothing() {
         assert!(!game.level_bone_meal(level, [100_000, 64, 0]));
         assert_eq!(game.world.block(5, 64, 5), stone);
         assert!(game.world.modified.is_empty());
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn an_aborted_biome_write_puts_back_every_block_of_a_mixed_cell() {
+    with_game(|game| {
+        let mut chunk = Chunk::empty(0, 0);
+        // Two biomes inside the cell at (0, 64, 0), and one block of the cell next to it.
+        chunk.set_biome_block(1, 65, 2, 2);
+        chunk.set_biome_block(3, 67, 3, 3);
+        chunk.set_biome_block(4, 64, 0, 2);
+        game.world.chunks.insert((0, 0), Arc::new(chunk));
+        let biomes = |chunk: &Chunk| -> Vec<u16> {
+            (64..68)
+                .flat_map(|y| (0..4).flat_map(move |z| (0..8).map(move |x| [x, y, z])))
+                .map(|[x, y, z]| chunk.biome(x, y, z))
+                .collect()
+        };
+        let before = biomes(&game.world.chunks[&(0, 0)]);
+        let level = game.level(game.dim.id()).unwrap();
+        let [first, second] = [1, 4].map(|id| world_biomes!(game).list[id].name.clone());
+        let host: &mut dyn mod_api::ServerHost = game;
+        let aborted: Result<(), ()> = host.transaction(|host, _| {
+            // The nested edit commits into the outer one, which then aborts.
+            host.transaction(|host, _| {
+                assert!(level.set_biome(host, [0, 64, 0], &first));
+                Ok::<_, ()>(())
+            })?;
+            assert!(level.set_biome(host, [0, 64, 0], &second));
+            Err(())
+        });
+        assert!(aborted.is_err());
+        assert_eq!(biomes(&game.world.chunks[&(0, 0)]), before);
     });
 }
 

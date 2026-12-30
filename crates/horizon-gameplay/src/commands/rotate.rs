@@ -14,6 +14,8 @@ pub trait RotateHost: EntityHost {
     fn facing_entities(&mut self, ctx: &Context) -> R<Vec<EntityRef>>;
     /// The command source's rotation.
     fn source_rotation(&self) -> [f32; 2];
+    /// The entity's own rotation: `getYRot`, `getXRot`.
+    fn entity_rotation(&self, entity: EntityRef) -> [f32; 2];
     /// Whether the command source is anchored at its eyes.
     fn source_anchored_eyes(&self) -> bool;
     /// The entity's eye height above its position.
@@ -34,6 +36,18 @@ pub trait RotateHost: EntityHost {
     fn set_player_pitch(&mut self, entity: EntityRef, pitch: f32);
 }
 
+/// `RotateCommand.rotate` takes the entity's `own` rotation off a relative angle, and
+/// `Entity.forceSetRotation` (`PositionMoveRotation.calculateAbsolute`) puts it back: both
+/// round, so the last digits can change.
+fn forced_rotation(angles: [f32; 2], relative: [bool; 2], own: [f32; 2]) -> [f32; 2] {
+    std::array::from_fn(|i| {
+        if relative[i] {
+            own[i] + (angles[i] - own[i])
+        } else {
+            angles[i]
+        }
+    })
+}
 /// `/rotate <target> <rotation>|facing ...`.
 pub fn rotate(host: &mut dyn RotateHost, ctx: &Context) -> R<i32> {
     let targets = host.rotate_targets(ctx)?;
@@ -45,10 +59,13 @@ pub fn rotate(host: &mut dyn RotateHost, ctx: &Context) -> R<i32> {
     };
     let mut look_at_target = None;
     let rot = if let Some(Arg::Coords(c)) = ctx.get("rotation") {
-        // RotateCommand.rotate: relative parts are offsets from the command
-        // source's rotation (WorldCoordinates.getRotation); the entity's own
-        // rotation cancels out in Entity.forceSetRotation.
-        c.rotation(host.source_rotation())
+        // WorldCoordinates.getRotation: relative parts are offsets from the
+        // command source's rotation.
+        forced_rotation(
+            c.rotation(host.source_rotation()),
+            c.relative_rotation(),
+            host.entity_rotation(t),
+        )
     } else {
         let mut faced_entity = None;
         let to = if ctx.has("entity") {
@@ -87,4 +104,30 @@ pub fn rotate(host: &mut dyn RotateHost, ctx: &Context) -> R<i32> {
     let name = host.entity_name(t);
     host.feedback(Text::translate("commands.rotate.success", &[name]));
     Ok(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::forced_rotation;
+
+    /// #28275: the angles vanilla 26.4.1 saves after `/rotate <entity> ~yaw ~pitch` from an
+    /// unrotated source, for entities that looked elsewhere before.
+    #[test]
+    fn a_relative_angle_rounds_through_the_entitys_own_rotation() {
+        for (own, yaw, expected) in [
+            (-135.0, -52.774, -52.774002),
+            (-135.0, -46.935, -46.934998),
+            (-7.6293945e-6, -253.083, -253.08298),
+            (89.999985, 47.138, 47.138),
+        ] {
+            assert_eq!(
+                forced_rotation([yaw, 5.0], [true, false], [own, 30.0]),
+                [expected, 5.0]
+            );
+            assert_eq!(
+                forced_rotation([yaw, 5.0], [false; 2], [own, 30.0]),
+                [yaw, 5.0]
+            );
+        }
+    }
 }

@@ -5,6 +5,7 @@
 import argparse
 import json
 import re
+import sys
 from pathlib import Path
 
 
@@ -43,5 +44,6 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.top < 0:
         parser.error("--top must be non-negative")
-    reports = [units(report.read_text()) for report in args.report]
+    reports = [units(report.read_text(encoding="utf-8")) for report in args.report]
+    sys.stdout.reconfigure(errors="backslashreplace")
     print("\n".join(_summary_for_reports(reports, args.top)))

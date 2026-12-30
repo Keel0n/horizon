@@ -478,10 +478,10 @@ impl Game<'_> {
     // ---- respawning -------------------------------------------------------
 
     /// This level as the stand-up search reads it (`crate::stand_up`).
-    pub(super) fn stand_up_level(&self) -> StandUpLevel<'_, '_> {
+    pub(super) fn stand_up_level(&self) -> StandUpLevel<'_> {
         StandUpLevel {
             world: &self.world,
-            registry: self.pack.assets.registry,
+            registry: &self.pack.assets.registry,
             facts: self.res.facts(),
             collision: self.collision,
             block_tags: &self.res.items().block_tags,
@@ -1004,7 +1004,7 @@ mod pitch_preservation_controls {
             }
         }
         let state = |game: &Game<'_>, name: &str, properties: &[(&str, &str)]| {
-            let registry = game.pack.assets.registry;
+            let registry = &game.pack.assets.registry;
             let id = registry.default_state(name).unwrap();
             let mut value = registry.state(id).unwrap().clone();
             for (key, value_) in properties {

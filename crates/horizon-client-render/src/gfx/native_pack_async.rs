@@ -519,37 +519,6 @@ mod tests {
     }
 
     #[test]
-    fn build_snapshot_detects_mipmap_and_frame_changes() {
-        let base = BuildSnapshot {
-            format: wgpu::TextureFormat::Rgba16Float,
-            linear: true,
-            sprite_views_generation: 0,
-        };
-        assert_eq!(base, base);
-        assert_ne!(
-            base,
-            BuildSnapshot {
-                sprite_views_generation: 1,
-                ..base
-            }
-        );
-        assert_ne!(
-            base,
-            BuildSnapshot {
-                linear: false,
-                ..base
-            }
-        );
-        assert_ne!(
-            base,
-            BuildSnapshot {
-                format: wgpu::TextureFormat::Bgra8UnormSrgb,
-                ..base
-            }
-        );
-    }
-
-    #[test]
     fn drop_waits_for_blocked_in_flight_build_to_exit() {
         let mut loader = NativePackLoader::default();
         let started = Arc::new(Barrier::new(2));

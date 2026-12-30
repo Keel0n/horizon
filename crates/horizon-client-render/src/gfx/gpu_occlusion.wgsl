@@ -140,7 +140,7 @@ fn test_boxes(
 
 var<workgroup> tally: array<atomic<u32>, 3>;
 
-fn tally_add(quads: u32, hidden_one: u32, hidden_quads: u32, sg_lane: u32) {
+fn add_counts(quads: u32, hidden_one: u32, hidden_quads: u32) {
     if quads > 0u {
         atomicAdd(&tally[0], quads);
     }
@@ -193,7 +193,7 @@ fn count2(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_ind
             }
         }
     }
-    tally_add(quads, hidden_one, hidden_quads, 0u);
+    add_counts(quads, hidden_one, hidden_quads);
     workgroupBarrier();
     if lane == 0u {
         let q = atomicLoad(&tally[0]);
@@ -222,7 +222,7 @@ fn count2(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_ind
 
 @compute @workgroup_size(256)
 fn scan2(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
-    scan_page(group.x, lane, 1u, 0u, 1u);
+    scan_page(group.x, lane, 1u);
 }
 
 @compute @workgroup_size(64)

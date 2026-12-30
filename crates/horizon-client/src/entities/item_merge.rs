@@ -1,17 +1,29 @@
 use super::{Aabb, ItemEntity, ItemStack, Vec3};
-use std::collections::hash_map::Entry;
+use horizon_items::item_data::StackData;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 const NONE: u32 = u32::MAX;
+/// A search that meets more items than this compares fingerprints of their
+/// components before the components: every pair of such a pile is searched.
+const CROWD: usize = 32;
 
 /// Dropped items by block cell, for `ItemEntity.mergeWithNeighbours`'s
 /// search around an item. Holds indexes into the tick's item list as a flat
-/// intrusive singly-linked list per cell, reusing backing buffers across ticks.
+/// intrusive doubly-linked list per cell, reusing backing buffers across ticks.
 #[derive(Default)]
 pub struct ItemCells {
     heads: crate::fast_hash::FxHashMap<(i32, i32, i32), u32>,
     next: Vec<u32>,
+    // Expiring items leave in join order, often from the tail of a crowded
+    // cell. Keep the predecessor so each unlink is constant time.
+    prev: Vec<u32>,
     cell_of: Vec<Option<(i32, i32, i32)>>,
     near_scratch: Vec<u32>,
+    /// Each item's components and their hash, once a crowded search asked. Holding
+    /// the components makes a write to the item's stack copy them, so the same
+    /// allocation is still what was hashed.
+    prints: Vec<Option<(Arc<StackData>, u64)>>,
     max_half_width: f64,
     max_height: f64,
 }
@@ -26,20 +38,25 @@ impl ItemCells {
     pub fn reset(&mut self, items: &[ItemEntity]) {
         self.heads.clear();
         self.next.clear();
+        self.prev.clear();
         self.cell_of.clear();
         self.near_scratch.clear();
+        self.prints.clear();
         self.max_half_width = 0.125;
         self.max_height = 0.25;
         if items.is_empty() {
             if self.next.capacity() > 4096 {
                 self.heads.shrink_to_fit();
                 self.next.shrink_to_fit();
+                self.prev.shrink_to_fit();
                 self.cell_of.shrink_to_fit();
                 self.near_scratch.shrink_to_fit();
+                self.prints.shrink_to_fit();
             }
             return;
         }
         self.next.resize(items.len(), NONE);
+        self.prev.resize(items.len(), NONE);
         self.cell_of.resize(items.len(), None);
         for (i, item) in items.iter().enumerate() {
             if item.size_answer.is_some() {
@@ -54,29 +71,17 @@ impl ItemCells {
         (p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32)
     }
     fn unlink(&mut self, i: usize, cell: (i32, i32, i32)) {
-        let target = i as u32;
-        if let Entry::Occupied(mut entry) = self.heads.entry(cell) {
-            let head = *entry.get();
-            if head == target {
-                let next = self.next[i];
-                self.next[i] = NONE;
-                if next == NONE {
-                    entry.remove();
-                } else {
-                    *entry.get_mut() = next;
-                }
-            } else {
-                let mut prev = head;
-                while prev != NONE {
-                    let cur = self.next[prev as usize];
-                    if cur == target {
-                        self.next[prev as usize] = self.next[i];
-                        self.next[i] = NONE;
-                        break;
-                    }
-                    prev = cur;
-                }
-            }
+        let next = std::mem::replace(&mut self.next[i], NONE);
+        let prev = std::mem::replace(&mut self.prev[i], NONE);
+        if prev != NONE {
+            self.next[prev as usize] = next;
+        } else if next == NONE {
+            self.heads.remove(&cell);
+        } else {
+            self.heads.insert(cell, next);
+        }
+        if next != NONE {
+            self.prev[next as usize] = prev;
         }
         self.cell_of[i] = None;
     }
@@ -87,6 +92,7 @@ impl ItemCells {
         );
         if i >= self.next.len() {
             self.next.resize(i + 1, NONE);
+            self.prev.resize(i + 1, NONE);
             self.cell_of.resize(i + 1, None);
         }
         let cell = Self::cell(at);
@@ -97,9 +103,30 @@ impl ItemCells {
             self.unlink(i, old_cell);
         }
         let head = self.heads.entry(cell).or_insert(NONE);
+        if *head != NONE {
+            self.prev[*head as usize] = i as u32;
+        }
         self.next[i] = *head;
         *head = i as u32;
         self.cell_of[i] = Some(cell);
+    }
+    /// A hash of item `i`'s components, equal for equal ones; None for a stack
+    /// without any.
+    fn print(&mut self, i: usize, stack: &ItemStack) -> Option<u64> {
+        let data = stack.extra.as_ref()?;
+        if i >= self.prints.len() {
+            self.prints.resize(i + 1, None);
+        }
+        if let Some((hashed, print)) = &self.prints[i]
+            && Arc::ptr_eq(hashed, data)
+        {
+            return Some(*print);
+        }
+        let mut hasher = crate::fast_hash::FxHasher::default();
+        data.hash(&mut hasher);
+        let print = hasher.finish();
+        self.prints[i] = Some((data.clone(), print));
+        Some(print)
     }
     pub fn remove(&mut self, i: usize, _at: Vec3) {
         if i >= self.cell_of.len() {
@@ -124,8 +151,7 @@ impl ItemCells {
             None => {}
         }
     }
-    /// The items whose cells could hold a box meeting `area`, in index order
-    /// (vanilla lists a section's entities in the order they entered it).
+    /// Gather the items whose cells could hold a box meeting `area`.
     fn near(&self, area: Aabb, out: &mut Vec<u32>) {
         out.clear();
         // The index stores feet, not boxes. Include the largest candidate's reach.
@@ -163,9 +189,15 @@ impl ItemCells {
                 }
             }
         }
-        out.sort_unstable();
     }
 }
+
+fn same_merge_key(this: &ItemEntity, other: &ItemEntity) -> bool {
+    this.stack.item == other.stack.item
+        && this.stack.damage == other.stack.damage
+        && this.target == other.target
+}
+
 /// `ItemEntity.mergeWithNeighbours` for `items[i]`. When `age_is_ticked`, it
 /// has just moved in its tick (its `age` already counts this tick; vanilla's
 /// doesn't yet). Teleport arrivals have not ticked. Each
@@ -183,6 +215,22 @@ pub fn merge_with_neighbours<I>(
 ) where
     I: AsRef<[ItemEntity]> + std::ops::IndexMut<usize, Output = ItemEntity> + ?Sized,
 {
+    let allow = |_: &ItemEntity, _: &ItemEntity| true;
+    merge_with_neighbours_if(items, removed, cells, i, age_is_ticked, max_stack, &allow);
+}
+
+/// [`merge_with_neighbours`], asking `allow(into, from)` before each merge it would make.
+pub fn merge_with_neighbours_if<I>(
+    items: &mut I,
+    removed: &mut [bool],
+    cells: &mut ItemCells,
+    i: usize,
+    age_is_ticked: bool,
+    max_stack: &dyn Fn(&ItemStack) -> u32,
+    allow: &dyn Fn(&ItemEntity, &ItemEntity) -> bool,
+) where
+    I: AsRef<[ItemEntity]> + std::ops::IndexMut<usize, Output = ItemEntity> + ?Sized,
+{
     let age = |items: &[ItemEntity], j: usize| {
         if age_is_ticked && j == i && items[j].age != i16::MIN as i32 {
             items[j].age.wrapping_sub(1)
@@ -196,9 +244,42 @@ pub fn merge_with_neighbours<I>(
     let area = items[i].bounds().inflate(Vec3::new(0.5, 0.0, 0.5));
     let mut near = std::mem::take(&mut cells.near_scratch);
     cells.near(area, &mut near);
+    // Keep the original spatial count for the component fingerprint cutoff.
+    let count = near.len();
+    // Sample before filtering the whole list. In a mostly compatible pile the
+    // first successful merge can consume this item, so scanning all keys costs more.
+    if count >= 16 {
+        // A stack or pickup target can change after the spatial index is built.
+        let entries = items.as_ref();
+        let compatible = |j: u32| {
+            let j = j as usize;
+            j != i && !removed[j] && same_merge_key(&entries[i], &entries[j])
+        };
+        if near[..4].iter().all(|&j| !compatible(j)) {
+            near.retain(|&j| compatible(j));
+        }
+    }
+    // Vanilla lists a section's entities in the order they entered it.
+    near.sort_unstable();
+    let own = if count > CROWD {
+        cells.print(i, &items[i].stack)
+    } else {
+        None
+    };
     for &j in &near {
         let j = j as usize;
         if j == i || removed[j] || !items[j].bounds().intersects(area) {
+            continue;
+        }
+        if !same_merge_key(&items[i], &items[j]) {
+            continue;
+        }
+        // Components that hash apart are not equal: nothing else need be asked.
+        if let Some(own) = own
+            && cells
+                .print(j, &items[j].stack)
+                .is_some_and(|other| other != own)
+        {
             continue;
         }
         // Resolve j's limit once: the mergable check, the fit check below and
@@ -211,10 +292,7 @@ pub fn merge_with_neighbours<I>(
         }
         // ItemEntity.areMergable: both fit one stack of the same item and components.
         let (this, other) = (&items[i].stack, &items[j].stack);
-        if items[i].target != items[j].target
-            || this.count + other.count > other_max
-            || !this.same_item_same_components(other)
-        {
+        if this.count + other.count > other_max || !this.same_item_same_components(other) {
             continue;
         }
         let (to, from) = if other.count < this.count {
@@ -222,6 +300,9 @@ pub fn merge_with_neighbours<I>(
         } else {
             (j, i)
         };
+        if !allow(&items[to], &items[from]) {
+            continue;
+        }
         // ItemEntity.merge(toStack, fromStack, 64).
         // A component limit above 64 permits an overstacked target. Vanilla's
         // signed room then moves the excess back into the source stack.
@@ -395,6 +476,7 @@ mod tests {
                 extra: None,
             },
             health: 5,
+            destroyed: false,
             fire_ticks: 0,
             position: at,
             previous: at,
@@ -470,6 +552,36 @@ mod tests {
     }
 
     #[test]
+    fn a_merge_uses_live_stack_and_target_in_candidate_order() {
+        let at = Vec3::new(0.5, 64.0, 0.5);
+        let target = Some([0, 0, 0, 1]);
+        let mut items: [ItemEntity; 16] = std::array::from_fn(|i| {
+            let id = match i {
+                1 => "stone",
+                5 => "minecraft:sand",
+                0..=6 => "minecraft:stone",
+                _ => "minecraft:gravel",
+            };
+            let mut item = make_item(id, 1, at, 0, 0);
+            item.target = target;
+            item
+        });
+        items[2].stack.damage = 1;
+        let mut removed = [false; 16];
+        let mut cells = ItemCells::new(&items);
+
+        items[3].target = None;
+        removed[4] = true;
+        items[5].stack.item = "minecraft:stone".into();
+        merge_with_neighbours(&mut items, &mut removed, &mut cells, 0, false, &|_| 64);
+
+        assert_eq!(removed, std::array::from_fn(|i| matches!(i, 0 | 4)));
+        assert_eq!(
+            items.map(|item| item.stack.count),
+            [0, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
+        );
+    }
+    #[test]
     fn intrusive_item_cells_matches_reference_across_moves_removals_and_merges() {
         let base = make_clustered_items(200);
         let mut fast_items = base.clone();
@@ -484,6 +596,7 @@ mod tests {
         for item in &fast_items {
             let area = item.bounds().inflate(Vec3::new(0.5, 0.0, 0.5));
             fast_cells.near(area, &mut fast_near);
+            fast_near.sort_unstable();
             ref_cells.near(area, &mut ref_near);
             assert_eq!(fast_near, ref_near);
         }
@@ -500,6 +613,7 @@ mod tests {
         for item in &fast_items {
             let area = item.bounds().inflate(Vec3::new(0.5, 0.0, 0.5));
             fast_cells.near(area, &mut fast_near);
+            fast_near.sort_unstable();
             ref_cells.near(area, &mut ref_near);
             assert_eq!(fast_near, ref_near);
         }
@@ -520,6 +634,7 @@ mod tests {
         for item in &fast_items {
             let area = item.bounds().inflate(Vec3::new(0.5, 0.0, 0.5));
             fast_cells.near(area, &mut fast_near);
+            fast_near.sort_unstable();
             ref_cells.near(area, &mut ref_near);
             assert_eq!(fast_near, ref_near);
         }
@@ -598,6 +713,37 @@ mod tests {
             assert_eq!(cells.near_scratch.capacity(), near_cap);
             assert_eq!(cells.near_scratch.as_ptr(), near_ptr);
         }
+    }
+
+    /// A pile large enough to be searched by component hashes merges what its
+    /// components say: the equal pair, and a stack rewritten after it was hashed.
+    #[test]
+    fn a_crowded_pile_merges_by_the_components_as_they_are_now() {
+        let at = Vec3::new(0.5, 64.0, 0.5);
+        let data = |stack: &mut ItemStack, n| {
+            stack.data_mut().set_other(
+                "minecraft:custom_data",
+                Some(horizon_core::nbt::Tag::Int(n)),
+            );
+        };
+        let mut items: Vec<ItemEntity> = (0..40)
+            .map(|i| {
+                let mut item = make_item("minecraft:stone", 1, at, 0, 0);
+                data(&mut item.stack, if i == 39 { 0 } else { i });
+                item
+            })
+            .collect();
+        let mut removed = vec![false; items.len()];
+        let mut cells = ItemCells::new(&items);
+        let max_stack = |_: &ItemStack| 64u32;
+        merge_with_neighbours(&mut items, &mut removed, &mut cells, 0, true, &max_stack);
+        assert_eq!((removed[0], items[39].stack.count), (true, 2));
+        assert_eq!(removed.iter().filter(|&&gone| gone).count(), 1);
+
+        data(&mut items[39].stack, 1);
+        merge_with_neighbours(&mut items, &mut removed, &mut cells, 1, true, &max_stack);
+        assert_eq!((removed[1], items[39].stack.count), (true, 3));
+        assert_eq!(removed.iter().filter(|&&gone| gone).count(), 2);
     }
 
     #[test]

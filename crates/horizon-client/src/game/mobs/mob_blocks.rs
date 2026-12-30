@@ -2,6 +2,7 @@
 //! block state an enderman holds (`CarriedBlockLayer`). Also the block
 //! models mobs wear (`SnowGolemHeadLayer`, `MushroomCowMushroomLayer`).
 use super::Game;
+use horizon_client::mobs::renderer_facts::head_transforms;
 use horizon_client::{
     items::ItemStack,
     mesher::Vertex,
@@ -74,6 +75,16 @@ struct HeadTransforms {
     vertical_scale: f32,
 }
 
+/// Whether `mob`'s head slot is drawn as a raid captain's banner: a mod's appearance can draw
+/// another item there.
+fn draws_captain_banner(mob: &Mob) -> bool {
+    horizon_client::mobs::raider::is_captain_display(mob)
+        && mob
+            .extra
+            .slot_stack(horizon_items::equipment::HEAD)
+            .is_none_or(|worn| render::drawn_armor(0, worn).item == worn.item)
+}
+
 impl HeadTransforms {
     /// `CustomHeadLayer.Transforms.DEFAULT`.
     const DEFAULT: Self = Self::new(0.0, 0.0, 1.0, 1.0);
@@ -89,41 +100,23 @@ impl HeadTransforms {
 }
 
 /// The `CustomHeadLayer.Transforms` the mob's renderer adds its head layer with, or `None` for a
-/// renderer with no `CustomHeadLayer`: in 26.3 only `HumanoidMobRenderer` (zombies, skeletons,
-/// piglins and their kin), `IllagerRenderer`, `VillagerRenderer`, `WanderingTraderRenderer`,
-/// `CopperGolemRenderer`, `SulfurCubeRenderer` and `AvatarRenderer` add one (`ArmorStandRenderer`
-/// too, drawn in `armor_stands.rs`). A creeper, pig, enderman, witch or giant draws nothing in its
-/// head slot.
+/// renderer with no `CustomHeadLayer`: in 26.4.1 only `HumanoidMobRenderer` (zombies, the frostbite,
+/// skeletons, piglins and their kin), `IllagerRenderer`, `VillagerRenderer`, `WanderingTraderRenderer`,
+/// `CopperGolemRenderer` and `SulfurCubeRenderer` add one, `ArmorStandRenderer` and `AvatarRenderer`
+/// too (`renderer_facts::head_transforms` has the species' renderers; an avatar's head layer is
+/// `render::avatar`'s, and a stand's is drawn in `armor_stands.rs`). A creeper, pig, enderman, witch
+/// or giant draws nothing in its head slot.
 fn custom_head_transforms(mob: &Mob) -> Option<HeadTransforms> {
     if render::avatar(mob) {
         return Some(HeadTransforms::DEFAULT);
     }
-    Some(match mob.species() {
-        Species::Zombie
-        | Species::Husk
-        | Species::Drowned
-        | Species::Skeleton
-        | Species::Stray
-        | Species::Bogged
-        | Species::Parched
-        | Species::WitherSkeleton
-        | Species::Pillager
-        | Species::Vindicator
-        | Species::Evoker
-        | Species::Illusioner
-        | Species::WanderingTrader
-        | Species::CopperGolem => HeadTransforms::DEFAULT,
-        // `VillagerRenderer.CUSTOM_HEAD_TRANSFORMS`, which `ZombieVillagerRenderer` shares.
-        Species::Villager | Species::ZombieVillager => {
-            HeadTransforms::new(-0.117_187_5, -0.074_218_75, 1.0, 1.0)
-        }
-        // `PiglinRenderer.PIGLIN_CUSTOM_HEAD_TRANSFORMS`, which `ZombifiedPiglinRenderer` shares.
-        Species::Piglin | Species::PiglinBrute | Species::ZombifiedPiglin => {
-            HeadTransforms::new(0.0, 0.0, 1.001_953_1, 1.0)
-        }
-        // `SulfurCubeRenderer.CUSTOM_HEAD_TRANSFORMS`: a skull fills the cube.
-        Species::SulfurCube => HeadTransforms::new(0.0, 0.625, 0.842_105_27, 0.842_105_27),
-        _ => return None,
+    head_transforms(mob.species()).map(|t| {
+        HeadTransforms::new(
+            t.y_offset,
+            t.skull_y_offset,
+            t.horizontal_scale,
+            t.vertical_scale,
+        )
     })
 }
 
@@ -209,7 +202,7 @@ impl Game<'_> {
         out: &mut Vec<Vertex>,
     ) {
         use horizon_client::mobs::anim::Poses;
-        if !horizon_client::mobs::raider::is_captain_display(mob) {
+        if !draws_captain_banner(mob) {
             return;
         }
         // The entity drawn now, as a mod's `render_worn_equipment` and hidden stock layers let its
@@ -275,7 +268,9 @@ impl Game<'_> {
     /// `Sheets.cutoutBlockItemSheet` or `translucentBlockItemSheet`, whose `ITEM_CUTOUT` and
     /// `ITEM_TRANSLUCENT` pipelines cull back faces. Without the cull both coplanar sides of
     /// a cross model (a flower, a mushroom) are drawn and flicker as the mob moves. `CULL_BACK`
-    /// would drop them too, but it turns off the normal lighting this model needs.
+    /// would drop them too, but it turns off the normal lighting this model needs. A mob posed in
+    /// the world afterwards keeps them all for the entity shader's own cull: which face the
+    /// eye isn't known yet.
     fn block_layer_vertices(
         &self,
         state: horizon_world::registry::BlockStateId,
@@ -286,7 +281,9 @@ impl Game<'_> {
     ) {
         let first = out.len();
         self.block_model_vertices(state, seed, t, light, true, out);
-        cull_back_quads(out, first);
+        if !render::is_away_from_camera() {
+            cull_back_quads(out, first);
+        }
     }
     /// The blocks one mob holds or carries.
     pub(super) fn mob_block_geometry(
@@ -614,7 +611,8 @@ impl Game<'_> {
                 owner.using_this_item = true;
                 owner.use_duration = 72_000;
                 owner.use_item_remaining_ticks = 72_000 - mob.extra.using_item;
-                owner.crossbow_charge_duration = 25;
+                // CrossbowPull: CrossbowItem.getChargeDuration of this stack.
+                owner.crossbow_charge_duration = self.crossbow_charge_preview(&stack, &mob.random);
             }
             use horizon_assets::item_model::DisplayContext as Context;
             let (context, ordinal) = match spyglass_to_eye {
@@ -683,6 +681,20 @@ impl Game<'_> {
         )?;
         Some((transforms, head))
     }
+    /// Only a player head reads the profile. Keep its decoded component, but
+    /// let the item host resolve the skin each draw as downloads finish.
+    pub(in crate::game) fn worn_head_profile(
+        &self,
+        kind: &str,
+        stack: &ItemStack,
+    ) -> Option<std::sync::Arc<serde_json::Value>> {
+        if kind != "player" {
+            return None;
+        }
+        let profile = stack.data()?.other("minecraft:profile")?;
+        Some(self.skin_profiles.borrow_mut().head_profile_nbt(profile))
+    }
+
     /// `CustomHeadLayer.submit`: non-armour items worn in the head slot (carved
     /// pumpkins, mob skulls and player heads, or custom blocks) on players and
     /// the mobs whose renderer adds the layer ([`custom_head_transforms`]).
@@ -697,7 +709,7 @@ impl Game<'_> {
     ) {
         // The layer also draws on an invisible mob. A captain's banner is drawn by
         // `captain_banner_geometry`.
-        if horizon_client::mobs::raider::is_captain_display(mob) {
+        if draws_captain_banner(mob) {
             return;
         }
         // The entity drawn now, as a mod's `render_worn_equipment` and hidden stock layers let its
@@ -733,6 +745,11 @@ impl Game<'_> {
         } else {
             return;
         };
+        // A mod's appearance for the head slot (`render_worn_appearance`).
+        if swallowed_skull.is_none() {
+            let drawn = render::drawn_armor(0, &stack).into_owned();
+            stack = drawn;
+        }
         // Helmets are drawn by HumanoidArmorLayer, not CustomHeadLayer
         // (LivingEntityRenderer.extractRenderState: HumanoidArmorLayer.shouldRender).
         if swallowed_skull.is_none()
@@ -793,16 +810,11 @@ impl Game<'_> {
                 tier: 0,
                 core: self.gui.atlas.core_models(),
             };
-            let profile = stack
-                .extra
-                .as_deref()
-                .and_then(|d| d.other.iter().find(|(k, _)| k == "minecraft:profile"))
-                .map(|(_, t)| horizon_client::scoreboard::tag_to_json(t))
-                .unwrap_or(serde_json::Value::Null);
+            let profile = self.worn_head_profile(kind, &stack);
             let has_foil = !unglinted && stack.data().is_some_and(|d| !d.enchantments.is_empty());
             self.pack.item_renderer.submit_special(
                 &special,
-                &profile,
+                profile.as_deref().unwrap_or(&serde_json::Value::Null),
                 has_foil,
                 pose,
                 &self.gui.atlas.sprites,

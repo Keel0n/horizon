@@ -52,6 +52,10 @@ pub struct Inner {
     pub compression: i32,
     keys: Option<auth::Keys>,
     status_enabled: bool,
+    /// `prevent-proxy-connections`: the account service is told the player's address.
+    prevent_proxy: bool,
+    /// The places of players who logged in while there was no game to take them.
+    waiting: Admission,
     accept_older_clients: bool,
     /// What the game is doing for the players: see [`Gate`].
     gate: Mutex<GameGate>,
@@ -312,6 +316,11 @@ pub fn start(
         status_enabled: !config
             .effective_property(dir, "enable-status")
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("false")),
+        prevent_proxy: config
+            .effective_property(dir, "prevent-proxy-connections")
+            // `Boolean.parseBoolean`, as the game reads it: no trimming.
+            .is_some_and(|v| v.eq_ignore_ascii_case("true")),
+        waiting: Admission::new(config.server.max_players as usize),
         gate: Mutex::new(GameGate {
             phase: Gate::Holding,
             generation: 0,
@@ -590,24 +599,33 @@ fn serve(stream: TcpStream, inner: &Arc<Inner>, place: Place) -> Result<(), Stri
     let hello =
         handshake::decode_intention(id, &payload, handshake::PROXY_HOST_LIMIT).map_err(e)?;
     let connection_id = handshake::connection_id(&hello.host);
+    use horizon_platform::protocol::adapter::ServerVersion;
+    let older = ServerVersion::from_protocol(hello.protocol).filter(|v| {
+        inner.accept_older_clients
+            && v.at_most(ServerVersion::V26_4)
+            && !v.at_most(ServerVersion::V1_20_3)
+    });
     match hello.intent {
         handshake::STATUS if !inner.status_enabled => Ok(()),
-        handshake::STATUS => serve_status(&mut c, inner, connection_id.as_deref()),
+        handshake::STATUS => {
+            // The game may have been restarted with older clients let in since this proxy started: it is told
+            // an older protocol only when the proxy would let that client join.
+            let protocol = older.map_or(wire::PROTOCOL_VERSION, ServerVersion::protocol);
+            serve_status(&mut c, inner, protocol, connection_id.as_deref())
+        }
         handshake::LOGIN | handshake::TRANSFER => {
-            use horizon_platform::protocol::adapter::ServerVersion;
-            if let Some(version) = ServerVersion::from_protocol(hello.protocol).filter(|v| {
-                inner.accept_older_clients
-                    && v.at_most(ServerVersion::V26_4)
-                    && !v.at_most(ServerVersion::V1_20_3)
-            }) {
+            if let Some(version) = older {
                 // Translate on the client connection. The backend and restart relay
                 // keep speaking the current protocol through every configuration.
                 c.serve_older(version);
             } else if hello.protocol != wire::PROTOCOL_VERSION {
-                let reason = wire::translated_json(
-                    "multiplayer.disconnect.incompatible",
-                    "Incompatible client! Please use the matching version",
-                );
+                let version = horizon_server_launch::GAME_VERSION;
+                let reason = serde_json::json!({
+                    "translate": "multiplayer.disconnect.incompatible",
+                    "fallback": format!("Incompatible client! Please use {version}"),
+                    "with": [version],
+                })
+                .to_string();
                 let _ = c.send(
                     &wire::login::Clientbound::Disconnect(wire::login::Disconnect {
                         reason_json: reason,
@@ -680,7 +698,12 @@ fn serve_login(
     if !auth::valid_name(&name) {
         return Err(format!("{name:?} is not a player name"));
     }
-    match auth::profile(&mut c, inner.keys.as_ref(), &name)? {
+    match auth::profile(
+        &mut c,
+        inner.keys.as_ref(),
+        &name,
+        inner.prevent_proxy.then_some(peer),
+    )? {
         Ok(who) => {
             session::run(inner, c, who, peer, intent, connection_id, deadline);
             Ok(())
@@ -709,6 +732,7 @@ fn recv_unless_closed(c: &mut Connection) -> Result<Option<(i32, Vec<u8>)>, Stri
 fn serve_status(
     c: &mut Connection,
     inner: &Arc<Inner>,
+    protocol: i32,
     connection_id: Option<&str>,
 ) -> Result<(), String> {
     let e = |e: wire::Error| e.to_string();
@@ -727,7 +751,7 @@ fn serve_status(
                 answered = true;
                 let json = inner
                     .is_up()
-                    .then(|| backend::status_json(inner.game, connection_id).ok())
+                    .then(|| backend::status_json(inner.game, protocol, connection_id).ok())
                     .flatten()
                     .unwrap_or_else(restarting_status);
                 c.send(

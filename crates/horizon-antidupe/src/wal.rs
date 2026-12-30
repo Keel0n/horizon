@@ -165,7 +165,7 @@ impl Allocator {
 
     /// The ID state of the store `lock` holds ([`lock`]).
     fn open(dir: &Path, instance: u16, lock: File) -> io::Result<(Self, bool)> {
-        let (bound, clean) = match fs::read(dir.join(STATE_FILE)) {
+        let (bound, clean) = match read_state_file(&dir.join(STATE_FILE)) {
             Ok(bytes) => {
                 let body = verify_crc(&bytes)?;
                 if body.len() != 12 || body[0] != VERSION || body[11] > 1 {
@@ -552,7 +552,9 @@ fn scan_prefix(
         }
         let size = u32::from_le_bytes(header[1..].try_into().unwrap()) as usize;
         if size as u64 + 9 > remaining {
-            let mut rest = vec![0; (remaining - 5) as usize];
+            // No frame is longer than MAX_FRAME, so nothing past one is needed: a damaged length early in
+            // a large log must not hold all of it in memory.
+            let mut rest = vec![0; (remaining - 5).min(MAX_FRAME as u64 + 4) as usize];
             reader.read_exact(&mut rest)?;
             if length_damaged(header, &rest) {
                 return Err(invalid("anti-dupe WAL frame length is damaged"));
@@ -599,7 +601,8 @@ fn scan_prefix(
 
 /// A frame that ends past the file is a torn tail, unless its length is one bit away from
 /// a whole frame: that frame was written and damaged later, and the records after it,
-/// holds among them, must not be cut off as its tail. `rest` is the file after `header`.
+/// holds among them, must not be cut off as its tail. `rest` is the file after `header`, up to
+/// the longest frame's end.
 fn length_damaged(header: [u8; 5], rest: &[u8]) -> bool {
     let size = u32::from_le_bytes(header[1..].try_into().unwrap());
     (0..u32::BITS).any(|bit| {
@@ -643,6 +646,17 @@ fn reset_wal(file: &mut File, generation: u64) -> io::Result<()> {
 
 fn append_crc(bytes: &mut Vec<u8>) {
     bytes.extend_from_slice(&crc32fast::hash(bytes).to_le_bytes());
+}
+
+/// The ID state's bytes. It is always 16 long: a longer file is damaged, and one byte more than
+/// that is enough to fail its CRC.
+fn read_state_file(path: &Path) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    File::open(path)?.take(17).read_to_end(&mut bytes)?;
+    if bytes.len() > 16 {
+        return Err(invalid("invalid ID state"));
+    }
+    Ok(bytes)
 }
 
 fn verify_crc(bytes: &[u8]) -> io::Result<&[u8]> {
@@ -1487,11 +1501,8 @@ impl Writer {
     }
 
     fn send(&self, work: Work) -> io::Result<()> {
-        self.tx
-            .as_ref()
-            .ok_or_else(|| io::Error::other("anti-dupe WAL writer stopped"))?
-            .send(work)
-            .map_err(|_| io::Error::other("anti-dupe WAL writer stopped"))
+        let tx = self.tx.as_ref().ok_or_else(writer_stopped)?;
+        tx.send(work).map_err(|_| writer_stopped())
     }
 
     fn join(&mut self) {
@@ -2024,27 +2035,139 @@ pub(crate) fn kill_point(_: &Path, _: &str) {}
 mod tests {
     use super::*;
 
+    fn recovery_case(name: &str, run: impl FnOnce(&Path, Duration) + std::panic::UnwindSafe) {
+        let root = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let result = std::panic::catch_unwind(|| run(&root, Duration::from_secs(60)));
+        for name in [WAL_FILE, SNAPSHOT_FILE, STATE_FILE, "ledger.lock"] {
+            if let Err(err) = fs::remove_file(root.join(name)) {
+                assert_eq!(err.kind(), io::ErrorKind::NotFound);
+            }
+        }
+        fs::remove_dir_all(&root).unwrap();
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    fn readonly_writer(root: &Path, period: Duration) -> (State, Allocator, Writer) {
+        let (state, allocator, writer, _) = open(root, 0, period).unwrap();
+        drop(writer);
+        // A read-only file descriptor deterministically fails actual WAL writes.
+        let readonly = File::open(root.join(WAL_FILE)).unwrap();
+        let writer = Writer::start(
+            root.to_owned(),
+            readonly,
+            0,
+            period,
+            (&crate::Config::default()).into(),
+            State::new(0),
+        )
+        .unwrap();
+        (state, allocator, writer)
+    }
+
+    /// A log of `len` bytes: `start`, then zeros. It counts what is read of it.
+    struct LongLog<'a> {
+        start: &'a [u8],
+        read: u64,
+    }
+
+    impl Read for LongLog<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let read = if self.start.is_empty() {
+                buf.fill(0);
+                buf.len()
+            } else {
+                self.start.read(buf)?
+            };
+            self.read += read as u64;
+            Ok(read)
+        }
+    }
+
+    /// A generation's marker and one whole record, the bit `flip` of the record's length wrong.
+    fn log_with_damaged_length(flip: u32) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        write_frame(&mut bytes, &codec::marker(0)).unwrap();
+        let record = bytes.len();
+        write_frame(&mut bytes, &[7; 100]).unwrap();
+        let length = record + 1..record + 5;
+        let size = u32::from_le_bytes(bytes[length.clone()].try_into().unwrap()) ^ (1 << flip);
+        bytes[length].copy_from_slice(&size.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn a_damaged_length_early_in_a_long_log_reads_no_more_than_a_frame() {
+        let len = 4 * MAX_FRAME as u64;
+        // Two lengths no frame has: neither is one bit away from a whole frame here.
+        for size in [1u32 << 30 | 1, u32::MAX] {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &codec::marker(0)).unwrap();
+            let valid = bytes.len() as u64;
+            bytes.push(BATCH_VERSION);
+            bytes.extend_from_slice(&size.to_le_bytes());
+            bytes.push(1);
+            let mut log = LongLog {
+                start: &bytes,
+                read: 0,
+            };
+            let replay = scan_prefix(&mut log, len, Some(0), |_, _| {}).unwrap();
+            assert!(matches!(replay, Replay::Torn { valid: at, marker: true } if at == valid));
+            assert!(
+                log.read <= MAX_FRAME as u64 + (1 << 16),
+                "{} bytes read for {size}",
+                log.read
+            );
+        }
+    }
+
+    #[test]
+    fn a_whole_record_with_one_wrong_length_bit_is_still_found_in_a_long_log() {
+        let bytes = log_with_damaged_length(30);
+        let mut log = LongLog {
+            start: &bytes,
+            read: 0,
+        };
+        let error = scan_prefix(&mut log, 4 * MAX_FRAME as u64, Some(0), |_, _| {})
+            .map(|_| ())
+            .unwrap_err();
+        assert!(error.to_string().contains("length is damaged"), "{error}");
+        // The longest record there can be, at the end of what is read.
+        let mut bytes = Vec::new();
+        write_frame(&mut bytes, &codec::marker(0)).unwrap();
+        let record = bytes.len();
+        write_frame(&mut bytes, &vec![0; MAX_FRAME]).unwrap();
+        bytes[record + 4] ^= 0x80;
+        let mut log = LongLog {
+            start: &bytes,
+            read: 0,
+        };
+        let error = scan_prefix(&mut log, 4 * MAX_FRAME as u64, Some(0), |_, _| {})
+            .map(|_| ())
+            .unwrap_err();
+        assert!(error.to_string().contains("length is damaged"), "{error}");
+    }
+
+    #[test]
+    fn an_id_state_longer_than_it_can_be_is_refused() {
+        recovery_case("horizon-long-id-state", |root, period| {
+            drop(open(root, 0, period).unwrap());
+            let path = root.join(STATE_FILE);
+            let whole = fs::read(&path).unwrap();
+            assert_eq!(whole.len(), 16);
+            assert_eq!(read_state_file(&path).unwrap(), whole);
+            fs::write(&path, [whole, vec![0; 100]].concat()).unwrap();
+            let error = open(root, 0, period).map(|_| ()).unwrap_err();
+            assert!(error.to_string().contains("invalid ID state"), "{error}");
+        });
+    }
+
     #[test]
     fn provenance_save_recovers_a_failed_below_threshold_wal() {
-        let root =
-            std::env::temp_dir().join(format!("horizon-antidupe-writer-{}", std::process::id()));
-        fs::create_dir(&root).unwrap();
-        let result = std::panic::catch_unwind(|| {
-            let period = Duration::from_secs(60);
-            let (mut state, mut allocator, writer, _) = open(&root, 0, period).unwrap();
-            let generation = 0;
-            drop(writer);
-            // A read-only file descriptor deterministically fails actual WAL writes.
-            let readonly = File::open(root.join(WAL_FILE)).unwrap();
-            let mut writer = Writer::start(
-                root.clone(),
-                readonly,
-                generation,
-                period,
-                (&crate::Config::default()).into(),
-                State::new(0),
-            )
-            .unwrap();
+        recovery_case("horizon-antidupe-writer", |root, period| {
+            let (mut state, mut allocator, mut writer) = readonly_writer(root, period);
             let id = allocator.reserve(2).unwrap().start;
             writer
                 .append_batch(Batch::census(1), vec![RecordKind::Retire { id }])
@@ -2068,45 +2191,18 @@ mod tests {
                 .unwrap();
             drop(writer);
             drop(allocator);
-            let (recovered, _, _, _) = open(&root, 0, period).unwrap();
+            let (recovered, _, _, _) = open(root, 0, period).unwrap();
             assert_eq!(recovered.high_water_seq, id + 1);
             assert!(recovered.terminal.contains_key(&(id + 1)));
         });
-        for name in [WAL_FILE, SNAPSHOT_FILE, STATE_FILE, "ledger.lock"] {
-            if let Err(err) = fs::remove_file(root.join(name)) {
-                assert_eq!(err.kind(), io::ErrorKind::NotFound);
-            }
-        }
-        fs::remove_dir_all(&root).unwrap();
-        if let Err(panic) = result {
-            std::panic::resume_unwind(panic);
-        }
     }
 
     /// The records made while a recovery checkpoint is written are newer than its snapshot, so
     /// they must reach the WAL that follows it, and survive a crash.
     #[test]
     fn provenance_records_made_during_a_recovery_checkpoint_survive_a_crash() {
-        let root = std::env::temp_dir().join(format!(
-            "horizon-antidupe-writer-gap-{}",
-            std::process::id()
-        ));
-        fs::create_dir(&root).unwrap();
-        let result = std::panic::catch_unwind(|| {
-            let period = Duration::from_secs(60);
-            let (mut state, mut allocator, writer, _) = open(&root, 0, period).unwrap();
-            drop(writer);
-            // A read-only file descriptor deterministically fails actual WAL writes.
-            let readonly = File::open(root.join(WAL_FILE)).unwrap();
-            let mut writer = Writer::start(
-                root.clone(),
-                readonly,
-                0,
-                period,
-                (&crate::Config::default()).into(),
-                State::new(0),
-            )
-            .unwrap();
+        recovery_case("horizon-antidupe-writer-gap", |root, period| {
+            let (mut state, mut allocator, mut writer) = readonly_writer(root, period);
             let id = allocator.reserve(2).unwrap().start;
             let _ = writer.append(1, vec![RecordKind::Retire { id }]);
             state.apply(1, &RecordKind::Retire { id });
@@ -2123,18 +2219,9 @@ mod tests {
             // A crash: no clean shutdown of the allocator, no checkpoint at the end.
             drop(writer);
             drop(allocator);
-            let (recovered, _, _, _) = open(&root, 0, period).unwrap();
+            let (recovered, _, _, _) = open(root, 0, period).unwrap();
             assert!(recovered.terminal.contains_key(&(id + 1)));
         });
-        for name in [WAL_FILE, SNAPSHOT_FILE, STATE_FILE, "ledger.lock"] {
-            if let Err(err) = fs::remove_file(root.join(name)) {
-                assert_eq!(err.kind(), io::ErrorKind::NotFound);
-            }
-        }
-        fs::remove_dir_all(&root).unwrap();
-        if let Err(panic) = result {
-            std::panic::resume_unwind(panic);
-        }
     }
 }
 

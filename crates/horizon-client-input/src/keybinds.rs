@@ -336,6 +336,7 @@ pub use horizon_client_core::key_display::{
 #[cfg(not(target_os = "android"))]
 pub fn learn_layout(event: &winit::event::KeyEvent) {
     use winit::keyboard::{Key, PhysicalKey};
+    #[cfg(not(target_os = "ios"))]
     use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
     let PhysicalKey::Code(code) = event.physical_key else {
         return;
@@ -344,7 +345,12 @@ pub fn learn_layout(event: &winit::event::KeyEvent) {
         return;
     };
     let learn = horizon_client_core::key_display::learn_layout;
-    match event.key_without_modifiers() {
+    // winit has no modifier supplement on iOS: the logical key there.
+    #[cfg(target_os = "ios")]
+    let key = event.logical_key.clone();
+    #[cfg(not(target_os = "ios"))]
+    let key = event.key_without_modifiers();
+    match key {
         Key::Character(text) => learn(name, &text),
         Key::Dead(Some(c)) => learn(name, c.encode_utf8(&mut [0; 4])),
         _ => {}
@@ -399,14 +405,17 @@ pub fn raw_key_code(physical: winit::keyboard::PhysicalKey) -> u32 {
             NativeKeyCode::MacOS(c) | NativeKeyCode::Windows(c) => c.into(),
             NativeKeyCode::Unidentified => 0,
         },
-        #[cfg(not(target_os = "android"))]
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         PhysicalKey::Code(_) => {
             use winit::platform::scancode::PhysicalKeyExtScancode;
             physical.to_scancode().unwrap_or(0)
         }
-        // Android does not expose winit's platform scancode extension.
+        // Android and iOS do not expose winit's platform scancode extension.
         #[cfg(target_os = "android")]
         PhysicalKey::Code(_) => 0,
+        // winit's own number for the key tells them apart.
+        #[cfg(target_os = "ios")]
+        PhysicalKey::Code(code) => code as u32 + 1,
     }
 }
 

@@ -17,8 +17,13 @@
 //! - `HORIZON_MEMORY_BUDGET_MB`, when set: that many MiB for this process's own anonymous memory and
 //!   swap (`/proc/self/status`), for a machine whose real limit is not visible to it, and for tests.
 //!
+//! On Windows, the machine is `GlobalMemoryStatusEx`'s physical memory and what is available of it, and
+//! the budget counts this process's private commit, which includes what Windows moved out of RAM and
+//! pages not touched yet. Other systems are not read: the pressure there is always
+//! [`Pressure::Normal`].
+//!
 //! The reading is cached for [`REFRESH`], so [`pressure`] is an atomic load on the caller's thread and
-//! one thread in a second reads three small files.
+//! one thread in a second reads three small files (on Windows, makes two system calls).
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -107,6 +112,33 @@ pub fn tightest(readings: impl IntoIterator<Item = Reading>) -> Option<Reading> 
     readings
         .into_iter()
         .min_by(|a, b| a.free().total_cmp(&b.free()))
+}
+
+/// RAM in bytes for sizing a cache at creation. Even an empty control group can
+/// limit what the game can hold. [`pressure`] separately follows the smallest
+/// fraction free as the cache fills.
+pub fn cache_ram_bytes(installed: Option<u64>) -> Option<u64> {
+    #[cfg(any(target_os = "linux", target_os = "android", windows))]
+    let budget = budget_mb();
+    #[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
+    let budget = None;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let groups = cgroups();
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let groups = [];
+    cache_capacity(installed, budget, &groups)
+}
+
+fn cache_capacity(
+    installed: Option<u64>,
+    budget_mb: Option<u64>,
+    groups: &[Reading],
+) -> Option<u64> {
+    installed
+        .into_iter()
+        .chain(budget_mb.and_then(|mb| mb.checked_mul(1 << 20)))
+        .chain(groups.iter().map(|group| group.total))
+        .min()
 }
 
 /// `n` scaled by the current pressure, at least `min` (and at most `n`): the size of a cache that
@@ -214,17 +246,32 @@ fn read() -> Option<Reading> {
             available: (budget << 20).saturating_sub(used),
         });
     }
-    readings.extend(cgroup());
+    readings.extend(cgroups());
     tightest(readings)
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+/// The memory left now, the tighter of the machine and the budget variable.
+#[cfg(windows)]
+fn read() -> Option<Reading> {
+    let machine =
+        crate::process_memory::machine().map(|[total, available]| Reading { total, available });
+    let budget = budget_mb().and_then(|budget| {
+        Some(Reading {
+            total: budget << 20,
+            available: (budget << 20).saturating_sub(crate::process_memory::committed()?),
+        })
+    });
+    tightest(machine.into_iter().chain(budget))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
 fn read() -> Option<Reading> {
     None
 }
 
-/// `HORIZON_MEMORY_BUDGET_MB`: the MiB this process may hold, anonymous memory and swap.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+/// `HORIZON_MEMORY_BUDGET_MB`: the MiB this process may hold, anonymous memory and swap (on Windows,
+/// its private commit).
+#[cfg(any(target_os = "linux", target_os = "android", windows))]
 fn budget_mb() -> Option<u64> {
     static BUDGET: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *BUDGET.get_or_init(|| {
@@ -266,14 +313,15 @@ pub fn own_footprint(status: &str) -> u64 {
     (kib("RssAnon") + kib("RssShmem") + kib("VmSwap")) << 10
 }
 
-/// The control-group limit of this process, if any, and what is left of it: the tightest limit of
-/// the group and its parents.
+/// The memory limit and remaining memory of each bounded group from this process to the root.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn cgroup() -> Option<Reading> {
-    let own = std::fs::read_to_string("/proc/self/cgroup").ok()?;
-    let path = own.lines().find_map(|l| l.strip_prefix("0::"))?.trim();
+fn cgroups() -> Vec<Reading> {
+    let own = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    let Some(path) = own.lines().find_map(|l| l.strip_prefix("0::")) else {
+        return Vec::new();
+    };
     let mut dir = std::path::PathBuf::from("/sys/fs/cgroup");
-    dir.push(path.trim_start_matches('/'));
+    dir.push(path.trim().trim_start_matches('/'));
     let mut found = Vec::new();
     loop {
         if let Some(limit) = std::fs::read_to_string(dir.join("memory.max"))
@@ -295,7 +343,7 @@ fn cgroup() -> Option<Reading> {
             break;
         }
     }
-    tightest(found)
+    found
 }
 
 /// The anonymous and shared memory of a cgroup's `memory.stat`, in bytes.
@@ -367,6 +415,28 @@ mod tests {
     }
 
     #[test]
+    fn cache_size_follows_the_smallest_limit_even_when_a_parent_has_less_headroom() {
+        let child = Reading {
+            total: 4 << 30,
+            available: 3 << 30,
+        };
+        let parent = Reading {
+            total: 16 << 30,
+            available: 1 << 30,
+        };
+        let groups = [child, parent];
+        let machine = Some(64 << 30);
+        assert_eq!(tightest(groups), Some(parent));
+        assert_eq!(cache_capacity(machine, None, &groups), Some(4 << 30));
+        assert_eq!(cache_capacity(machine, Some(2048), &groups), Some(2 << 30));
+        assert_eq!(
+            cache_capacity(Some(1 << 30), Some(2048), &groups),
+            Some(1 << 30)
+        );
+        assert_eq!(cache_capacity(None, None, &[]), None);
+    }
+
+    #[test]
     fn meminfo_gives_total_and_available() {
         let text = "MemTotal:       11897256 kB\nMemFree:         210020 kB\nMemAvailable:    2379468 kB\nBuffers: 5 kB\n";
         let r = meminfo(text).unwrap();
@@ -390,12 +460,13 @@ mod tests {
 
     #[test]
     fn the_budget_variable_and_the_machine_are_read_without_failing() {
-        // On a build machine the reading exists on Linux and is a share between 0 and 1.
+        // On a build machine the reading exists on Linux and Windows.
         let _ = pressure();
         let status = status();
-        if cfg!(any(target_os = "linux", target_os = "android")) {
+        if cfg!(any(target_os = "linux", target_os = "android", windows)) {
             assert!(status.readings >= 1);
             assert!(status.total_mb > 0);
+            assert!(status.available_mb.is_some_and(|mb| mb <= status.total_mb));
         }
     }
 }

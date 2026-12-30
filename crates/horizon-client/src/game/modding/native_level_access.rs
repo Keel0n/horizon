@@ -77,7 +77,7 @@ impl Game<'_> {
             .map(|save| &**save)
     }
 
-    /// `level_saved_chunk_modified`: the region header's timestamp of the saved chunk.
+    /// `level_saved_chunk_modified`: the storage backend's timestamp of the saved chunk.
     pub(super) fn level_saved_chunk_modified(&self, level: LevelRef, pos: [i32; 2]) -> Option<i64> {
         if !chunk_in_world(pos) {
             return None;
@@ -307,7 +307,7 @@ mod tests {
     fn saved_chunks_have_a_timestamp_and_a_backup_precedes_the_erase() {
         with_game(|game| {
             let level = game.level(game.dim.id()).unwrap();
-            let registry = game.pack.assets.registry;
+            let registry = &game.pack.assets.registry.clone();
             let mut saved = Chunk::empty(3, 3);
             saved.lit = true;
             game.save
@@ -320,15 +320,29 @@ mod tests {
                 "a time in seconds since the epoch: {stamp}"
             );
             assert_eq!(game.level_saved_chunk_modified(level, [40, 40]), None);
+            #[cfg(unix)]
+            {
+                let external = game.save.root.join("entities/c.3.3.mcc");
+                std::fs::create_dir_all(external.parent().unwrap()).unwrap();
+                std::os::unix::fs::symlink(&external, &external).unwrap();
+                assert_eq!(game.level_delete_chunks_with_backup(level, &[(3, 3)]), None);
+                assert!(game.save.load(3, 3, registry, game.res.biomes()).is_some());
+                std::fs::remove_file(external).unwrap();
+            }
+            let backups = game.save.root.join("backups/delete_chunks");
+            let previous: std::collections::HashSet<_> = std::fs::read_dir(&backups)
+                .into_iter()
+                .flatten()
+                .map(|entry| entry.unwrap().path())
+                .collect();
             let erased = game
                 .level_delete_chunks_with_backup(level, &[(3, 3), (40, 40)])
                 .unwrap();
             assert_eq!(erased, 2, "a chunk never saved counts as erased");
-            let backups = game.save.root.join("backups/delete_chunks");
             let copy = std::fs::read_dir(&backups)
                 .unwrap()
-                .next()
-                .unwrap()
+                .map(|entry| entry.unwrap())
+                .find(|entry| !previous.contains(&entry.path()))
                 .unwrap();
             assert!(copy.path().join("region/r.0.0.mca").is_file());
             game.save.flush().unwrap();

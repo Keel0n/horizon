@@ -2,7 +2,7 @@
 
 Java Edition resource packs load in Horizon: put the folder or `.zip` in `resourcepacks/`, pick it on the Resource Packs
 screen (the same screen as vanilla's) or in game, and every loader reloads from it. This page lists everything a
-26.3 resource pack can change and whether Horizon honours it, with the proof.
+26.4.1 resource pack can change and whether Horizon honours it, with the proof.
 
 ## How it works
 
@@ -15,8 +15,7 @@ interface; archive entries stay in their archives. Files vanilla reads as a reso
 Every loader reads that view; `game/world/packs/mod.rs` (`reload_packs`) prepares a new generation on a worker and
 publishes it after loading succeeds, as `Minecraft.reloadResourcePacks` does. Readers of the previous
 archive generation retain its open files. Prepared registry tables and disposable decoding caches have
-separate filesystem locations. [The older overlay measurements](reuse-pack-overlays.md) describe the
-previous materializing loader, not the current startup path.
+separate filesystem locations.
 
 Colour sprite sheets used by the block/item arrays are limited to 32 MiB of decoded
 RGBA per sheet; long animation strips count by their actual pixels. The loader
@@ -27,15 +26,17 @@ handling. These are CPU budgets, not the GPU atlas size or limits for optional
 LabPBR maps.
 
 Sound effects are limited to 4 MiB encoded Ogg, 16 MiB of decoded samples, and
-90 seconds. Entries marked `stream` in `sounds.json` are limited to 24 MiB
-encoded Ogg, 384 MiB of decoded samples, and 20 minutes, including the vanilla
-End music. Each sound must meet its mode's encoded-size, decoded-size, and
-duration limits. An output admits two stream decodes at a time and holds up to
-640 MiB of stream samples across decoding and playback. A sound that exceeds a
-limit does not start; use `stream` for long music instead of buffering it as an
-ordinary effect.
+90 seconds. Entries marked `stream` in `sounds.json` (music, records) are
+limited to 24 MiB encoded Ogg and a 192 kHz sample rate, and are decoded while
+they play, keeping about four seconds of samples each; they have no duration
+limit. An output admits eight live streams per player sharing it. A sound that
+exceeds its size or duration limit does not start, and the log names it, once
+until the packs are reloaded; a stream over its size or sample rate is named the
+same way. Use `stream` for long music instead of buffering it as an ordinary
+effect. Vanilla has no such limits. An ordinary effect in stereo at 44.1 kHz
+reaches 16 MiB after 47 seconds.
 
-Vanilla 26.3's reload listeners (`Minecraft.<init>`, `Gui`, `Hud`): languages, textures, shaders, sounds, atlases,
+Vanilla 26.4.1's reload listeners (`Minecraft.<init>`, `Gui`, `Hud`): languages, textures, shaders, sounds, atlases,
 fonts, grass / foliage / dry foliage colour maps, models (block states, block models, item definitions), equipment
 assets, paletted textures, entity and block entity renderers, particles, the game renderer (post effects), the level
 renderer, clouds, GPU warn list, regional compliance, splashes and waypoint styles. Every row below comes from one
@@ -49,7 +50,7 @@ The pack offer, its place in configuration, and the client's response are compar
 ## The table
 
 **Works**: Horizon reads it from the pack and draws or plays it like vanilla. **Partly**: some of it.
-**No**: ignored (the vanilla version stays). Proof: a parity harness in `tools/` (compares with the pinned 26.3
+**No**: ignored (the vanilla version stays). Proof: a parity harness in `tools/` (compares with the pinned 26.4.1
 client), a unit test, or the loader reading the resolved resources (vanilla's files go through the same loader, and the
 harness named checks that loader against vanilla).
 
@@ -64,7 +65,7 @@ harness named checks that loader against vanilla).
 | Block states: variants, multipart, weights, rotations, uvlock | `blockstates/` | works | `test_blockstate_model_parity`, `test_model_choice_parity`, `test_blockstate_transform_parity` |
 | Block models: parents, elements, rotations, faces, cullface, tint, shade, light emission, ambient occlusion | `models/block/` | works | `test_model_resolution_parity`, `test_model_baking_parity`, `test_section_mesh_parity` |
 | Item definitions and item models (all model types, display transforms, tints) | `items/`, `models/item/` | works | `test_item_model_parity` |
-| Custom entity models (OptiFine/EMF): a `.jem` reshapes a mob's model layer, with its animations and texture, and the model draws with it (a texture beside the model under `optifine/cem/` or `emf/cem/`, numbered variants' files too, is packed into the entity atlas), or a block entity's model (chests, shulker boxes, banners, heads, bells, books, conduits, decorated pots) with its texture but no animations yet; Entity Model Features' files win over OptiFine's; random models: a `<name>.properties` beside the `.jem` picks one of its numbered files (`<name>2.jem`) per mob by `models.<n>` rules, with random textures' conditions and weights | `optifine/cem/`, `emf/cem/` | partly | `mobs::cem`, `mobs::cem_anim`, `block_entity_cem` and `block_entity_render` unit tests, `random` tests for `models.<n>`, `horizon-optifine` `cem::files` (which file wins); trapped and ender chests read only their own files and copper chests keep vanilla's model; no sign, hanging sign or bed models, no per-bone textures (vanilla's own entity models are code in 26.3, which `test_entity_model_parity` checks); a model texture over 1024x512, or one past the entity atlas's budget, stays out of the atlas and that model draws vanilla's, and an animated strip packs its first frame only |
+| Custom entity models (OptiFine/EMF): a `.jem` reshapes a mob's model layer, with its animations and texture, and the model draws with it (a texture beside the model under `optifine/cem/` or `emf/cem/`, numbered variants' files too, is packed into the entity atlas), or a block entity's model (chests, shulker boxes, banners, heads, bells, books, conduits, decorated pots) with its texture but no animations yet; Entity Model Features' files win over OptiFine's; random models: a `<name>.properties` beside the `.jem` picks one of its numbered files (`<name>2.jem`) per mob by `models.<n>` rules, with random textures' conditions and weights | `optifine/cem/`, `emf/cem/` | partly | `mobs::cem`, `mobs::cem_anim`, `block_entity_cem` and `block_entity_render` unit tests, `random` tests for `models.<n>`, `horizon-optifine` `cem::files` (which file wins); trapped and ender chests read only their own files and copper chests keep vanilla's model; no sign, hanging sign or bed models, no per-bone textures (vanilla's own entity models are code in 26.4.1, which `test_entity_model_parity` checks); a model texture over 1024x512, or one past the entity atlas's budget, stays out of the atlas and that model draws vanilla's, and an animated strip packs its first frame only |
 | Random entity textures (OptiFine/ETF): numbered variants and their rules (biome, height, name, profession, colour, baby, health, moon, time, weather, size, blocks, `nbt.<n>.<path>` against the mob's save), chosen per entity from its UUID and rechecked once a second | `optifine/random/`, `optifine/mob/`, `mcpatcher/mob/`, `etf/random/`, `textures/entity/` with a `.properties` | partly | `horizon-optifine` `random` and `random_textures` tests, `mobs::random_textures` tests; no ETF extra conditions (teams, items...), no block entities |
 | Connected textures (OptiFine/Continuity): every method (`ctm`, `ctm_compact` with `ctm.N`, `horizontal`, `vertical`, `horizontal+vertical`, `vertical+horizontal`, `top`, `random`, `repeat`, `fixed`, `overlay`, `overlay_ctm`/`_random`/`_repeat`/`_fixed`, and Continuity's `overlay_horizontal`/`_vertical`/`_h+v`/`_v+h`), `matchTiles`/`matchBlocks` and the file-name forms, `tiles` (ranges, names, paths, `<skip>`, `<default>`), `weight`, `faces`, `biomes`, `heights` (and the old `minHeight`/`maxHeight`), `connect`, `connectTiles`/`connectBlocks`, Horizon's own `horizon.connectBlocks` (a non-overlay method joins the blocks it lists, so a mod's casing and its valve read as one wall) and `horizon.connectHeight` (join neighbours by exact or relative cached collision height and `above`/`side`/`above_or_side`/`side_above` clauses), `innerSeams`, `weights`, `randomLoops`, `symmetry`, `linked`, `width`/`height`, `tintIndex`/`tintBlock`, `layer`; Continuity's `orient`, `prioritize`, `optifineOnly` and its stacked-pane culling; tiles a rule picked matched again by another; panes drawn with OptiFine's unmirrored UVs | `optifine/ctm/**/*.properties` (and `mcpatcher/ctm/`) in any namespace, with their tiles | partly | `horizon-optifine` `ctm` and `ctm::connect` tests (the tile tables read off OptiFine's template images), `connected` and `mesher::quarter_tests` tests; `name=` rules are not loaded (the client meshing chunks never receives block entities' custom names, so they could never match); `random` picks from its own fixed hash, so random tiles land in other places than in OptiFine (same weights); tiles glow with their `_e` overlays, sharing the emissive row's table and limits (block overlays come first) |
 | Emissive textures (OptiFine/ETF): `<texture>_e.png` (or the pack's `suffix.emissive`) drawn full bright over mobs, their layers and armour, armour stands, the elytra, the dragon, thrown tridents, block entities, placed blocks and connected-texture tiles | `<texture>_e.png` beside its texture (also random variants', CEM textures' under `optifine/cem/` and `emf/cem/`, and blink frames'); the suffix from `optifine/emissive.properties`, `etf/emissive.properties` or `textures/emissive.properties` | partly | `horizon-optifine` `emissive` tests, `hud` CEM companion tests, `mobs::render::emissive_tests`, `block_entity_render` and `native_emissive` tests; at most 96 block overlays (native mods keep 32 more), cutout; none on translucent faces, nor on blocks whose texture is pixel-identical to another's (they share a layer); not over items, armour trims, other projectiles, minecarts or end crystals |
@@ -101,8 +102,8 @@ harness named checks that loader against vanilla).
 | Maps: background, decorations | `textures/map/`, `atlases/map_decorations.json` | works | loaded from the overlay |
 | Paintings, mob effect icons | `atlases/paintings.json`, `textures/mob_effect/` | works | loaded from the overlay |
 | Locator bar styles | `waypoint_style/` | works | `locator_bar.rs` loads `waypoint_style/*.json` (`WaypointStyleManager`); `game/interface/locator_bar.rs` draws the bar |
-| Post effects (spectating a creeper, spider or enderman; glowing outlines) | `post_effect/`, `shaders/post/` | works | `post_chain.rs` reads `post_effect/*.json` and `post_glsl.rs` translates the `shaders/post/*.vsh`/`.fsh` with naga, with depth inputs, persistent targets and `TextureInput` |
-| Core shaders | `shaders/core/`, `shaders/include/` | partly | Translated by naga. `core/gui` draws GUI fills and text highlights; `core/position_tex_color` handles menu and container backgrounds and standalone screen blits with the original texture. GUI atlas sprites still use Horizon's native draw path. `core/position_color` draws the vanilla sunrise/sunset fan on the native non-linear sky path, not GUI fills or debug shapes. `core/text` draws text; `core/rendertype_lines` handles the block outline; `core/sky` and `core/stars` handle the overworld sky disc and stars. `core/item` runs on ordinary unenchanted baked GUI items from the item sheet; `core/entity` runs on ordinary live CPU and posed models using their original entity textures. Special items, item glint, held and dropped items, and special entity passes still draw natively (#13218, #19495). |
+| Post effects (spectating a creeper, spider or enderman; glowing outlines) | `post_effect/`, `shaders/post/` | works | `post_chain.rs` reads `post_effect/*.json` and `post_glsl.rs` translates the `shaders/post/*.vsh`/`.fsh` with naga, with depth inputs, persistent targets and `TextureInput`. A pack's `entity_outline` chain, or its own version of a shader that chain uses, runs as in vanilla while something glows: after the world, before the hand, over `minecraft:main` and `minecraft:entity_outline` |
+| Core shaders | `shaders/core/`, `shaders/include/` | partly | Translated by naga. `core/gui` draws GUI fills and text highlights, unless it is written for an older version in a way vanilla's compiler refuses (such as inputs without `layout(location = ...)`): then only that shader is ignored, where vanilla removes every selected pack (#29971); `core/position_tex_color` handles menu and container backgrounds and standalone screen blits with the original texture, and HUD and screen sprites with the GUI atlas, stitched as vanilla's. The inverted crosshair and sprites a Polytone modifier changes still draw natively. `core/position_color` draws the vanilla sunrise/sunset fan on the native non-linear sky path, not GUI fills or debug shapes. `core/text` draws text; `core/rendertype_lines` handles the block outline; `core/sky` and `core/stars` handle the overworld sky disc and stars. `core/item` runs on ordinary unenchanted baked GUI items from the items atlas, or the blocks atlas for a sprite only that one has. An `oversized_in_gui` item larger than its slot is first drawn into a texture of its own, which `core/position_tex_color` then puts on the screen, so a pack can hand data from one to the other (#30333); `core/entity` runs on ordinary live CPU and posed models using their original entity textures. Special items, item glint, held and dropped items, and special entity passes still draw natively (#13218, #19495). |
 | OptiFine / CIT Resewn custom item textures (`type=item`: `texture`, `model`, `texture.<name>`, `model.<name>`; `type=armor`: `texture`, `texture.<layer>` with the pre-1.21.2 layer names such as `diamond_layer_1`, `leather_layer_2_overlay`; `type=elytra`: `texture`; `type=enchantment` layers on GUI items; `useGlint=false` in `cit.properties`, which removes vanilla's glint from items) | `optifine/cit/`, `mcpatcher/cit/`, `citresewn/cit/` | partly | `item_render/cit.rs`, `cit_armor.rs`, `cit_glint.rs` and `hud/cit_glint.rs` tests; enchantment layers on held, dropped, framed and worn items, and `anim/` glints, come later; special renderers (heads, shields, banners) keep their vanilla look; only players and armour stands wear CIT armour and elytra, other mobs keep vanilla's; worn trims are unchanged; armour textures above 1024x512 (16 times vanilla's 64x32) draw vanilla |
 | [OptiFine lightmaps](https://optifine.readthedocs.io/custom_lightmaps.html): sky and torch colours by dimension, optional Overworld rain and thunder variants, and optional night vision rows. Fullbright and core lightmap shaders take priority. | `optifine/lightmap/world0.png`, `world0_rain.png`, `world0_thunder.png`, `world-1.png`, `world1.png` (also `mcpatcher/lightmap/`) | works | `gfx::lightmap_tests` |
 | GPU warn list, regional compliance | `gpu_warnlist.json`, `regional_compliancies.json` | n/a | OpenGL driver warnings and play-time notices for some regions; not used |
@@ -126,10 +127,26 @@ spacing and UV inset. This applies to ordinary, polygon-offset, and see-through 
 With no replacement shader those draws still use Horizon's shared glyph atlas. Font rasterization
 and glyph selection are unchanged.
 
+The background of a name tag or a text display and the lines of underlined and struck text
+are the font's white glyph, drawn by the same program with vanilla's corner order in
+`gl_VertexIndex` and in the UV. As in vanilla, the opaque lines of all depth-tested text displays
+draw before any background or translucent line, so a background spread over the screen doesn't
+hide them. A see-through display draws its background and its lines together.
+
+A map in an item frame is world text too, as in vanilla: each map binds a 128×128 texture of its
+own, with UVs from 0 to 1, and its markers bind the GUI atlas. Packs move these quads anywhere on
+the screen, so occlusion culling leaves framed maps alone while a pack replaces `core/text`. Maps
+in the hand still draw natively.
+
 Sign outlines use the ordinary text program and the letters use polygon offset. When a
-shader pack draws the sign with `gbuffers_block`, it also draws the lettering. With
-Improved Transparency, the depth-tested text variants must support all three OIT stages;
-an unsupported variant uses native text. See-through text is drawn separately.
+shader pack draws the sign with `gbuffers_block`, it also draws the lettering.
+
+The programs get vanilla 26.4's defines: `AFFECTED_BY_FOG_AND_LIGHT` for text in the world,
+except see-through text, and `IS_GRAYSCALE` for coverage pages. `IS_GUI` and `IS_SEE_THROUGH`,
+which 26.4 dropped, stay defined for packs made for 26.3. With Improved Transparency the
+pack's ordinary shader also draws the depth-tested text: Horizon ends it with its own three
+stages (`gfx/core_text/oit.glsl`), so the pack needs no `OIT` code and that define is never
+set. See-through text is drawn separately.
 
 `core/text` can `#include <polytone_globals.glsl>` and use expression uniforms from
 `assets/minecraft/polytone/shader_modifiers/core/text.json`. For example, `{"Weather":"g.rain"}`
@@ -160,7 +177,7 @@ A pack's files live under `assets/<namespace>/polytone/` (one pack may use sever
 | `item_modifiers/**.json` (+ `_bar.png`) | Durability bar colours by damage. |
 | `overlay_modifiers/**.json` | Screen (GUI) sprites moved, resized, recoloured, re-UV'd or replaced, with overlays. |
 | `creative_tab_modifiers/**.json` | A creative tab's icon and name, and the items it drops or gains. |
-| `post_chains/**.json`, `post_targets/**.json` | Vanilla `post_effect` chains run while an `activation_condition` holds, with expression uniforms, `PolyGlobals`, and persistent targets of their own. |
+| `post_chains/**.json`, `post_shaders/**.json`, `post_targets/**.json` | Vanilla `post_effect` chains run while an `activation_condition` holds, with expression uniforms, `PolyGlobals`, and persistent targets of their own. |
 
 Beyond that folder, a pack's `pack.mcmeta` overlay entries and `sounds.json` entries may carry a
 `polytone_condition`, and files may set `polytone_ignore`. Not every file kind honours it: fluid fog,

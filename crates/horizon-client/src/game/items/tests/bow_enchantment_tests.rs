@@ -116,6 +116,46 @@ fn a_piercing_bow_shoots_arrows_that_pierce_their_level() {
     assert_eq!(pierce, vec![4]);
 }
 
+/// `AbstractArrow`'s constructor hands the drawn arrow to the weapon's
+/// `projectile_piercing` requirements: one arrow, not the stack it came from,
+/// also when the shot uses two.
+#[test]
+#[ignore = "daily"]
+fn a_bows_piercing_requirement_sees_the_drawn_arrow() {
+    let effects = |count: u32| {
+        serde_json::json!({"minecraft:projectile_piercing": [{
+            "effect": {"type": "minecraft:add", "value": 4},
+            "requirements": {"type": "minecraft:match_tool", "predicate": {
+                "items": "minecraft:arrow", "count": count}},
+        }]})
+    };
+    let (one, four) = (effects(1), effects(4));
+    let mut two_used = effects(1);
+    two_used["minecraft:ammo_use"] =
+        serde_json::json!([{"effect": {"type": "minecraft:set", "value": 2}}]);
+    let defs = [("one", &one), ("four", &four), ("two_used", &two_used)];
+    with_ammo_enchantments(&defs, |game| {
+        for (enchantment, pierce) in [
+            ("ammo_test:one", 4),
+            ("ammo_test:four", 0),
+            ("ammo_test:two_used", 4),
+        ] {
+            let mut bow = ItemStack::new("minecraft:bow", 1);
+            bow.enchant(enchantment, 1);
+            *game.held_mut() = Some(bow.clone());
+            game.inventory[9] = Some(ItemStack::new("minecraft:arrow", 4));
+            let before = game.creatures.projectiles.len();
+            game.release_bow(&bow, 20);
+            let arrow = game.creatures.projectiles[before..].first().unwrap();
+            assert_eq!(
+                arrow.arrow.as_ref().unwrap().pierce,
+                pierce,
+                "{enchantment}"
+            );
+        }
+    });
+}
+
 /// `ProjectileWeaponItem.draw` counts the projectiles through the weapon's
 /// `projectile_count` and `shoot` fans them by its `projectile_spread`:
 /// Multishot's +2 arrows, 10 degrees apart, centred on the view — so 0, -10

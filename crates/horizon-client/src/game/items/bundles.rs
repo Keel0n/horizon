@@ -4,7 +4,7 @@
 //! selection. On a server the selection is sent to it (`ServerboundSelectBundleItemPacket`).
 use super::{Game, Screen};
 use horizon_client::{
-    bundle::{Contents, toggle_selected},
+    bundle::{number_of_items_to_show, toggle_selected},
     mouse::ScrollWheelHandler,
 };
 use horizon_protocol::packets::play::{self, Serverbound as S};
@@ -37,21 +37,29 @@ impl Game<'_> {
                 && self.slots().contains(&slot))
     }
 
+    /// `BundleMouseActions.matches` uses the server's item tag for every mouse action.
+    fn hovered_bundle(&mut self, slot: usize) -> Option<horizon_client::items::ItemStack> {
+        if !self.bundle_slot(slot) {
+            return None;
+        }
+        self.slot_view(slot)
+            .filter(|stack| self.items().item_in_tag("minecraft:bundles", &stack.item))
+    }
+
     /// `BundleMouseActions.onMouseScrolled`: the wheel over a bundle moves the selection
     /// through the items its tooltip shows. True when the bundle took the wheel.
     pub(super) fn bundle_scroll(&mut self, x: f64, y: f64) -> bool {
         let Some(slot) = self.inventory_target().0 else {
             return false;
         };
-        if !self.bundle_slot(slot) {
-            return false;
-        }
-        let stack = self.slot_mut(slot).clone();
-        let items = self.items();
-        let Some(bundle) = stack.filter(|s| items.get(&s.item).is_some_and(|i| i.bundle)) else {
+        self.bundle_scroll_at(slot, x, y)
+    }
+
+    fn bundle_scroll_at(&mut self, slot: usize, x: f64, y: f64) -> bool {
+        let Some(bundle) = self.hovered_bundle(slot) else {
             return false;
         };
-        let shown = Contents::of(items, &bundle).map_or(0, |c| c.shown_count());
+        let shown = number_of_items_to_show(self.items(), &bundle);
         if shown == 0 {
             return false;
         }
@@ -83,17 +91,9 @@ impl Game<'_> {
         }
     }
 
-    /// `BundleMouseActions.unselectedBundleItem` for the bundle in `slot`, if it has a selection.
+    /// `BundleMouseActions.unselectedBundleItem` sends a reset even if nothing was selected.
     pub(super) fn unselect_bundle(&mut self, slot: usize) {
-        if !self.bundle_slot(slot) {
-            return;
-        }
-        let selected = self
-            .slot_mut(slot)
-            .as_ref()
-            .and_then(|s| s.data())
-            .is_some_and(|d| d.bundle_selected.0 >= 0);
-        if selected {
+        if self.hovered_bundle(slot).is_some() {
             self.select_bundle(slot, -1);
         }
     }
@@ -132,5 +132,67 @@ mod tests {
         ] {
             assert!(!takes_bundle_wheel(screen));
         }
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_servers_bundle_tag_routes_the_wheel_to_the_selected_stack() {
+        use horizon_client::items::ItemStack;
+        use horizon_protocol::packets::configuration::{RegistryTags, TagEntry, UpdateTags};
+
+        crate::game::native_entity_refs::tests::with_client_game(|game| {
+            let (mut reader, _writer) = crate::game::remote::tests::connect_menu_test(game);
+            game.screen = Screen::Inventory;
+            let ids = game
+                .remote
+                .as_ref()
+                .unwrap()
+                .builtin
+                .get("minecraft:item")
+                .unwrap();
+            let stick = ids.id("minecraft:stick").unwrap();
+            game.remote_update_tags(&UpdateTags {
+                registries: vec![RegistryTags {
+                    registry: "minecraft:item".into(),
+                    tags: vec![TagEntry {
+                        name: "minecraft:bundles".into(),
+                        ids: vec![stick],
+                    }],
+                }],
+            });
+            let filled = |id| {
+                let mut stack = ItemStack::new(id, 1);
+                stack.data_mut().bundle_contents = vec![
+                    ItemStack::new("minecraft:stone", 1),
+                    ItemStack::new("minecraft:dirt", 1),
+                ];
+                stack
+            };
+            let mut untagged = filled("minecraft:bundle");
+            toggle_selected(&mut untagged, 0);
+            game.inventory[0] = Some(untagged);
+            assert!(!game.bundle_scroll_at(0, 0.0, 1.0), "the tag was replaced");
+            game.unselect_bundle(0);
+            game.inventory[0] = Some(ItemStack::new("minecraft:stick", 1));
+            assert!(!game.bundle_scroll_at(0, 0.0, 1.0), "nothing to select");
+            game.inventory[0] = Some(filled("minecraft:stick"));
+            assert!(game.bundle_scroll_at(0, 0.0, 1.0));
+            let selected = game.inventory[0].as_ref().unwrap();
+            assert_eq!(selected.data().unwrap().bundle_selected.0, 1);
+            game.unselect_bundle(0);
+            // Leaving a tagged slot sends a reset even without a current selection.
+            game.unselect_bundle(0);
+            for expected in [1, -1, -1] {
+                let (id, body) = reader.recv().unwrap();
+                let S::SelectBundleItem(packet) = S::decode(id, &body).unwrap() else {
+                    panic!("expected a bundle selection");
+                };
+                println!(
+                    "SelectBundleItem slot={} index={}",
+                    packet.slot, packet.index
+                );
+                assert_eq!((packet.slot, packet.index), (36, expected));
+            }
+        });
     }
 }

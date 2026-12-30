@@ -108,6 +108,19 @@ impl Game<'_> {
     ) -> Result<()> {
         self.connect_server_with_options(address, name, cookies, false, false, None)
     }
+    /// `ConnectScreen.startConnecting`, before the connector or its server pack state exists.
+    pub(super) fn veto_client_connect(&self, address: &str, server_name: Option<&str>) -> bool {
+        if !mod_api::__private::listened(mod_api::HookId::ClientConnectPre) {
+            return false;
+        }
+        let shown = horizon_client::net::shown_address(address);
+        // An imported row can repeat the invite as its display name.
+        let server_name = server_name.filter(|_| !address.starts_with(horizon_client::net::FRIEND));
+        let mut cancel = false;
+        self.native_client_connect_pre(&shown, server_name, &mut cancel);
+        cancel
+    }
+
     /// `ConnectScreen.startConnecting`: keep LAN discovery's server kind through loading.
     pub(super) fn connect_server_with_options_body(
         &mut self,
@@ -118,10 +131,7 @@ impl Game<'_> {
         realm: bool,
         server_name: Option<&str>,
     ) -> Result<()> {
-        super::super::world_loading::preload_server_loot(
-            &self.options.resources,
-            &self.res.core.item_data,
-        );
+        self.require_session_packages()?;
         if self.defer_world_entry(super::super::PendingWorldEntry::Server {
             address: address.to_owned(),
             server_name: server_name.map(str::to_owned),
@@ -133,6 +143,26 @@ impl Game<'_> {
         })? {
             return Ok(());
         }
+        // A deferred join reaches this point only when it resumes. A transfer already
+        // asked before choosing whether to keep the previous server's packs.
+        if cookies.is_none() && self.veto_client_connect(address, server_name) {
+            // A synchronous quick play launch may never have shown a title. Otherwise
+            // leave the current page, selection and typed address alone.
+            if self.title.is_none() && !self.options.split_guest {
+                let mut title = self
+                    .new_title(std::env::current_dir()?.join("saves"))
+                    .with_user(|| self.options.player_name());
+                title.last_server = self.settings.file.string("lastServer");
+                title.skip_multiplayer_warning = self.settings.file.bool("skipMultiplayerWarning");
+                self.show_title(title);
+                self.capture(false);
+            }
+            return Ok(());
+        }
+        super::super::world_loading::preload_server_loot(
+            &self.options.resources,
+            &self.res.core.item_data,
+        );
         self.join_world_rest()?;
         self.client_logging_out();
         if let Err(error) = self.join_server(address, name, None, cookies, lan, realm, server_name)
@@ -184,7 +214,12 @@ impl Game<'_> {
         }
         let root = self.options.resources.clone();
         let item_data = Arc::clone(&self.res.core.item_data);
-        let builtin = builtin_registries(&root).ok_or("Resources are incomplete: registries.json is missing or invalid. Click \"Prepare again\" in the launcher (or run horizon-prepare), then try again.")?;
+        let builtin = builtin_registries(&root).ok_or_else(|| {
+            format!(
+                "Resources are incomplete: registries.json is missing or invalid. Prepare again in the launcher, or run: {}",
+                horizon_protocol::registry::PREPARE_COMMAND
+            )
+        })?;
         let lang = Arc::new(horizon_client::net::load_language(&root));
         // Options.createInformation: what the server learns about this player,
         // sent again when one of those options changes.
@@ -291,7 +326,7 @@ impl Game<'_> {
         self.carried = None;
         self.using = None;
         self.end_mod_use();
-        self.clicks.miss_time = 0;
+        self.hand_input.clicks.miss_time = 0;
         // A new LocalPlayer has no effects: the server sends what it has
         // (ClientboundUpdateMobEffectPacket on placement).
         self.potions = Default::default();
@@ -328,30 +363,35 @@ impl Game<'_> {
         // player-certificate keys, and remote profiles' `textures`
         // properties against the profile-property keys.
         let services_keys = Arc::new(std::sync::Mutex::new(ServicesKeys::Pending));
-        let slot = services_keys.clone();
-        let _ = std::thread::Builder::new()
-            .name("Services keys".into())
-            .spawn(move || {
-                use horizon_server_files::profiles;
-                let keys = profiles::fetch_services_key_sets(&profiles::discovery_url());
-                *slot.lock().unwrap_or_else(|e| e.into_inner()) = match keys {
-                    // Settled when either set landed, so profile-property
-                    // keys can settle skins even with no certificate keys;
-                    // `canValidateProfileKeys()` still checks the
-                    // player-certificate set alone downstream.
-                    Ok(sets)
-                        if !sets.player_certificate.is_empty()
-                            || !sets.profile_property.is_empty() =>
-                    {
-                        ServicesKeys::Ready(sets)
-                    }
-                    Ok(_) => ServicesKeys::Missing,
-                    Err(why) => {
-                        log::error!("Horizon: {why}");
-                        ServicesKeys::Missing
-                    }
-                };
-            });
+        if self.options.agent_session.is_some() && !external_server {
+            // Private single-player sessions have no external peers to verify.
+            *services_keys.lock().unwrap() = ServicesKeys::Missing;
+        } else {
+            let slot = services_keys.clone();
+            let _ = std::thread::Builder::new()
+                .name("Services keys".into())
+                .spawn(move || {
+                    use horizon_server_files::profiles;
+                    let keys = profiles::fetch_services_key_sets(&profiles::discovery_url());
+                    *slot.lock().unwrap_or_else(|e| e.into_inner()) = match keys {
+                        // Settled when either set landed, so profile-property
+                        // keys can settle skins even with no certificate keys;
+                        // `canValidateProfileKeys()` still checks the
+                        // player-certificate set alone downstream.
+                        Ok(sets)
+                            if !sets.player_certificate.is_empty()
+                                || !sets.profile_property.is_empty() =>
+                        {
+                            ServicesKeys::Ready(sets)
+                        }
+                        Ok(_) => ServicesKeys::Missing,
+                        Err(why) => {
+                            log::error!("Horizon: {why}");
+                            ServicesKeys::Missing
+                        }
+                    };
+                });
+        }
         self.ui.registries.selector_tokens.clear();
         self.replay.connections += 1;
         self.remote = Some(Remote {
@@ -366,6 +406,7 @@ impl Game<'_> {
             quiet_commands: false,
             custom_books: false,
             logged_out: false,
+            entities_left: false,
             attachments: HashMap::new(),
             general_entities: Default::default(),
             far_terrain: None,
@@ -425,8 +466,10 @@ impl Game<'_> {
             sequence: 0,
             last_teleport_sequence: -1,
             position_sender: Default::default(),
+            local_position_base: None,
             last_input: 0,
             was_sprinting: false,
+            sent_movement: Default::default(),
             carried: std::cell::Cell::new(None),
             was_shared_flags: 0,
             was_living_flags: 0,
@@ -437,6 +480,7 @@ impl Game<'_> {
             level_load: horizon_client::level_loading::LevelLoadTracker::new(0),
             sent_info: info,
             predictions: HashMap::new(),
+            cake_prediction: None,
             menu: ClientMenu::default(),
             ticked_before_player: std::collections::HashSet::new(),
             craft_result: None,
@@ -451,6 +495,7 @@ impl Game<'_> {
             inventory_extra_press: None,
             inventory_extra_geometry_rev: 0,
             entities: HashMap::new(),
+            entity_uuids: HashMap::new(),
             discarded: Default::default(),
             tick_fluids: Vec::new(),
             tick_rain: Vec::new(),
@@ -537,6 +582,7 @@ impl Game<'_> {
             default_clock: None,
             overworld_clock: None,
             clock_game_time: 0,
+            spawn_dimension: None,
             chunk_center: (0, 0),
             chunk_slots: Default::default(),
             backlog: VecDeque::new(),
@@ -554,6 +600,8 @@ impl Game<'_> {
     }
     /// Prepare a client session and remote state to receive packets from a studio replay.
     pub(super) fn init_remote_for_replay_body(&mut self) -> Result<()> {
+        // A replay sought back, or another one opened over it, takes the level it had.
+        self.tell_client_level_entities_leave();
         self.last_server.realm = false;
         self.reset_tutorial();
         self.perf.world_opening();
@@ -688,6 +736,7 @@ impl Game<'_> {
             reconfiguring: None,
             logged_in: true,
             logged_out: false,
+            entities_left: false,
             local_entity_silent: false,
             entity_id: 0,
             own_tick_count: 0,
@@ -714,8 +763,10 @@ impl Game<'_> {
             sequence: 0,
             last_teleport_sequence: -1,
             position_sender: Default::default(),
+            local_position_base: None,
             last_input: 0,
             was_sprinting: false,
+            sent_movement: Default::default(),
             was_shared_flags: 0,
             was_living_flags: 0,
             last_recorded_pose: None,
@@ -726,6 +777,7 @@ impl Game<'_> {
             level_load: horizon_client::level_loading::LevelLoadTracker::new(0),
             sent_info: info,
             predictions: HashMap::new(),
+            cake_prediction: None,
             menu: ClientMenu::default(),
             ticked_before_player: std::collections::HashSet::new(),
             craft_result: None,
@@ -740,6 +792,7 @@ impl Game<'_> {
             inventory_extra_press: None,
             inventory_extra_geometry_rev: 0,
             entities: HashMap::new(),
+            entity_uuids: HashMap::new(),
             discarded: Default::default(),
             tick_fluids: Vec::new(),
             tick_rain: Vec::new(),
@@ -826,6 +879,7 @@ impl Game<'_> {
             default_clock: None,
             overworld_clock: None,
             clock_game_time: 0,
+            spawn_dimension: None,
             chunk_center: (0, 0),
             chunk_slots: Default::default(),
             backlog: VecDeque::new(),
@@ -863,6 +917,7 @@ impl Game<'_> {
     }
 
     fn leave_server_with(&mut self, reason: Option<Text>, transferring: bool) -> Result<()> {
+        self.drawn_swing = Default::default();
         // The connection this detached menu belonged to is ending: it
         // must not be served again on a later connection, even if a
         // vetoed screen change below keeps a mod screen up meanwhile.
@@ -920,6 +975,7 @@ impl Game<'_> {
         // Kept mod block entity geometry belongs to the world leaving.
         self.kept_block_entities.get_mut().clear();
         self.mod_view_distances.take();
+        self.mod_block_draws.take();
         self.clear_narrator();
         // updateLevelInEngines(null): every sound stops and the music manager
         // lets go of its track. Leaving a server comes straight here, not
@@ -932,6 +988,8 @@ impl Game<'_> {
         self.mod_sounds.clear();
         // A world is leaving either way: its icon attempt goes with it.
         self.world_icon = None;
+        // A server transfer can bypass the title screen.
+        self.slowdown.leave_world();
         // Minecraft.disconnect: the client level goes.
         if self.remote.is_some() {
             self.forget_all_remote_columns();
@@ -1073,6 +1131,10 @@ impl Game<'_> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "connect_pre_tests.rs"]
+mod connect_pre_tests;
 
 #[cfg(test)]
 mod tests {
