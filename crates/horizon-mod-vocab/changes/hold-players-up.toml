@@ -1,0 +1,8 @@
+ids = [
+    "handle:PlayerRef::hold_up",
+    "hook:local_player_moved",
+    "method:prelude::ClientMotionClientHost::local_fall_distance",
+    "method:prelude::ClientMotionClientHost::reset_local_fall_distance",
+]
+why = "For mods that carry a player on something the game doesn't know as a block or an entity (#27915). PlayerRef::hold_up (server) counts the player as standing through the next tick: no floating kick, the anticheat's ground check takes their ground claim, and the fall distance is reset. The client hook local_player_moved(player) runs after the local player's own move and before its position report, where move_local_player_by and set_local_player_on_ground reach this tick's report. local_fall_distance and reset_local_fall_distance read and clear the local player's fall distance on a client."
+migrate = "Additive. A mod that corrected the player in player_tick_post, whose report has gone out by then, can move that work to local_player_moved."

@@ -130,7 +130,27 @@ struct FramedMap {
     culling: super::entity_culling::EntityCullDecision,
     vertices: std::ops::Range<usize>,
     distance: f32,
+    /// Blocks hide the face, and it draws only because a pack may move it (`frame_culling`).
+    behind: bool,
     order: usize,
+}
+
+/// Who takes the atlas's slots first: the maps seen where they hang, nearest first, then those
+/// only a pack can bring into view. Join order on ties.
+fn sort_for_slots(maps: &mut [FramedMap]) {
+    maps.sort_unstable_by(|a, b| {
+        (a.behind.cmp(&b.behind))
+            .then(a.distance.total_cmp(&b.distance))
+            .then(a.order.cmp(&b.order))
+    });
+}
+
+/// The map's corners in `pose`, for the occlusion test of its face alone.
+fn map_outline(pose: glam::Mat4) -> [Vertex; 4] {
+    [[0.0, 0.0], [128.0, 0.0], [128.0, 128.0], [0.0, 128.0]].map(|[x, y]| Vertex {
+        pos: pose.transform_point3(glam::Vec3::new(x, y, 0.0)).to_array(),
+        ..bytemuck::Zeroable::zeroed()
+    })
 }
 
 struct PreparedFrameQuad {
@@ -222,6 +242,38 @@ fn frame_item_rotations() -> &'static [glam::DMat4; 8] {
     })
 }
 
+fn frame_item_pose(
+    origin: glam::DVec3,
+    facing: usize,
+    rotation: i8,
+    invisible: bool,
+) -> glam::Mat4 {
+    // The item axes do not depend on the camera or on the depth of the backing.
+    // Keep both signs of Java's remainder, including their trigonometric rounding.
+    static AXES: std::sync::OnceLock<[[glam::Mat4; 15]; 6]> = std::sync::OnceLock::new();
+    let faces = frame_facing_rotations();
+    let axes = |face: usize, r: i8| {
+        let turn = if (0..8).contains(&r) {
+            frame_item_rotations()[r as usize]
+        } else {
+            glam::DMat4::from_rotation_z((f64::from(r) * 45.0).to_radians())
+        };
+        (faces[face] * turn * glam::DMat4::from_scale(glam::DVec3::splat(0.5))).as_mat4()
+    };
+    let mut m = if (-7..=7).contains(&rotation) {
+        let table = AXES
+            .get_or_init(|| std::array::from_fn(|f| std::array::from_fn(|i| axes(f, i as i8 - 7))));
+        table[facing][(rotation + 7) as usize]
+    } else {
+        axes(facing, rotation)
+    };
+    let depth = if invisible { 0.5 } else { 0.4375 };
+    m.w_axis = (origin + faces[facing].z_axis.truncate() * depth)
+        .as_vec3()
+        .extend(1.0);
+    m
+}
+
 fn frame_facing_step(facing: usize) -> glam::DVec3 {
     match facing {
         0 => glam::DVec3::NEG_Y,
@@ -300,6 +352,7 @@ impl Game<'_> {
     fn skin_frame_model(
         &self,
         stored: &mut Option<StoredFrame>,
+        shared: &mut Option<u32>,
         quads: &[PreparedFrameQuad],
         backing_opaque: bool,
         (origin, layer, light): (glam::Vec3, u32, u32),
@@ -346,10 +399,26 @@ impl Game<'_> {
             return None;
         }
         let mark = frame.mark();
+        // Facing and backing are already baked into the stored vertices.
+        // A culled draw may have returned this slot to an unrelated model.
+        let identity = SkinPart::new(glam::Mat4::IDENTITY, glam::Mat3::IDENTITY);
+        let part = shared
+            .filter(|&i| {
+                frame
+                    .parts
+                    .get(i as usize)
+                    .is_some_and(|p| p.matrix == identity.matrix && p.normal == identity.normal)
+            })
+            .unwrap_or_else(|| {
+                let i = frame.parts.len() as u32;
+                frame.parts.push(identity);
+                *shared = Some(i);
+                i
+            });
         let job = SkinJob {
             first: stored.first,
             count: stored.count,
-            part: frame.parts.len() as u32,
+            part,
             dst: frame.vertices,
             // The stored UVs are the atlas's already.
             rect: [0.0, 0.0, 1.0, 1.0],
@@ -359,11 +428,7 @@ impl Game<'_> {
             mode: SkinJob::MODEL,
             ..Default::default()
         };
-        frame.jobs.push(job);
-        frame.parts.push(SkinPart {
-            matrix: glam::Mat4::from_translation(origin).to_cols_array(),
-            normal: glam::Mat3::IDENTITY.to_cols_array(),
-        });
+        frame.jobs.push(job.placed(origin));
         frame.vertices += stored.count;
         let (lo, hi) = stored.bounds;
         Some((mark, Some((origin + lo, origin + hi))))
@@ -918,7 +983,11 @@ impl Game<'_> {
             return;
         }
         let c = center(f);
-        let at = hanging_drop_position(c, f.step());
+        let mut at = hanging_drop_position(c, f.step());
+        // `ItemFrame.dropItem`'s `yItemOffset`: a frame on a ceiling (`Direction.DOWN`).
+        if f.step()[1] < 0 {
+            at[1] -= 0.25;
+        }
         let mut drops = Vec::new();
         if with_frame {
             // `ItemFrame.getFrameItemStackWithData` (glow frames share it).
@@ -943,7 +1012,7 @@ impl Game<'_> {
             );
         }
         for stack in drops {
-            self.spawn_item(stack, at, [0.0; 3], 10);
+            self.spawn_item_own(stack, at, 10);
         }
     }
     /// `ServerExplosion.hurtEntities` for item frames: a frame within the blast
@@ -1154,8 +1223,7 @@ impl Game<'_> {
         if frame_cache.key != cache_key {
             *frame_cache = PreparedFrameCache::new(cache_key);
         }
-        let facing_rotations = frame_facing_rotations();
-        let item_rotations = frame_item_rotations();
+        let mut frame_part = None;
         // Each with its frame's type: a pack tells a glow frame and what it holds apart by its
         // `entityId` (`glow_item_frame` in entity.properties), the item drawn within its frame.
         // ItemFrame.shouldRenderAtSqrDistance: 1024 blocks at a view scale
@@ -1302,6 +1370,7 @@ impl Game<'_> {
                     .then(|| {
                         self.skin_frame_model(
                             &mut stored[variant][facing_idx][usize::from(backing_opaque)],
+                            &mut frame_part,
                             quads,
                             backing_opaque,
                             (origin.as_vec3(), layer, frame_packed),
@@ -1369,21 +1438,10 @@ impl Game<'_> {
                 out.extend_from_slice(&map_vertices[prepared.vertices.clone()]);
                 return;
             }
-            let pose = glam::DMat4::from_translation(origin) * facing_rotations[facing_idx];
             // `GlowItemFrame` items render full bright (15728880).
             let item_light = if f.glow { 0xFF } else { light };
-            let depth = if f.invisible { 0.5 } else { 0.4375 };
-            let rot_z = if (0..8).contains(&f.rotation) {
-                item_rotations[f.rotation as usize]
-            } else {
-                glam::DMat4::from_rotation_z((f64::from(f.rotation) * 45.0).to_radians())
-            };
-            let m = pose
-                * glam::DMat4::from_translation(glam::DVec3::new(0.0, 0.0, depth))
-                * rot_z
-                * glam::DMat4::from_scale(glam::DVec3::splat(0.5));
             let use_static = stack.count > 0 && stack.damage == 0 && stack.data().is_none();
-            let matrix = m.as_mat4();
+            let matrix = frame_item_pose(origin, facing_idx, f.rotation, f.invisible);
             let entity_start = out.len();
             self.mark_entity(entity_start, f.kind());
             self.mark_motion(entity_start, Self::MOTION_FRAME_ITEM | u64::from(f.id));
@@ -1463,7 +1521,16 @@ impl Game<'_> {
         let Some(sight) = self.entity_sight(camera, (lo + hi) / 2.0, range, lo, hi) else {
             return super::entity_culling::EntityCullDecision::Hidden;
         };
-        self.sighted_decision(sight, || self.entity_cull_decision(f, 1.0))
+        // Occlusion culling holds only for what draws where it hangs: a pack's `core/text`
+        // draws maps, and may move them anywhere (servers' menus fill the screen with them).
+        let moved = map && self.gui.atlas.text_shaders.has_normal();
+        self.sighted_decision(sight, || {
+            if moved {
+                super::entity_culling::EntityCullDecision::Bypass
+            } else {
+                self.entity_cull_decision(f, 1.0)
+            }
+        })
     }
 
     /// Atlas admission needs mutable access before the joined pass borrows the
@@ -1476,6 +1543,7 @@ impl Game<'_> {
         out.clear();
         let range = 16.0 * 64.0 * self.view_scale();
         let facing_rotations = frame_facing_rotations();
+        let moved = self.gui.atlas.text_shaders.has_normal();
         for f in &self.item_frames {
             let Some(id) = f.item.as_ref().and_then(super::maps::map_id) else {
                 continue;
@@ -1508,6 +1576,12 @@ impl Game<'_> {
                 * glam::DMat4::from_scale(glam::DVec3::splat(0.0078125))
                 * glam::DMat4::from_translation(glam::DVec3::new(-64.0, -64.0, -1.0));
             let pose = m.as_mat4();
+            let behind = moved && {
+                let hanging = self.entity_cull_decision(f, 1.0);
+                hanging.hides_entity()
+                    || hanging.checks_vertices()
+                        && self.occlusion_hidden(Some(&map_outline(pose)), 0, None)
+            };
             maps.push(FramedMap {
                 id,
                 pose,
@@ -1518,15 +1592,11 @@ impl Game<'_> {
                 distance: pose
                     .transform_point3(glam::Vec3::new(64.0, 64.0, 0.0))
                     .length_squared(),
+                behind,
                 order: maps.len(),
             });
         }
-        // Sort by distance only for atlas admission, retaining join order on ties.
-        maps.sort_unstable_by(|a, b| {
-            a.distance
-                .total_cmp(&b.distance)
-                .then(a.order.cmp(&b.order))
-        });
+        sort_for_slots(maps);
         for map in maps.iter_mut() {
             if map.culling.rays_only() {
                 continue;
@@ -1537,14 +1607,7 @@ impl Game<'_> {
             // Its outline first: a map out of sight takes no slot in the atlas, or with
             // more maps around than slots, the ones in view lost theirs to it.
             if cull {
-                for c in [[0.0, 0.0], [128.0, 0.0], [128.0, 128.0], [0.0, 128.0]] {
-                    out.push(Vertex {
-                        pos: m
-                            .transform_point3(glam::Vec3::new(c[0], c[1], 0.0))
-                            .to_array(),
-                        ..bytemuck::Zeroable::zeroed()
-                    });
-                }
+                out.extend(map_outline(m));
                 self.cull_entity_vertices(out, entity_start);
                 if out.len() == entity_start {
                     continue;

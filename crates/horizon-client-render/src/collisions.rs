@@ -19,6 +19,7 @@ use horizon_world::{
     entity_obstruction::EntityIdentity,
     fluid::{FluidKind, FluidState},
     liquid_collision::LiquidCollisionWorld,
+    native_load_context::LoopContext,
     piston_shape::PistonCollisionWorld,
     powder_snow_collision::{PowderSnowEntity, PowderSnowWorld},
     registry::{BlockRegistry, BlockStateId, BlockTableFile},
@@ -36,6 +37,22 @@ pub fn load<'r>(root: &Path, registry: &'r BlockRegistry) -> Result<BlockCollisi
         return Err("scene collisions require canonical shape identities".into());
     }
     Ok(BlockCollisionRegistry::new(Arc::new(cached))?)
+}
+
+/// The `powder_snow_walkable` hook bound to the loop context and network id of
+/// the colliding entity.
+#[derive(Clone, Copy)]
+pub struct PowderSnowWalkable<'a> {
+    pub context: &'a LoopContext,
+    pub entity: u32,
+    pub hook: fn(&LoopContext, u32, BlockPos, &mut bool),
+}
+impl std::fmt::Debug for PowderSnowWalkable<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PowderSnowWalkable")
+            .field("entity", &self.entity)
+            .finish_non_exhaustive()
+    }
 }
 
 /// What powder snow's and liquids' contextual collisions ask of the colliding
@@ -56,6 +73,28 @@ pub struct PowderSnowSubject<'a> {
     /// Collide with the position context's entity class (none), so content shapes declared
     /// for the living class do not apply: an armor stand without leather boots.
     pub position_class: bool,
+    /// The `powder_snow_walkable` hook to run on vanilla's answer, when the
+    /// tick's loop context and the entity's network id are known.
+    pub walkable: Option<PowderSnowWalkable<'a>>,
+}
+impl<'a> PowderSnowSubject<'a> {
+    /// Bind `powder_snow_walkable` to `context` and the entity with network id
+    /// `entity`; the hook runs on each powder snow collision query.
+    pub fn with_walkable(
+        self,
+        context: &'a LoopContext,
+        entity: u32,
+        hook: fn(&LoopContext, u32, BlockPos, &mut bool),
+    ) -> Self {
+        Self {
+            walkable: Some(PowderSnowWalkable {
+                context,
+                entity,
+                hook,
+            }),
+            ..self
+        }
+    }
 }
 /// `Strider.getLiquidCollisionShape`: `Block.column(16.0, 0.0, 8.0)`.
 fn strider_liquid_shape() -> VoxelShape {
@@ -767,6 +806,17 @@ impl PowderSnowWorld for SceneCollisions<'_, '_> {
     }
     fn feet_are_leather_boots(&mut self, _: EntityIdentity) -> io::Result<bool> {
         Ok(self.subject.is_some_and(|s| s.leather_boots))
+    }
+    fn powder_snow_walkable(
+        &mut self,
+        _: EntityIdentity,
+        position: BlockPos,
+        can_walk: &mut bool,
+    ) -> io::Result<()> {
+        if let Some(walkable) = self.subject.and_then(|subject| subject.walkable) {
+            (walkable.hook)(walkable.context, walkable.entity, position, can_walk);
+        }
+        Ok(())
     }
 }
 

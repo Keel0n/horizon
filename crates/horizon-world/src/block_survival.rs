@@ -6,7 +6,7 @@ use crate::{
     block_support::{BlockSupportRegistry, SupportQueryError, SupportType},
     compression::invalid,
     fluid::{FluidKind, FluidState},
-    registry::{BlockRegistry, BlockStateId},
+    registry::{BlockRegistry, BlockStateId, StateSet},
 };
 use horizon_core::geometry::Direction;
 use std::{
@@ -190,39 +190,39 @@ pub struct BlockSurvivalRegistry<'r> {
     collision: Arc<BlockCollisionRegistry<'r>>,
     solid: BoundBlockProperty,
     liquid: BoundBlockProperty,
-    flammable: BTreeSet<BlockStateId>,
-    fence_gates: BTreeSet<BlockStateId>,
-    cactus_support: BTreeSet<BlockStateId>,
+    flammable: StateSet,
+    fence_gates: StateSet,
+    cactus_support: StateSet,
     rules: Vec<Option<Rule>>,
     /// The states whose own template asks its ground
     /// (`Behaviours::states_asking_their_ground`): the only ones whose rules may consult
     /// the ground hooks (#17943).
-    asks_their_ground: BTreeSet<BlockStateId>,
-    unstable_bottom_center: BTreeSet<BlockStateId>,
-    supports_bamboo: BTreeSet<BlockStateId>,
-    bound_tags: Vec<BTreeSet<BlockStateId>>,
-    cactus_flower: BTreeSet<BlockStateId>,
-    no_seagrass: BTreeSet<BlockStateId>,
-    vegetation: BTreeSet<BlockStateId>,
-    dripleaf: BTreeSet<BlockStateId>,
-    maintains_farmland: BTreeSet<BlockStateId>,
-    cocoa: BTreeSet<BlockStateId>,
-    crops: BTreeSet<BlockStateId>,
-    no_snow: BTreeSet<BlockStateId>,
-    snow_override: BTreeSet<BlockStateId>,
-    mangrove: BTreeSet<BlockStateId>,
-    hanging_mangrove: BTreeSet<BlockStateId>,
-    no_kelp: BTreeSet<BlockStateId>,
-    chorus_plant: BTreeSet<BlockStateId>,
-    chorus_flower: BTreeSet<BlockStateId>,
-    lily_pad: BTreeSet<BlockStateId>,
-    frogspawn: BTreeSet<BlockStateId>,
-    small_dripleaf: BTreeSet<BlockStateId>,
-    sugar_cane: BTreeSet<BlockStateId>,
-    sugar_cane_adjacent: BTreeSet<BlockStateId>,
+    asks_their_ground: StateSet,
+    unstable_bottom_center: StateSet,
+    supports_bamboo: StateSet,
+    bound_tags: Vec<StateSet>,
+    cactus_flower: StateSet,
+    no_seagrass: StateSet,
+    vegetation: StateSet,
+    dripleaf: StateSet,
+    maintains_farmland: StateSet,
+    cocoa: StateSet,
+    crops: StateSet,
+    no_snow: StateSet,
+    snow_override: StateSet,
+    mangrove: StateSet,
+    hanging_mangrove: StateSet,
+    no_kelp: StateSet,
+    chorus_plant: StateSet,
+    chorus_flower: StateSet,
+    lily_pad: StateSet,
+    frogspawn: StateSet,
+    small_dripleaf: StateSet,
+    sugar_cane: StateSet,
+    sugar_cane_adjacent: StateSet,
     fluid_tags: [u8; 5],
-    bubble_up: BTreeSet<BlockStateId>,
-    bubble_down: BTreeSet<BlockStateId>,
+    bubble_up: StateSet,
+    bubble_down: StateSet,
 }
 impl<'r> BlockSurvivalRegistry<'r> {
     pub fn new(
@@ -233,7 +233,7 @@ impl<'r> BlockSurvivalRegistry<'r> {
         definitions: &SurvivalDefinitions,
         tags: &BTreeMap<String, Vec<String>>,
         fluid_tags: &BTreeMap<String, Vec<String>>,
-        asks_their_ground: BTreeSet<BlockStateId>,
+        asks_their_ground: StateSet,
     ) -> io::Result<Self> {
         if !std::ptr::eq(registry, properties.registry())
             || !std::ptr::eq(registry, support.registry())
@@ -477,7 +477,7 @@ impl<'r> BlockSurvivalRegistry<'r> {
             })();
             rules.push(rule_or_skip(&state.name, built, &mut skipped)?);
         }
-        let tag_states = |name: &str| -> io::Result<BTreeSet<BlockStateId>> {
+        let tag_states = |name: &str| -> io::Result<StateSet> {
             let names = tags
                 .get(name)
                 .into_iter()
@@ -631,7 +631,7 @@ impl<'r> BlockSurvivalRegistry<'r> {
         let neighbor = self.read(world, at)?;
         self.can_attach(world, neighbor, at, direction)
     }
-    fn can_attach<W: SurvivalWorld>(
+    pub(crate) fn can_attach<W: SurvivalWorld>(
         &self,
         world: &mut W,
         neighbor: BlockStateId,
@@ -650,6 +650,9 @@ impl<'r> BlockSurvivalRegistry<'r> {
             .collision
             .collision_shape(world, neighbor, at)
             .map_err(SurvivalError::Collision)?;
+        if shape.is_empty() {
+            return Ok(false);
+        }
         SupportType::Full
             .is_supporting(&shape, face)
             .map_err(|error| SurvivalError::Registry(invalid(error.to_string())))
@@ -764,8 +767,12 @@ impl<'r> BlockSurvivalRegistry<'r> {
                         return Ok(false);
                     }
                 }
-                let neighbor = self.read(world, relative(position, Direction::Down))?;
-                if !self.same_block(neighbor, state) && !self.cactus_support.contains(&neighbor) {
+                let below = relative(position, Direction::Down);
+                let neighbor = self.read(world, below)?;
+                if !self.same_block(neighbor, state)
+                    && !crate::native_worldgen_hooks::can_sustain_plant(state, neighbor, below)
+                        .unwrap_or_else(|| self.cactus_support.contains(&neighbor))
+                {
                     return Ok(false);
                 }
                 let above = self.read(world, relative(position, Direction::Up))?;
@@ -780,7 +787,15 @@ impl<'r> BlockSurvivalRegistry<'r> {
             // (`canSpreadTo`), not survival.
             Rule::Mushroom => {
                 let below = relative(position, Direction::Down);
-                self.support(world, below, Direction::Up, SupportType::Center, true)
+                let ground = self.read(world, below)?;
+                if let Some(answer) =
+                    crate::native_worldgen_hooks::can_sustain_plant(state, ground, below)
+                {
+                    return Ok(answer);
+                }
+                self.support
+                    .is_face_sturdy(world, ground, below, Direction::Up, SupportType::Center)
+                    .map_err(SurvivalError::Support)
             }
             Rule::Multiface(faces) => {
                 for direction in Direction::ALL {
@@ -1071,10 +1086,13 @@ impl<'r> BlockSurvivalRegistry<'r> {
             Rule::SugarCane => {
                 let below = relative(position, Direction::Down);
                 let neighbor = self.read(world, below)?;
-                if self.registry.state(neighbor).unwrap().name
-                    == self.registry.state(state).unwrap().name
-                {
+                if self.same_block(neighbor, state) {
                     return Ok(true);
+                }
+                if let Some(answer) =
+                    crate::native_worldgen_hooks::can_sustain_plant(state, neighbor, below)
+                {
+                    return Ok(answer);
                 }
                 if !self.sugar_cane.contains(&neighbor) {
                     return Ok(false);
@@ -1321,9 +1339,18 @@ impl<'r> BlockSurvivalRegistry<'r> {
                         || self.support(world, below, Direction::Up, SupportType::Center, true)?,
                 )
             }
-            Rule::SupportsBamboo => Ok(self
-                .supports_bamboo
-                .contains(&self.read(world, relative(position, Direction::Down))?)),
+            Rule::SupportsBamboo => {
+                let below = relative(position, Direction::Down);
+                let ground = self.read(world, below)?;
+                if !self.is_named(ground, "minecraft:bamboo")
+                    && !self.is_named(ground, "minecraft:bamboo_sapling")
+                    && let Some(answer) =
+                        crate::native_worldgen_hooks::can_sustain_plant(state, ground, below)
+                {
+                    return Ok(answer);
+                }
+                Ok(self.supports_bamboo.contains(&ground))
+            }
         }
     }
 }

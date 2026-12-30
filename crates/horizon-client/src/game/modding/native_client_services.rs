@@ -86,6 +86,89 @@ impl Game<'_> {
             batch.fill_triangle_shaded(&self.gui.atlas, corners, colors);
         }
     }
+    /// Textured triangles for [`mod_api::DrawContext::sprite_triangles`]: supports both mod
+    /// dynamic textures and GUI atlas sprites, with pixel UVs and straight-alpha ARGB per corner.
+    /// Any non-finite corner or UV refuses the whole call without drawing partial geometry.
+    pub(super) fn native_sprite_triangles(
+        &self,
+        batch: &mut HudBatch,
+        name: &str,
+        triangles: &[[mod_api::GuiTexturedVertex; 3]],
+        [dx, dy]: [f32; 2],
+    ) -> bool {
+        if triangles.is_empty() || !dx.is_finite() || !dy.is_finite() {
+            return false;
+        }
+        let all_finite = triangles.iter().all(|tri| {
+            tri.iter().all(|v| {
+                let [x, y] = v.pos;
+                let [u, vv] = v.uv;
+                x.is_finite()
+                    && y.is_finite()
+                    && u.is_finite()
+                    && vv.is_finite()
+                    && (x + dx).is_finite()
+                    && (y + dy).is_finite()
+            })
+        });
+        if !all_finite {
+            return false;
+        }
+        let abgr = horizon_client::hud_layout::abgr;
+        if let Some((handle, [w, h])) = self.dynamic_textures.lookup(name) {
+            if w == 0 || h == 0 {
+                return false;
+            }
+            let (wf, hf) = (w as f32, h as f32);
+            let start = batch.vertices.len();
+            for tri in triangles {
+                let corners = [
+                    [tri[0].pos[0] + dx, tri[0].pos[1] + dy],
+                    [tri[1].pos[0] + dx, tri[1].pos[1] + dy],
+                    [tri[2].pos[0] + dx, tri[2].pos[1] + dy],
+                ];
+                let uvs = [
+                    [tri[0].uv[0] / wf, tri[0].uv[1] / hf],
+                    [tri[1].uv[0] / wf, tri[1].uv[1] / hf],
+                    [tri[2].uv[0] / wf, tri[2].uv[1] / hf],
+                ];
+                let colors = [abgr(tri[0].argb), abgr(tri[1].argb), abgr(tri[2].argb)];
+                batch.textured_triangle(corners, uvs, colors);
+            }
+            batch.blend_since(start, horizon_client::hud::Blend::DynamicTexture(handle));
+            return true;
+        }
+        let Some(r) = self.gui.atlas.gui_lookup(name) else {
+            return false;
+        };
+        if r.w == 0 || r.h == 0 {
+            return false;
+        }
+        let (max_u, max_v) = (r.w as f32, r.h as f32);
+        let in_sprite_bounds = triangles.iter().all(|tri| {
+            tri.iter()
+                .all(|v| v.uv[0] >= 0.0 && v.uv[0] <= max_u && v.uv[1] >= 0.0 && v.uv[1] <= max_v)
+        });
+        if !in_sprite_bounds {
+            return false;
+        }
+        let (du, dv) = ((r.u1 - r.u0) / max_u, (r.v1 - r.v0) / max_v);
+        for tri in triangles {
+            let corners = [
+                [tri[0].pos[0] + dx, tri[0].pos[1] + dy],
+                [tri[1].pos[0] + dx, tri[1].pos[1] + dy],
+                [tri[2].pos[0] + dx, tri[2].pos[1] + dy],
+            ];
+            let uvs = [
+                [r.u0 + tri[0].uv[0] * du, r.v0 + tri[0].uv[1] * dv],
+                [r.u0 + tri[1].uv[0] * du, r.v0 + tri[1].uv[1] * dv],
+                [r.u0 + tri[2].uv[0] * du, r.v0 + tri[2].uv[1] * dv],
+            ];
+            let colors = [abgr(tri[0].argb), abgr(tri[1].argb), abgr(tri[2].argb)];
+            batch.textured_triangle(corners, uvs, colors);
+        }
+        true
+    }
     /// Vanilla's nine-slice widget rendering. `color` is ARGB, as `fill` uses.
     pub(super) fn native_gui_nine_slice(
         &self,

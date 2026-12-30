@@ -1,26 +1,33 @@
 //! Entities of a chunk's stored record that are somewhere else now, taken out of it one by one: a vehicle and its
 //! riders are one tree there, and only some of them may have moved on.
-use super::{ChunkKey, Tag, collect_tag_uuids, entity_nbt};
+use super::{ChunkKey, Game, Tag, collect_tag_uuids, entity_nbt};
 use horizon_client::Result;
 use horizon_client::fast_hash::FxHashSet;
 use std::collections::{HashMap, HashSet};
 
 type Uuids = FxHashSet<[i32; 4]>;
 
-/// Adds to each of `chunks` that is `unheld` what else its stored record holds, `read` gives, and nobody in any of
-/// `chunks` is. The chunks whose record does not read are dropped from `chunks` and returned.
+fn overlaps(tree: &Tag, written: &Uuids) -> bool {
+    entity_nbt::uuid(tree).is_some_and(|id| written.contains(&id))
+        || entity_nbt::riders(tree).any(|rider| overlaps(rider, written))
+}
+
+/// Merge stored trees into the selected columns. Match held columns against their
+/// own live trees and unloaded columns against the batch. Drop and return unreadable keys.
 ///
 /// `skipped` says that a chunk will not be written although it is in `chunks`: whoever is only there stays in the
 /// record that has them, as does whoever this save doesn't know to be anywhere.
 pub(super) fn merge(
     chunks: &mut Vec<(ChunkKey, Vec<Tag>)>,
-    unheld: &HashSet<ChunkKey>,
+    merge_keys: &HashSet<ChunkKey>,
+    held: &HashSet<ChunkKey>,
     mut read: impl FnMut(ChunkKey) -> Result<Vec<Tag>>,
     skipped: impl Fn(ChunkKey) -> bool,
+    originals: &mut HashMap<ChunkKey, Vec<Tag>>,
 ) -> Vec<ChunkKey> {
     let mut stored: HashMap<ChunkKey, Vec<Tag>> = HashMap::new();
     let mut unread = Vec::new();
-    for &(key, _) in chunks.iter().filter(|(key, _)| unheld.contains(key)) {
+    for &(key, _) in chunks.iter().filter(|(key, _)| merge_keys.contains(key)) {
         match read(key) {
             Ok(record) if record.is_empty() => {}
             Ok(record) => {
@@ -41,14 +48,33 @@ pub(super) fn merge(
         return unread;
     }
     let mut written = Uuids::default();
-    for (_, tags) in chunks.iter().filter(|(key, _)| !skipped(*key)) {
-        for tag in tags {
-            collect_tag_uuids(tag, &mut written);
+    if stored.keys().any(|key| !held.contains(key)) {
+        for (key, tags) in chunks.iter() {
+            if skipped(*key) || (held.contains(key) && merge_keys.contains(key)) {
+                continue;
+            }
+            for tag in tags {
+                collect_tag_uuids(tag, &mut written);
+            }
         }
     }
     for (key, tags) in chunks {
         if let Some(record) = stored.remove(key) {
-            let mut merged = without(record, &written);
+            // A write to another region file can fail independently.
+            let mut merged = if held.contains(key) {
+                let mut local = Uuids::default();
+                for tag in tags.iter() {
+                    collect_tag_uuids(tag, &mut local);
+                }
+                without(record, &local)
+            } else {
+                for tree in &record {
+                    if overlaps(tree, &written) {
+                        originals.entry(*key).or_default().push(tree.clone());
+                    }
+                }
+                without(record, &written)
+            };
             merged.append(tags);
             *tags = merged;
         }
@@ -73,29 +99,47 @@ fn without(stored: Vec<Tag>, elsewhere: &Uuids) -> Vec<Tag> {
 }
 
 /// What is left of `tree` with its root, if that stays. The riders of those who do not are added to `got_off`.
-fn rest_of(
-    mut tree: Tag,
-    elsewhere: &Uuids,
-    got_off: &mut Vec<Tag>,
-) -> Option<Tag> {
+fn rest_of(mut tree: Tag, elsewhere: &Uuids, got_off: &mut Vec<Tag>) -> Option<Tag> {
     let kept = entity_nbt::uuid(&tree).is_none_or(|uuid| !elsewhere.contains(&uuid));
-    if let Tag::Compound(c) = &mut tree
-        && let Some(Tag::List(riders)) = c.get_mut(&"Passengers".into())
-        && !riders.is_empty()
-    {
-        let mut rest = Vec::with_capacity(riders.len());
-        for rider in std::mem::take(riders) {
-            rest.extend(rest_of(rider, elsewhere, got_off));
-        }
-        if !kept {
-            got_off.append(&mut rest);
-        } else if rest.is_empty() {
-            c.remove(&"Passengers".into());
-        } else {
-            *riders = rest;
+    for &key in entity_nbt::rider_keys(&tree) {
+        if let Tag::Compound(c) = &mut tree
+            && let Some(Tag::List(riders)) = c.get_mut(&key.into())
+            && !riders.is_empty()
+        {
+            let mut rest = Vec::with_capacity(riders.len());
+            for rider in std::mem::take(riders) {
+                rest.extend(rest_of(rider, elsewhere, got_off));
+            }
+            if !kept {
+                got_off.append(&mut rest);
+            } else if rest.is_empty() {
+                c.remove(&key.into());
+            } else {
+                *riders = rest;
+            }
         }
     }
     kept.then_some(tree)
+}
+
+impl Game<'_> {
+    /// Whoever is not in the level yet of `tag`, the saved tree of a mod's entity, as [`without`] leaves them. `None`
+    /// when nobody of the tree is in the level, or its type is not registered: then it loads as it is.
+    pub(super) fn rest_of_general_tree(
+        &self,
+        tag: &Tag,
+        data: &mut entity_nbt::EntityData,
+    ) -> Option<Vec<Tag>> {
+        let kind = entity_nbt::kind(tag)?;
+        crate::game::general::general_type_catalog().slot(&kind)?;
+        let mut live = Uuids::default();
+        collect_tag_uuids(tag, &mut live);
+        live.retain(|&uuid| self.uuid_admission_refused(Some(uuid)));
+        (!live.is_empty()).then(|| {
+            data.reorder_anonymous([std::slice::from_ref(tag)], |[trees]| without(trees, &live));
+            without(vec![tag.clone()], &live)
+        })
+    }
 }
 
 #[cfg(test)]
@@ -156,6 +200,33 @@ mod tests {
         );
     }
 
+    /// A mod's entity keeps the mobs riding it in a list of their own.
+    #[test]
+    fn whoever_rode_a_mods_entity_is_told_apart_from_it() {
+        let robot = |riders: Vec<Tag>| {
+            let mut robot = entity(HORSE, vec![]);
+            if let Tag::Compound(c) = &mut robot {
+                c.insert("id".into(), Tag::String("mymod:robot".into()));
+                if !riders.is_empty() {
+                    c.insert("HorizonMobPassengers".into(), Tag::List(riders));
+                }
+            }
+            robot
+        };
+        let zombie = entity(ZOMBIE, vec![entity(CHICKEN, vec![])]);
+        let ridden = robot(vec![zombie.clone(), entity(COW, vec![])]);
+        let rest = |gone: &[i32]| {
+            let gone = gone.iter().map(|&n| [0, 0, 0, n]).collect();
+            without(vec![ridden.clone()], &gone)
+        };
+        assert_eq!(rest(&[HORSE]), [zombie, entity(COW, vec![])]);
+        assert_eq!(
+            rest(&[ZOMBIE]),
+            [robot(vec![entity(COW, vec![])]), entity(CHICKEN, vec![])]
+        );
+        assert_eq!(rest(&[ZOMBIE, CHICKEN, COW]), [robot(vec![])]);
+    }
+
     #[test]
     fn a_record_nobody_left_stays_as_it_is() {
         assert_eq!(record_without(&[]), record());
@@ -194,14 +265,15 @@ mod tests {
     ) -> HashMap<ChunkKey, Vec<Tag>> {
         let mut disk: HashMap<_, _> = stored.iter().cloned().collect();
         let mut chunks = live.to_vec();
-        let unheld = if b_held {
-            HashSet::from([A])
+        let (unheld, held) = if b_held {
+            (HashSet::from([A]), HashSet::from([B]))
         } else {
-            HashSet::from([A, B])
+            (HashSet::from([A, B]), HashSet::new())
         };
         merge(
             &mut chunks,
             &unheld,
+            &held,
             |key| {
                 if broken == Some(key) {
                     return Err("unreadable".into());
@@ -209,9 +281,27 @@ mod tests {
                 Ok(disk.get(&key).cloned().unwrap_or_default())
             },
             |key| broken == Some(key),
+            &mut HashMap::new(),
         );
         disk.extend(chunks.into_iter().filter(|(key, _)| broken != Some(*key)));
         disk
+    }
+
+    #[test]
+    fn a_repaired_column_is_merged_separately() {
+        let cow = entity(COW, vec![]);
+        let horse = entity(HORSE, vec![]);
+        let mut chunks = vec![(A, vec![horse.clone()]), (B, vec![cow.clone()])];
+        let failed = merge(
+            &mut chunks,
+            &HashSet::from([A, B]),
+            &HashSet::from([B]),
+            |key| Ok(if key == A { vec![cow.clone()] } else { vec![] }),
+            |_| false,
+            &mut HashMap::new(),
+        );
+        assert!(failed.is_empty());
+        assert_eq!(chunks[0], (A, vec![cow, horse]));
     }
 
     /// The zombie on the horse in A; one of them is back in A at the stop, the other one in B.

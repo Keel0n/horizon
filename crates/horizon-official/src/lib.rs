@@ -11,7 +11,7 @@
 mod mod_audio;
 
 use horizon_platform::hooks::{self, Hooks};
-use horizon_platform::{mod_links, pages, settings};
+use horizon_platform::{mod_links, pack_browser, pages, settings};
 
 /// Every Horizon part in the game, in the order its hooks run.
 const PARTS: [&dyn Hooks; 7] = [
@@ -79,6 +79,9 @@ pub fn register() {
     let late = PARTS.into_iter().map(hooks::register);
     let late = late.chain(STORES.into_iter().map(settings::register));
     let late = late.chain(MOD_LINKS.iter().map(mod_links::register));
+    let late = late.chain(std::iter::once(pack_browser::register(
+        &horizon_pack_browser::PROVIDER,
+    )));
     for result in late.chain(PAGES.into_iter().map(pages::register)) {
         if let Err(e) = result {
             // The executable registered after starting the game: a bug, not a player's problem.

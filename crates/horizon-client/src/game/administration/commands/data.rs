@@ -11,7 +11,9 @@ use horizon_client::{
     snbt,
     text::Text,
 };
-use horizon_core::nbt::{Compound, JavaString, Tag, parse_snbt};
+#[cfg(test)]
+use horizon_core::nbt::parse_snbt;
+use horizon_core::nbt::{Compound, JavaString, SavedStep, SavedTag, Tag};
 
 /// A `DataAccessor`.
 #[derive(Clone, Debug, PartialEq)]
@@ -109,21 +111,26 @@ pub(in crate::game) fn place_summoned(tag: &mut Tag, pos: [f64; 3]) {
             ]),
         );
     }
-    if let Tag::Compound(c) = tag
-        && let Some(Tag::List(riders)) = c.get_mut(&"Passengers".into())
-    {
-        for r in riders {
-            if matches!(r, Tag::Compound(_)) {
-                place_summoned(r, pos);
-            }
+    entity_nbt::for_each_rider(tag, |rider| {
+        if matches!(rider, Tag::Compound(_)) {
+            place_summoned(rider, pos);
         }
-    }
+    });
 }
 
 impl Game<'_> {
     // ---- entity data ---------------------------------------------------
 
-    /// `NbtPredicate.getEntityTagToCompare`: the entity as saved. An entity
+    /// `NbtPredicate.getEntityTagToCompare` uses `Entity.saveWithoutId`.
+    /// Omit the entity's type id but keep the ids in its passenger tree.
+    pub(in crate::game) fn entity_tag_to_compare(&mut self, t: Target) -> Option<Tag> {
+        let mut tag = self.command_target_nbt(t)?;
+        if let Tag::Compound(c) = &mut tag {
+            c.remove(&"id".into());
+        }
+        Some(tag)
+    }
+    /// The entity as saved, including its type id. An entity
     /// in another level is read in the level that holds it.
     pub(in crate::game) fn command_target_nbt(&mut self, t: Target) -> Option<Tag> {
         self.in_read_target_level(t, |g| {
@@ -207,11 +214,14 @@ impl Game<'_> {
             _ => None,
         };
         let mob_owner = self.projectile_owner_uuid_of(p.owner_uuid, p.owner);
-        let owner = if p.owner == Some(horizon_client::mobs::Who::Player) {
-            player_uuid
-        } else {
-            mob_owner
-        };
+        // The kept reference first: the player bound to it may be a guest, not `player_uuid`.
+        let owner = p
+            .owner_uuid
+            .or(if p.owner == Some(horizon_client::mobs::Who::Player) {
+                player_uuid
+            } else {
+                mob_owner
+            });
         let in_block = p
             .arrow
             .as_ref()
@@ -220,7 +230,7 @@ impl Game<'_> {
         let raw = self.persist.raw.get(&p.id);
         // Projectile.addAdditionalSaveData stores the retained EntityReference,
         // including an owner that is not currently resolved to a live entity.
-        let mut tag = entity_nbt::arrow_to_nbt(p, uuid, p.owner_uuid.or(owner), in_block, raw)
+        let mut tag = entity_nbt::arrow_to_nbt(p, uuid, owner, in_block, raw)
             .or_else(|| entity_nbt::fireball_to_nbt(p, uuid, owner, raw))
             .or_else(|| entity_nbt::throwable_to_nbt(p, uuid, owner, raw))
             .or_else(|| entity_nbt::spit_or_bullet_to_nbt(p, uuid, owner, target, raw))?;
@@ -286,7 +296,10 @@ impl Game<'_> {
             Target::Mob(id) => {
                 // `saveWithoutId` writes the entity as saved, riders under
                 // `Passengers`: `/data get` reads the same tree persistence does (arismoko/horizon#1519).
-                let i = self.mobs.iter().position(|m| m.id == id)?;
+                let i = self
+                    .mob_index
+                    .cached(&self.mobs, id)
+                    .or_else(|| horizon_client::mobs::position_by_id(&self.mobs, id))?;
                 let mut tag = self.mob_tree_nbt(i);
                 let session = self
                     .lan_trade_conn(id)
@@ -384,7 +397,9 @@ impl Game<'_> {
                 let raw = self.persist_anon("minecraft:end_crystal", c.position);
                 let uuid = self.persist.uuids.get(&id).copied();
                 let tag = c.to_nbt(uuid.unwrap_or_else(random_uuid), raw);
-                crate::game::persist::with_raw(tag, self.persist.raw.get(&id))
+                let mut tag = crate::game::persist::with_raw(tag, self.persist.raw.get(&id));
+                self.save_portal_cooldown(id, &mut tag);
+                tag
             }
             Target::Dragon(id) => {
                 let d = self.dragon.get(id)?;
@@ -669,6 +684,10 @@ impl Game<'_> {
                     let merged_ref = slot.ai.last_hurt_by_player_ref;
                     let merged_memory = slot.ai.last_hurt_by_player;
                     slot.ai = old.ai;
+                    // The age that AI is set up for (`happy_ghast::ensure_setup`).
+                    if slot.species() == horizon_client::mobs::Species::HappyGhast {
+                        slot.extra.scratch[0] = old.extra.scratch[0];
+                    }
                     slot.ai.last_hurt_by_player_ref = merged_ref;
                     slot.ai.last_hurt_by_player = merged_memory;
                     merged_player_hurt = Some((merged_ref, merged_memory));
@@ -1276,8 +1295,7 @@ impl Game<'_> {
         pos: [i32; 3],
         mut tag: horizon_core::nbt::Tag,
     ) -> bool {
-        use horizon_core::nbt::Tag;
-        self.normalize_command_block_components(pos, &mut tag);
+        self.normalize_command_block_data(pos, &mut tag);
         if self.pot_data(pos).is_some() {
             return self.set_pot_data(pos, &tag).unwrap_or(false);
         }
@@ -1305,6 +1323,7 @@ impl Game<'_> {
         let Some((_, mut new)) = self.decode_block_entity_at(key, &tag) else {
             return false;
         };
+        self.resolve_loaded_sign(pos, &mut new);
         let rolled = self.take_loot_table(key, &tag, &mut new);
         let after = horizon_client::save::block_entity_encode::encode(key, &new, &name);
         let metadata_changed = self.world.set_block_entity_metadata(key, &tag);
@@ -1351,6 +1370,21 @@ impl Game<'_> {
         {
             save::normalize_block_entity_components(tag, &self.ui.registries);
         }
+    }
+    /// `BlockEntity.loadWithComponents` reads only the fields supported by
+    /// the live block entity, regardless of the id supplied by the command.
+    fn normalize_command_block_data(&self, pos: [i32; 3], tag: &mut Tag) {
+        let key = (pos[0], pos[1], pos[2]);
+        if let Some(entity) = self.world.block_entities.get(&key)
+            && !matches!(entity, BlockEntity::Mod(_))
+            && (tag.get("CustomName").is_some() || tag.get("lock").is_some())
+        {
+            let state = self.world.block(pos[0], pos[1], pos[2]);
+            let name = &self.res.facts().get(state).name;
+            let id = save::block_entity_id(entity, name);
+            horizon_client::block_entity_item::filter_name_and_lock(id, tag);
+        }
+        self.normalize_command_block_components(pos, tag);
     }
     pub(in crate::game) fn data_block_name(&self, p: [i32; 3]) -> String {
         let state = self.world.block(p[0], p[1], p[2]);
@@ -1594,18 +1628,50 @@ impl Game<'_> {
             },
         }
     }
+    pub(super) fn saved_data_of(&mut self, r: &DataRef) -> R<SavedTag> {
+        if let DataRef::Storage(id) = r {
+            return Ok(self.score.storage.get_saved(id));
+        }
+        let mut value = SavedTag::from_value(self.data_of(r)?);
+        if let DataRef::Entity(t) = r
+            && let Some(id) = super::targets::non_player_entity_id(*t)
+            && let Some(data) = self.persist.custom.get(&(id as u32))
+        {
+            value.inherit(&[SavedStep::Field("data".into())], data);
+        }
+        Ok(value)
+    }
+
+    pub(super) fn set_saved_data_of(&mut self, r: &DataRef, value: SavedTag) -> R<()> {
+        if let DataRef::Storage(id) = r {
+            self.score.storage.set_saved(id, value);
+            return Ok(());
+        }
+        let data = value.get(&"data".into());
+        self.set_data_of(r, value.into_value())?;
+        if let DataRef::Entity(t) = r
+            && let Some(id) = super::targets::non_player_entity_id(*t)
+        {
+            let id = id as u32;
+            self.persist.custom.remove(&id);
+            if let Some(data) = data
+                && matches!(data.value(),Tag::Compound(fields) if !fields.is_empty())
+                && self.custom_data_source(id).and_then(|tag| tag.get("data")) == Some(data.value())
+            {
+                self.persist
+                    .custom
+                    .insert(id, std::sync::Arc::new(data.through_codec()));
+            }
+        }
+        Ok(())
+    }
+
     pub(in crate::game) fn data_of(&mut self, r: &DataRef) -> R<Tag> {
         match r {
             // EntityDataAccessor.getData: Entity.saveWithoutId.
-            DataRef::Entity(t) => {
-                let mut tag = self
-                    .command_target_nbt(*t)
-                    .ok_or_else(|| err("argument.entity.notfound.entity", &[]))?;
-                if let Tag::Compound(c) = &mut tag {
-                    c.remove(&"id".into());
-                }
-                Ok(tag)
-            }
+            DataRef::Entity(t) => self
+                .entity_tag_to_compare(*t)
+                .ok_or_else(|| err("argument.entity.notfound.entity", &[])),
             DataRef::Block(p) => self
                 .block_entity_nbt(*p)
                 .ok_or_else(|| err("commands.data.block.invalid", &[])),
@@ -1626,6 +1692,11 @@ impl Game<'_> {
         let key = (p[0], p[1], p[2]);
         let name = self.data_block_name(p);
         let e = self.world.block_entities.get(&key)?;
+        // These stay stored until their own tick notices the block is gone;
+        // vanilla removes them with the block.
+        if matches!(e, BlockEntity::Sculk(_) | BlockEntity::CreakingHeart(_)) && !e.fits(&name) {
+            return None;
+        }
         let mut tag = save::block_entity_data(key, e, &name, self.world.block_lock(key));
         save::write_stored_block_entity_components(
             &mut tag,
@@ -1671,7 +1742,7 @@ impl Game<'_> {
                 Ok(())
             }
             DataRef::Block(p) => {
-                self.normalize_command_block_components(*p, &mut tag);
+                self.normalize_command_block_data(*p, &mut tag);
                 // This view is read-only: never decode a live piston into a
                 // second, detached entry in world.block_entities.
                 if self.moving_piston_data(*p).is_some() {
@@ -1699,6 +1770,7 @@ impl Game<'_> {
                             super::super::machines::HopperState::load(&tag),
                         );
                     }
+                    self.resolve_loaded_sign(*p, &mut new);
                     self.take_loot_table(key, &tag, &mut new);
                     self.load_block_name(key, &new, &tag);
                     let structure_mode = match &new {
@@ -1751,9 +1823,12 @@ impl Game<'_> {
         tag: &Tag,
     ) -> bool {
         let mut normalized;
-        let tag = if tag.get("components").is_some() {
+        let tag = if ["components", "CustomName", "lock"]
+            .iter()
+            .any(|key| tag.get(key).is_some())
+        {
             normalized = tag.clone();
-            self.normalize_command_block_components([key.0, key.1, key.2], &mut normalized);
+            self.normalize_command_block_data([key.0, key.1, key.2], &mut normalized);
             &normalized
         } else {
             tag
@@ -1764,6 +1839,7 @@ impl Game<'_> {
             return false;
         };
         new.clean_stacks(&self.items().component_defaults);
+        self.resolve_loaded_sign([key.0, key.1, key.2], &mut new);
         self.take_loot_table(key, tag, &mut new);
         self.load_block_name(key, &new, tag);
         self.world.block_entities.insert(key, new);
@@ -1819,9 +1895,8 @@ impl Game<'_> {
         }
     }
     pub(super) fn query_text(&self, r: &DataRef, data: &Tag, path: Option<&NbtPath>) -> Text {
-        // Only a block's writer supplies this provenance: the live piston's
-        // fields, or any other block entity's saveWithFullMetadata. The same
-        // compound in storage or an entity keeps default order.
+        // Only block entities use the piston and metadata writer orders.
+        // Storage has the table of the selected value, including nested lists.
         let root = path.is_none_or(|p| p.is_field_path(&[]));
         let piston = if let DataRef::Block(p) = r
             && self.moving_piston_data(*p).is_some()
@@ -1839,7 +1914,30 @@ impl Game<'_> {
         } else {
             None
         };
-        let pretty = piston.map_or_else(|| snbt::pretty(data), |p| snbt::pretty_piston(data, p));
+        let pretty = if let DataRef::Storage(id) = r
+            && let Some(pretty) = self.score.storage.pretty(id, path, data)
+        {
+            pretty
+        } else if let DataRef::Entity(t) = r
+            && let Some(id) = super::targets::non_player_entity_id(*t)
+            && let Some(custom) = self.persist.custom.get(&(id as u32))
+            && let Some(raw) = self.custom_data_source(id as u32)
+            && raw.get("data") == Some(custom.value())
+        {
+            if root {
+                snbt::pretty_entity(data, custom.order())
+            } else if let Some(path) = path
+                && let [selected] = path.saved_paths(raw).as_slice()
+                && let [SavedStep::Field(key), tail @ ..] = selected.as_slice()
+                && key.0 == entity_nbt::CUSTOM_DATA_NAME
+            {
+                snbt::pretty_saved(data, custom.order().at(tail))
+            } else {
+                snbt::pretty(data)
+            }
+        } else {
+            piston.map_or_else(|| snbt::pretty(data), |p| snbt::pretty_piston(data, p))
+        };
         match r {
             DataRef::Entity(_) => {
                 Text::translate("commands.data.entity.query", &[self.data_name(r), pretty])
@@ -1946,6 +2044,13 @@ impl Game<'_> {
     /// Spawn an entity from its compound (`EntityType.loadEntityRecursive`);
     /// returns what was created.
     pub(in crate::game) fn spawn_entity_from_nbt(&mut self, tag: Tag) -> Option<Target> {
+        self.spawn_ordered_entity(tag, entity_nbt::EntityData::default())
+    }
+    pub(in crate::game) fn spawn_ordered_entity(
+        &mut self,
+        tag: Tag,
+        data: entity_nbt::EntityData,
+    ) -> Option<Target> {
         let key = {
             let p = entity_nbt::position(&tag)?;
             ((p.x.floor() as i32) >> 4, (p.z.floor() as i32) >> 4)
@@ -1958,7 +2063,10 @@ impl Game<'_> {
         let before = self.next_entity;
         let mut tag = tag;
         crate::game::persist::mark_fresh(&mut tag);
-        self.world.queue_entity_nbt(key, vec![tag]);
+        self.world.loaded_entities.push((
+            key,
+            vec![horizon_client::world::PendingEntity::with_data(tag, data)],
+        ));
         self.spawn_loaded_entities();
         waiting.append(&mut self.world.loaded_entities);
         self.world.loaded_entities = waiting;
@@ -2018,7 +2126,12 @@ impl Game<'_> {
         pos: [f64; 3],
         nbt: &str,
     ) -> R<Option<Target>> {
-        let (mut tag, _) = parse_snbt(nbt).map_err(|e| err("argument.nbt.invalid", &[&e]))?;
+        let (source, _) = horizon_core::nbt::parse_saved_snbt(nbt)
+            .map_err(|e| err("argument.nbt.invalid", &[&e.to_string()]))?;
+        // SummonCommand.createEntity copies the supplied tag before Entity.load.
+        let mut data = entity_nbt::EntityData::default();
+        let order = source.order().clone();
+        let mut tag = source.into_value();
         if !matches!(tag, Tag::Compound(_)) {
             return Err(err("argument.nbt.expected.compound", &[]));
         }
@@ -2037,7 +2150,9 @@ impl Game<'_> {
         }
         place_summoned(&mut tag, pos);
         if self.ui.difficulty == 0 {
-            self.prune_peaceful_passengers(&mut tag);
+            self.prune_peaceful_passengers(&mut tag, &order, &mut data);
+        } else {
+            data.capture_tree(&tag, &order);
         }
         // ServerLevel.tryAddFreshEntityWithPassengers: UUIDs already in the level refuse the tree.
         if self.summon_tree_uuids(&tag).into_iter().any(|u| {
@@ -2050,7 +2165,7 @@ impl Game<'_> {
         }
         let from = self.mobs.len();
         let canceled = self.persist.joins_canceled;
-        let target = self.spawn_entity_from_nbt(tag);
+        let target = self.spawn_ordered_entity(tag, data.copy_payloads());
         self.native_mobs_joined(from, false);
         // A mod kept the entity out: tryAddFreshEntityWithPassengers is false.
         if self.persist.joins_canceled != canceled
@@ -2062,7 +2177,7 @@ impl Game<'_> {
     }
 }
 
-/// `horizon:finalize` off `tag` and off the riders under its `Passengers`:
+/// `horizon:finalize` off `tag` and off its riders:
 /// only worldgen leaves it, for a structure mob the game finishes when its
 /// chunk loads (`Game::load_mob`), never for a player to ask for. Taken off the
 /// compounds a player's NBT arrives in: `/summon`'s argument, `/data`'s and the
@@ -2071,11 +2186,7 @@ impl Game<'_> {
 pub(in crate::game) fn strip_finalize_tree(tag: &mut Tag) {
     let Tag::Compound(c) = tag else { return };
     c.remove(&"horizon:finalize".into());
-    if let Some(Tag::List(passengers)) = c.get_mut(&"Passengers".into()) {
-        for passenger in passengers {
-            strip_finalize_tree(passenger);
-        }
-    }
+    entity_nbt::for_each_rider(tag, strip_finalize_tree);
 }
 
 #[cfg(test)]
@@ -2964,6 +3075,46 @@ mod bell_command_identity_tests {
 
     #[test]
     #[ignore = "daily"]
+    fn the_players_live_ticks_frozen_is_in_its_command_data() {
+        with_game(|game| {
+            for (ticks, saved) in [(120, Some(horizon_core::nbt::Tag::Int(120))), (0, None)] {
+                game.player.as_mut().unwrap().ticks_frozen = ticks;
+                game.sync_level();
+                let extra = game.level.player_extra.as_ref().unwrap();
+                assert_eq!(extra.get("TicksFrozen"), saved.as_ref(), "ticks={ticks}");
+            }
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn data_get_finds_no_block_entity_in_the_tick_its_block_is_broken() {
+        with_game(|game| {
+            let pos = [4, 200, 4];
+            for block in [
+                "sculk_catalyst",
+                "creaking_heart",
+                "sculk_sensor",
+                "calibrated_sculk_sensor",
+                "sculk_shrieker",
+            ] {
+                assert!(game.run_command(&format!("setblock 4 200 4 {block} strict")));
+                assert!(
+                    game.run_command("data get block 4 200 4"),
+                    "{block}: placed"
+                );
+                assert!(game.player_break_block(pos).unwrap(), "{block}: broken");
+                assert!(
+                    !game.run_command("data get block 4 200 4"),
+                    "{block}: broken"
+                );
+                assert!(game.block_entity_nbt(pos).is_none(), "{block}: saved data");
+            }
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
     fn placed_bell_is_a_real_stored_entity_with_command_metadata() {
         with_game(|game| {
             let clock = game.world.game_time;
@@ -3137,7 +3288,7 @@ mod shelf_setblock_tests {
 
 #[cfg(test)]
 mod falling_live_adoption_tests {
-    use crate::game::{Audio, Game, Options, Progress, Settings, commands::Target, load_resources};
+    use crate::game::{Game, commands::Target};
     use horizon_client::chunk::Chunk;
     use horizon_core::nbt::Tag;
     use horizon_core::{
@@ -3147,39 +3298,12 @@ mod falling_live_adoption_tests {
     use std::sync::Arc;
     fn with_game(test: impl FnOnce(&mut Game<'_>)) {
         let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
-        let settings = Settings::default();
-        let loaded = load_resources(
-            horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-            Vec::new(),
-            None,
-            &root,
-            &settings,
-            std::time::Instant::now(),
-            false,
-            crate::game::execution_role::ExecutionRole::IntegratedServer,
-            &Progress::new(),
-            &mut |_, _| unreachable!(),
-        )
-        .unwrap();
-        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-        options.resources = root.clone();
-        options.game_dir = Some(
+        crate::game::resource_load::integrated_test_game!(
+            game,
+            root,
             std::path::PathBuf::from(std::env::var_os("HORIZON_HOME").unwrap())
-                .join(format!("h098-{:?}", std::thread::current().id())),
+                .join(format!("h098-{:?}", std::thread::current().id()))
         );
-        options.execution_role = crate::game::execution_role::ExecutionRole::IntegratedServer;
-        let mut game = Game::new(
-            &loaded.resources,
-            loaded.pack,
-            loaded.gui.unwrap(),
-            options,
-            settings,
-            Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-                root.clone(),
-            )),
-            None,
-        )
-        .unwrap();
         game.build_registries();
         game.set_allow_commands(true);
 

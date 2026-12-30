@@ -1,5 +1,4 @@
 //! Host method declarations; access defaults and game forwarders are generated.
-#![allow(unused_variables)]
 use crate::*;
 /// The server host's methods of the `http` area, implemented by the game and reached through [`ServerHost`].
 #[horizon_mod_api_macros::host_area]
@@ -42,6 +41,7 @@ pub trait HttpClientHost {
     /// loaded for the calling mod (native mods only). Requests reach public addresses only; a local address or
     /// a name resolving to one fails with nothing sent. The body is
     /// bounded at 1 MiB and the whole request at a 10 second deadline.
+    /// [`Self::http_get_with_limit`] asks for another body limit.
     ///
     /// Refused with `NotInMod` outside a mod's hook, `NotPermitted` without the package's declaration (also on a
     /// server and for an unidentified caller), `InvalidUrl` for anything but an absolute `http` or `https` URL
@@ -51,4 +51,20 @@ pub trait HttpClientHost {
     #[access(ClientSetup)]
     #[game_method(client_http_get)]
     fn http_get(&mut self, url: &str, token: u64) -> Result<HttpTicket, HttpRefusal>;
+    /// Side: client.
+    /// [`Self::http_get`] with a body limit of the mod's choosing: a response body of up to `max_body_kib` KiB is
+    /// answered whole, and a longer one is a `TooLarge` failure. The limit is brought into 1 to 8192 (8 MiB, the most
+    /// any mod's request may hold); `http_get` uses 1024. Ask for no more than the response needs: the whole body is
+    /// held in memory until `Hooks::client_http_response` has run.
+    ///
+    /// Everything else is `http_get`'s: the `[native] http` declaration, public addresses only, the 10 second
+    /// deadline for the whole request (a larger body gets no more time), the refusals and the answer.
+    #[access(ClientSetup)]
+    #[game_method(client_http_get_with_limit)]
+    fn http_get_with_limit(
+        &mut self,
+        url: &str,
+        token: u64,
+        max_body_kib: u32,
+    ) -> Result<HttpTicket, HttpRefusal>;
 }

@@ -78,6 +78,8 @@ impl Game<'_> {
             .and_then(|r| r.predictions.get_mut(&pos))
         {
             p.state = state;
+            // The write that would end a client mod's ghost waits for the acknowledgement.
+            self.world.end_ghost(pos);
             return;
         }
         self.set_block(pos, state, false);
@@ -99,6 +101,27 @@ impl Game<'_> {
         for (pos, prediction) in settled {
             if let Some(r) = self.remote.as_mut() {
                 r.predictions.remove(&pos);
+                // A refused bite leaves server vitals unchanged, so there may be
+                // no SetHealth. Confirm only the bites through the state the
+                // server kept, then reapply still-pending clicks on other cakes.
+                if let Some(cake) = r.cake_prediction.as_mut()
+                    && let Some(bites) = cake.bites.remove(&pos)
+                {
+                    if let Some(last) = bites.iter().rposition(|s| s.0 as i32 == prediction.state) {
+                        for _ in 0..=last {
+                            Self::eat_cake_slice(&mut cake.confirmed);
+                        }
+                    }
+                    let mut food = cake.confirmed;
+                    for _ in cake.bites.values().flatten() {
+                        Self::eat_cake_slice(&mut food);
+                    }
+                    (r.health.1, r.health.2) = (food.food, food.saturation);
+                    if cake.bites.is_empty() {
+                        r.cake_prediction = None;
+                    }
+                    self.apply_remote_health();
+                }
             }
             if self.world.block(pos[0], pos[1], pos[2]).0 as i32 == prediction.state {
                 continue;
@@ -166,6 +189,64 @@ impl Game<'_> {
         let z = at[2].clamp(-3.0e7, 3.0e7);
         player.position = Vec3::new(x, at[1], z);
     }
+    /// `ClientHost::client_set_block`: has `state` drawn at `pos` in place of the server's block.
+    /// Nothing but the drawing changes, and nothing is sent.
+    pub(in crate::game) fn client_set_block(&mut self, pos: [i32; 3], state: BlockStateId) -> bool {
+        if self.is_logical_server()
+            || self.remote.is_none()
+            || !horizon_client::chunk::known_block_state(state.0)
+        {
+            return false;
+        }
+        let marked = self.world.targeted_ghost_at(pos);
+        let light = &self.pack.context.light;
+        let done = self
+            .world
+            .set_ghost(pos, state, |state| light.dampening(state.0));
+        if marked != self.world.targeted_ghost_at(pos) {
+            self.pick_again();
+        }
+        done
+    }
+
+    /// `ClientHost::client_reset_block`: the server's block drawn again at a ghost block.
+    pub(in crate::game) fn client_reset_block(&mut self, pos: [i32; 3]) -> bool {
+        let marked = self.world.targeted_ghost_at(pos).is_some();
+        let done = self.world.end_ghost(pos);
+        if marked {
+            self.pick_again();
+        }
+        done
+    }
+
+    /// A mod changed what the crosshair reads: a click later this tick picks again, the mob in
+    /// view too, which a block may hide.
+    fn pick_again(&mut self) {
+        self.tick_hit.set(None);
+        if self.tick_mob.take().is_none() {
+            return;
+        }
+        // As the tick picked: with the item held before its number keys.
+        let selected = std::mem::replace(&mut self.selected, self.tick_selected);
+        self.cache_tick_targets();
+        self.selected = selected;
+    }
+
+    /// `ClientHost::client_set_block_targeting`: has the local player's crosshair read the
+    /// ghost block at `pos`, or no longer.
+    pub(in crate::game) fn client_set_block_targeting(
+        &mut self,
+        pos: [i32; 3],
+        targeting: bool,
+    ) -> bool {
+        let was = self.world.targeted_ghost_at(pos).is_some();
+        let done = self.world.set_ghost_targeting(pos, targeting);
+        if done && was != targeting {
+            self.pick_again();
+        }
+        done
+    }
+
     pub(super) fn set_block_body(&mut self, pos: [i32; 3], state: i32, predicted: bool) {
         if let Some((previous, state)) = self.apply_block_write(pos, state) {
             self.client_block_written(pos, previous, state, predicted);
@@ -182,6 +263,8 @@ impl Game<'_> {
         pos: [i32; 3],
         state: i32,
     ) -> Option<(BlockStateId, BlockStateId)> {
+        // Whoever writes here, the server or the player's prediction, ends a client mod's ghost.
+        self.world.end_ghost(pos);
         // A state we don't have (a server with mods we lack) reads as air, as in its chunks.
         let state = state.max(0) as u32;
         let known = horizon_client::chunk::known_block_state(state);

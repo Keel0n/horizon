@@ -218,6 +218,10 @@ impl ItemDefaults {
         &self.entries
     }
 
+    pub(crate) fn entries_shared(&self) -> Arc<Defaults> {
+        self.entries.clone()
+    }
+
     /// Identity for caches of metadata derived from this snapshot.
     pub fn generation(&self) -> u64 {
         self.generation

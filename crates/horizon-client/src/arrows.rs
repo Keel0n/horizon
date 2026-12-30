@@ -506,6 +506,9 @@ pub struct ArrowScene<'a, 'r> {
     /// The world border's [minX, minZ, maxX, maxZ], which stops the arrow's
     /// ray (`clipIncludingBorder`); None: no border.
     pub border: Option<[f64; 4]>,
+    /// Whether an arrow that moved here from the given place leaves the level
+    /// through a portal on its way; None: the level has none.
+    pub portals: Option<&'a dyn Fn(&Projectile, Vec3) -> bool>,
 }
 /// `EntityReference.getEntity` for an owner the arrow only knows by UUID.
 pub trait OwnerLookup {
@@ -902,6 +905,7 @@ fn tick_with(
         client,
         owner_who,
         owner_boxes,
+        left_level: false,
     }
     .tick(targets, impact);
     p.stuck = st.in_ground;
@@ -959,6 +963,7 @@ pub fn finish_entity_hit(p: &mut Projectile, scene: &ArrowScene, outcome: Entity
         client: false,
         owner_who: &[],
         owner_boxes: &[],
+        left_level: false,
     };
     match outcome {
         EntityHit::Hurt | EntityHit::Refused if trident => ticker.trident_bounce(),
@@ -994,6 +999,8 @@ struct Ticker<'p, 's, 'a, 'r> {
     /// and its boxes swept for `checkLeftOwner`.
     owner_who: &'s [Who],
     owner_boxes: &'s [Aabb],
+    /// It went through a portal this tick: the rest of its tick is the other level's.
+    left_level: bool,
 }
 impl Ticker<'_, '_, '_, '_> {
     fn position(&self) -> Vec3 {
@@ -1075,6 +1082,9 @@ impl Ticker<'_, '_, '_, '_> {
                     color,
                 });
                 self.st.pickup_item = crate::items::ItemStack::new("minecraft:arrow", 1);
+                if let ProjectileKind::Arrow { effect, .. } = &mut self.p.kind {
+                    *effect = None;
+                }
             }
             return Hit::None;
         }
@@ -1129,7 +1139,7 @@ impl Ticker<'_, '_, '_, '_> {
         );
         if physics && impact {
             hit = self.step_move_and_hit(original, end, targets, impact);
-            if matches!(hit, Hit::Entity { .. }) {
+            if self.left_level || matches!(hit, Hit::Entity { .. }) {
                 return hit;
             }
         } else {
@@ -1269,6 +1279,12 @@ impl Ticker<'_, '_, '_, '_> {
         let next = best.map_or(end, |b| b.1);
         self.p.position = next;
         self.apply_effects_from_blocks(from, next);
+        // The portal it met comes before what it hit, and before this tick's drag and gravity.
+        self.left_level =
+            !self.st.removed && scene.portals.is_some_and(|leaves| leaves(self.p, from));
+        if self.left_level {
+            return Hit::None;
+        }
         if let Some((who, at, _)) = best {
             // A canceled impact ends the search, the arrow where it would have hit.
             if !impact {
@@ -1277,7 +1293,7 @@ impl Ticker<'_, '_, '_, '_> {
             // AbstractArrow.onHitEntity: past pierce level + 1 entities the
             // arrow is discarded before it hurts the next one.
             if (self.st.pierce as i8) > 0 {
-                self.st.pierced_and_killed.get_or_insert_with(Vec::new);
+                self.st.pierced_and_killed.get_or_insert_default();
                 if self.st.pierced.len() > usize::from(self.st.pierce) {
                     self.st.removed = true;
                     return Hit::None;

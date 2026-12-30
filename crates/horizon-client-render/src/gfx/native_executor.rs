@@ -8,8 +8,8 @@ use super::external::{
 };
 use super::native_pack::{NativePack, install_kept};
 use super::pack_timing::PassTiming;
-use super::prepass_tune::Key;
 use super::rt::scene::{RayScene, Traced};
+use super::tune::Key;
 
 impl ExternalPipeline for NativePack {
     fn capabilities(&self) -> Option<Capabilities> {
@@ -194,6 +194,10 @@ impl ExternalPipeline for NativePack {
 
     fn run_post(&mut self, post: WorldPost<'_>) {
         NativePack::run_post(self, post);
+    }
+
+    fn taa_source(&self) -> Option<(wgpu::TextureView, wgpu::TextureView)> {
+        NativePack::taa_source(self)
     }
 
     fn run_output(&mut self, output: WorldOutput<'_>) {

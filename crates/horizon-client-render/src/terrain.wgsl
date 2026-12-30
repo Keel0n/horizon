@@ -41,7 +41,8 @@ struct Globals {
     hdr_light: vec4<f32>,
     // What `hdr_written` reads (hdr_light.wgsl): the display's headroom, the look and debug.
     hdr_settings: vec4<f32>,
-    // The eye fog is measured from, camera-relative: zero but in a mod's world view.
+    // The view's eye, camera-relative: zero but in a mod's world view. w: how far a merged quad's
+    // corners stand out of it (`merged_position`), in blocks per block of distance from that eye.
     view_origin: vec4<f32>,
     // A mod's world view's own, zero outside one (gfx/world_views.rs's `ViewCamera`): x -1 when
     // mirrored (its screen runs right to left), else 1; y the clip-space depth its clip plane's
@@ -304,14 +305,19 @@ fn faded(code: u32, local: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>) -> bool {
     // Sixty-fourths of the fade: 1 to 63 fading in, 65 to 128 fading out.
     let step = (code - 1u) % 129u;
     let out = step >= 64u;
-    let progress = f32(select(step, step - 64u, out)) / 64.0;
+    // The fade spans half the timeline. In 1/1024 units of visibility,
+    // each step advances 32 units and the cell's start offset is exact.
+    let progress = select(step, step - 64u, out) * 32u;
     let size = exp2(f32(max((code - 1u) / 129u, 4u)));
     let cell = bitcast<vec2<u32>>(vec2<i32>(floor(local.xz / size)));
     var h = cell.x * 73856093u ^ cell.y * 19349663u;
     h = (h ^ (h >> 13u)) * 0x5bd1e995u;
-    let start = f32((h ^ (h >> 15u)) & 1023u) / 2048.0;
-    let ramp = clamp((progress - start) * 2.0, 0.0, 1.0);
-    let shown = select(ramp, 1.0 - ramp, out);
+    let start = (h ^ (h >> 15u)) & 1023u;
+    let ramp = i32(progress) - i32(start);
+    let shown = select(ramp, 1024 - ramp, out);
+    // Bayer thresholds are 32, 96, ..., 992. Outside this transition
+    // the whole cell agrees, even without clamping shown to [0, 1024].
+    if shown <= 32 || shown > 992 { return shown <= 32; }
     let n = abs(cross(dx, dy));
     var plane = local.xy;
     if n.x >= n.y && n.x >= n.z {
@@ -327,7 +333,7 @@ fn faded(code: u32, local: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>) -> bool {
     // Adreno's Vulkan compiler, build 0676.41, fails to link).
     let rows = select(0x6e4ca280u, 0x5d7f91b3u, p.y >= 2u);
     let bayer = (rows >> (((p.y & 1u) * 4u + p.x) * 4u)) & 0xfu;
-    return (f32(bayer) + 0.5) / 16.0 >= shown;
+    return i32(bayer * 64u + 32u) >= shown;
 }
 // A fading tile or section is drawn a hair toward the camera (depth is
 // reversed: nearer is larger), the newer the more, so it wins where it draws
@@ -341,6 +347,15 @@ fn fade_depth(clip: vec4<f32>, w: f32) -> vec4<f32> {
     let code = fade_code(w);
     let tile = instance_step(w) > 0.001;
     var scale = select(1.0, 1.0 - 2e-3, tile);
+    // Backing tiles can share a plane with an already visible child.
+    // Separate levels in reverse Z. Incoming fades already move forward.
+    if tile {
+        if code == 0u {
+            scale -= 8e-6 * f32(bitcast<u32>(w) & 31u);
+        } else if (code - 1u) % 129u >= 64u {
+            scale -= 8e-6 * f32((code - 1u) / 129u);
+        }
+    }
     if code != 0u && (code - 1u) % 129u < 64u {
         scale *= 1.0 + 5e-6 * f32(64u - (code - 1u) % 129u);
     } else if code != 0u && !tile {
@@ -403,7 +418,8 @@ fn instance_step(w: f32) -> f32 {
     return fract(abs(w));
 }
 fn instance_visibility(w: f32) -> f32 {
-    if w > 0.0 {
+    // Only sections store visibility. A whole tile may encode its level.
+    if w > 0.0 && w < 0.001 {
         return 1.0 - f32(bitcast<u32>(w) & 0x7fffffu) / 8388608.0;
     }
     return 1.0;
@@ -499,16 +515,42 @@ const RECORD_BASE: u32 = 0x60000000u;
 // fixed-point steps each (`mesher::TILED_UV_STEPS`).
 const TILED_UV_STEPS: f32 = 32.0;
 // A vertex's words: position bits, then UV, layer with light, colour, and greedy UV flag.
+// `outward`: a merged quad's way out of it at this corner (`merged_outward`), 0 for the rest.
 struct ArenaCorner {
     p: vec3<u32>,
     r: vec3<u32>,
     greedy_uv: bool,
+    outward: vec3<f32>,
+}
+// The way out of a merged quad at the corner `du`, `dw` along its two axes, in its own plane.
+fn merged_outward(greedy: bool, axis: u32, du: u32, dw: u32) -> vec3<f32> {
+    let on = select(0.0, 1.0, greedy);
+    let u = select(-on, on, du == 1u);
+    let w = select(-on, on, dw == 1u);
+    let a0 = axis == 0u;
+    let a1 = axis == 1u;
+    return vec3(
+        select(select(u, w, a1), 0.0, a0),
+        select(select(w, 0.0, a1), u, a0),
+        select(select(0.0, u, a1), w, a0),
+    );
+}
+// `pos` in the section at `origin`, for a merged quad moved out along `outward`. The faces beside
+// a merged quad have corners along its edge where it has none, and the raster grid rounds those
+// off the edge: without the overlap, pixels on it are in neither and show what is behind. The
+// distance is from the view's own eye, so it is the same part of a pixel in every view.
+fn merged_position(pos: vec3<f32>, outward: vec3<f32>, origin: vec3<f32>) -> vec3<f32> {
+    let eye = globals.view_origin;
+    return pos + outward * (length(pos + origin - eye.xyz) * eye.w);
+}
+fn corner_position(c: ArenaCorner, origin: vec3<f32>) -> vec3<f32> {
+    return merged_position(bitcast<vec3<f32>>(c.p), c.outward, origin);
 }
 fn arena_vertex(v: u32) -> ArenaCorner {
     let a = arena_page[v * 3u];
     let b = arena_page[v * 3u + 1u];
     let c = arena_page[v * 3u + 2u];
-    return ArenaCorner(vec3(a.x, a.y, b.x), vec3(b.y, c.x, c.y), false);
+    return ArenaCorner(vec3(a.x, a.y, b.x), vec3(b.y, c.x, c.y), false, vec3(0.0));
 }
 // Exact integer `(g * ch) / 255u` for bytes `g` and `ch` in 0..=255 without integer division.
 fn mul_div_255(g: u32, ch: u32) -> u32 {
@@ -594,7 +636,8 @@ fn packed_corner(lo: vec3<u32>, hi: vec3<u32>, corner: u32) -> ArenaCorner {
     let color = select(tinted, t, rect);
     let packed_uv = select((u << 10u) | (v << 26u), u | (v << 16u), greedy);
     return ArenaCorner(bitcast<vec3<u32>>(pos),
-        vec3(packed_uv, (hi.x & 0xffffu) | (packed_light << 16u), color), greedy);
+        vec3(packed_uv, (hi.x & 0xffffu) | (packed_light << 16u), color), greedy,
+        merged_outward(greedy, axis, du, dw));
 }
 // `packed::box_vertex`: corner `corner` of a box quad, its record's words lo and hi, its
 // second slot's lower and upper x, y, z.
@@ -627,7 +670,7 @@ fn box_corner(lo: vec3<u32>, hi: vec3<u32>, lower: vec3<u32>, upper: vec3<u32>,
             | (lo.x & 0xff000000u);
     }
     return ArenaCorner(p, vec3((u << 10u) | (v << 26u),
-        (hi.x & 0xffffu) | (packed_light << 16u), color), false);
+        (hi.x & 0xffffu) | (packed_light << 16u), color), false, vec3(0.0));
 }
 // Corner `corner` of a quad whose record at `slot` (words lo and hi) has `packed::FULL`: a
 // box quad's (`packed::BOX`), or its own vertex, word 0 slots on.
@@ -665,11 +708,14 @@ fn far_corner(lo: vec3<u32>, hi: vec3<u32>, corner: u32) -> ArenaCorner {
     } else if axis == 2u {
         pos = vec3(plane, far_v, far_u);
     }
-    // The UV is `[u, -v]` of the face counted from its corner, which is `[u0, -v1]`: every
-    // coordinate is whole, so the mesher's `floor` of the least corner is the corner itself.
-    let uv = vec2<u32>(vec2(far_u - u0, v1 - far_v) * TILED_UV_STEPS);
+    // Reflect only the texture, keeping the corner order and plane intact.
+    let mirror = (hi.z & 0x02000000u) != 0u;
+    let tex_u = select(far_u - u0, u1 - far_u, mirror && axis != 0u);
+    let tex_v = select(v1 - far_v, far_v - v0, mirror && axis == 0u);
+    let uv = vec2<u32>(vec2(tex_u, tex_v) * TILED_UV_STEPS);
     // Word 1 is the layer with the light, word 0 the colour, as a vertex holds them.
-    return ArenaCorner(bitcast<vec3<u32>>(pos), vec3(uv.x | (uv.y << 16u), lo.y, lo.x), false);
+    return ArenaCorner(bitcast<vec3<u32>>(pos), vec3(uv.x | (uv.y << 16u), lo.y, lo.x), false,
+        vec3(0.0));
 }
 // The 24-byte record of a quad, and the slot its distances count from.
 struct Record {
@@ -691,6 +737,15 @@ fn arena_three(w: u32) -> vec3<u32> {
     let odd = (w & 1u) != 0u;
     return vec3(select(a.x, a.y, odd), select(a.y, b.x, odd), select(b.x, b.y, odd));
 }
+// Tint, grey levels, UV and layer shared by the whole-face and single-corner readers.
+fn narrow_palette(w: vec3<u32>, slot: u32) -> vec4<u32> {
+    let base = 6u * ((slot & ~3u) + 4u * ((w.z >> 21u) & 0x3ffu));
+    let material = arena_three(base - 3u * ((w.x >> 24u) + 1u));
+    let gray_at = base + ((w.y >> 24u) | (((w.z >> 18u) & 7u) << 8u));
+    let grays = arena_page[gray_at >> 1u];
+    return vec4(material.x, select(grays.x, grays.y, (gray_at & 1u) != 0u),
+        material.y, material.z);
+}
 // `narrow::wide_record`: the page's `r`th 12-byte record.
 fn narrow_record(r: u32) -> Record {
     let w = arena_three(3u * r);
@@ -698,16 +753,12 @@ fn narrow_record(r: u32) -> Record {
     if (w.z & 0x80000000u) != 0u {
         return slot_record(slot + w.x);
     }
-    let base = 6u * ((slot & ~3u) + 4u * ((w.z >> 21u) & 0x3ffu));
-    let material = arena_three(base - 3u * ((w.x >> 24u) + 1u));
-    let gray_at = base + ((w.y >> 24u) | (((w.z >> 18u) & 7u) << 8u));
-    let grays = arena_page[gray_at >> 1u];
-    let lo = vec3(material.x, select(grays.x, grays.y, (gray_at & 1u) != 0u), material.y);
+    let palette = narrow_palette(w, slot);
     let hi = vec3(
-        material.z | ((w.x & 0xfffu) << 16u),
+        palette.w | ((w.x & 0xfffu) << 16u),
         ((w.x >> 12u) & 0xfffu) | ((w.y & 0xfffu) << 12u),
         ((w.y >> 12u) & 0xfffu) | ((w.z & 0x3ffffu) << 12u));
-    return Record(lo, hi, slot);
+    return Record(palette.xyz, hi, slot);
 }
 // `lod::packed::wide_record`: the page's `r`th 12-byte far record, expanded to its 24-byte form.
 fn far_narrow_record(r: u32) -> Record {
@@ -719,7 +770,8 @@ fn far_narrow_record(r: u32) -> Record {
     }
     let axis = tag >> 1u;
     let rev = tag & 1u;
-    let shift = (w.y >> 24u) & 0x1fu;
+    let shift = (w.y >> 24u) & 0xfu;
+    let mirror = (w.y >> 3u) & 0x02000000u;
     let light = ((w.y >> 12u) & 0x00f0u) | ((w.y >> 8u) & 0xf000u);
     let lo_y = (w.y & 0xffffu) | (light << 16u);
     var plane: u32;
@@ -740,7 +792,7 @@ fn far_narrow_record(r: u32) -> Record {
         du = (((w.z >> 9u) & 0xfu) + 1u) << shift;
         dv = ((w.z >> 23u) & 0x1ffu) + 1u;
     }
-    let hi_z = axis | (rev << 2u) | (du << 3u) | (dv << 14u);
+    let hi_z = axis | (rev << 2u) | (du << 3u) | (dv << 14u) | mirror;
     return Record(vec3(w.x, lo_y, plane), vec3(u0, v0, hi_z), slot);
 }
 // The record a section's compact draw vertex names (from PACKED_BASE to FAR_BASE, or from
@@ -769,7 +821,8 @@ fn record_corner(r: u32, corner: u32) -> ArenaCorner {
     let light = a.x >> 12u;
     let packed_light = ((light & 63u) << 2u) | (((light >> 6u) & 63u) << 10u);
     return ArenaCorner(bitcast<vec3<u32>>(pos),
-        vec3(z_uv.y, (material.y & 0xffffu) | (packed_light << 16u), material.x), false);
+        vec3(z_uv.y, (material.y & 0xffffu) | (packed_light << 16u), material.x), false,
+        vec3(0.0));
 }
 // A solid draw's vertex `vertex`, and the slot its block is found by (`block_slots`, 64
 // slots a block): the vertex's own, or its quad's record's. `packed`: it has a record.
@@ -777,6 +830,27 @@ struct SectionCorner {
     c: ArenaCorner,
     slot: u32,
     packed: bool,
+}
+// A direct narrow record is always a cube face. Select just this corner's
+// light, shade and UV pair and start the winding here. Passing corner zero
+// to packed_corner then needs neither the other lights nor their alpha codes.
+fn narrow_corner(w: vec3<u32>, slot: u32, corner: u32) -> ArenaCorner {
+    let palette = narrow_palette(w, slot);
+    let light = (select(w.x, w.y, corner >= 2u) >> (12u * (corner & 1u))) & 0xfffu;
+    let step = ((w.z >> 15u) + select(corner, 4u - corner, (w.z & 0x20000u) != 0u)) & 3u;
+    let orient = (w.z & 0x7fffu) | (step << 15u);
+    let uv = (palette.z & 0xffffffu) | ((palette.z >> (2u * corner)) & 0xff000000u);
+    let lo = vec3(palette.x, palette.y >> (8u * corner), uv);
+    let hi = vec3(palette.w | (light << 16u), 0u, orient << 12u);
+    return packed_corner(lo, hi, 0u);
+}
+fn slot_corner(slot: u32, corner: u32) -> SectionCorner {
+    let q = slot_record(slot);
+    // `packed::FULL`: a box quad, or the quad's four vertices.
+    if (q.hi.z & 0x80000000u) != 0u {
+        return SectionCorner(full_corner(q.slot, q.lo, q.hi, corner), q.slot, true);
+    }
+    return SectionCorner(packed_corner(q.lo, q.hi, corner), q.slot, true);
 }
 fn section_corner(vertex: u32) -> SectionCorner {
     if vertex < PACKED_BASE {
@@ -809,12 +883,16 @@ fn section_corner(vertex: u32) -> SectionCorner {
         let r = (vertex - RECORD_BASE) >> 2u;
         return SectionCorner(record_corner(r, corner), r / 3u, true);
     }
-    let q = vertex_record(vertex);
-    // `packed::FULL`: a box quad, or the quad's four vertices.
-    if (q.hi.z & 0x80000000u) != 0u {
-        return SectionCorner(full_corner(q.slot, q.lo, q.hi, corner), q.slot, true);
+    if vertex >= NARROW_BASE {
+        let r = (vertex - NARROW_BASE) >> 2u;
+        let w = arena_three(3u * r);
+        let slot = r >> 1u;
+        if (w.z & 0x80000000u) != 0u {
+            return slot_corner(slot + w.x, corner);
+        }
+        return SectionCorner(narrow_corner(w, slot, corner), slot, true);
     }
-    return SectionCorner(packed_corner(q.lo, q.hi, corner), q.slot, true);
+    return slot_corner((vertex - PACKED_BASE) >> 2u, corner);
 }
 // The colour as the vertex fetch converts a Unorm8x4 attribute, bit for bit (Apple's M1:
 // times 1/255; `unpack4x8unorm` and the correctly rounded c / 255 each differ from it for
@@ -843,7 +921,7 @@ fn corner_inputs(c: ArenaCorner) -> CornerInputs {
 }
 fn corner_vertex(c: ArenaCorner, origin: vec4<f32>) -> TerrainOut {
     let i = corner_inputs(c);
-    return terrain_vertex(i.position, terrain_uv(i.uv, origin.w), i.layer, i.color, i.light,
+    return terrain_vertex(corner_position(c, origin.xyz), terrain_uv(i.uv, origin.w), i.layer, i.color, i.light,
         origin.xyz, origin.w);
 }
 @vertex fn vs_section(@builtin(vertex_index) vertex: u32,

@@ -1,9 +1,18 @@
 use super::*;
+use crate::gamerules::{GameRules, Rule, RuleRegistry, Value};
 use horizon_core::nbt::Tag;
 use std::{
     fs,
     sync::atomic::{AtomicUsize, Ordering},
 };
+use winit::keyboard::KeyCode;
+
+fn atlas() -> HudAtlas {
+    HudAtlas::build(&horizon_assets::resource_source::ResourceSource::directory(
+        "/nonexistent/horizon-test-assets".into(),
+    ))
+    .unwrap()
+}
 
 pub(super) struct Fixture {
     root: PathBuf,
@@ -200,6 +209,7 @@ mod multiplayer_parent_navigation {
                 address: String::new(),
                 focus: 0,
                 packs: None,
+                save_error: false,
             },
             Screen::Edit {
                 index: Some(0),
@@ -207,6 +217,7 @@ mod multiplayer_parent_navigation {
                 address: String::new(),
                 focus: 0,
                 packs: None,
+                save_error: false,
             },
         ] {
             for escape in [false, true] {
@@ -1061,11 +1072,7 @@ fn offer_data_packs_with_a_feature_asks_and_the_confirm_screen_decides() {
     );
     // Back (`onAbort`): the Data Packs screen reopens with the selection
     // it had, the confirm screen is gone.
-    let atlas =
-        crate::hud::HudAtlas::build(&horizon_assets::resource_source::ResourceSource::directory(
-            (Path::new("/nonexistent/horizon-test-assets")).to_owned(),
-        ))
-        .unwrap();
+    let atlas = atlas();
     // confirm_experiments::footer_pair's Back, for a 480-wide screen
     // (COLUMN_SPACING is 10).
     let back_x = ((480.0_f32 - (150.0 * 2.0 + 10.0)) / 2.0).trunc() + 150.0 + 10.0 + 1.0;
@@ -1367,11 +1374,7 @@ fn button_middle(title: &Title, id: u8) -> (f32, f32) {
 #[test]
 fn icon_buttons_show_their_tooltip_while_hovered() {
     let f = Fixture::new();
-    let atlas =
-        crate::hud::HudAtlas::build(&horizon_assets::resource_source::ResourceSource::directory(
-            Path::new("/nonexistent/horizon-test-assets").to_path_buf(),
-        ))
-        .unwrap();
+    let atlas = atlas();
     crate::widgets::set_narrating(true);
     let mut frame = 12_067_000;
     let (none, plain) = draw_hovered(&f.title, &atlas, (0.0, 0.0), &mut frame);
@@ -1413,11 +1416,7 @@ fn icon_buttons_show_their_tooltip_while_hovered() {
 fn onboarding_common_buttons_show_their_tooltip_while_hovered() {
     let mut f = Fixture::new();
     f.title.start_onboarding();
-    let atlas =
-        crate::hud::HudAtlas::build(&horizon_assets::resource_source::ResourceSource::directory(
-            Path::new("/nonexistent/horizon-test-assets").to_path_buf(),
-        ))
-        .unwrap();
+    let atlas = atlas();
     crate::widgets::set_narrating(true);
     let mut frame = 12_067_100;
     // The first frame also wraps the message the buttons are laid out under.
@@ -1452,11 +1451,7 @@ fn world_search_hint_is_gray_and_only_shown_empty_and_unfocused() {
     let mut f = Fixture::new();
     f.world("World", "World");
     f.select();
-    let atlas =
-        crate::hud::HudAtlas::build(&horizon_assets::resource_source::ResourceSource::directory(
-            (Path::new("/nonexistent/horizon-test-assets")).to_owned(),
-        ))
-        .unwrap();
+    let atlas = atlas();
     let draw = |title: &Title| {
         let mut batch = HudBatch::scratch([480, 262]);
         title.draw(&atlas, &mut batch, (0.0, 0.0), true, &mut |_, _| {});
@@ -1496,11 +1491,7 @@ fn scrolled_world_list_draws_inside_the_list_and_drags_its_scroller() {
     f.title.release();
     f.title.drag((bar.0, 60.0), size);
     assert_eq!(f.title.scroll.get().amount, moved);
-    let atlas =
-        crate::hud::HudAtlas::build(&horizon_assets::resource_source::ResourceSource::directory(
-            (Path::new("/nonexistent/horizon-test-assets")).to_owned(),
-        ))
-        .unwrap();
+    let atlas = atlas();
     let mut batch = HudBatch::scratch([480, 262]);
     f.title
         .draw(&atlas, &mut batch, (0.0, 0.0), true, &mut |_, _| {});
@@ -1615,7 +1606,6 @@ fn create_world_tabs_follow_vanilla_and_their_choices_reach_the_action() {
 
 #[test]
 fn ctrl_digits_and_ctrl_tab_switch_the_create_world_tabs() {
-    use winit::keyboard::KeyCode;
     let mut f = Fixture::new();
     f.click("Singleplayer");
     assert!(matches!(f.title.mode, Mode::Create { .. }));
@@ -1760,7 +1750,6 @@ fn each_world_preset_writes_its_own_generator() {
 
 #[test]
 fn world_fields_edit_at_their_cursor() {
-    use winit::keyboard::KeyCode;
     let mut f = Fixture::new();
     f.world("World", "World");
     f.title.enter_singleplayer();
@@ -1796,6 +1785,7 @@ fn tab_walks_the_edit_server_screen_through_its_buttons() {
         address: "localhost".into(),
         focus: 0,
         packs: None,
+        save_error: false,
     });
     let focus = |f: &Fixture| match &f.title.mode {
         Mode::Multiplayer(Screen::Edit { focus, .. }) => (*focus, f.title.focused_button),
@@ -1832,7 +1822,6 @@ fn tab_walks_the_edit_server_screen_through_its_buttons() {
 
 #[test]
 fn server_fields_edit_at_their_cursor() {
-    use winit::keyboard::KeyCode;
     let mut f = Fixture::new();
     f.title.mode = Mode::Multiplayer(crate::multiplayer::Screen::Edit {
         index: None,
@@ -1840,6 +1829,7 @@ fn server_fields_edit_at_their_cursor() {
         address: String::new(),
         focus: 1,
         packs: None,
+        save_error: false,
     });
     f.title.type_text("localhost");
     for _ in 0..4 {
@@ -2961,10 +2951,7 @@ fn a_finished_optimization_stamps_the_level_data() {
 /// 590 px World Type label on Create World, `hi_in`'s Join Server).
 #[test]
 fn a_button_label_wider_than_its_button_stays_inside_it() {
-    let atlas = HudAtlas::build(&horizon_assets::resource_source::ResourceSource::directory(
-        (std::path::Path::new("/nonexistent/horizon-test-assets")).to_owned(),
-    ))
-    .unwrap();
+    let atlas = atlas();
     let mut b = Button {
         x: 100.0,
         y: 40.0,
@@ -3176,12 +3163,6 @@ fn labels_at(f: &Fixture) -> (f32, f32, (f32, f32)) {
 mod text_and_icon {
     use super::*;
 
-    fn atlas() -> HudAtlas {
-        HudAtlas::build(&horizon_assets::resource_source::ResourceSource::directory(
-            (std::path::Path::new("/nonexistent/horizon-test-assets")).to_owned(),
-        ))
-        .unwrap()
-    }
     fn button(label: &str, icon: Option<(&'static str, f32)>) -> Button {
         Button {
             x: 30.0,
@@ -3288,10 +3269,7 @@ mod text_and_icon {
 fn a_create_world_tab_label_wider_than_its_tab_stays_inside_it() {
     let mut f = Fixture::new();
     f.click("Singleplayer");
-    let atlas = HudAtlas::build(&horizon_assets::resource_source::ResourceSource::directory(
-        (std::path::Path::new("/nonexistent/horizon-test-assets")).to_owned(),
-    ))
-    .unwrap();
+    let atlas = atlas();
     // 90 px wide: three 20 px tabs from x = 14, too narrow for "Game".
     let mut batch = HudBatch::scratch([90, 262]);
     f.title
@@ -3364,6 +3342,7 @@ fn the_multiplayer_screens_have_their_own_ids() {
             address: String::new(),
             focus: 0,
             packs: None,
+            save_error: false,
         }
         .id(),
         "add_server"
@@ -3375,6 +3354,7 @@ fn the_multiplayer_screens_have_their_own_ids() {
             address: String::new(),
             focus: 0,
             packs: None,
+            save_error: false,
         }
         .id(),
         "edit_server"
@@ -3406,7 +3386,6 @@ fn the_multiplayer_screens_have_their_own_ids() {
 
 #[test]
 fn creation_rules_keep_injected_registry_and_selected_values() {
-    use crate::gamerules::{GameRules, Rule, RuleRegistry, Value};
     use std::sync::Arc;
     let rule = Rule {
         name: "example:enabled".into(),
@@ -3446,7 +3425,6 @@ fn creation_rules_keep_injected_registry_and_selected_values() {
 
 #[test]
 fn recreate_rules_load_saved_values_and_default_new_rules() {
-    use crate::gamerules::{GameRules, Rule, RuleRegistry, Value};
     use std::sync::Arc;
     let fixture = Fixture::new();
     let dir = fixture.root.join("world");
@@ -3481,7 +3459,6 @@ fn recreate_rules_load_saved_values_and_default_new_rules() {
 
 #[test]
 fn vanilla_creation_rules_keep_original_nbt_bytes() {
-    use crate::gamerules::{GameRules, RuleRegistry};
     let mut fixture = Fixture::new();
     fixture
         .title
@@ -3499,7 +3476,6 @@ fn vanilla_creation_rules_keep_original_nbt_bytes() {
 
 #[test]
 fn late_registry_handoff_preserves_open_creation_edits() {
-    use crate::gamerules::{Rule, RuleRegistry, Value};
     let rule = Rule {
         name: "example:enabled".into(),
         category: "example:machines".into(),
@@ -3543,12 +3519,7 @@ fn a_realms_new_world_uploads_instead_of_creating_locally() {
         focus: 0,
         options: WorldOptions::default(),
     };
-    f.title.realms_create = Some(crate::realms::CreateWorldRequest {
-        server: crate::realms::client::RealmServer::default(),
-        slot: 1,
-        kind: crate::realms::ResetKind::Empty,
-        creation: None,
-    });
+    f.title.realms_create = Some(realms_create_request());
     let action = f.title.create_or_upload();
     assert!(matches!(action, Action::None), "no local world is entered");
     assert!(f.title.realms_create.is_none());
@@ -3577,12 +3548,7 @@ fn cancelling_a_realms_new_world_returns_to_the_realm() {
         focus: 0,
         options: WorldOptions::default(),
     };
-    f.title.realms_create = Some(crate::realms::CreateWorldRequest {
-        server: crate::realms::client::RealmServer::default(),
-        slot: 1,
-        kind: crate::realms::ResetKind::Empty,
-        creation: None,
-    });
+    f.title.realms_create = Some(realms_create_request());
     f.title.cancel_create();
     let Mode::Realms(screen) = &f.title.mode else {
         panic!("the reset's Realm returns");
@@ -3718,12 +3684,7 @@ mod hidden_features {
                 enabled: false,
             },
         ]));
-        let atlas = crate::hud::HudAtlas::build(
-            &horizon_assets::resource_source::ResourceSource::directory(
-                "/nonexistent/horizon-test-assets".into(),
-            ),
-        )
-        .unwrap();
+        let atlas = atlas();
         f.title.press_rules(&atlas, (100.0, 240.0), (480.0, 262.0));
         assert!(f.title.experiments.borrow().is_none());
         assert_eq!(
@@ -4065,10 +4026,7 @@ fn optimize_refuses_a_world_whose_enabled_pack_stems_do_not_load() {
 #[test]
 fn init_children_lists_title_controls_in_order_and_removals_hide_them_until_reinit() {
     let mut f = Fixture::new();
-    let atlas = HudAtlas::build(&horizon_assets::resource_source::ResourceSource::directory(
-        std::path::Path::new("/nonexistent/horizon-test-assets").to_owned(),
-    ))
-    .unwrap();
+    let atlas = atlas();
     let probe = HudBatch::scratch([640, 480]);
     let (w, h) = (probe.width, probe.height);
 

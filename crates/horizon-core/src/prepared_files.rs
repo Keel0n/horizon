@@ -10,8 +10,9 @@
 //! A reader asks it first and falls back to the folder for what it doesn't hold
 //! (sounds, the top-level tables), and for everything when it is missing,
 //! written for another root (a resource pack's or a content mod's mirror of
-//! this one), from another preparation (its copy of `horizon-resources.json`
-//! differs), or damaged. `HORIZON_NO_DATA_FILE=1` turns it off.
+//! this one) that did not [`adopt`] it, from another preparation (its copy of `horizon-resources.json`
+//! differs), or damaged. `HORIZON_NO_DATA_FILE=1` turns it off. A mirror's folders
+//! that only link to this root's are read through it too, once [`share`] says so.
 //!
 //! Small reads go through a few cached blocks (`BLOCK`) rather than one read
 //! each: the entries are in name order, the order a start reads them in, so a
@@ -31,13 +32,16 @@ use std::{
     io::{self, BufWriter, Read, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Mutex, PoisonError, RwLock,
         atomic::{AtomicUsize, Ordering},
     },
 };
 
 /// The file, in the prepared folder's root.
 pub const FILE_NAME: &str = "horizon-data.bin";
+/// Beside a file written for another root: the canonical path of this one, which may use it
+/// ([`adopt`]). Any other folder it is linked or copied into, a mirror's say, is not that path.
+const ADOPTED: &str = "horizon-data.bin.root";
 /// The file it checks its preparation against.
 const SOURCE: &str = "horizon-resources.json";
 /// The folders it holds, with their subfolders: the resources, and the
@@ -201,6 +205,10 @@ impl PreparedFiles {
         (!names.is_empty()).then_some(names)
     }
     fn open(root: &Path) -> io::Result<Option<Self>> {
+        Self::open_as(root, fs::canonicalize(root)?.as_os_str().as_encoded_bytes())
+    }
+    /// [`PreparedFiles::open`] for a `root` whose canonical path is, or will be, `canonical`.
+    fn open_as(root: &Path, canonical: &[u8]) -> io::Result<Option<Self>> {
         let path = root.join(FILE_NAME);
         // A mirror's link to another root's file.
         if fs::symlink_metadata(&path)?.file_type().is_symlink() {
@@ -218,17 +226,34 @@ impl PreparedFiles {
         let (count, root_len, source_len, pool_len) =
             (u32_at(12) as u64, u64_at(16), u64_at(24), u64_at(32));
         let index_len = count * ENTRY as u64;
-        let index_end = HEADER as u64 + pad(root_len) + pad(source_len) + index_len + pad(pool_len);
+        // The header is attacker-controlled (a pack's or mod's mirror root):
+        // every length is checked before it sizes a read or a split, and any
+        // overflow or overrun refuses the file instead of panicking.
+        let (Some(root_pad), Some(source_pad), Some(pool_pad)) = (
+            root_len.checked_next_multiple_of(8),
+            source_len.checked_next_multiple_of(8),
+            pool_len.checked_next_multiple_of(8),
+        ) else {
+            return Ok(None);
+        };
+        let Some(index_end) = (HEADER as u64)
+            .checked_add(root_pad)
+            .and_then(|end| end.checked_add(source_pad))
+            .and_then(|end| end.checked_add(index_len))
+            .and_then(|end| end.checked_add(pool_pad))
+        else {
+            return Ok(None);
+        };
         if index_end > size {
             return Ok(None);
         }
         let mut index = vec![0; (index_end - HEADER as u64) as usize];
         file.read_exact(&mut index)?;
-        let (written_root, rest) = index.split_at(pad(root_len) as usize);
-        let (source, rest) = rest.split_at(pad(source_len) as usize);
+        let (written_root, rest) = index.split_at(root_pad as usize);
+        let (source, rest) = rest.split_at(source_pad as usize);
         let (raw_entries, pool) = rest.split_at(index_len as usize);
-        if written_root[..root_len as usize]
-            != *fs::canonicalize(root)?.as_os_str().as_encoded_bytes()
+        if (written_root[..root_len as usize] != *canonical
+            && fs::read(root.join(ADOPTED)).ok().as_deref() != Some(canonical))
             || source[..source_len as usize] != *fs::read(root.join(SOURCE))?
         {
             return Ok(None);
@@ -278,6 +303,104 @@ impl PreparedFiles {
     }
 }
 
+/// Roots whose folders link to another root's: the root, the folder, the root it links to.
+static SHARED: RwLock<Vec<(PathBuf, &'static str, PathBuf)>> = RwLock::new(Vec::new());
+
+/// Lets readers under `root`, a finished mirror of `base`, use `base`'s file for each of its
+/// folders that is a link to `base`'s own. A folder that is real in `root` holds files of its
+/// own, so it is read from the disk. Call it again when `root` was built anew.
+pub fn share(root: &Path, base: &Path) {
+    let linked = FOLDERS.into_iter().filter(|folder| {
+        let ours = fs::canonicalize(root.join(folder));
+        ours.is_ok_and(|ours| {
+            fs::canonicalize(base.join(folder)).is_ok_and(|theirs| ours == theirs)
+        })
+    });
+    let linked: Vec<_> = linked
+        .map(|folder| (root.to_owned(), folder, base.to_owned()))
+        .collect();
+    let mut shared = SHARED.write().unwrap_or_else(PoisonError::into_inner);
+    shared.retain(|(mirror, ..)| mirror != root);
+    shared.extend(linked);
+}
+
+/// The root whose file holds `rel` of `root`: the one [`share`] named for its folder, or itself.
+fn holder(root: &Path, rel: &str) -> PathBuf {
+    let shared = SHARED.read().unwrap_or_else(PoisonError::into_inner);
+    shared
+        .iter()
+        .find(|(mirror, folder, _)| Path::new(rel).starts_with(folder) && mirror == root)
+        .map_or_else(|| root.to_owned(), |(.., base)| base.clone())
+}
+
+/// Whether `root` has a file its readers can use. Unlike [`open`], keeps nothing open.
+pub fn usable(root: &Path) -> bool {
+    matches!(PreparedFiles::open(root), Ok(Some(_)))
+}
+
+/// Gives `staged`, a copy of the root `from` that will be renamed to `root`, the file of `from` by
+/// `place(from's file, staged's file)`: a hard link costs no space, as [`write`] replaces the file
+/// and nothing changes it in place. Before the rename, so that nothing reads, writes or adds to
+/// `root` meanwhile. Returns whether `root` will be able to use it; when it won't, `staged` is
+/// left without one. The file answers for the folders, so one that doesn't match them is refused:
+/// it has to hold exactly the files `staged` has, byte for byte, which `readers` threads compare.
+pub fn adopt(
+    staged: &Path,
+    root: &Path,
+    from: &Path,
+    readers: usize,
+    place: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<bool> {
+    let (shared, file, adopted) = (
+        from.join(FILE_NAME),
+        staged.join(FILE_NAME),
+        staged.join(ADOPTED),
+    );
+    // `from`'s own, copied along when it adopted its file too.
+    let _ = fs::remove_file(&adopted);
+    if !usable(from) {
+        return Ok(false);
+    }
+    let (Some(parent), Some(name)) = (root.parent(), root.file_name()) else {
+        return Ok(false);
+    };
+    let canonical = fs::canonicalize(parent)?.join(name);
+    let canonical = canonical.as_os_str().as_encoded_bytes();
+    let placed = fs::write(&adopted, canonical)
+        .and_then(|()| place(&shared, &file))
+        .and_then(|()| holds_the_files_of(staged, canonical, readers));
+    if !matches!(placed, Ok(true)) {
+        let _ = fs::remove_file(&file);
+        let _ = fs::remove_file(&adopted);
+    }
+    placed
+}
+
+/// Whether the file placed in `staged` holds exactly `staged`'s files. The placed file is read, not
+/// the one it came from, which can be replaced meanwhile: damage in it would reach every version.
+fn holds_the_files_of(staged: &Path, canonical: &[u8], readers: usize) -> io::Result<bool> {
+    let Some(files) = PreparedFiles::open_as(staged, canonical)? else {
+        return Ok(false);
+    };
+    let listed = listed(staged)?;
+    let held = files.entries.iter().map(|e| (files.name(e), e.data.1));
+    if !listed
+        .iter()
+        .map(|(name, _, len)| (name.as_str(), *len))
+        .eq(held)
+    {
+        return Ok(false);
+    }
+    for batch in listed.chunks(READ_BATCH) {
+        for ((name, ..), bytes) in batch.iter().zip(read_listed(batch, readers)?) {
+            if !matches!(files.read(name), Some(Ok(held)) if held == bytes) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 /// `root`'s file, opened once per process; `None` when it has no usable one.
 pub fn open(root: &Path) -> Option<Arc<PreparedFiles>> {
     type Opened = Vec<(PathBuf, Option<Arc<PreparedFiles>>)>;
@@ -310,7 +433,7 @@ pub fn find(path: &Path) -> Option<(Arc<PreparedFiles>, String)> {
         let rel = path.strip_prefix(root).ok()?;
         let rel = rel.to_str()?.replace(std::path::MAIN_SEPARATOR, "/");
         holds_folder(&rel).then_some(())?;
-        Some((open(root)?, rel))
+        Some((open(&holder(root, &rel))?, rel))
     })
 }
 
@@ -376,11 +499,7 @@ pub fn write_with_readers(root: &Path, readers: usize) -> io::Result<()> {
     let source = fs::read(root.join(SOURCE))?;
     let canonical = fs::canonicalize(root)?;
     let root_bytes = canonical.as_os_str().as_encoded_bytes();
-    let mut files = Vec::new();
-    for folder in FOLDERS {
-        walk(&root.join(folder), folder, &mut files)?;
-    }
-    files.sort_by(|a, b| a.0.cmp(&b.0));
+    let files = listed(root)?;
     let pool_len: usize = files.iter().map(|(n, _, _)| n.len()).sum();
     let data_start = HEADER as u64
         + pad(root_bytes.len() as u64)
@@ -428,7 +547,10 @@ pub fn write_with_readers(root: &Path, readers: usize) -> io::Result<()> {
         out.into_inner()
             .map_err(io::IntoInnerError::into_error)?
             .sync_all()?;
-        fs::rename(&tmp, root.join(FILE_NAME))
+        fs::rename(&tmp, root.join(FILE_NAME))?;
+        // It names this root itself now.
+        let _ = fs::remove_file(root.join(ADOPTED));
+        Ok(())
     })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
@@ -436,7 +558,17 @@ pub fn write_with_readers(root: &Path, readers: usize) -> io::Result<()> {
     result
 }
 
-/// How many files [`write_with_readers`] holds in memory at once.
+/// The files of `root`'s [`FOLDERS`], in name order.
+fn listed(root: &Path) -> io::Result<Vec<(String, PathBuf, u64)>> {
+    let mut files = Vec::new();
+    for folder in FOLDERS {
+        walk(&root.join(folder), folder, &mut files)?;
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(files)
+}
+
+/// How many files [`write_with_readers`] and [`adopt`] hold in memory at once.
 const READ_BATCH: usize = 512;
 
 /// `files`' bytes in their order, read on `readers` threads.
@@ -565,6 +697,158 @@ fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A crafted header whose lengths overflow or overrun the file is refused
+    /// (`Ok(None)`), never a panic: the file can come from a pack's or mod's
+    /// mirror root, so its header fields are attacker-controlled.
+    #[test]
+    fn a_crafted_header_is_refused_not_a_panic() {
+        let root = root("crafted");
+        let header = |count: u32, root_len: u64, source_len: u64, pool_len: u64| {
+            let mut bytes = Vec::with_capacity(HEADER);
+            bytes.extend_from_slice(&MAGIC);
+            bytes.extend_from_slice(&VERSION.to_le_bytes());
+            bytes.extend_from_slice(&count.to_le_bytes());
+            bytes.extend_from_slice(&root_len.to_le_bytes());
+            bytes.extend_from_slice(&source_len.to_le_bytes());
+            bytes.extend_from_slice(&pool_len.to_le_bytes());
+            bytes
+        };
+        for bytes in [
+            // The padded lengths wrap back under the file size in release.
+            header(0, 1 << 63, 1 << 63, 0),
+            // `pad` itself overflows.
+            header(0, u64::MAX, 0, 0),
+            // The entry index alone overruns the file.
+            header(u32::MAX, 0, 0, 0),
+        ] {
+            fs::write(root.join(FILE_NAME), &bytes).unwrap();
+            assert!(PreparedFiles::open_as(&root, b"crafted").unwrap().is_none());
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A second root with the same files shares the first one's file; a folder that only got
+    /// the files copied, or one from another preparation, does not.
+    #[test]
+    fn a_root_adopts_the_file_of_one_with_the_same_files() {
+        fn copy(from: &Path, to: &Path) {
+            fs::create_dir_all(to).unwrap();
+            for entry in fs::read_dir(from).unwrap().map(Result::unwrap) {
+                let target = to.join(entry.file_name());
+                if entry.path().is_dir() {
+                    copy(&entry.path(), &target);
+                } else {
+                    fs::copy(entry.path(), target).unwrap();
+                }
+            }
+        }
+        let first = root("adopt-from");
+        let second = first.with_file_name(format!("hz-prepared-adopt-to-{}", std::process::id()));
+        let mirror = first.with_file_name(format!("hz-prepared-adopt-mi-{}", std::process::id()));
+        for dir in [&second, &mirror] {
+            let _ = fs::remove_dir_all(dir);
+        }
+        copy(&first, &second);
+        let link = |from: &Path, to: &Path| fs::hard_link(from, to);
+        let staged = first.with_file_name(format!("hz-prepared-adopt-st-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&staged);
+        let adopt = |from: &Path| {
+            let _ = fs::remove_dir_all(&staged);
+            fs::rename(&second, &staged).unwrap();
+            let adopted = adopt(&staged, &second, from, 2, link).unwrap();
+            assert_eq!(staged.join(FILE_NAME).exists(), adopted);
+            assert_eq!(staged.join(ADOPTED).exists(), adopted);
+            assert!(!usable(&staged), "it is for the folder it gets renamed to");
+            fs::rename(&staged, &second).unwrap();
+            adopted
+        };
+        assert!(!adopt(&first), "nothing to share");
+        write(&first).unwrap();
+
+        // The folder got a file, or another version of one, that the data file doesn't have.
+        let added = second.join("data/minecraft/recipe/added.json");
+        fs::write(&added, "{}").unwrap();
+        assert!(!adopt(&first), "a file it lacks");
+        fs::remove_file(&added).unwrap();
+        let logs = "data/minecraft/tags/item/logs.json";
+        fs::write(second.join(logs), "[1]").unwrap();
+        assert!(!adopt(&first), "a file of another size");
+        fs::write(second.join(logs), "[1,2,3]").unwrap();
+        // One byte of the data file's last entry is wrong; its index and the folders are fine.
+        let mut damaged = fs::read(first.join(FILE_NAME)).unwrap();
+        *damaged.last_mut().unwrap() ^= 1;
+        fs::write(first.join(FILE_NAME), &damaged).unwrap();
+        assert!(usable(&first), "nothing else notices");
+        assert!(!adopt(&first), "a file of another content");
+        write(&first).unwrap();
+
+        assert!(adopt(&first));
+        assert!(usable(&second));
+
+        // Read through the shared file: the folder's own copy is gone.
+        let recipe = "data/minecraft/recipe/stick.json";
+        fs::remove_file(second.join(recipe)).unwrap();
+        assert_eq!(read(&second.join(recipe)).unwrap(), b"{\"stick\":1}");
+
+        // Another folder with the same files, `ADOPTED` included, is not the root it names.
+        copy(&second, &mirror);
+        assert!(!usable(&mirror));
+        // Writing puts a file of its own there and leaves the first root's alone.
+        let shared = fs::read(first.join(FILE_NAME)).unwrap();
+        write(&mirror).unwrap();
+        assert!(usable(&mirror) && !mirror.join(ADOPTED).exists());
+        assert_eq!(fs::read(first.join(FILE_NAME)).unwrap(), shared);
+
+        // Another preparation refuses it and keeps neither file.
+        fs::remove_file(mirror.join(FILE_NAME)).unwrap();
+        fs::write(mirror.join(SOURCE), "{\"client_sha256\":\"b\"}").unwrap();
+        assert!(!super::adopt(&mirror, &mirror, &first, 1, link).unwrap());
+        assert!(!mirror.join(FILE_NAME).exists() && !mirror.join(ADOPTED).exists());
+
+        // The first root can go while the second's file is open.
+        let open = PreparedFiles::open(&second).unwrap().unwrap();
+        fs::remove_dir_all(&first).unwrap();
+        assert!(!first.exists());
+        assert_eq!(open.read(recipe).unwrap().unwrap(), b"{\"stick\":1}");
+        drop(open);
+        for dir in [&second, &mirror] {
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// The first root's file is replaced by a damaged one just as it is placed: the placed one is
+    /// checked, so the version goes without it and reads its own files.
+    #[test]
+    fn a_file_swapped_while_it_is_placed_is_refused() {
+        let (from, staged, to) = (root("swap-from"), root("swap-staged"), root("swap-to"));
+        fs::remove_dir_all(&to).unwrap();
+        write(&from).unwrap();
+        let mut damaged = fs::read(from.join(FILE_NAME)).unwrap();
+        *damaged.last_mut().unwrap() ^= 1;
+        let adopted = adopt(&staged, &to, &from, 2, |shared, file| {
+            let new = shared.with_extension("new");
+            fs::write(&new, &damaged)?;
+            fs::rename(&new, shared)?;
+            fs::hard_link(shared, file)
+        });
+        assert!(usable(&from), "nothing else notices");
+        assert!(!adopted.unwrap());
+        assert!(!staged.join(FILE_NAME).exists() && !staged.join(ADOPTED).exists());
+        fs::rename(&staged, &to).unwrap();
+        for name in [
+            "data/minecraft/recipe/stick.json",
+            "data/minecraft/tags/item/logs.json",
+        ] {
+            assert_eq!(
+                read(&to.join(name)).unwrap(),
+                fs::read(to.join(name)).unwrap()
+            );
+        }
+        for dir in [&from, &to] {
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
 
     /// A prepared root with a few files, as `horizon-prepare` leaves it.
     fn root(tag: &str) -> PathBuf {
@@ -774,6 +1058,21 @@ mod tests {
         }
         let _ = fs::remove_dir_all(&mirror);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A folder a mirror holds itself is read from the disk. The client's content root tests
+    /// have one that links to the base's.
+    #[test]
+    fn a_mirror_shares_no_file_for_a_folder_of_its_own() {
+        let base = root("share-base");
+        write(&base).unwrap();
+        let mirror = root("share-mirror");
+        let stick = mirror.join("data/minecraft/recipe/stick.json");
+        fs::write(&stick, b"the mod's").unwrap();
+        share(&mirror, &base);
+        assert_eq!(read(&stick).unwrap(), b"the mod's");
+        let _ = fs::remove_dir_all(&mirror);
+        let _ = fs::remove_dir_all(&base);
     }
 
     /// A folder's files come from the file, without the disk: one added since

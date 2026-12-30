@@ -251,6 +251,14 @@ impl Game<'_> {
         let mut out = Vec::new();
         let mut runs = Vec::new();
         self.native_shaders.hand_materials.borrow_mut().clear();
+        self.hand_shading.clear();
+        // Where the hand a mod's pipeline shades starts, and its slot.
+        let mut shading: Option<(usize, u32)> = None;
+        let shaded = |from: &mut Option<(usize, u32)>, out: &[Vertex]| {
+            from.take()
+                .filter(|&(start, _)| out.len() > start)
+                .map(|(start, slot)| (start as u32..out.len() as u32, slot))
+        };
         // F1 hides both; a native HUD mode may keep the hands visible. The
         // replay player's hands remain visible in first person.
         if !self.ui.hands_drawn(
@@ -301,6 +309,7 @@ impl Game<'_> {
         // Only the picture changes: the clicks and what they send stay 26.3's.
         let legacy_block = self.legacy_sword_blocking(items[0].as_ref(), items[1].as_ref());
         for (i, (hand, item)) in Hand::BOTH.into_iter().zip(items).enumerate() {
+            self.hand_shading.extend(shaded(&mut shading, &out));
             if !shown[i] {
                 continue;
             }
@@ -338,10 +347,13 @@ impl Game<'_> {
                 scale: 1.0,
             };
             // RenderHandEvent: the mods pose the hand, draw in it or leave vanilla's out.
-            if snapshot.is_some()
-                && self.render_hand_cancelled(&mut render, to_world, packed, &mut out, &mut runs)
-            {
-                continue;
+            if snapshot.is_some() {
+                let (canceled, shade) =
+                    self.render_hand_cancelled(&mut render, to_world, packed, &mut out, &mut runs);
+                if canceled {
+                    continue;
+                }
+                shading = shade.map(|slot| (out.len(), slot));
             }
             // No mod moved the hand (always so without one): no matrices to build.
             let [x, y, z] = render.translation;
@@ -352,6 +364,10 @@ impl Game<'_> {
             } else {
                 to_world * native_hooks::hand_pose_matrix(pose)
             };
+            // SwingAnimationType.NONE: the hand stays where it is.
+            let none = (self.swing.current).is_some_and(|c| c.animation.kind == 0);
+            let progress = attack;
+            let attack = if none { 0.0 } else { attack };
             // The main hand on its arm, the off hand on the other one.
             let left = self.settings.main_hand_left != (hand == Hand::Off);
             // A Legacy sword held up hides the off hand's shield.
@@ -440,8 +456,9 @@ impl Game<'_> {
                     ItemPose::Crossbow {
                         ticks_used: (using && !charged).then_some(ticks_used),
                         charge_duration: owner.crossbow_charge_duration as f32,
-                        // Only the main hand turns a charged crossbow aside.
-                        charged: charged && hand == Hand::Main,
+                        // Only the main hand turns a charged crossbow aside, and only while
+                        // nothing swings, whatever the swing's type.
+                        charged: charged && hand == Hand::Main && progress < 0.001,
                     }
                 }
                 Some(ItemUseState::Other(UseAnimation::Trident)) => {
@@ -494,7 +511,21 @@ impl Game<'_> {
             } else {
                 horizon_client::cit::Hand::Main
             };
-            let state = self.resolve_item_in_hand(&stack, context, Some(&owner), seed, cit_hand);
+            let cached = self.static_item_for_draw(&stack, context);
+            let resolved;
+            let (state, hdr) = if let Some((model, hdr)) = &cached {
+                (&model.state, *hdr)
+            } else {
+                resolved = self.resolve_item_uncached_into(
+                    &stack,
+                    context,
+                    Some(&owner),
+                    seed,
+                    cit_hand,
+                    Vec::new(),
+                );
+                (&resolved, (resolved.hdr_tier, resolved.hdr_light))
+            };
             // Combat feel Legacy: 1.8.9's pose for a flat item drawn with vanilla's display.
             if self.pvp_legacy_look()
                 && !state.layers.is_empty()
@@ -519,13 +550,15 @@ impl Game<'_> {
                 eye[1].floor() as i32,
                 eye[2].floor() as i32,
             );
-            self.submit_item_world(
-                &state,
+            self.submit_item_world_hdr(
+                state,
+                hdr,
                 m,
                 block_entity_render::vertex_light(light),
                 &mut out,
             );
         }
+        self.hand_shading.extend(shaded(&mut shading, &out));
         // The hand has its own submit storage, which never uses improved
         // transparency (`LevelRenderer` alone calls `setUseImprovedTransparency`):
         // a held player head stays classic.
@@ -716,27 +749,32 @@ impl Game<'_> {
         out: &mut Vec<Vertex>,
     ) {
         for m in &self.mobs {
-            // Blaze.isOnFire: a charged blaze burns.
-            let blazing = m.species() == horizon_client::mobs::Species::Blaze && m.extra.flag;
-            if (m.is_on_fire() || blazing) && !m.removed {
-                let at = m.previous.lerp(m.position, alpha);
+            if m.is_on_fire_by_type() && !m.removed {
+                let frame = m.render_pose(alpha as f32);
+                let at = frame.feet;
+                let origin = frame.origin(camera).to_array();
+                let (width, height, _) = m.dims();
+                let (width, height) = (width as f32, height as f32);
                 if !fire_view.is_none_or(|view| {
                     horizon_client::fire_render::in_view(
                         view,
-                        camera,
-                        [at.x, at.y, at.z],
-                        m.width(),
-                        m.height(),
+                        glam::DVec3::ZERO,
+                        origin,
+                        width,
+                        height,
                     )
                 }) {
                     continue;
                 }
+                if self.entity_flames_hidden(m.id, &m.kind.id) {
+                    continue;
+                }
                 self.mark_entity(out.len(), &m.kind.id);
                 horizon_client::fire_render::flames(
-                    [at.x, at.y, at.z],
-                    m.width(),
-                    m.height(),
-                    camera,
+                    origin,
+                    width,
+                    height,
+                    glam::DVec3::ZERO,
                     fire_yaw,
                     &self.gui.atlas.sprites,
                     self.world.light(
@@ -775,7 +813,8 @@ impl Game<'_> {
                     p.dimensions.width,
                     p.dimensions.height,
                 )
-            }) {
+            }) && !self.own_flames_hidden()
+            {
                 horizon_client::fire_render::flames(
                     [feet.x, feet.y, feet.z],
                     p.dimensions.width,
@@ -913,6 +952,52 @@ mod crack_sprite_tests {
 }
 
 #[cfg(test)]
+mod none_swing_tests {
+    use super::*;
+    use horizon_client::first_person::{SwingAnimation, SwingDescription, SwingState};
+
+    /// `SwingAnimationType.NONE` moves neither the hand nor the item. A charged crossbow is turned
+    /// aside only while nothing swings, and there this swing counts like any other.
+    #[test]
+    #[ignore = "daily"]
+    fn a_none_swing_only_straightens_a_charged_crossbow() {
+        super::super::native_entity_refs::tests::with_client_game(|game| {
+            super::legacy_block_tests::setup_sword_player(game);
+            let mut moves = |stack: ItemStack| {
+                game.inventory[0] = Some(stack.clone());
+                game.visible_hands[0] = (0, Some(stack));
+                let none = SwingDescription {
+                    hand: Hand::Main,
+                    animation: SwingAnimation {
+                        kind: 0,
+                        duration: 6,
+                    },
+                    duration_ticks: 6,
+                };
+                let halfway = SwingState {
+                    current: Some(none),
+                    ticks: 4,
+                    old_animation: 0.5,
+                    animation: 0.5,
+                };
+                let [rest, swung] = [SwingState::default(), halfway].map(|swing| {
+                    game.swing = swing;
+                    let (vertices, _) = game.hand_geometry(0.0);
+                    vertices.iter().map(|v| v.pos).collect::<Vec<_>>()
+                });
+                assert!(!rest.is_empty());
+                rest != swung
+            };
+            assert!(!moves(ItemStack::new("minecraft:iron_sword", 1)));
+            let mut crossbow = ItemStack::new("minecraft:crossbow", 1);
+            let arrow = ItemStack::new("minecraft:arrow", 1);
+            crossbow.data_mut().charged.push(arrow);
+            assert!(moves(crossbow));
+        });
+    }
+}
+
+#[cfg(test)]
 mod legacy_block_tests {
     use super::*;
     use horizon_client::mobs::anim;
@@ -931,7 +1016,7 @@ mod legacy_block_tests {
         }
     }
 
-    fn setup_sword_player(game: &mut Game<'_>) {
+    pub(super) fn setup_sword_player(game: &mut Game<'_>) {
         game.world.chunks.insert(
             (0, 0),
             std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),

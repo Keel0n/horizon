@@ -40,7 +40,11 @@ fn item(stack: &mod_api::ItemStack) -> String {
 #[mod_api::__subscriptions]
 impl Hooks for Probe {
     fn register(&self, r: &mut dyn Registrar, _: &RegistrationContext) {
-        for item in ["minecraft:iron_sword", "minecraft:stick"] {
+        for item in [
+            "minecraft:iron_sword",
+            "minecraft:stick",
+            "minecraft:iron_spear",
+        ] {
             let key = r.item_key(item);
             r.item_part(key, self.clone());
         }
@@ -247,5 +251,61 @@ fn a_part_keeps_the_swing_from_starting() {
             assert_eq!(game.swings_started, 1);
             assert_eq!(probe.0.lock().unwrap().swings.len(), 2);
         });
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn spear_stab_delivers_hurt_enemy_to_the_equipped_part() {
+    let probe = Probe::default();
+    with_probe(&probe, || {
+        with_game(|game| {
+            game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)).unwrap());
+            game.inventory[game.selected] = Some(ItemStack::new("minecraft:iron_spear", 1));
+            game.attack_ticks = 100;
+            let id = game
+                .spawn_mob("minecraft:zombie", [0.5, 64.0, 3.5], true, SpawnSite::Raw)
+                .unwrap();
+            let index = game.mobs.iter().position(|m| m.id == id).unwrap();
+            assert!(game.stab_mob(index, 3.0, true, true, false, Hand::Main));
+            assert_eq!(
+                probe.0.lock().unwrap().hits,
+                [(id, "minecraft:zombie".to_owned())]
+            );
+        });
+    });
+}
+
+/// `handleAttack` swings no arm, `handlePunch` does: a tick that ends between a guest's two
+/// packets leaves the swing the way the stack says.
+#[test]
+#[ignore = "daily"]
+fn a_guests_blow_swings_with_its_punch() {
+    use horizon_protocol::packets::{Empty, play, play::Serverbound as S};
+    with_guests(|game| {
+        let zombie = game
+            .spawn_mob("minecraft:zombie", [3.5, 64.0, 6.5], true, SpawnSite::Raw)
+            .unwrap();
+        let full = health(game, zombie);
+        let mut stick = ItemStack::new("minecraft:stick", 1);
+        let stab = serde_json::json!({"type": "stab", "duration": 17});
+        let stab = horizon_core::json_nbt::json_to_tag(&stab).unwrap();
+        stick
+            .data_mut()
+            .set_other("minecraft:attack_animation", Some(stab));
+        let hub = &mut game.lan.as_mut().unwrap().hub;
+        hub.update_guest(12, |guest| {
+            guest.loaded = true;
+            guest.inventory[guest.selected] = Some(stick);
+        })
+        .unwrap();
+
+        game.lan_guest_packet(12, S::Attack(play::Attack { id: zombie as i32 }));
+        assert!(health(game, zombie) < full);
+        game.lan_swings();
+        game.lan_guest_packet(12, S::Punch(Empty));
+        let swing = game.as_guest(12, |game| game.swing.current).unwrap();
+        let animation = swing.unwrap().animation;
+        assert_eq!((animation.kind, animation.duration), (2, 17));
     });
 }

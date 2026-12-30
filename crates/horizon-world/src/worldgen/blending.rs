@@ -411,12 +411,25 @@ pub trait OldWorld: Send + Sync {
     fn is_old_chunk(&self, x: i32, z: i32) -> bool {
         self.is_old_chunk_around(ChunkPos::new(x, z), 0)
     }
+    /// Optional read-ahead for a batch of structure candidates. Only storage
+    /// metadata may be fetched. The search still decides in placement order.
+    fn prefetch_old_chunks(&self, _chunks: &mut [ChunkPos]) {}
+    /// False only when saved metadata rules out all requested starts.
+    fn may_have_saved_start(&self, _x: i32, _z: i32, _names: &[String]) -> bool {
+        true
+    }
     /// The blending data of the old chunk at `x, z`, its border columns
     /// calculated, or None for a chunk that is not old.
     fn blending(&self, x: i32, z: i32) -> Option<Arc<BlendingData>>;
     /// The biomes an old chunk keeps (what the chunk stores, not what the
     /// generator would make there), which its neighbours' surfaces read.
     fn old_biomes(&self, x: i32, z: i32) -> Option<Arc<super::biome_chunk::BiomeChunk<BiomeId>>>;
+    /// The noise biomes saved in an old chunk whose upgrade has yet to sample those below y 0,
+    /// by section; `None` for one the generator doesn't know. A chunk with no upgrade to do
+    /// keeps none.
+    fn upgrading_biomes(&self, _x: i32, _z: i32) -> Option<Vec<[Option<BiomeId>; 64]>> {
+        None
+    }
     /// The structure starts an old chunk saved (`structures.starts`): each
     /// structure's name and the union of its pieces' bounding boxes
     /// (`[min x, min y, min z, max x, max y, max z]`). What the chunk saved

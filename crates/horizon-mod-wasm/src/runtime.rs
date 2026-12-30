@@ -705,6 +705,14 @@ pub struct WasmMod {
     hook: TypedFunc<u32, u64>,
     pub subscribed: &'static [Option<HookId>],
     pub(crate) listeners: &'static [mod_api::Listener],
+    resources: ModuleResources,
+}
+
+#[derive(Clone)]
+struct ModuleResources {
+    /// Also available to a proxy before it borrows the group's store so it
+    /// can lend only the host that this revision received.
+    revision: u32,
     released: Arc<Releases<Id>>,
     prepared_releases: Arc<Releases<(u32, u32)>>,
     prepared: Arc<Mutex<crate::prepared::Slots>>,
@@ -716,6 +724,13 @@ pub struct WasmMod {
     /// The mod's exports the game has since changed: never called.
     changed: Arc<ChangedExports>,
 }
+
+impl ModuleResources {
+    fn slots(&self) -> std::sync::MutexGuard<'_, crate::prepared::Slots> {
+        self.prepared.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
 /// The exports of a mod built against an earlier API that the game has since changed.
 #[derive(Default)]
 struct ChangedExports {
@@ -731,17 +746,15 @@ pub(crate) struct WeakWasmMod {
     hook: TypedFunc<u32, u64>,
     subscribed: &'static [Option<HookId>],
     pub(crate) listeners: &'static [mod_api::Listener],
-    released: Arc<Releases<Id>>,
-    prepared_releases: Arc<Releases<(u32, u32)>>,
-    prepared: Arc<Mutex<crate::prepared::Slots>>,
-    prepared_entries: Arc<std::collections::HashMap<u32, TypedFunc<(), u64>>>,
-    subscriptions: Arc<Mutex<std::collections::HashMap<(Id, u32), &'static [Option<HookId>]>>>,
-    missing: Arc<[u32]>,
-    changed: Arc<ChangedExports>,
+    resources: ModuleResources,
 }
 impl WeakWasmMod {
+    pub(crate) fn wire_revision(&self) -> u32 {
+        self.resources.revision
+    }
+
     pub(crate) fn equip_instance(&self) -> usize {
-        Arc::as_ptr(&self.prepared) as usize
+        Arc::as_ptr(&self.resources.prepared) as usize
     }
     pub(crate) fn prepare(&self, bytes: &[u8]) -> Option<(u32, u32)> {
         if self
@@ -752,18 +765,14 @@ impl WeakWasmMod {
             note("its group has stopped or was unloaded".into());
             return None;
         }
-        if self.prepared_entries.len() != 3 {
+        if self.resources.prepared_entries.len() != 3 {
             note(
                 "can_equip requires prepare_can_equip, ask_can_equip and release_can_equip exports"
                     .into(),
             );
             return None;
         }
-        let token = self
-            .prepared
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .prepare()?;
+        let token = self.resources.slots().prepare()?;
         struct Pending<'a> {
             module: &'a WeakWasmMod,
             token: (u32, u32),
@@ -804,7 +813,7 @@ impl WeakWasmMod {
             Ok(CallOutcome::Answered(())) => {}
             Err(_) => {
                 // The guest never received the preparation.
-                let mut slots = self.prepared.lock().unwrap_or_else(|e| e.into_inner());
+                let mut slots = self.resources.slots();
                 slots.release(token.0, token.1);
                 slots.finish_release(token.0);
                 pending.committed = true;
@@ -819,18 +828,10 @@ impl WeakWasmMod {
         self.running
             .upgrade()
             .is_some_and(|r| !r.poisoned.load(Ordering::Relaxed))
-            && self
-                .prepared
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .check(slot, generation)
+            && self.resources.slots().check(slot, generation)
     }
     pub(crate) fn release(&self, slot: u32, generation: u32) {
-        let released = self
-            .prepared
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .release(slot, generation);
+        let released = self.resources.slots().release(slot, generation);
         if !released {
             return;
         }
@@ -852,8 +853,8 @@ impl WeakWasmMod {
             },
             |r| r.take::<()>(),
         ) {
-            Ok(CallOutcome::Answered(())) => module.finish_prepared_release(slot),
-            Err(_) => self.prepared_releases.push((slot, generation)),
+            Ok(CallOutcome::Answered(())) => module.resources.slots().finish_release(slot),
+            Err(_) => self.resources.prepared_releases.push((slot, generation)),
             Ok(CallOutcome::Failed(_) | CallOutcome::Undecodable(_)) => module.disable(),
         }
     }
@@ -900,13 +901,7 @@ impl WeakWasmMod {
             hook: self.hook.clone(),
             subscribed: self.subscribed,
             listeners: self.listeners,
-            released: self.released.clone(),
-            prepared_releases: self.prepared_releases.clone(),
-            prepared: self.prepared.clone(),
-            prepared_entries: self.prepared_entries.clone(),
-            subscriptions: self.subscriptions.clone(),
-            missing: self.missing.clone(),
-            changed: self.changed.clone(),
+            resources: self.resources.clone(),
         })
     }
 }
@@ -934,6 +929,7 @@ impl WasmHandler {
     pub fn subscriptions(&self, owner: &'static str, export_id: u32) -> &'static [Option<HookId>] {
         if let Some(value) = self
             .module
+            .resources
             .subscriptions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -960,8 +956,10 @@ impl WasmHandler {
             note(call);
             return &[];
         }
-        let value = crate::boundary::subscriptions_of(owner, names);
+        let value =
+            crate::published_hooks::subscriptions(owner, names, self.module.wire_revision());
         self.module
+            .resources
             .subscriptions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -972,11 +970,12 @@ impl WasmHandler {
 impl Drop for WasmHandler {
     fn drop(&mut self) {
         self.module
+            .resources
             .subscriptions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|(id, _), _| *id != self.index);
-        self.module.released.push(self.index);
+        self.module.resources.released.push(self.index);
     }
 }
 
@@ -1189,6 +1188,10 @@ fn host_reply(mut caller: Caller<'_, State>, ptr: u32) -> wasmtime::Result<()> {
 }
 
 impl WasmMod {
+    pub(crate) fn wire_revision(&self) -> u32 {
+        self.resources.revision
+    }
+
     pub(crate) fn check_prepared_hooks(&self, hooks: &[Option<HookId>]) -> Result<(), String> {
         // Asking a handler for its subscriptions can stop the mod (`refuse_changed`).
         if self.is_stopped() {
@@ -1204,7 +1207,7 @@ impl WasmMod {
                 continue;
             }
             for (name, id) in entries {
-                if !self.prepared_entries.contains_key(id) {
+                if !self.resources.prepared_entries.contains_key(id) {
                     return Err(format!(
                         "{hook} requires prepared wasm export {name}; no fallback is available"
                     ));
@@ -1221,13 +1224,7 @@ impl WasmMod {
             hook: self.hook.clone(),
             subscribed: self.subscribed,
             listeners: self.listeners,
-            released: self.released.clone(),
-            prepared_releases: self.prepared_releases.clone(),
-            prepared: self.prepared.clone(),
-            prepared_entries: self.prepared_entries.clone(),
-            subscriptions: self.subscriptions.clone(),
-            missing: self.missing.clone(),
-            changed: self.changed.clone(),
+            resources: self.resources.clone(),
         }
     }
     /// Why the game does not call export `id`, which it changed since the mod was built. A trait
@@ -1254,7 +1251,7 @@ impl WasmMod {
         names
             .iter()
             .map(|name| format!("{owner}::{name}"))
-            .find(|key| self.changed.keys.contains(key))
+            .find(|key| self.resources.changed.keys.contains(key))
     }
     /// Stops the mod when a handler of its subscribes to a method the game has changed, and says
     /// which: skipping the method instead would run the rest of the handler without it.
@@ -1474,6 +1471,7 @@ impl WasmMod {
             }
             exports.push((name, input, hook, Arc::new(prepared_entries), older));
         }
+        let revision = group.store.data().revision;
         let lending = group.store.data().lending.clone();
         let running = Arc::new(Running {
             lending,
@@ -1497,16 +1495,19 @@ impl WasmMod {
                 hook,
                 subscribed: &[],
                 listeners: &[],
-                released: Arc::default(),
-                prepared_releases: Arc::default(),
-                prepared: Arc::default(),
-                prepared_entries,
-                subscriptions: Arc::default(),
-                missing: older.missing.into(),
-                changed: Arc::new(ChangedExports {
-                    ids: older.changed,
-                    keys: older.changed_keys,
-                }),
+                resources: ModuleResources {
+                    revision,
+                    released: Arc::default(),
+                    prepared_releases: Arc::default(),
+                    prepared: Arc::default(),
+                    prepared_entries,
+                    subscriptions: Arc::default(),
+                    missing: older.missing.into(),
+                    changed: Arc::new(ChangedExports {
+                        ids: older.changed,
+                        keys: older.changed_keys,
+                    }),
+                },
             })
             .collect())
     }
@@ -1585,7 +1586,7 @@ impl WasmMod {
             note(why.clone());
             return Ok(CallOutcome::Failed(why));
         }
-        if self.changed.ids.binary_search(&id).is_ok() {
+        if self.resources.changed.ids.binary_search(&id).is_ok() {
             return Ok(CallOutcome::Failed(self.changed_export(id)));
         }
         let key = Arc::as_ptr(&self.running) as usize;
@@ -1733,7 +1734,7 @@ impl WasmMod {
         let epoch_guard = EPOCH_TICKER.enter();
         let result = (|| -> Result<R, CallError> {
             if top {
-                for (slot, generation) in self.prepared_releases.take() {
+                for (slot, generation) in self.resources.prepared_releases.take() {
                     w.clear();
                     w.put(&slot);
                     w.put(&generation);
@@ -1749,13 +1750,13 @@ impl WasmMod {
                                 .context("deferred prepared release"),
                         ));
                     }
-                    self.finish_prepared_release(slot);
+                    self.resources.slots().finish_release(slot);
                 }
             }
             // Deferred releases have the same empty frame as a direct release.
             let frame = frame.for_revision(store.data().revision);
             *store.data_mut().cx.frames.last_mut().unwrap() = frame;
-            let released = self.released.take();
+            let released = self.resources.released.take();
             if !released.is_empty() {
                 w.clear();
                 w.put(&released);
@@ -1800,8 +1801,8 @@ impl WasmMod {
             _ => None,
         };
         // An export added after the mod was built: the mod has none, which is no failure.
-        let absent =
-            matches!(result, Err(CallError::Refused(_))) && self.missing.binary_search(&id).is_ok();
+        let absent = matches!(result, Err(CallError::Refused(_)))
+            && self.resources.missing.binary_search(&id).is_ok();
         if absent {
             drop(panic_stop);
             drop(resources);
@@ -1857,12 +1858,6 @@ impl WasmMod {
             }
         }
     }
-    fn finish_prepared_release(&self, slot: u32) {
-        self.prepared
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .finish_release(slot);
-    }
 
     fn invoke(
         &self,
@@ -1888,7 +1883,7 @@ impl WasmMod {
             .map_err(|e| CallError::Fault(e.into()))?;
         #[cfg(feature = "test-copy-probe")]
         crate::copy_probe::record(true, input.bytes().len());
-        let result = if let Some(entry) = self.prepared_entries.get(&id) {
+        let result = if let Some(entry) = self.resources.prepared_entries.get(&id) {
             entry.call(&mut *store, ()).map_err(CallError::Fault)?
         } else {
             self.hook.call(&mut *store, id).map_err(CallError::Fault)?

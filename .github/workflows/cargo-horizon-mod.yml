@@ -37,7 +37,7 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.plan.outputs.platforms) }}
     # A pull request's own copy of tools/horizon_mod_binstall.py writes the matrix, so it doesn't choose the runner.
-    runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-22.04' || matrix.os }}
+    runs-on: ${{ github.event_name == 'pull_request' && 'blacksmith-16vcpu-ubuntu-2204' || matrix.os }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

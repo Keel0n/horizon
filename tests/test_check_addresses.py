@@ -34,11 +34,45 @@ class HostsTests(unittest.TestCase):
         self.assertEqual(check_addresses.hosts("wss://user:pw@relay.playhorizon.dev:443/x"),
                          ["relay.playhorizon.dev"])
 
+    def test_query_and_fragment_do_not_extend_url_userinfo(self):
+        host = "relay.playhorizon.dev"
+        cases = (
+            (f"https://{host}?email=someone@example.com", host),
+            (f"https://{host}#profile=someone@example.com", host),
+            (f"https://example.com?email=someone@{host}", None),
+            (f"wss://user:p%3F%23@{host}:443/path", host),
+            (f"https://{host}/path?email=someone@example.com", host),
+            (f"https://{host}", host),
+            ("https://example.com", None),
+            (f"/path?email=someone@{host}", None),
+            (f"{host}/path", host),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tools").mkdir()
+            (root / "tools/layers.json").write_text('{"crates": {}}')
+            (root / "tools/addresses.json").write_text('{"allowed": []}')
+            source = root / "crates/a/src/lib.rs"
+            source.parent.mkdir(parents=True)
+            with mock.patch.object(check_addresses, "ROOT", root):
+                for url, expected_host in cases:
+                    with self.subTest(url=url):
+                        source.write_text(f"pub const URL: &str = {json.dumps(url)};\n")
+                        found = check_addresses.scan()
+                        with mock.patch("sys.stdout", new_callable=io.StringIO):
+                            result = check_addresses.main([])
+                        expected = {("crates/a/src/lib.rs", expected_host)} if expected_host else set()
+                        self.assertEqual((found, result), (expected, int(bool(expected))))
+
     def test_text_translation_keys_and_placeholders_are_not_hosts(self):
         for text in ["Download it at playhorizon.dev, then press Play.", "options.online", "mco.info",
                      "https://example.com/a", "https://foo.test", "http://127.0.0.1:8080", "http://192.168.1.1/",
                      "https://map.example.net", "http://192.0.2.7:8100", "vertex.xyz * 2.0"]:
             self.assertEqual(check_addresses.hosts(text), [], text)
+
+    def test_a_real_domain_that_contains_example_is_not_a_placeholder(self):
+        self.assertEqual(check_addresses.hosts("https://x.example.evil.com/"), ["x.example.evil.com"])
+        self.assertEqual(check_addresses.hosts("https://map.example.com/"), [])
 
     def test_public_ip_in_a_url_counts(self):
         self.assertEqual(check_addresses.hosts("http://8.8.8.8/"), ["8.8.8.8"])
@@ -52,6 +86,18 @@ class TokenizeTests(unittest.TestCase):
     def test_raw_strings_char_literals_and_lifetimes(self):
         found, _ = strings("fn f<'a>(c: char) { if c == '\"' {} let r = r#\"x \"q\" y\"#; let s = \"z\"; }")
         self.assertEqual(found, ['x "q" y', "z"])
+
+    def test_a_long_unicode_escape_in_a_char_does_not_hide_the_strings_after_it(self):
+        found, _ = strings("""let c = ['\\u{1_F_6_0_0}', '"', '\\x41', '\\'']; let s = "https://a.com";""")
+        self.assertEqual(found, ["https://a.com"])
+
+    def test_a_string_cut_short_after_a_backslash_keeps_its_text_and_the_masks_length(self):
+        source = 'const A: &str = "https://a.com/\\'
+        literals, mask = check_addresses.tokenize(source)
+        self.assertEqual(len(literals), 1)
+        self.assertEqual(literals[0][0], source.index("https"))
+        self.assertTrue(literals[0][1].startswith("https://a.com/"))
+        self.assertEqual(mask, 'const A: &str = "'.ljust(len(source)))
 
     def test_cfg_test_modules_are_skipped_whatever_their_strings_hold(self):
         source = ('const A: &str = "https://a.com";\n#[cfg(test)]\nmod tests {\n    const R: &str = r#"\n}\n"#;\n'

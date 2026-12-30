@@ -61,6 +61,13 @@ def _is_tick_dump(rows):
     )
 
 
+def _is_alignable_tick_dump(rows):
+    # A JSON object or array used as a tick or dimension cannot be a grouping key.
+    return _is_tick_dump(rows) and all(
+        not isinstance(row.get(key), (dict, list)) for row in rows for key in ("tick", "dimension")
+    )
+
+
 def _diff_values(path, left, right):
     """The first difference between two JSON values as (path, run1, run2), or None. Dicts walk their
     keys sorted, lists their common indexes; a key/index present on one side only differs there."""
@@ -104,7 +111,7 @@ def first_difference(left, right, *, plain_text=True):
     carries one; duplicate rows for one tick are compared row by row in file order rather than
     collapsed, so a superseded duplicate that differs is not hidden. Other JSON compares as one value
     (JSON booleans are never equal to numbers); plain text compares line by line."""
-    if _is_tick_dump(left) and _is_tick_dump(right):
+    if _is_alignable_tick_dump(left) and _is_alignable_tick_dump(right):
         def by_tick(rows):
             grouped = {}
             for row in rows:
@@ -114,10 +121,12 @@ def first_difference(left, right, *, plain_text=True):
 
         def order(key):
             dimension, tick = key
-            # Ticks sort numerically where they are numbers; a dump mixing int and str ticks
-            # must not raise comparing them (the keys are simply different ticks then).
-            return (0, tick, "", str(dimension)) if isinstance(tick, (int, float)) and not isinstance(tick, bool) \
-                else (1, 0, str(tick), str(dimension))
+            # Ticks sort numerically where they are ordered numbers. The decoder tolerates
+            # the nonstandard NaN constant, but it is unordered (and comparing it to Decimal
+            # can raise). Sort it with nonnumeric ticks without changing how it compares.
+            if isinstance(tick, (int, float, Decimal)) and not isinstance(tick, bool) and tick == tick:
+                return (0, tick, "", str(dimension))
+            return (1, 0, str(tick), str(dimension))
 
         def present(rows):
             return rows[0] if len(rows) == 1 else rows
@@ -155,39 +164,75 @@ def first_difference(left, right, *, plain_text=True):
     return "<document>", _join(path), x, y
 
 
-def load_artifact(path):
-    """(value, is_json) for a JSON document, a tick-dump JSONL file, or plain text."""
+def _load_artifact(path):
+    """(value, is_json, single_tick_row) without changing the shape of JSON documents."""
     text = Path(path).read_text(encoding="utf-8")
     stripped = text.strip()
+    unsupported_number = False
+
+    def parse_float(token):
+        nonlocal unsupported_number
+        try:
+            # Compare decimals at every depth without binary float rounding or overflow.
+            return Decimal(token)
+        except InvalidOperation:
+            # Let JSON syntax validation finish before rejecting an unsupported number:
+            # a malformed log can start with the same token and still be plain text.
+            unsupported_number = True
+            return None
+
+    def checked(value, single_tick_row=False):
+        if unsupported_number:
+            raise ValueError(f"{path}: JSON number outside supported decimal range")
+        return value, True, single_tick_row
+
     # Python also accepts bare non-finite floats, which are outside JSON.
     if stripped not in ("NaN", "Infinity", "-Infinity"):
         try:
-            # Compare scalar decimals without binary float rounding or overflow.
-            parse_float = float if stripped.startswith(("{", "[")) else Decimal
-            return json.loads(text, parse_float=parse_float), True
-        except (json.JSONDecodeError, InvalidOperation):
+            value = json.loads(text, parse_float=parse_float)
+        except json.JSONDecodeError:
             pass
+        else:
+            # Keep the original JSON object; opt into tick alignment only when
+            # the other artifact is also a tick dump.
+            single_tick_row = (Path(path).suffix.lower() == ".jsonl" and "\n" not in stripped
+                               and _is_alignable_tick_dump([value]))
+            return checked(value, single_tick_row)
     if stripped.startswith(("{", "[")):
+        unsupported_number = False
         rows = []
         try:
-            for line in text.splitlines():
+            # JSONL records are physical lines; Unicode line/paragraph separators
+            # (and NEL) are valid literal characters inside a JSON string.
+            # read_text() already normalizes CRLF to LF.
+            for line in text.split("\n"):
                 if line.strip():
-                    rows.append(json.loads(line))
+                    rows.append(json.loads(line, parse_float=parse_float))
         except json.JSONDecodeError:
-            return text, False
+            return text, False, False
         if _is_tick_dump(rows):
-            return rows, True
-    return text, False
+            return checked(rows)
+    return text, False, False
+
+
+def load_artifact(path):
+    """(value, is_json) for a JSON document, a tick-dump JSONL file, or plain text."""
+    value, is_json, _ = _load_artifact(path)
+    return value, is_json
 
 
 def compare_artifacts(left_path, right_path):
     """(identical, first_difference) for two artifact files."""
-    left, left_json = load_artifact(left_path)
-    right, right_json = load_artifact(right_path)
+    left, left_json, left_single = _load_artifact(left_path)
+    right, right_json, right_single = _load_artifact(right_path)
     if left_json != right_json:
         left_format = "JSON" if left_json else "plain text"
         right_format = "JSON" if right_json else "plain text"
         return False, ("<document>", "<format>", left_format, right_format)
+    if left_single and (right_single or _is_alignable_tick_dump(right)):
+        left = [left]
+    if right_single and (left_single or _is_alignable_tick_dump(left)):
+        right = [right]
     found = first_difference(left, right, plain_text=not left_json)
     return found is None, found
 

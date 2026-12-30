@@ -46,14 +46,16 @@ impl Game<'_> {
             })
         });
         let start = out.len();
+        let instanced = self.instances_blocks();
         for (pos, block) in &shown {
             let at = glam::DVec3::new(f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2]));
-            self.moving_block_vertices(
-                block.state,
-                horizon_core::position::BlockPos::new(pos[0], pos[1], pos[2]),
-                at - camera,
-                out,
-            );
+            let pos = horizon_core::position::BlockPos::new(pos[0], pos[1], pos[2]);
+            if instanced
+                && self.instance_moving_block(block.state, pos, (at - camera).as_vec3(), out)
+            {
+                continue;
+            }
+            self.moving_block_vertices(block.state, pos, at - camera, out);
         }
         // Lit as the blocks a piston moves, which are drawn the same way.
         self.lit_block_entity(start..out.len());

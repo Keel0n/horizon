@@ -12,12 +12,9 @@ use horizon_core::fast_hash::{FxHashMap, FxHashSet};
 pub(in crate::game) struct SaveIndex {
     /// The lengths of the lists this was built from: a list that changed since makes the index unusable.
     lens: [usize; 6],
-    /// The first index in `mobs` of each mob id.
-    mob_first: FxHashMap<u32, usize>,
-    /// Mob ids a mob not removed has.
-    mob_unremoved: FxHashSet<u32>,
-    /// Mob ids a mob alive and not removed has.
-    mob_live: FxHashSet<u32>,
+    roots: std::cell::RefCell<super::VehicleRoots>,
+    /// The mobs of each mob id.
+    mobs: FxHashMap<u32, MobsWithId>,
     /// The first index in `boats`/`carts` of each boat/cart id.
     boat_first: FxHashMap<u32, usize>,
     cart_first: FxHashMap<u32, usize>,
@@ -26,33 +23,47 @@ pub(in crate::game) struct SaveIndex {
     riders_by_mount: FxHashMap<u32, Vec<(i64, u32, super::MobObject)>>,
     /// For each live rider in a passenger slot: the vehicles whose slots hold it, in `passenger_slots`' order.
     slot_vehicles: FxHashMap<u32, Vec<u32>>,
-    /// The ids with each UUID.
-    by_uuid: FxHashMap<[i32; 4], Vec<u32>>,
+    /// The id with each UUID, `None` when several have it.
+    by_uuid: FxHashMap<[i32; 4], Option<u32>>,
     /// General entity ids whose save policy is not `GeneralSavePolicy::Save`.
     no_save_general: FxHashSet<u32>,
+}
+
+struct MobsWithId {
+    /// The first's index in `mobs`.
+    first: usize,
+    /// Whether one is not removed.
+    unremoved: bool,
+    /// Whether one is alive and not removed.
+    live: bool,
+}
+
+fn sized<K, V>(n: usize) -> FxHashMap<K, V> {
+    FxHashMap::with_capacity_and_hasher(n, Default::default())
 }
 
 impl SaveIndex {
     fn of(game: &Game<'_>) -> Self {
         let mut index = Self {
             lens: lens(game),
-            mob_first: FxHashMap::default(),
-            mob_unremoved: FxHashSet::default(),
-            mob_live: FxHashSet::default(),
-            boat_first: FxHashMap::default(),
-            cart_first: FxHashMap::default(),
+            roots: Default::default(),
+            mobs: sized(game.mobs.len()),
+            boat_first: sized(game.boats.len()),
+            cart_first: sized(game.carts.len()),
             riders_by_mount: FxHashMap::default(),
             slot_vehicles: FxHashMap::default(),
-            by_uuid: FxHashMap::default(),
+            by_uuid: sized(game.persist.uuids.len()),
             no_save_general: FxHashSet::default(),
         };
         for (i, mob) in game.mobs.iter().enumerate() {
-            index.mob_first.entry(mob.id).or_insert(i);
+            let with_id = index.mobs.entry(mob.id).or_insert(MobsWithId {
+                first: i,
+                unremoved: false,
+                live: false,
+            });
             if !mob.removed {
-                index.mob_unremoved.insert(mob.id);
-                if mob.alive() {
-                    index.mob_live.insert(mob.id);
-                }
+                with_id.unremoved = true;
+                with_id.live |= mob.alive();
                 if let Some(mount) = mob.extra.mount {
                     index.riders_by_mount.entry(mount).or_default().push((
                         mob.extra.vehicle_order,
@@ -83,7 +94,7 @@ impl SaveIndex {
         for riders in index.riders_by_mount.values_mut() {
             riders.sort_by_key(|&(order, id, _)| (order, id));
         }
-        for (&vehicle, slots) in &game.persist.passenger_slots {
+        for (&vehicle, slots) in game.persist.passenger_slots.iter() {
             for slot in slots {
                 if let PassengerSlot::Live(rider) = slot {
                     let vehicles = index.slot_vehicles.entry(*rider).or_default();
@@ -95,7 +106,9 @@ impl SaveIndex {
             }
         }
         for (&id, &uuid) in game.persist.uuids.iter() {
-            index.by_uuid.entry(uuid).or_default().push(id);
+            (index.by_uuid.entry(uuid))
+                .and_modify(|only| *only = None)
+                .or_insert(Some(id));
         }
         let catalog = crate::game::general::general_type_catalog();
         for row in &game.resident_entities.general.rows {
@@ -108,15 +121,15 @@ impl SaveIndex {
 
     /// The index in `mobs` of the first mob with this id.
     pub(in crate::game) fn mob_first(&self, id: u32) -> Option<usize> {
-        self.mob_first.get(&id).copied()
+        self.mobs.get(&id).map(|m| m.first)
     }
 
     pub(in crate::game) fn has_unremoved_mob(&self, id: u32) -> bool {
-        self.mob_unremoved.contains(&id)
+        self.mobs.get(&id).is_some_and(|m| m.unremoved)
     }
 
     pub(in crate::game) fn has_live_mob(&self, id: u32) -> bool {
-        self.mob_live.contains(&id)
+        self.mobs.get(&id).is_some_and(|m| m.live)
     }
 
     pub(in crate::game) fn has_boat(&self, id: u32) -> bool {
@@ -148,6 +161,16 @@ impl SaveIndex {
         self.slot_vehicles.get(&rider).map_or(&[], Vec::as_slice)
     }
 
+    /// Candidates for a template's separate rider entries. A mounted mob
+    /// may also occupy a passenger slot, and only live actors are eligible.
+    pub(in crate::game) fn rider_ids(&self) -> impl Iterator<Item = u32> {
+        self.riders_by_mount
+            .values()
+            .flatten()
+            .map(|&(_, id, _)| id)
+            .chain(self.slot_vehicles.keys().copied())
+    }
+
     /// Whether `id` is a general entity row whose save policy is not `GeneralSavePolicy::Save`.
     pub(in crate::game) fn is_no_save_general(&self, id: u32) -> bool {
         self.no_save_general.contains(&id)
@@ -156,8 +179,8 @@ impl SaveIndex {
     /// The one id with `uuid` that still has it, or `None` when the index cannot tell (a UUID given out since,
     /// or held by more than one id): the walk decides then.
     pub(in crate::game) fn only_with_uuid(&self, game: &Game<'_>, uuid: [i32; 4]) -> Option<u32> {
-        match self.by_uuid.get(&uuid).map(Vec::as_slice) {
-            Some(&[id]) if game.persist.uuids.get(&id) == Some(&uuid) => Some(id),
+        match self.by_uuid.get(&uuid) {
+            Some(&Some(id)) if game.persist.uuids.get(&id) == Some(&uuid) => Some(id),
             _ => None,
         }
     }
@@ -175,20 +198,28 @@ fn lens(game: &Game<'_>) -> [usize; 6] {
 }
 
 impl Game<'_> {
-    /// Builds the index for a save, unless one is in use already (a save inside a save): true when this call
-    /// built it, and must end it ([`Game::end_save_index`]).
-    pub(in crate::game) fn begin_save_index(&mut self) -> bool {
+    pub(in crate::game) fn with_save_index<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
         if self.persist.save_index.is_some() {
-            return false;
+            return f(self);
+        }
+        struct Guard<'a, 'b>(&'a mut Game<'b>);
+        impl Drop for Guard<'_, '_> {
+            fn drop(&mut self) {
+                self.0.persist.save_index = None;
+            }
         }
         self.persist.save_index = Some(Box::new(SaveIndex::of(self)));
-        true
+        f(Guard(self).0)
     }
 
-    pub(in crate::game) fn end_save_index(&mut self, built: bool) {
-        if built {
-            self.persist.save_index = None;
+    pub(in crate::game) fn save_root(&self, id: u32) -> u32 {
+        if let Some(index) = self.save_index() {
+            return index
+                .roots
+                .borrow_mut()
+                .root(id, |v| self.save_vehicle_of(v));
         }
+        super::VehicleRoots::default().root(id, |v| self.save_vehicle_of(v))
     }
 
     /// The save's index while it describes the level as it is.

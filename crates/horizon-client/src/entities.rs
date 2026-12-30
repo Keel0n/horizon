@@ -147,6 +147,7 @@ fn slime_at(world: &World, facts: &BlockFacts, position: BlockPos) -> bool {
     slime_support_name(block, moving_moved)
 }
 
+pub mod body_blocks;
 mod fluids;
 mod item_damage;
 pub use item_damage::ItemHits;
@@ -158,11 +159,12 @@ mod item_move;
 mod item_no_physics;
 pub mod nameplate;
 mod obstacles;
+mod stand_blocks;
 pub use fluids::{
     fall_reset_hit, fluid_flow, update_entity_fluids, update_entity_fluids_with_budget,
     update_entity_water, water_clip,
 };
-pub use item_merge::{ItemCells, merge_with_neighbours};
+pub use item_merge::{ItemCells, merge_with_neighbours, merge_with_neighbours_if};
 pub use obstacles::ObstacleGrid;
 
 #[cfg(test)]
@@ -485,16 +487,7 @@ impl crate::entity_rules::EntityRules for ArmorStand {
     /// the built map's computed gravity (base 0.08 with its modifiers), 0.08
     /// while no map holds one.
     fn get_default_gravity(&self) -> f64 {
-        self.live
-            .built()
-            .and_then(|map| {
-                map.value_of(
-                    "minecraft:gravity",
-                    horizon_world::attribute_map::ValueKind::Computed,
-                )
-                .ok()
-            })
-            .unwrap_or(0.08)
+        self.attribute_or("minecraft:gravity", 0.08)
     }
     /// The code's reading of `Entity.isPushedByFluid` for a marker stand: it
     /// takes no fluid push and is never in water.
@@ -505,7 +498,6 @@ impl crate::entity_rules::EntityRules for ArmorStand {
 #[cfg(test)]
 mod armor_stand_gravity_tests {
     use super::*;
-    use crate::entity_rules::EntityRules;
     use horizon_world::attributes::{Modifier, Operation};
     use std::sync::Arc;
 
@@ -853,31 +845,27 @@ impl ItemEntity {
                 self.velocity.y *= -0.5;
             }
         }
-        if !no_physics {
-            // Entity.applyEffectsFromBlocks: stepOn, then checkInsideBlocks.
-            // The block sweep itself runs at the batch that ticks the item
-            // (Game::sweep_item_inside), where the level host for a part's
-            // contact is: the item's own tick sees the world read-only.
-            if self.on_ground {
-                let p = body_on_pos(
-                    world,
-                    facts,
-                    blocks,
-                    self.position,
-                    self.support.supporting_block,
-                    0.2,
-                );
-                let state = world.block(p.x, p.y, p.z);
-                crate::block_contact::step_on(
-                    &facts.get(state).name,
-                    crate::block_contact::Contact {
-                        entity: self.id as i32,
-                        kind: "minecraft:item",
-                        state,
-                        position: p,
-                    },
-                );
-            }
+        // Keep the original mod-block notification at settle, after vertical
+        // contact can consume the stack. Step parts ran before the inside walk.
+        if !no_physics && self.on_ground {
+            let position = body_on_pos(
+                world,
+                facts,
+                blocks,
+                self.position,
+                self.support.supporting_block,
+                0.2,
+            );
+            let state = world.block(position.x, position.y, position.z);
+            crate::block_contact::step_on(
+                &facts.get(state).name,
+                crate::block_contact::Contact {
+                    entity: self.id as i32,
+                    kind: "minecraft:item",
+                    state,
+                    position,
+                },
+            );
         }
         if self.velocity.subtract(step.old_velocity).length_squared() > 0.01 {
             self.needs_sync = true;
@@ -1187,17 +1175,19 @@ pub struct ExperienceOrb {
     /// `dims` and `bounds` use it while it holds.
     pub size_answer: Option<crate::pose::SizeAnswer>,
 }
-/// An orb's `Entity.move` this tick, for the fall bookkeeping its caller
-/// finishes (the long-move cast, `checkFallDamage`'s HIT_GROUND).
+/// An orb's move and fluid sample for the `applyEffectsFromBlocks` fall check.
 #[derive(Clone, Copy, Debug)]
 pub struct OrbMove {
     /// A canceled Entity.move has no checkFallDamage, even on a grounded orb.
     pub skipped: bool,
     pub from: Vec3,
-    pub moved: Vec3,
-    /// `Entity.isInWater` from this tick's fluid step.
+    /// `Entity.Movement.axisDependentOriginalMovement` determines the order
+    /// of the horizontal legs, even when a collision shortened one of them.
+    pub original: Option<Vec3>,
+    /// `EntityFluidInteraction` at the start of the tick.
     pub in_water: bool,
-    /// A bubble column the orb is inside reset its fall after the move
+    pub in_lava: bool,
+    /// A bubble column the orb is inside reset its fall before the drop
     /// (`Entity.onInsideBubbleColumn`).
     pub reset_fall: bool,
     /// `LavaCauldronBlock.entityInside` queued `CLEAR_FREEZE`.
@@ -1501,8 +1491,9 @@ impl ExperienceOrb {
                 OrbMove {
                     skipped: true,
                     from: self.position,
-                    moved: Vec3::ZERO,
+                    original: None,
                     in_water: false,
+                    in_lava: false,
                     reset_fall: false,
                     clear_freeze: false,
                 },
@@ -1658,7 +1649,7 @@ impl ExperienceOrb {
         // column lifts or drags the orb. `applyEffectsFromBlocks` walks the move's
         // axis-ordered path, the lava contact's walk, so a column the orb leaves this tick
         // still counts and one beside its path does not; one it is inside resets its fall
-        // after the move counted it (the caller's `OrbMove::reset_fall`).
+        // before the drop is added (the caller's `OrbMove::reset_fall`).
         let mut reset_fall = false;
         let mut velocity = self.velocity;
         let dims = crate::pose::Dimensions::from_array(self.dims());
@@ -1728,8 +1719,9 @@ impl ExperienceOrb {
         let step = OrbMove {
             skipped: gate.skipped(),
             from,
-            moved,
+            original: move_applies(wanted, moved).then_some(wanted),
             in_water,
+            in_lava,
             reset_fall,
             clear_freeze,
         };
@@ -2372,6 +2364,9 @@ pub struct ArmorStand {
     pub stuck: Vec3,
     /// Last equipment seen by `collectEquipmentChanges`; not saved to NBT.
     pub enchantment_equipment: horizon_items::equipment::Equipment,
+    /// What its boots' Soul Speed adds to its `movement_efficiency` while it is active
+    /// (`LivingEntity.activeLocationDependentEnchantments`); not saved to NBT.
+    pub soul_speed: Option<f64>,
     /// The live attribute map (`AttributeMap`), built when an item with
     /// attribute modifiers is worn or it is read.
     pub live: crate::living_attributes::LivingAttributes,
@@ -2652,45 +2647,16 @@ impl ArmorStand {
     ) -> bool {
         incoming.id = effect;
         let index = self.effects.iter().position(|e| e.id == effect);
-        let mut active = if let Some(i) = index {
-            let stored = &self.effects[i];
-            let mut active = crate::effects::EffectInstance {
-                id: stored.id,
-                registry_index: stored.registry_index,
-                duration: stored.duration,
-                amplifier: stored.amplifier,
-                ambient: false,
-                visible: true,
-                show_icon: stored.show_icon,
-                client_blend: (false, false),
-                hidden: None,
-            };
-            active.ambient = self.ambient_effects.contains(&effect);
-            active.visible = !self.hidden_effects.contains(&effect);
-            if let Some(i) = self.effect_chains.iter().position(|e| e.id == effect) {
-                active.hidden = Some(Box::new(self.effect_chains.remove(i)));
-            }
-            active
-        } else {
-            incoming.clone()
-        };
-        let changed = index.is_none() || active.update(&incoming);
-        if let Some(hidden) = active.hidden.take() {
-            self.effect_chains.push(*hidden);
-        }
+        let (stored, changed) = crate::mobs::StoredEffect::merge(
+            index.map(|i| &self.effects[i]),
+            incoming,
+            &mut self.ambient_effects,
+            &mut self.hidden_effects,
+            &mut self.effect_chains,
+        );
         match index {
-            Some(i) => self.effects[i] = crate::mobs::StoredEffect::from_instance(effect, &active),
-            None => self
-                .effects
-                .push(crate::mobs::StoredEffect::from_instance(effect, &active)),
-        }
-        self.ambient_effects.retain(|h| *h != effect);
-        if active.ambient {
-            self.ambient_effects.push(effect);
-        }
-        self.hidden_effects.retain(|h| *h != effect);
-        if !active.visible {
-            self.hidden_effects.push(effect);
+            Some(i) => self.effects[i] = stored,
+            None => self.effects.push(stored),
         }
         changed
     }
@@ -2812,19 +2778,15 @@ impl ArmorStand {
             if self.effects[slot].duration == 0
                 && let Some(chain) = self.effect_chains.iter().position(|e| e.id == effect)
             {
-                let mut hidden = self.effect_chains.remove(chain);
+                let hidden = self.effect_chains.remove(chain);
                 self.effects[slot] = crate::mobs::StoredEffect::from_instance(effect, &hidden);
-                self.ambient_effects.retain(|e| *e != effect);
-                if hidden.ambient {
-                    self.ambient_effects.push(effect);
-                }
-                self.hidden_effects.retain(|e| *e != effect);
-                if !hidden.visible {
-                    self.hidden_effects.push(effect);
-                }
-                if let Some(next) = hidden.hidden.take() {
-                    self.effect_chains.push(*next);
-                }
+                crate::mobs::store_effect_details(
+                    effect,
+                    hidden,
+                    &mut self.ambient_effects,
+                    &mut self.hidden_effects,
+                    &mut self.effect_chains,
+                );
             }
         }
         self.retain_effects(|e| e.duration > 0 || e.duration == -1);
@@ -2903,6 +2865,7 @@ impl ArmorStand {
             enchantment_fall_distance: 0.0,
             stuck: Vec3::ZERO,
             enchantment_equipment: Default::default(),
+            soul_speed: None,
             live: Default::default(),
             first_tick: true,
             support: Default::default(),
@@ -3207,14 +3170,17 @@ impl ArmorStand {
     fn feet_are_leather_boots(&self) -> bool {
         self.equipment[2]
             .as_ref()
-            .is_some_and(|s| &*s.item == "minecraft:leather_boots")
+            .is_some_and(|s| s.count > 0 && &*s.item == "minecraft:leather_boots")
     }
     /// What powder snow asks of the stand (`PowderSnowBlock.getCollisionShape`): its fall,
     /// which over 2.5 blocks lands it on the falling shape, leather boots, which walk on it,
     /// and the `powder_snow_walkable_mobs` tag membership a datapack can grant it.
     /// Without boots the stand keeps the position context's class for content shapes declared
     /// per entity class, as it collided before powder snow read its fall.
-    fn powder_snow_subject(&self) -> crate::collisions::PowderSnowSubject<'static> {
+    pub fn powder_snow_subject<'a>(
+        &self,
+        context: &'a horizon_world::native_load_context::LoopContext,
+    ) -> crate::collisions::PowderSnowSubject<'a> {
         let leather_boots = self.feet_are_leather_boots();
         crate::collisions::PowderSnowSubject {
             fall_distance: self.enchantment_fall_distance,
@@ -3223,6 +3189,7 @@ impl ArmorStand {
             position_class: !leather_boots,
             ..Default::default()
         }
+        .with_walkable(context, self.id, crate::motion::powder_snow_walkable)
     }
     /// `LivingEntity.travel`'s dispatch for one tick, without moving: the
     /// clamped velocity shaped by the medium — fluid first (water and lava
@@ -3265,7 +3232,7 @@ impl ArmorStand {
                 wanted,
                 self.pitch,
                 self.yaw,
-                self.get_gravity(),
+                self.effective_gravity(clamped.y <= 0.0),
             );
         } else if climbable {
             // LivingEntity.handleOnClimbable; suppressing slide is Player-only.
@@ -3332,6 +3299,7 @@ impl ArmorStand {
         self.tick_move_looking(
             scene,
             facts,
+            None,
             climbing,
             medium,
             border,
@@ -3343,10 +3311,12 @@ impl ArmorStand {
     /// [`ArmorStand::tick_move`], with `after_move` run where `Entity.move` calls
     /// `checkFallDamage`: after the move, before a collided axis loses its speed (and before
     /// the travel's drag and gravity), so a current it adds is treated as the mob's is.
+    /// Without `blocks` (a stand moved on its own) no block bounces or slows it.
     pub fn tick_move_looking(
         &mut self,
         scene: &mut crate::collisions::SceneCollisions,
         facts: &BlockFacts,
+        blocks: Option<&horizon_world::movement_properties::BoundMovementProperties>,
         climbing: &horizon_world::climbing::ClimbingRegistry<'_>,
         medium: StandMedium,
         border: Option<&BorderGeometry>,
@@ -3396,11 +3366,19 @@ impl ArmorStand {
             )
             .unwrap_or(false)
         };
-        if climbable {
+        // LivingEntity.aiStep resets it before the travel, and the climb in it.
+        if climbable
+            || self.has_effect("minecraft:slow_falling")
+            || self.has_effect("minecraft:levitation")
+        {
             self.enchantment_fall_distance = 0.0;
         }
         // After the climb: powder snow reads the fall `handleOnClimbable` may have forgotten.
-        scene.subject = Some(self.powder_snow_subject());
+        let scene = &mut SceneCollisions {
+            world: scene.world,
+            binding: scene.binding,
+            subject: Some(self.powder_snow_subject(context)),
+        };
         let mut velocity = wanted;
         let mut horizontal_collision = false;
         // The stand's Entity.move goes through the move gate (arismoko/horizon#2414); PR 1a
@@ -3446,20 +3424,33 @@ impl ArmorStand {
             );
             self.on_ground = wanted.y < 0.0 && moved.y > wanted.y;
             // Entity.setOnGroundWithMovement: the block under the feet.
-            self.ground_support(scene, wanted);
+            self.ground_support(scene, moved);
             self.velocity = velocity;
             after_move(self);
             velocity = self.velocity;
-            if (wanted.x - moved.x).abs() >= f64::from(1.0e-5_f32) {
-                horizontal_collision = true;
-                velocity.x = 0.0;
-            }
-            if moved.y != wanted.y {
-                velocity.y = 0.0;
-            }
-            if (wanted.z - moved.z).abs() >= f64::from(1.0e-5_f32) {
-                horizontal_collision = true;
-                velocity.z = 0.0;
+            let blocked = horizon_world::entity_move::horizontal_axis_blocked;
+            let (hit_x, hit_z) = (blocked(wanted.x, moved.x), blocked(wanted.z, moved.z));
+            horizontal_collision = hit_x || hit_z;
+            if let Some(blocks) = blocks {
+                velocity = self.on_blocks(scene.world, facts, blocks).restitute(
+                    self.bounce_rules(),
+                    velocity,
+                    wanted,
+                    moved,
+                );
+                // Entity.move's last step: soul sand and honey slow the stand.
+                let factor = self.block_speed_factor(scene.world, blocks, context);
+                velocity = horizon_world::entity_move::scale_by_block_speed(velocity, factor);
+            } else {
+                if hit_x {
+                    velocity.x = 0.0;
+                }
+                if moved.y != wanted.y {
+                    velocity.y = 0.0;
+                }
+                if hit_z {
+                    velocity.z = 0.0;
+                }
             }
         }
         if !gliding
@@ -3484,8 +3475,8 @@ impl ArmorStand {
     /// border and `entities` (the boxes `getEntityCollisions` gives the stand)
     /// cut the move short, a move cut to almost nothing is not made, and an
     /// axis that hits something loses its speed
-    /// (`restituteMovementAfterCollisions`: a stand does not bounce, so the
-    /// speed becomes `-speed * 0`). The move sets `on_ground` and the block
+    /// (`restituteMovementAfterCollisions` without the bounce of the block or
+    /// of the stand's own `bounciness`: the speed becomes `-speed * 0`). The move sets `on_ground` and the block
     /// under the feet itself, as `Entity.move` does after any move: the
     /// stand's own travel this tick runs before the push when it joined
     /// before the shulker and after it when it joined after (the game's
@@ -3503,7 +3494,7 @@ impl ArmorStand {
         context: &horizon_world::native_load_context::LoopContext,
     ) {
         let mut scene = SceneCollisions {
-            subject: Some(self.powder_snow_subject()),
+            subject: Some(self.powder_snow_subject(context)),
             ..scene
         };
         // The lid's `Entity.move(mover, delta)` goes through the
@@ -3669,7 +3660,12 @@ impl ArmorStand {
             gliding,
         } = step;
         let velocity = self.velocity;
-        let gravity = self.get_gravity();
+        // `travelInFluid` reads it before the move, `travelInAir` after it.
+        let gravity = self.effective_gravity(if medium == StandMedium::Air {
+            velocity.y <= 0.0
+        } else {
+            falling
+        });
         self.velocity = if let StandMedium::Lava { shallow } = medium {
             // travelInLava: halve it (a shallow lava also slows the fall by
             // 0.8 with `getFluidFallingAdjustedMovement`), then sink by
@@ -3694,7 +3690,7 @@ impl ArmorStand {
             // already nearly stopped).
             let slow = f64::from(0.8f32);
             let y = velocity.y * slow;
-            let sink = self.get_gravity() / 16.0;
+            let sink = gravity / 16.0;
             let adjusted = if falling && (y - 0.005).abs() >= 0.003 && (y - sink).abs() < 0.003 {
                 -0.003
             } else {
@@ -3704,10 +3700,10 @@ impl ArmorStand {
         } else if gliding {
             velocity
         } else {
-            let drag = f64::from(friction * 0.91f32);
+            let drag = f64::from(friction * self.air_drag(0.91));
             Vec3::new(
                 velocity.x * drag,
-                (velocity.y - self.get_gravity()) * f64::from(0.98f32),
+                (velocity.y - gravity) * f64::from(self.air_drag(0.98)),
                 velocity.z * drag,
             )
         };
@@ -6168,11 +6164,13 @@ mod armor_stand_motion_tests {
         use horizon_world::collision_context::EntityContextKind;
         let mut stand = ArmorStand::new(1, Vec3::new(0.5, 64.0, 0.5), 0.0);
         stand.enchantment_fall_distance = 3.0;
-        let bare = SceneCollisions::subject_context(Some(stand.powder_snow_subject()), 64.0);
+        let context = crate::test_resources::server_loop_context();
+        let bare = SceneCollisions::subject_context(Some(stand.powder_snow_subject(context)), 64.0);
         assert_eq!(bare.entity_kind(), EntityContextKind::None);
         assert!(bare.entity().is_some(), "powder snow sees the stand");
         stand.equipment[2] = Some(ItemStack::new("minecraft:leather_boots", 1));
-        let booted = SceneCollisions::subject_context(Some(stand.powder_snow_subject()), 64.0);
+        let booted =
+            SceneCollisions::subject_context(Some(stand.powder_snow_subject(context)), 64.0);
         assert_eq!(booted.entity_kind(), EntityContextKind::Living);
     }
 }
@@ -6928,11 +6926,13 @@ mod orb_lava_tests {
         });
     }
 
-    /// `Entity.applyEffectsFromBlocks` walks the tick's move: an orb that starts in a bubble
-    /// column and leaves it sideways in one tick still takes the column's last lift.
-    #[test]
-    #[ignore = "daily"]
-    fn an_orb_leaving_a_bubble_column_sideways_takes_its_last_lift() {
+    fn tick_in_lifting_column(
+        [x, z]: [i32; 2],
+        submerged: bool,
+        at: Vec3,
+        velocity: Vec3,
+        check: impl Fn(&ExperienceOrb, &OrbMove),
+    ) {
         with_fixture(|world, facts, collision, fluids, assets| {
             let registry = assets.registry;
             let mut column = registry
@@ -6943,18 +6943,24 @@ mod orb_lava_tests {
             let column = registry.id(&column).unwrap();
             world
                 .set(
-                    20,
+                    x,
                     3,
-                    20,
+                    z,
                     registry.default_state("minecraft:soul_sand").unwrap(),
                 )
                 .unwrap();
-            for y in 4..8 {
-                world.set(20, y, 20, column).unwrap();
+            let top = if submerged { 7 } else { 8 };
+            for y in 4..top {
+                world.set(x, y, z, column).unwrap();
             }
-            let mut orb = sample_orb(Vec3::new(20.5, 5.0, 20.5), 5);
-            orb.velocity = Vec3::new(1.0, 0.0, 0.0);
-            orb.tick_among(
+            if submerged {
+                world
+                    .set(x, 7, z, registry.default_state("minecraft:water").unwrap())
+                    .unwrap();
+            }
+            let mut orb = sample_orb(at, 5);
+            orb.velocity = velocity;
+            let (_, step) = orb.tick_among(
                 world,
                 facts,
                 collision,
@@ -6967,13 +6973,29 @@ mod orb_lava_tests {
                 &mut |_, _| {},
                 &[],
             );
-            assert!(
-                orb.position.x - 0.25 > 21.0,
-                "clear of the column: {:?}",
-                orb.position
-            );
-            assert!(orb.velocity.y > 0.05, "the last lift: {}", orb.velocity.y);
+            check(&orb, &step);
         });
+    }
+
+    /// `Entity.applyEffectsFromBlocks` walks the tick's move: an orb that starts in a bubble
+    /// column and leaves it sideways in one tick still takes the column's last lift.
+    #[test]
+    #[ignore = "daily"]
+    fn an_orb_leaving_a_bubble_column_sideways_takes_its_last_lift() {
+        tick_in_lifting_column(
+            [20, 20],
+            false,
+            Vec3::new(20.5, 5.0, 20.5),
+            Vec3::new(1.0, 0.0, 0.0),
+            |orb, _| {
+                assert!(
+                    orb.position.x - 0.25 > 21.0,
+                    "clear of the column: {:?}",
+                    orb.position
+                );
+                assert!(orb.velocity.y > 0.05, "the last lift: {}", orb.velocity.y);
+            },
+        );
     }
 
     /// `Entity.applyEffectsFromBlocks` walks the blocks the box sweeps, not the box around
@@ -6982,52 +7004,17 @@ mod orb_lava_tests {
     #[test]
     #[ignore = "daily"]
     fn an_orb_moving_diagonally_past_a_bubble_column_is_not_pushed() {
-        with_fixture(|world, facts, collision, fluids, assets| {
-            let registry = assets.registry;
-            let mut column = registry
-                .state(registry.default_state("minecraft:bubble_column").unwrap())
-                .unwrap()
-                .clone();
-            column.properties.insert("drag".into(), "false".into());
-            let column = registry.id(&column).unwrap();
-            world
-                .set(
-                    21,
-                    3,
-                    23,
-                    registry.default_state("minecraft:soul_sand").unwrap(),
-                )
-                .unwrap();
-            for y in 4..7 {
-                world.set(21, y, 23, column).unwrap();
-            }
-            world
-                .set(
-                    21,
-                    7,
-                    23,
-                    registry.default_state("minecraft:water").unwrap(),
-                )
-                .unwrap();
-            let mut orb = sample_orb(Vec3::new(20.5, 5.0, 20.5), 5);
-            orb.velocity = Vec3::new(3.0, 0.0, 3.0);
-            let (_, step) = orb.tick_among(
-                world,
-                facts,
-                collision,
-                None,
-                true,
-                &mut || 0.0,
-                None,
-                fluids,
-                crate::test_resources::server_loop_context(),
-                &mut |_, _| {},
-                &[],
-            );
-            assert!(orb.position.x > 23.0, "it went past: {:?}", orb.position);
-            assert!(orb.velocity.y < 0.0, "no lift: {}", orb.velocity.y);
-            assert!(!step.reset_fall, "the fall is kept");
-        });
+        tick_in_lifting_column(
+            [21, 23],
+            true,
+            Vec3::new(20.5, 5.0, 20.5),
+            Vec3::new(3.0, 0.0, 3.0),
+            |orb, step| {
+                assert!(orb.position.x > 23.0, "it went past: {:?}", orb.position);
+                assert!(orb.velocity.y < 0.0, "no lift: {}", orb.velocity.y);
+                assert!(!step.reset_fall, "the fall is kept");
+            },
+        );
     }
 
     /// The walk follows Entity.move's axis-ordered path, as the lava contact does: an orb
@@ -7036,56 +7023,21 @@ mod orb_lava_tests {
     #[test]
     #[ignore = "daily"]
     fn an_orb_crossing_a_bubble_column_on_its_x_leg_is_pushed() {
-        with_fixture(|world, facts, collision, fluids, assets| {
-            let registry = assets.registry;
-            let mut column = registry
-                .state(registry.default_state("minecraft:bubble_column").unwrap())
-                .unwrap()
-                .clone();
-            column.properties.insert("drag".into(), "false".into());
-            let column = registry.id(&column).unwrap();
-            world
-                .set(
-                    22,
-                    3,
-                    20,
-                    registry.default_state("minecraft:soul_sand").unwrap(),
-                )
-                .unwrap();
-            for y in 4..7 {
-                world.set(22, y, 20, column).unwrap();
-            }
-            world
-                .set(
-                    22,
-                    7,
-                    20,
-                    registry.default_state("minecraft:water").unwrap(),
-                )
-                .unwrap();
-            let mut orb = sample_orb(Vec3::new(20.5, 5.0, 20.5), 5);
-            orb.velocity = Vec3::new(3.0, 0.0, 3.0);
-            let (_, step) = orb.tick_among(
-                world,
-                facts,
-                collision,
-                None,
-                true,
-                &mut || 0.0,
-                None,
-                fluids,
-                crate::test_resources::server_loop_context(),
-                &mut |_, _| {},
-                &[],
-            );
-            assert!(orb.position.z > 23.0, "it went past: {:?}", orb.position);
-            assert!(
-                orb.velocity.y > 0.0,
-                "the column's lift: {}",
-                orb.velocity.y
-            );
-            assert!(step.reset_fall, "the column resets the fall");
-        });
+        tick_in_lifting_column(
+            [22, 20],
+            true,
+            Vec3::new(20.5, 5.0, 20.5),
+            Vec3::new(3.0, 0.0, 3.0),
+            |orb, step| {
+                assert!(orb.position.z > 23.0, "it went past: {:?}", orb.position);
+                assert!(
+                    orb.velocity.y > 0.0,
+                    "the column's lift: {}",
+                    orb.velocity.y
+                );
+                assert!(step.reset_fall, "the column resets the fall");
+            },
+        );
     }
 
     /// `BubbleColumnBlock.entityInside` acts only on a precise visit: a column cell the final
@@ -7095,51 +7047,24 @@ mod orb_lava_tests {
     #[test]
     #[ignore = "daily"]
     fn an_orb_rising_out_of_a_column_cell_is_pushed_by_the_cell_it_ends_in() {
-        with_fixture(|world, facts, collision, fluids, assets| {
-            let registry = assets.registry;
-            let mut column = registry
-                .state(registry.default_state("minecraft:bubble_column").unwrap())
-                .unwrap()
-                .clone();
-            column.properties.insert("drag".into(), "false".into());
-            let column = registry.id(&column).unwrap();
-            world
-                .set(
-                    20,
-                    3,
-                    20,
-                    registry.default_state("minecraft:soul_sand").unwrap(),
-                )
-                .unwrap();
-            for y in 4..8 {
-                world.set(20, y, 20, column).unwrap();
-            }
-            let mut orb = sample_orb(Vec3::new(20.5, 4.96, 20.5), 5);
-            orb.velocity = Vec3::new(0.0, 0.06, 0.0);
-            orb.tick_among(
-                world,
-                facts,
-                collision,
-                None,
-                true,
-                &mut || 0.0,
-                None,
-                fluids,
-                crate::test_resources::server_loop_context(),
-                &mut |_, _| {},
-                &[],
-            );
-            assert!(
-                orb.position.y > 5.0,
-                "it left the lower cell: {:?}",
-                orb.position
-            );
-            assert!(
-                (orb.velocity.y - 0.11760000097453592).abs() < 1.0e-6,
-                "one push: {}",
-                orb.velocity.y
-            );
-        });
+        tick_in_lifting_column(
+            [20, 20],
+            false,
+            Vec3::new(20.5, 4.96, 20.5),
+            Vec3::new(0.0, 0.06, 0.0),
+            |orb, _| {
+                assert!(
+                    orb.position.y > 5.0,
+                    "it left the lower cell: {:?}",
+                    orb.position
+                );
+                assert!(
+                    (orb.velocity.y - 0.11760000097453592).abs() < 1.0e-6,
+                    "one push: {}",
+                    orb.velocity.y
+                );
+            },
+        );
     }
 
     /// `Entity.baseTick`: a server orb with `remainingFireTicks > 0` is hurt for

@@ -50,6 +50,7 @@ impl OptionsUi {
         if let Some(FrameDraw::Shell(page)) = self.frame_draw.take() {
             let hosted: &mut dyn shell::Hosted = match page {
                 Page::Extras => &mut self.extras,
+                Page::Pvp => &mut self.pvp,
                 Page::Added(_) => &mut self.added,
                 page if Self::graphics_page(page).is_some() => &mut self.graphics,
                 Page::ControllerRadial => &mut self.radial,
@@ -127,9 +128,6 @@ impl OptionsUi {
                 _ => unreachable!(),
             }
         } else {
-            if page == Page::Pvp {
-                self.wide_extras = wide_extras(s, |t| atlas.font.width(t));
-            }
             let layout = self.built_layout(s, w, h);
             let (_, top, bottom, _) = layout.parts();
             self.size = (w, h);
@@ -503,6 +501,34 @@ impl OptionsUi {
                         );
                     }
                     batch.text_styled(atlas, text, tx, wd.y + 4.0, u32::MAX, true);
+                }
+                WKind::Field {
+                    value,
+                    max_len,
+                    act,
+                    message,
+                } => {
+                    let focused_box = self.native_box.as_ref().filter(|((i, j, k), _)| {
+                        is_focused && *act == Act::NativeField(*i, *j, *k)
+                    });
+                    let mut edit = if let Some((_, edit)) = focused_box {
+                        edit.clone()
+                    } else {
+                        let mut edit = ui::EditBox::new(0.0, 0.0, wd.w, wd.h);
+                        edit.max_length = *max_len;
+                        edit.value.clone_from(value);
+                        edit.key(winit::keyboard::KeyCode::Home, false, false);
+                        edit.focused = false;
+                        edit
+                    };
+                    [edit.x, edit.y, edit.width, edit.height] = [wd.x, wd.y, wd.w, wd.h];
+                    let hovered = edit.hovered_at(cursor);
+                    edit.draw_hovered(batch, atlas, None, hovered);
+                    crate::widgets::last_narratable(|n| {
+                        if let crate::widgets::What::EditBox { message: named, .. } = &mut n.what {
+                            named.clone_from(message);
+                        }
+                    });
                 }
                 WKind::LanguageRow {
                     label, selected, ..

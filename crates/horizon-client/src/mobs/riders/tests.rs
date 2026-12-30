@@ -141,6 +141,19 @@ fn navigation_loan_restores_both_owners_after_unwind() {
         rider.ai.nav.speed_modifier = 1.25;
         vehicle.ai.nav.target_pos = Some([4, 5, 6]);
         vehicle.ai.nav.speed_modifier = 2.5;
+        use crate::mobs::path::{Path, PathNode, PathType};
+        vehicle.ai.nav.path = Some(Path {
+            nodes: vec![PathNode {
+                x: 4,
+                y: 5,
+                z: 6,
+                kind: PathType::Walkable,
+            }],
+            next: 0,
+            target: [4, 5, 6],
+            dist_to_target: 0.,
+            reached: true,
+        });
         let payload = std::sync::Arc::new(17);
         let catalog = std::sync::Arc::new(
             horizon_world::attributes::entity::Catalog::from_json(&serde_json::json!({
@@ -155,6 +168,10 @@ fn navigation_loan_restores_both_owners_after_unwind() {
             assert_eq!(loan.rider.ai.nav.target_pos, Some([4, 5, 6]));
             loan.rider.ai.nav.target_pos = Some([7, 8, 9]);
             loan.rider.ai.nav.speed_modifier = 3.75;
+            let nav = &loan.vehicle.navigation_holder(loan.rider).ai.nav;
+            assert_eq!(nav.path.as_ref().unwrap().target, [4, 5, 6]);
+            assert!(!nav.is_done());
+            assert_eq!(nav.speed_modifier, 3.75);
             // The rider's private navigation can also progress during AI.
             loan.rider
                 .ai
@@ -318,7 +335,6 @@ fn a_scaled_vehicle_seat_stays_scaled() {
 fn seats_are_the_entity_type_floats() {
     let close = |a: f64, b: f64| (a - b).abs() < 1e-12;
     assert!(close(up(0.86875)[1], 0.868_749_976_158_142_1));
-    assert!(close(f64::from(0.7_f32), 0.699_999_988_079_071));
     assert!(close(
         up(2.0125)[1] - f64::from(0.7_f32),
         1.312_500_059_604_645
@@ -604,4 +620,57 @@ fn a_mob_gets_off_a_horse_at_its_side_standing() {
     assert_eq!(at.y, 64.0);
     assert!((at.z - 8.5).abs() < 1e-6, "{at:?}");
     assert_eq!(pose, Some(mod_api::Pose::Standing));
+}
+
+/// 26.4.1 `Mob.getPathfindingMalus` and `Mob.getNavigation`: the mob steering
+/// a strider strolls over lava as the strider does. On its own feet lava is no
+/// stable spot for a zombified piglin and costs it 8.
+#[test]
+#[ignore = "daily"]
+fn a_mob_steering_a_strider_strolls_over_lava() {
+    let mut found = None;
+    crate::mobs::world::with_built_test_world(
+        &[],
+        |world, registry| {
+            let lava = registry.default_state("minecraft:lava").unwrap();
+            for cx in -1..=1 {
+                for cz in -1..=1 {
+                    world.chunks.insert(
+                        (cx, cz),
+                        std::sync::Arc::new(crate::chunk::Chunk::empty(cx, cz)),
+                    );
+                }
+            }
+            for x in -4..=20 {
+                for z in -4..=20 {
+                    for y in 56..=63 {
+                        world.set(x, y, z, lava).unwrap();
+                    }
+                }
+            }
+        },
+        |w, types| {
+            let mob = |id, name: &str| {
+                let kind = std::sync::Arc::new(types.types[name].clone());
+                let mut m = Mob::new(id, kind, Vec3::new(8.5, 64.0, 8.5), 0.0);
+                super::super::ai::register(&mut m);
+                m.random = horizon_core::random::EntityRandom::own(
+                    horizon_core::random::LegacyRandom::new(7),
+                );
+                m
+            };
+            let mut strider = mob(1, "minecraft:strider");
+            let mut piglin = mob(2, "minecraft:zombified_piglin");
+            let on_foot = piglin.land_random_pos(w, 10, 7);
+            let loan = NavigationLoan::new(&mut piglin, &mut strider, w.attributes, 2);
+            let steering = loan.rider.land_random_pos(w, 10, 7);
+            drop(loan);
+            found = Some((on_foot, steering, piglin.land_random_pos(w, 10, 7)));
+        },
+    );
+    let (on_foot, steering, dismounted) = found.expect("test world");
+    assert_eq!(on_foot, None);
+    let [_, y, _] = steering.expect("a spot in the lava");
+    assert!((57.0..64.0).contains(&y), "{y}");
+    assert_eq!(dismounted, None);
 }

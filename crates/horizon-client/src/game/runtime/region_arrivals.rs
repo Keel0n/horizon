@@ -444,6 +444,29 @@ mod tests {
     }
 
     #[test]
+    fn a_mob_that_got_off_a_mods_entity_keeps_its_landing_on_the_list() {
+        let trip = |mobs: &[i32]| {
+            let entity = |n, kind: &str| {
+                let id = ("id", Tag::String(kind.into()));
+                Tag::compound([id, ("UUID", Tag::IntArray(vec![0, 0, 0, n]))])
+            };
+            let mut robot = entity(1, "mymod:robot");
+            let mobs = mobs.iter().map(|&n| entity(n, "minecraft:pig")).collect();
+            if let Tag::Compound(fields) = &mut robot {
+                fields.insert("HorizonMobPassengers".into(), Tag::List(mobs));
+            }
+            Tag::compound([("entity", robot)])
+        };
+        let list = ArrivalList::default();
+        for saved in [trip(&[2]), trip(&[])] {
+            let ticket = list.leave(7, Some(saved), None);
+            assert!(list.claim(ticket, None));
+            list.landed(ticket, None);
+        }
+        assert_eq!(list.to_save(), Some(vec![trip(&[2]), trip(&[])]));
+    }
+
+    #[test]
     fn a_landed_arrival_is_on_the_list_until_a_save_that_began_later_is_complete() {
         let list = ArrivalList::default();
         let lands = |saved: &Tag| {

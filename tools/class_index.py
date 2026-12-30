@@ -5,13 +5,15 @@ Each class gets its superclass, interfaces, fields and methods; each method a ha
 every constant-pool reference is replaced by what it names and every branch target by an instruction index.
 Recompiling unchanged code (a constant pool reordered, ldc widened to ldc_w) then hashes the same. Lambda
 bodies (lambda$name$N) are folded into one entry per declaring method, `lambda$name`, so lambdas renumbered by
-an unrelated change don't show as changes.
+an unrelated change don't show as changes. Local lambda references retain a normalized body fingerprint so
+swapping two lambda bodies at different call sites remains visible.
 
     class_index.py JAR [JAR...] -o classes.json
 """
 
 import argparse
 from concurrent.futures import ProcessPoolExecutor
+from graphlib import CycleError, TopologicalSorter
 import hashlib
 import json
 import re
@@ -54,15 +56,19 @@ class ClassFile:
     def __init__(self, data):
         self.data = data
         self.offset = 0
+        self.lambda_hashes = {}
+        self.lambda_refs = None
         self.parse()
+        if self.offset != len(data):
+            raise ValueError(f"Trailing data after class {self.name}")
 
     def u(self, size):
-        value = int.from_bytes(self.data[self.offset:self.offset + size], "big")
-        self.offset += size
-        return value
+        return int.from_bytes(self.raw(size), "big")
 
     def raw(self, size):
         value = self.data[self.offset:self.offset + size]
+        if len(value) != size:
+            raise ValueError(f"Truncated class file at byte {self.offset}")
         self.offset += size
         return value
 
@@ -130,7 +136,16 @@ class ClassFile:
     def member(self, index):
         _, owner, name_and_type = self.pool[index]
         _, name, descriptor = self.pool[name_and_type]
-        return f"{self.class_name(owner)}.{lambda_owner(self.utf8(name))}{self.utf8(descriptor)}"
+        owner, name, descriptor = self.class_name(owner), self.utf8(name), self.utf8(descriptor)
+        normalized = lambda_owner(name)
+        member = f"{owner}.{normalized}{descriptor}"
+        if owner == self.name and normalized != name:
+            key = (name, descriptor)
+            if self.lambda_refs is not None:
+                self.lambda_refs.add(key)
+            if key in self.lambda_hashes:
+                member += f"#{self.lambda_hashes[key]}"
+        return member
 
     def constant(self, index):
         """What a constant-pool entry names, independent of where it sits in the pool."""
@@ -222,14 +237,52 @@ class ClassFile:
             tokens.append(f"try {starts.get(start)} {starts.get(end, len(instructions))} {starts.get(handler)} {caught}")
         return tokens
 
+    def method_digest(self, access, code):
+        tokens = [str(access & 0x0FFF)] + (self.code_tokens(code) if code else ["abstract"])
+        # Java strings may contain unpaired UTF-16 surrogate units.
+        token_bytes = "\n".join(tokens).encode("utf-8", errors="surrogatepass")
+        return hashlib.sha1(token_bytes).hexdigest()[:16]
+
+    def fingerprint_lambdas(self):
+        """Hash local lambda implementations before hashing the methods that refer to them."""
+        local = {(name, descriptor): (access, code) for access, name, descriptor, code in self.methods
+                 if lambda_owner(name) != name}
+        self.lambda_hashes = {}
+        base, dependencies = {}, {}
+        # First use the old name normalization to discover which local lambdas each body refers to,
+        # including method handles in invokedynamic bootstrap arguments.
+        for key, method in local.items():
+            self.lambda_refs = set()
+            base[key] = self.method_digest(*method)
+            dependencies[key] = self.lambda_refs & local.keys()
+        self.lambda_refs = None
+
+        # A lambda may itself create another lambda. Resolve its targets before hashing its body
+        # without recursing through Python's call stack or using the compiler's numeric suffix.
+        order = TopologicalSorter(dependencies)
+        try:
+            order.prepare()
+        except CycleError:
+            pass  # The acyclic portion is still available.
+        while order.is_active():
+            ready = order.get_ready()
+            for key in ready:
+                self.lambda_hashes[key] = self.method_digest(*local[key])
+            order.done(*ready)
+        # Hand-written recursive lambda-shaped methods need not form a DAG. Use a frozen map of
+        # their normalized base fingerprints for unresolved targets, not a traversal-order-dependent
+        # partial map. This bounds cyclic work while preserving pure renumbering.
+        unresolved = local.keys() - self.lambda_hashes.keys()
+        self.lambda_hashes.update({key: base[key] for key in unresolved})
+        self.lambda_hashes.update({key: self.method_digest(*local[key]) for key in unresolved})
+
     def index(self):
+        self.fingerprint_lambdas()
         methods, lambdas = {}, {}
         for access, name, descriptor, code in self.methods:
-            tokens = [str(access & 0x0FFF)] + (self.code_tokens(code) if code else ["abstract"])
-            # Java strings may contain unpaired UTF-16 surrogate units.
-            token_bytes = "\n".join(tokens).encode("utf-8", errors="surrogatepass")
-            digest = hashlib.sha1(token_bytes).hexdigest()[:16]
             owner = lambda_owner(name)
+            digest = (self.lambda_hashes[name, descriptor] if owner != name
+                      else self.method_digest(access, code))
             if owner != name:
                 lambdas.setdefault(owner, []).append(digest)
             else:

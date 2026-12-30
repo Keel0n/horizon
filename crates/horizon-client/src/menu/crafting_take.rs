@@ -75,9 +75,43 @@ impl Menu {
             })
     }
 
+    /// Drain the result takes once the click has settled. Snapshot every remaining
+    /// stack before dispatch: a listener may refill one of these slots.
+    pub fn take_mod_result_notices(&mut self) -> Vec<(i32, ItemStack, Option<ItemStack>)> {
+        if self.state.mod_result_takes.is_empty() {
+            return Vec::new();
+        }
+        self.touch();
+        std::mem::take(&mut self.state.mod_result_takes)
+            .into_iter()
+            .map(|(slot, taken)| (slot as i32, taken, self.slot(slot).cloned()))
+            .collect()
+    }
+
     /// `ResultSlot.onTake` and the other `Slot.onTake` overrides.
     pub(super) fn on_take(&mut self, env: &Env, s: usize, taken: &mut ItemStack) {
         self.touch();
+        if self.state.slots[s].role == Role::ModResult {
+            if self.state.mod_result_hook
+                && env.loop_context.side() == LoopSide::Server
+                && taken.count > 0
+            {
+                // ModResult is take-only and doesn't produce a new recipe stack during
+                // this click. Report a slot once, even if a click removes it in steps.
+                if let Some((_, total)) = self
+                    .state
+                    .mod_result_takes
+                    .iter_mut()
+                    .find(|(slot, _)| *slot == s)
+                {
+                    debug_assert!(total.same_item_same_components(taken));
+                    total.count += taken.count;
+                } else {
+                    self.state.mod_result_takes.push((s, taken.clone()));
+                }
+            }
+            return;
+        }
         if self.state.slots[s].role == Role::Output {
             self.furnace_take(env, taken);
             return;

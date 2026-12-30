@@ -1161,5 +1161,17 @@
   "horizon.screenshot.success_hdr": "Capture d'écran enregistrée sous %s et %s",
   "horizon.graphics.os_energy_saver": "L'économiseur d'énergie de l'OS est actif : c'est une option du système que ces paramètres ne définissent pas.",
   "horizon.graphics.os_thermal_limit": "L'OS ralentit le CPU pour baisser la température, ce qui ralentit aussi le jeu.",
-  "Coarse distant terrain in local worlds.": "Rendu brut du terrain éloigné dans les mondes locaux."
+  "Coarse distant terrain in local worlds.": "Rendu brut du terrain éloigné dans les mondes locaux.",
+  "horizon.touch.chat": "Chat",
+  "horizon.radial.action.key_chat": "Chat",
+  "horizon.radial.action.key_togglePerspective": "Perspective",
+  "horizon.radial.action.key_socialInteractions": "Social",
+  "horizon.radial.group.actions": "Actions",
+  "horizon.radial.group.page": "Page",
+  "horizon.hdr.look.vanilla": "Vanilla",
+  "horizon.pad.button.menu": "Menu",
+  "horizon.pad.button.create": "Create",
+  "horizon.pad.button.options": "Options",
+  "horizon.missing_mods.entry": "%s, version %s",
+  "horizon.mods.screen.title": "Mods"
 }

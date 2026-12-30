@@ -57,7 +57,7 @@ ButtonBlock.updateNeighbours	port	crates/horizon-world/src/level/redstone.rs::Si
 ButtonBlock.createBlockStateDefinition	skip:data		Block state properties come from extracted data.
 CactusBlock.randomTick	port	crates/horizon-world/src/level/tick.rs::Sim::cactus_random_tick	Growth, cactus flower chance and reset at age 15.
 CactusBlock.updateShape	port	crates/horizon-world/src/level/shapes.rs::Sim::update_shape_class	Class::Cactus arm schedules a 1-tick survival check.
-CactusBlock.canSurvive	port	crates/horizon-world/src/level/survive.rs::Signals::can_survive_class	Solid or lava side neighbours block it; needs cactus or support tag below and no liquid above.
+CactusBlock.canSurvive	port	crates/horizon-world/src/level/survive.rs::Signals::can_survive_class	Reject solid or lava side neighbours and liquid above. Cactus below supports the column. Otherwise use the soil answer or support tag.
 CampfireBlock.entityInside	inline	crates/horizon-client/src/motion.rs::PlayerInside::entity_inside	lit campfire 1.0, soul campfire 2.0 through environment_hurt's campfire source; the mob walk's MobInside::entity_inside (mobs/ai.rs) does the same for mobs
 CampfireBlock.getStateForPlacement	port	crates/horizon-world/src/level/place.rs::Sim::placement_class	Waterlogged, lit, signal fire from hay below, facing from the player.
 CampfireBlock.updateShape	port	crates/horizon-world/src/level/shapes.rs::Sim::update_shape_class	Waterlogged tick and signal fire from the block below.
@@ -74,9 +74,9 @@ CandleBlock.updateShape	port	crates/horizon-world/src/level/shapes.rs::Sim::upda
 CandleBlock.getFluidState	port	crates/horizon-world/src/level/mod.rs::Behaviours::fluid	Waterlogged fluid is read from per-state facts.
 CandleBlock.createBlockStateDefinition	skip:data		Block state properties come from extracted data.
 CandleBlock.placeLiquid	port	crates/horizon-world/src/level/fluids.rs::Sim::place_liquid	Water waterlogs the candle and puts out a lit one.
-CandleCakeBlock.useItemOn	port	crates/horizon-world/src/level/interact.rs::Behaviours::use_item_on	empty hand above half a block (candleHit) on a lit candle cake: unlit, wick smoke (the clicking client draws it at the cake's own offset, a block up), block.candle.extinguish and block_change
-CandleCakeBlock.useWithoutItem	port	crates/horizon-world/src/level/interact.rs::Sim::use_without_item	CandleCake arm eats the cake and drops the candle.
-CandleCakeBlock.candleHit	inline	crates/horizon-world/src/level/interact.rs::Behaviours::use_item_on	the hit.y - pos.y > 0.5 test inside the CandleCakeBlock.useItemOn arm, which now snuffs the candle
+CandleCakeBlock.useItemOn	port	crates/horizon-world/src/level/interact.rs::Behaviours::block_use_item_on	Flint and steel and fire charges pass. An empty hand hitting a lit candle above half height extinguishes it, with wick smoke, block.candle.extinguish and block_change.
+CandleCakeBlock.useWithoutItem	port	crates/horizon-world/src/level/interact.rs::Sim::use_without_item	Only a successful bite replaces the candle cake with plain cake at one bite and drops the candle.
+CandleCakeBlock.candleHit	inline	crates/horizon-world/src/level/interact.rs::Behaviours::block_use_item_on	The candle hit requires hit.y - pos.y > 0.5.
 CandleCakeBlock.updateShape	port	crates/horizon-world/src/level/shapes.rs::Sim::update_shape_class	Candle cake drops to air when unsupported below.
 CarvedPumpkinBlock.getWeatherStateFromPattern	inline	crates/horizon-client/src/game/mobs/golems.rs::Game::try_spawn_copper_golem	Weathering comes from the copper block below; waxed blocks count as unwaxed.
 CarvedPumpkinBlock.getOrCreateSnowGolemBase	inline	crates/horizon-client/src/game/mobs/golems.rs::Game::find_golem	the pattern is block_pattern::SNOW_GOLEM_BASE (a space where the head goes), matched by BlockPattern::find; the lazy pattern cache is not needed.

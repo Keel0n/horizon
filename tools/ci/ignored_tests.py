@@ -86,6 +86,8 @@ POLICY_PATH = "tools/ci/ignored-tests"  # as messages name it
 RETIRED = Path(__file__).with_name("ignored-tests-known-failures.txt")
 RESULT = re.compile(r"^test (\S+)(?: - should panic)? \.\.\. (ok|FAILED)$")
 SUMMARY = re.compile(r"^test result: \S+\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured;")
+NEEDS_PASSED = re.compile(r"test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; "
+                          r"\d+ filtered out; finished in \d+(?:\.\d+)?s")
 # Cargo's line as a test executable starts: `Running unittests src/lib.rs (…)`, `Running tests/x.rs (…)`, or a
 # target whose source lives in another package's folder (`Running ../horizon-client/tests/lan_bot.rs (…)`).
 TARGET = re.compile(r"^\s+Running (?:unittests )?\S+ \(")
@@ -360,13 +362,23 @@ def run_one_process_each(variable, jobs=None, report=None):
         # afterwards, and the 16 MiB minimum thread stack), keeping the
         # required harness variable itself.
         with scratch_env() as env:
+            # Keep libtest's complete parent result record: uncaptured test output can
+            # split it or expose a nested test process with the same exact identity.
+            env.pop("RUST_TEST_NOCAPTURE", None)
             process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                        encoding="utf-8", errors="replace", env=env)
-            passed = False
+            selected = command[-1]
+            selected_status, last = None, ""
             for line in process.stdout:
                 print(line, end="", flush=True)
-                passed |= line.startswith("test result: ok. 1 passed;")
-            if process.wait() or not passed:
+                text = line.rstrip("\r\n")
+                if text.strip():
+                    last = text
+                for _, status in listed_result_records(text, {selected}, len(selected)):
+                    selected_status = status if selected_status is None else "duplicate"
+            # Child processes can print their own successful footer: require the selected
+            # test's passing record and the complete final libtest summary instead.
+            if process.wait() or selected_status != "ok" or not NEEDS_PASSED.fullmatch(last):
                 print(f"::error::expected 1 passing test from: {shlex.join(command)}", flush=True)
                 failed.append(command)
                 verdict["problems"].append({**entry, "kind": "failed", "panic": None, "policy": None})
@@ -843,20 +855,25 @@ def run(package, skip, number=None, count=None, only=None):
     last_summary = None
     crashed = cargo_failure = False
     ended_by = None
+    unread, target_failed = 0, set()
 
     def stop(reason):
         return stopped(reason, started, kills_before, process, results, expected, ended_by)
 
     def finish_target():
-        nonlocal incomplete, target_count, last_summary
+        nonlocal incomplete, target_count, last_summary, unread
         if target_count is None:
             return
         if last_summary is None or sum(map(int, SUMMARY.match(last_summary).groups())) != target_count:
             incomplete = True
         else:
+            # A failure whose line another output runs into names no test. Beside a known failure that did parse, only
+            # the target's own count tells of it. A leg's run knows its tests' names and misses the one itself.
+            unread += 0 if expected else max(0, int(SUMMARY.match(last_summary)[2]) - len(target_failed))
             summaries.append(last_summary)
             print(f"{package}: {last_summary}")
         target_count = last_summary = None
+        target_failed.clear()
 
     for line in process.stdout.splitlines():
         if TARGET.match(line):
@@ -871,6 +888,8 @@ def run(package, skip, number=None, count=None, only=None):
         if found := RESULT.match(line):
             # A test may report more than once (below); it passes only if every record passed.
             results[found[1]] = results.get(found[1], True) and found[2] == "ok"
+            if found[2] != "ok":
+                target_failed.add(found[1])
         elif line.startswith("screen-effect event loop error: "):
             print(line)
         elif SUMMARY.match(line):
@@ -933,6 +952,9 @@ def run(package, skip, number=None, count=None, only=None):
     if process.returncode and all(results.values()):
         print(f"{package}: cargo exited {process.returncode} without a parsed test failure")
         return stop("cargo failed without a test failure (a build failure, or a process that ended early)")
+    if unread:
+        print(f"{package}: {unread} failed tests without a result line that names them")
+        return stop("failed tests whose result lines could not be read")
     if missing := sorted(expected - results.keys()):
         print(f"{package}: {len(missing)} listed tests of this leg never reported a result:")
         remaining = _active_budget if _active_budget is not None else [FAILURE_TOTAL_BYTES]

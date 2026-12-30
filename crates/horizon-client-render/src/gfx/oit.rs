@@ -1137,7 +1137,6 @@ impl Oit {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("OIT empty pixels"),
             timestamp_writes: timing.and_then(|t| t.writes("OIT empty pixels")),
-            color_attachments: &[],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: &weather_depth.view,
                 depth_ops: Some(wgpu::Operations {
@@ -1167,7 +1166,6 @@ impl Oit {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("OIT cull depth bounds"),
             timestamp_writes: timing.and_then(|t| t.writes("OIT cull depth bounds")),
-            color_attachments: &[],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: depth,
                 depth_ops: Some(wgpu::Operations {

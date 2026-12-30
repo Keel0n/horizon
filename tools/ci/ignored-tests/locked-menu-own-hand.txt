@@ -1,0 +1,2 @@
+horizon-client game::lan_menus_tests::a_lock_reads_the_acting_guests_hand lib daily resources
+horizon-client game::native_menus::tests::a_block_menu_opened_in_the_guests_turn_shows_their_own_items lib daily resources

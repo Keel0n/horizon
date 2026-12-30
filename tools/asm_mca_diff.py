@@ -191,6 +191,16 @@ def _callee_name(operands: str) -> str | None:
     return token
 
 
+def _reported_callee(instruction: Instruction, labels: set[str]) -> str | None:
+    if instruction.mnemonic in CALLS:
+        return _callee_name(instruction.operands)
+    if instruction.mnemonic in ("jmp", "jmpq", "b"):
+        name = _callee_name(instruction.operands)
+        if name and not name.startswith(".") and name not in labels:
+            return name
+    return None
+
+
 def _operand_parts(operands: str) -> list[str]:
     return [part.strip() for part in operands.split(",") if part.strip()]
 
@@ -248,6 +258,7 @@ def structural_metrics(instructions: list[Instruction], loops: list[Loop] | None
     traps = {"vzeroupper": 0, "vzeroupper_in_loop": 0, "vmaskmov": 0, "vgather": 0,
              "fma": 0, "popcnt_lzcnt": 0}
     callees: list[str] = []
+    labels = labels or set()
     stack_frame = stack_slot_ops = calls = 0
     regions = loops if vzeroupper_loops is None else vzeroupper_loops
     loop_ids = {id(inst) for loop in regions or [] for inst in loop.instructions}
@@ -286,13 +297,8 @@ def structural_metrics(instructions: list[Instruction], loops: list[Loop] | None
                 stack_slot_ops += 1
         if mnemonic in CALLS:
             calls += 1
-            name = _callee_name(operands)
-            if name:
-                callees.append(callee(name))
-        elif mnemonic in ("jmp", "jmpq", "b"):
-            name = _callee_name(operands)
-            if name and not name.startswith(".") and name not in (labels or set()):
-                callees.append(callee(name))
+        if name := _reported_callee(instruction, labels):
+            callees.append(callee(name))
         if mnemonic == "vzeroupper":
             traps["vzeroupper"] += 1
         if mnemonic.startswith(("vmaskmov", "vpmaskmov")):
@@ -413,9 +419,9 @@ def analyze_assembly(text: str, demangler=None, cpus: list[str] | tuple[str, ...
     symbols = parse_asm(text, target)
     raw_names = list(symbols)
     for symbol in symbols.values():
+        local_labels = {value for kind, value in symbol.items if kind == "label"}
         for instruction in symbol.instructions:
-            name = _callee_name(instruction.operands) if instruction.mnemonic in CALLS else None
-            if name:
+            if name := _reported_callee(instruction, local_labels):
                 raw_names.append(name)
     mapping = demangler.map(raw_names) if demangler is not None else {name: name for name in raw_names}
 

@@ -90,6 +90,7 @@ class CacheSaveTests(unittest.TestCase):
     CLASSIFIED = {
         # Its `ref` is the caller's: saves only when the caller says `trusted` (see the callers' test below).
         "game-build.yml build",
+        "game-build.yml linux",
         # The commit is the run's own (a push, a dry run) or main's newest one with green checks
         # (release_train.py green_main_head, from main's push runs).
         "launcher.yml build",
@@ -98,16 +99,26 @@ class CacheSaveTests(unittest.TestCase):
         "parity-hosted.yml run",
         # Builds any `base`: saves only when that base is main's own commit of the run.
         "pack-bench.yml bench",
+        # Builds only the run's own commit: its fetch brings the base to compare with, never checked out. It runs in
+        # forks only (test_the_self_check_never_runs_here), so no entry reaches this repository's cache.
+        "self-check.yml part",
     }
 
     def test_every_job_that_builds_other_code_and_can_save_is_classified(self):
         found = {where for where, _, _ in saving_jobs_with_other_code()}
         self.assertEqual(found, self.CLASSIFIED)
 
+    def test_the_self_check_never_runs_here(self):
+        jobs = yaml.safe_load((WORKFLOWS / "self-check.yml").read_text())["jobs"]
+        self.assertEqual(jobs["plan"]["if"], "github.repository != 'horizon-rust/horizon'")
+        self.assertEqual(jobs["part"]["needs"], "plan")
+        self.assertNotIn("if", jobs["part"])
+
     def test_the_game_build_saves_only_for_a_trusted_caller_and_no_caller_trusts_another_commit(self):
-        job = yaml.safe_load((WORKFLOWS / "game-build.yml").read_text())["jobs"]["build"]
-        caches = [s for s in job["steps"] if can_save(s) is not False]
-        self.assertEqual([can_save(s) for s in caches], ["${{ inputs.trusted }}"])
+        jobs = yaml.safe_load((WORKFLOWS / "game-build.yml").read_text())["jobs"]
+        for name in ("build", "linux"):
+            caches = [s for s in jobs[name]["steps"] if can_save(s) is not False]
+            self.assertEqual([can_save(s) for s in caches], ["${{ inputs.trusted }}"], name)
         callers = 0
         for name, workflow in workflows():
             for job_name, caller in workflow["jobs"].items():

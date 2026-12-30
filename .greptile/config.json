@@ -1,0 +1,61 @@
+{
+  "autoReview": [],
+  "strictness": 2,
+  "commentTypes": [
+    "logic",
+    "syntax"
+  ],
+  "shouldUpdateDescription": false,
+  "statusCommentsEnabled": false,
+  "autoApprove": {
+    "enabled": false
+  },
+  "sequenceDiagramSection": {
+    "included": false
+  },
+  "ignorePatterns": "**/lang/**\n**/Cargo.lock\nflake.lock\nresearch-lock.json\nthird_party/**\nbenchmarks/**\ndocs/media/**\n**/tests/golden/**\n**/*.jsonl",
+  "instructions": "Horizon is Minecraft: Java Edition 26.4.1 rewritten in Rust, and vanilla is the spec. Parity harnesses decide vanilla behaviour: don't state it from memory, and never suggest a rewrite that changes a vanilla result. Report concrete failures: say which input or state leads to which wrong result. Look hardest at lost or corrupted saves, data sent between client and server, races between threads, crashes, and mods built against an older API. Skip naming and wording. Another bot, CodeRabbit, may have commented already: don't repeat a finding that is already on the pull request.",
+  "rules": [
+    {
+      "id": "tests-with-signal",
+      "rule": "Hold changed tests to the Tests section of AGENTS.md. Ask for a new test only when it would catch a real regression.",
+      "severity": "low"
+    },
+    {
+      "id": "layers",
+      "rule": "Hold new dependencies and calls between crates to docs/layers.md.",
+      "scope": [
+        "crates/**"
+      ],
+      "severity": "medium"
+    },
+    {
+      "id": "ui",
+      "rule": "Hold changed UI to docs/design-system.md and to the rules in AGENTS.md on translated strings and controller registration.",
+      "scope": [
+        "crates/horizon-client/**",
+        "crates/horizon-client-render/**",
+        "launcher/**"
+      ],
+      "severity": "medium"
+    },
+    {
+      "id": "hdr-passes",
+      "rule": "Hold changed render passes to docs/hdr-passes.md.",
+      "scope": [
+        "crates/horizon-client-render/src/gfx.rs",
+        "crates/horizon-client-render/src/gfx/**",
+        "crates/horizon-client-render/src/*.wgsl"
+      ],
+      "severity": "medium"
+    },
+    {
+      "id": "shaders-clean-room",
+      "rule": "Clean-room code: judge it only against docs/cleanroom/shader-packs-spec.md, and never describe or cite another shader loader's implementation.",
+      "scope": [
+        "crates/horizon-shaders/**"
+      ],
+      "severity": "high"
+    }
+  ]
+}

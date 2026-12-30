@@ -21,6 +21,10 @@ impl std::ops::Deref for Revised {
 }
 
 impl Revised {
+    pub(super) fn trim(&mut self) {
+        horizon_core::room::map(&mut self.map);
+        horizon_core::room::map(&mut self.revisions);
+    }
     fn touch(&mut self, pos: Pos) {
         self.revisions.insert(pos, next_token());
     }

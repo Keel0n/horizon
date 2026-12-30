@@ -254,12 +254,12 @@ fn a_geyser_caps_only_the_slow_fall_of_a_guest_in_its_column() {
     );
 }
 
-/// The guest lands on the floor at x 10.5; the server's body tick has yet to run.
-fn accept_slanted_landing(g: &mut Game<'_>) {
+/// A move that ends on the ground.
+fn queue_landing(g: &mut Game<'_>, x: f64, y: f64) {
     g.lan.as_mut().unwrap().hub.guests.update(0, |guest| {
         let to = play::MovePlayerPos {
-            x: 10.5,
-            y: 100.0,
+            x,
+            y,
             z: 12.5,
             flags: 1,
         };
@@ -270,6 +270,11 @@ fn accept_slanted_landing(g: &mut Game<'_>) {
             .inbox
             .push_back(InboxItem::Packet(S::ClientTickEnd(Empty), None));
     });
+}
+
+/// The guest lands on the floor at x 10.5; the server's body tick has yet to run.
+fn accept_slanted_landing(g: &mut Game<'_>) {
+    queue_landing(g, 10.5, 100.0);
     g.tick_lan_packets();
     let guest = &g.lan.as_ref().unwrap().hub.guests[0];
     assert_eq!(guest.position, [10.5, 100.0, 12.5], "the move is accepted");
@@ -326,4 +331,146 @@ fn a_teleport_beside_water_after_a_dry_landing_keeps_the_fall_damage() {
     assert_eq!(guest.moves.len(), 1, "the landing still waits for its tick");
     g.tick_lan(false);
     assert_eq!(g.lan.as_ref().unwrap().hub.guests[0].health, 13.0);
+}
+
+/// Vanilla checks a landing as the move arrives and calls `ServerPlayer.onExplosionHit` when the
+/// charge ticks after it: a wind charge that bursts on a player who has just landed spares them the
+/// fall from the launch, 8 blocks back to where it burst, but not the landing before it. That one
+/// is 1.2 blocks, the end of a jump, or 10: floor(10 - 3) = 7. A burst just above the ground does
+/// so too when the landing and the rise after it come in one tick. A breeze's charge that bursts
+/// after it ends the grace, so the next step on the ground forgets the launch: floor(8 - 3) = 5.
+#[test]
+#[ignore = "daily"]
+fn a_wind_charge_bursting_at_a_landing_spares_only_the_next_fall() {
+    let mut resources = None;
+    let mut land = |way_down: &[f64], bursts_first: bool, then_breeze: bool| {
+        let mut g = scene(&mut resources, false);
+        assert!(g.run_command("gamerule natural_health_regeneration false"));
+        tick_with_moves(&mut g, way_down);
+        let burst = |g: &mut Game<'_>, breeze: bool| {
+            let [x, _, z] = g.lan.as_ref().unwrap().hub.guests[0].position;
+            let charge = crate::game::wind::Source::charge(breeze, false);
+            g.wind_burst([x, 100.0, z], 1.2, 1.22, charge).unwrap();
+        };
+        if bursts_first {
+            burst(&mut g, false);
+            queue_landing(&mut g, 10.5, 100.0);
+            queue_moves(&mut g, 10.5, &[101.0]);
+            g.tick_lan_packets();
+            let guest = &g.lan.as_ref().unwrap().hub.guests[0];
+            assert_eq!(guest.moves.len(), 2, "both moves come in one tick");
+        } else {
+            accept_slanted_landing(&mut g);
+            burst(&mut g, false);
+        }
+        if then_breeze {
+            burst(&mut g, true);
+        }
+        g.tick_lan(false);
+        let landed = g.lan.as_ref().unwrap().hub.guests[0].health;
+        // A step on the ground, the launch, and the fall.
+        accept_slanted_landing(&mut g);
+        g.tick_lan(false);
+        tick_with_moves(&mut g, &[108.0]);
+        accept_slanted_landing(&mut g);
+        g.tick_lan(false);
+        [landed, g.lan.as_ref().unwrap().hub.guests[0].health]
+    };
+    assert_eq!(land(&[105.0, 101.0, 101.2], false, false), [20.0, 20.0]);
+    assert_eq!(land(&[104.0], false, false), [13.0, 13.0]);
+    assert_eq!(land(&[105.0, 101.0, 101.2, 100.1], true, false), [20.0; 2]);
+    assert_eq!(land(&[105.0, 101.0, 101.2], false, true), [20.0, 15.0]);
+}
+
+/// `FarmlandBlock.fallOn` tramples the field under a landing, and `Block.pushEntitiesUp` lifts the
+/// player onto the full block of dirt: the server puts them there.
+#[test]
+#[ignore = "daily"]
+fn a_guest_that_tramples_a_field_stands_on_the_dirt() {
+    let mut resources = None;
+    let mut g = scene(&mut resources, false);
+    assert!(g.run_command("setblock 12 99 12 minecraft:farmland"));
+    tick_with_moves(&mut g, &[104.0]);
+    queue_landing(&mut g, 12.5, 99.9375);
+    g.tick_lan_packets();
+    g.tick_lan(false);
+    assert!(g.run_command("execute if block 12 99 12 minecraft:dirt"));
+    let guest = &g.lan.as_ref().unwrap().hub.guests[0];
+    assert_eq!(guest.position, [12.5, 100.0, 12.5]);
+}
+
+/// `FarmlandBlock.fallOn` pushes the player up onto dirt before a later teleport sets their
+/// absolute position. The field at the destination gets neither the fall nor the lift.
+#[test]
+#[ignore = "daily"]
+fn a_teleport_after_trampling_farmland_leaves_the_lift_at_the_landing() {
+    let mut resources = None;
+    let mut g = scene(&mut resources, false);
+    assert!(g.run_command("setblock 12 99 12 minecraft:farmland"));
+    assert!(g.run_command("setblock 4 99 5 minecraft:farmland"));
+    tick_with_moves(&mut g, &[104.0]);
+    queue_landing(&mut g, 12.5, 99.9375);
+    g.tick_lan_packets();
+    let hub = &mut g.lan.as_mut().unwrap().hub;
+    assert_eq!(hub.guests[0].position, [12.5, 99.9375, 12.5]);
+    let destination = [4.5, 99.9375, 5.5];
+    hub.teleport_command(0, destination, [false; 3]);
+    g.tick_lan(false);
+    assert!(g.run_command("execute if block 12 99 12 minecraft:dirt"));
+    assert!(g.run_command("execute if block 4 99 5 minecraft:farmland"));
+    assert_eq!(g.lan.as_ref().unwrap().hub.guests[0].position, destination);
+}
+
+/// `TurtleEggBlock.fallOn` runs at packet handling. The body's later `stepOn` runs on the
+/// block supporting the player after `TeleportCommand.performTeleport`.
+#[test]
+#[ignore = "daily"]
+fn a_guest_lands_on_one_clutch_of_eggs_and_steps_on_another_after_teleporting() {
+    use horizon_core::random::RandomSource;
+
+    let mut resources = None;
+    let mut g = scene(&mut resources, false);
+    assert!(g.run_command("setblock 12 100 12 minecraft:turtle_egg[eggs=2]"));
+    assert!(g.run_command("setblock 4 100 5 minecraft:turtle_egg[eggs=2]"));
+    tick_with_moves(&mut g, &[104.0]);
+    queue_landing(&mut g, 12.5, 100.4375);
+    g.tick_lan_packets();
+    let hub = &mut g.lan.as_mut().unwrap().hub;
+    assert_eq!(hub.guests[0].position, [12.5, 100.4375, 12.5]);
+    hub.teleport_command(0, [4.5, 100.4375, 5.5], [false; 3]);
+    // Java Random(3075) gives nextInt(3) = 0, the pitch draw, then nextInt(100) = 0.
+    g.world.random.set_seed(3075);
+    g.guest_server_tick(1);
+    assert!(g.run_command("execute if block 12 100 12 minecraft:turtle_egg[eggs=1]"));
+    assert!(g.run_command("execute if block 4 100 5 minecraft:turtle_egg[eggs=1]"));
+}
+
+/// Only the last four blocks of a ten-block fall are queued. Neither the water a player
+/// teleports into nor a cobweb above the destination can cushion the earlier landing.
+#[test]
+#[ignore = "daily"]
+fn a_teleport_cannot_cushion_a_landing_on_farmland() {
+    let mut resources = None;
+    for (y, block) in [(100, "water"), (102, "cobweb")] {
+        let mut g = scene(&mut resources, false);
+        assert!(g.run_command("gamerule natural_health_regeneration false"));
+        assert!(g.run_command("setblock 12 99 12 minecraft:farmland"));
+        assert!(g.run_command(&format!("setblock 4 {y} 5 minecraft:{block}")));
+        tick_with_moves(&mut g, &[104.0]);
+        queue_landing(&mut g, 12.5, 99.9375);
+        g.tick_lan_packets();
+        let hub = &mut g.lan.as_mut().unwrap().hub;
+        assert_eq!(hub.guests[0].position, [12.5, 99.9375, 12.5]);
+        hub.teleport_command(0, [4.5, 100.0, 5.5], [false; 3]);
+        g.tick_lan(false);
+        assert!(
+            g.run_command("execute if block 12 99 12 minecraft:dirt"),
+            "{block}"
+        );
+        assert_eq!(
+            g.lan.as_ref().unwrap().hub.guests[0].health,
+            13.0,
+            "{block}"
+        );
+    }
 }

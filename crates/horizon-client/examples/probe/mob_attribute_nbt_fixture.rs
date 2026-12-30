@@ -2,7 +2,8 @@
 //! (tools/test_mob_attribute_nbt_parity.py): the attribute values and bases asked
 //! for, and the saved `attributes` list as exact double bits. A bee case instead
 //! settles a legacy `AngerTime` at the case's game time and prints the saved bee
-//! and anger numbers.
+//! and anger numbers. An effect case gives, reloads and removes status effects
+//! after the equipment pass.
 //!
 //! usage: mob_attribute_nbt_fixture RESOURCES CASES OUTPUT
 use horizon_client::{
@@ -188,11 +189,36 @@ pub fn main() -> horizon_client::Result<()> {
                 let game_time = case["game_time"].as_i64().unwrap_or(0);
                 horizon_client::mobs::bee::finish_load(&mut mob, game_time);
             }
+            for step in case["effects"].as_array().into_iter().flatten() {
+                let id = step["id"].as_str().unwrap_or_default();
+                let number = |key: &str| step[key].as_i64().unwrap_or(0) as i32;
+                match step["op"].as_str() {
+                    Some("add") => {
+                        let id = Box::leak(id.to_owned().into_boxed_str());
+                        mob.add_effect(id, number("duration"), number("amplifier"));
+                    }
+                    Some("remove") => {
+                        mob.retain_effects(|e| e.id != id);
+                    }
+                    _ => {
+                        let kept = entity_nbt::mob_to_nbt(&mob, [0; 4], None, None, |_| None);
+                        mob = entity_nbt::mob_from_nbt(&kept, &mobs, 1, None).ok_or("mob")?;
+                    }
+                }
+            }
+            if matches!(entity, "minecraft:slime" | "minecraft:magma_cube") {
+                let _ = write!(row, "\tcube size {}", mob.extra.size);
+            }
             let reads: Vec<Option<(f64, f64)>> = case["read"]
                 .as_array()
                 .into_iter()
                 .flatten()
-                .map(|n| read(&mob.extra.live, &catalog, entity, n, seed(&mob)))
+                .map(|n| {
+                    let (value, base) = read(&mob.extra.live, &catalog, entity, n, seed(&mob))?;
+                    // The speed the mob walks at, which is computed apart from the attribute map.
+                    let walks = case["walk"] == true && n == "minecraft:movement_speed";
+                    Some((if walks { mob.movement_speed() } else { value }, base))
+                })
                 .collect();
             (
                 reads,
@@ -209,6 +235,9 @@ pub fn main() -> horizon_client::Result<()> {
                     let _ = write!(row, "\tread {n} none");
                 }
             }
+        }
+        if let Some(Tag::Int(size)) = saved_tag.get("Size") {
+            let _ = write!(row, "\tsaved Size {size}");
         }
         if entity == "minecraft:bee" {
             row.push_str(&bee_saved(&saved_tag));

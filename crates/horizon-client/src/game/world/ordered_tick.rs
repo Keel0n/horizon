@@ -29,6 +29,9 @@ pub(super) struct OrderedTicks {
     /// For each batch of another kind, in tick order (see [`Batch`]): the
     /// lowest join number among it and every batch after it.
     suffix_min: [JoinSeq; Batch::COUNT],
+    /// The earliest waiting armor stand's join this tick, or [`JoinSeq::MAX`]
+    /// when none waits. Projectiles at or after it tick after those stands.
+    late_stand_cut: Option<JoinSeq>,
     /// The orbs' lava random, made on first use.
     lava_random: Option<horizon_core::random::LegacyRandom>,
     unsimulated: Option<super::native_ticks::TickRound>,
@@ -66,6 +69,38 @@ impl OrderedTicks {
     /// joined, or where it last started ticking again.
     pub(super) fn tick_key(&self, join: JoinSeq) -> JoinSeq {
         self.restarts.restarted.get(&join).copied().unwrap_or(join)
+    }
+
+    /// The stands an earlier shulker reaches tick after the mobs. They take
+    /// the projectile batch's place in the join-order suffix: an orb, TNT,
+    /// falling block or projectile that joined after one waits for the stand's
+    /// late tick.
+    pub(in crate::game) fn hold_after_late_stands(
+        &mut self,
+        joins: &std::collections::HashSet<JoinSeq>,
+    ) {
+        if let Some(join) = joins.iter().copied().min() {
+            self.late_stand_cut = Some(join);
+            let slot = &mut self.suffix_min[Batch::Projectiles as usize];
+            *slot = (*slot).min(join);
+        }
+    }
+
+    /// The earliest waiting armor stand's join this tick, or [`JoinSeq::MAX`].
+    pub(in crate::game) fn late_stand_cut(&self) -> JoinSeq {
+        self.late_stand_cut.unwrap_or(JoinSeq::MAX)
+    }
+
+    /// The earliest general row's join, or [`JoinSeq::MAX`] when none is due.
+    pub(in crate::game) fn general_min(&self) -> JoinSeq {
+        self.suffix_min[Batch::General as usize]
+    }
+
+    /// Treat every entity that has joined so far as already announced, so
+    /// the early ordered passes include them (tests of the join-order walk).
+    #[cfg(test)]
+    pub(in crate::game) fn announce_through(&mut self, join: JoinSeq) {
+        self.announced = self.announced.max(join);
     }
 }
 
@@ -203,6 +238,7 @@ impl Game<'_> {
             born: JoinSeq::upcoming(),
             done: None,
             suffix_min,
+            late_stand_cut: None,
             lava_random: None,
             unsimulated: None,
             pending_buf,
@@ -215,6 +251,18 @@ impl Game<'_> {
     /// block that joined before `cut` and has not ticked this tick.
     pub(super) fn run_ordered_ticks(&mut self, cut: JoinSeq, late: bool) -> Result<()> {
         let _span = horizon_client::spans::guard("ordered_ticks");
+        // A landing falling block sends each player tracking it a packet: they reach a player's
+        // network thread together at the pass's end, not one wake at a time.
+        let holding = horizon_client::lan::Holding::start();
+        let result = self.tick_in_join_order(cut, late);
+        drop(holding);
+        if let Some(host) = &self.lan {
+            horizon_client::lan::flush_all(host.hub.guests.iter().map(|g| &g.sender));
+        }
+        result
+    }
+
+    fn tick_in_join_order(&mut self, cut: JoinSeq, late: bool) -> Result<()> {
         self.native_ordered_entity_sizes();
         let mut first_error = None;
         let mut followed = None;
@@ -269,6 +317,8 @@ impl Game<'_> {
         // run and again after an explosion, which can move or remove them.
         let mut obstacles: Option<horizon_client::entities::ObstacleGrid> = None;
         let mut nearby = Vec::new();
+        // Where the next falling block stands: they tick in join order.
+        let mut next_falling = 0;
         for (key, kind, join) in pending.drain(..) {
             // The furthest join ticked: the late pass's earlier joins do not
             // move it back over an orb that ticked before them.
@@ -299,6 +349,8 @@ impl Game<'_> {
                         let Some(i) = self.tnts.locate(join) else {
                             continue;
                         };
+                        #[cfg(feature = "state-digest")]
+                        self.trace_dispatch(&self.tnts[i], false);
                         let t = &self.tnts[i];
                         let area = t.bounds().expand_towards(t.velocity);
                         obstacles
@@ -326,9 +378,10 @@ impl Game<'_> {
                     }
                 }
                 Pending::Falling => {
-                    let Some(i) = self.falling.locate(join) else {
+                    let Some(i) = self.falling.locate_hinted(join, next_falling) else {
                         continue;
                     };
+                    next_falling = i + 1;
                     let at = self.falling[i].position;
                     if entity_ticking(at.x.floor() as i32, at.z.floor() as i32) {
                         let id = self.falling[i].id;
@@ -346,10 +399,12 @@ impl Game<'_> {
                         if !ticks || self.target_removed(&super::commands::Target::Falling(id)) {
                             continue;
                         }
-                        let Some(i) = self.falling.locate(join) else {
+                        let Some(i) = self.falling.locate_hinted(join, i) else {
                             continue;
                         };
                         events = true;
+                        #[cfg(feature = "state-digest")]
+                        self.trace_dispatch(&self.falling[i], false);
                         let f = &self.falling[i];
                         let area = f.bounds().expand_towards(f.velocity);
                         obstacles
@@ -381,18 +436,21 @@ impl Game<'_> {
                         self.went_idle(join);
                         continue;
                     }
+                    #[cfg(feature = "state-digest")]
+                    self.trace_dispatch(&self.orbs[i], false);
                     // ExperienceOrb.tick runs scanForMerges before it moves.
                     // An orb absorbed here is gone before its own turn's
                     // lookup finds it.
                     if self.remote.is_none() {
                         self.merge_orb(i);
                     }
-                    let Some(i) = self.orbs.locate(join) else {
+                    // Merges and targeting hooks may remove or shift this orb.
+                    let Some(i) = self.orbs.locate_hinted(join, i) else {
                         continue;
                     };
                     let followed = followed.get_or_insert_with(|| self.orb_followed());
                     let target = self.orb_target(i, followed);
-                    let Some(i) = self.orbs.locate(join) else {
+                    let Some(i) = self.orbs.locate_hinted(join, i) else {
                         continue;
                     };
                     // A block of slack around the move: gravity and the pull
@@ -545,6 +603,15 @@ impl Game<'_> {
         self.run_ordered_ticks(cut, false)
     }
 
+    /// Drains the ordered entities that joined before `cut` and have not
+    /// ticked this tick.
+    pub(in crate::game) fn ordered_before_cut(&mut self, cut: JoinSeq) -> Result<()> {
+        if cut == JoinSeq::MAX {
+            return Ok(());
+        }
+        self.run_ordered_ticks(cut, false)
+    }
+
     /// Drains the remaining ordered ticks and fires batch hooks for unnamed unsimulated entities.
     pub(super) fn finish_ordered_ticks(&mut self) -> Result<()> {
         self.run_ordered_ticks(JoinSeq::MAX, false)?;
@@ -591,18 +658,41 @@ impl Game<'_> {
 }
 
 impl Game<'_> {
-    /// `Entity.move`'s fall bookkeeping after orb `i`'s move: a move of a
-    /// block or more casts for a reset block or water, `checkFallDamage` adds
-    /// the drop outside water and, on the ground after a fall, runs the
-    /// block's `fallOn` (farmland's random draw, honey's slide), posts
-    /// HIT_GROUND, then forgets it.
+    /// `ExperienceOrb.tick`: the move's block effects precede the fall
+    /// check. Only a fall left after them runs `fallOn` and posts HIT_GROUND.
     pub(super) fn orb_moved(&mut self, i: usize, step: horizon_client::entities::OrbMove) {
-        let o = &self.orbs[i];
-        let mut fall = self.vehicle_fall_reset(o.fall_distance, step.from, step.moved);
-        if !step.in_water && step.moved.y < 0.0 {
-            fall -= f64::from(step.moved.y as f32);
+        if self.remote.is_some() || self.options.execution_role.is_client() {
+            return;
         }
-        if !step.skipped && o.on_ground {
+        if step.skipped {
+            // Canceling Entity.move skips the landing, but not the fluid
+            // contact already sampled in baseTick (isInLava skips tick one).
+            let orb = &mut self.orbs[i];
+            if step.in_water {
+                orb.fall_distance = 0.0;
+            } else if step.in_lava && orb.ticks > 1 {
+                orb.fall_distance *= 0.5;
+            }
+            return;
+        }
+        let o = &self.orbs[i];
+        let dims = horizon_client::pose::Dimensions::from_array(o.dims());
+        let mut fall = self.fall_after_move(
+            if step.reset_fall {
+                0.0
+            } else {
+                o.fall_distance
+            },
+            horizon_world::entity_move::MovementRecord {
+                from: step.from,
+                to: o.position,
+                original: step.original,
+            },
+            |at| dims.bounds(at),
+            step.in_water,
+            step.in_lava,
+        );
+        if o.on_ground {
             if fall > 0.0 {
                 // Entity.checkFallDamage: the block's fallOn, then HIT_GROUND.
                 let (id, position, bounds) = (o.id, o.position, o.bounds());
@@ -610,10 +700,6 @@ impl Game<'_> {
                 self.non_living_fall_on(id, position, bounds, support, fall);
                 self.post_landing_event(position, support, false);
             }
-            fall = 0.0;
-        }
-        // applyEffectsFromBlocks runs after checkFallDamage: a bubble column resets the fall.
-        if step.reset_fall {
             fall = 0.0;
         }
         self.orbs[i].fall_distance = fall;

@@ -13,11 +13,7 @@ from tests.environment import patched_environment
 ROOT = Path(__file__).resolve().parents[1]
 NOW = "2026-10-28T12:00:00+00:00"
 PATTERNS = ns.guarded_patterns((ROOT / ".github/CODEOWNERS").read_text())
-# Fixture accounts: the decision is by numeric ID, so each test login has one. Ludovic's real ID may not be filled in
-# yet (tools/ci/resolve_reviewer_ids.py), so tests use their own unless it is.
-LUDOVIC_ID = ns.OWNER_ID or 1
-ns.OWNER_ID = LUDOVIC_ID
-IDS = {"ludovic111": LUDOVIC_ID, "kacpherek": 101, "rdbtcvs": 102, "levzzz5154": 104}
+IDS = {"member": 100, "kacpherek": 101, "rdbtcvs": 102, "levzzz5154": 104}
 
 
 def actor(login):
@@ -39,21 +35,43 @@ def lookup(*prs):
 
 
 def run(state, text, login="kacpherek", *prs):
-    return ns.apply(state, ns.parse(text), actor(login), NOW, lookup(*prs), PATTERNS)
+    with mock.patch.object(ns, "COUNCIL_IDS", frozenset({IDS["member"]})):
+        return ns.apply(state, ns.parse(text), actor(login), NOW, lookup(*prs), PATTERNS)
 
 
 class CommandTests(unittest.TestCase):
     """command(), as nightly-command.yml runs it: the comment in the environment, the answer posted back."""
 
-    def run_command(self, body, author=ns.OWNER):
+    def run_command(self, body, author="member", state=None, prs=(), builds=(), dispatch=None, records=(),
+                    repo="horizon-rust/horizon", push=None):
+        """`state` is what the branch holds, changed in place by a push; `records` the requests in builds.jsonl."""
         answers = []
-        env = {"GITHUB_REPOSITORY": "horizon-rust/horizon", "ISSUE": "1", "AUTHOR": author,
+        state = {"prs": [], "blocked": []} if state is None else state
+
+        def write(new, *_):
+            state.clear()
+            state.update(new)
+            return "sha"
+
+        self.runs = getattr(self, "runs", 0) + 1
+        lines = "".join(json.dumps({"request": request}) + "\n" for request in records)
+        env = {"GITHUB_REPOSITORY": repo, "GITHUB_RUN_ID": str(self.runs), "GITHUB_RUN_ATTEMPT": "1",
+               "ISSUE": "1", "AUTHOR": author,
                "AUTHOR_ID": str(IDS.get(author.lower(), 9999)), "BODY": body, "COMMENT_URL": "", "GH_TOKEN": "token"}
-        with patched_environment(env), \
-                mock.patch.object(ns, "load_state", return_value=({"prs": [], "blocked": []}, "", None)), \
-                mock.patch.object(ns, "lookup", return_value=lookup()), \
+        with patched_environment(env), mock.patch.object(ns, "COUNCIL_IDS", frozenset({IDS["member"]})), \
+                mock.patch.object(ns, "load_state", lambda *_: (json.loads(json.dumps(state)), lines, None)), \
+                mock.patch.object(ns, "write_state", write), \
+                mock.patch.object(ns, "push", push or (lambda *_: True)), \
+                mock.patch.object(ns.time, "sleep"), \
+                mock.patch.object(ns, "builds_today", return_value=list(builds)), \
+                mock.patch.object(ns, "dispatch", dispatch or (lambda *_: "https://run")), \
+                mock.patch.object(ns, "lookup", return_value=lookup(*prs)), \
                 mock.patch.object(ns, "answer", lambda repo, issue, text: answers.append(text)):
-            ns.command()
+            try:
+                ns.command()
+            except SystemExit as stopped:
+                self.assertEqual(stopped.code, 1)
+                answers.append("failed")
         return answers
 
     def test_status_reaches_an_answer(self):
@@ -63,9 +81,107 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(len(answers), 1)
         self.assertEqual(answers, ["The set is empty: the Nightly is main alone."])
 
+    def test_dry_runs_count_toward_the_days_cap(self):
+        state = {"prs": [], "blocked": [],
+                 "requests": [{"at": "2026-10-01T00:00:00+00:00", "request": "1-0-1", "dry_run": True}]}
+        builds = [f"nightly/build-today-{n}" for n in range(10)]  # two short of the 12 a day takes
+        fork = {"state": state, "prs": [pr(1)], "builds": builds, "repo": "someone/horizon"}
+        for _ in range(2):
+            self.assertIn("Building: ", self.run_command("/nightly dry-run 1", **fork)[0])
+        self.assertEqual((state["prs"], len(state["requests"])), ([], 2))  # the set stays, yesterday's are gone
+        for text in ("/nightly dry-run 1", "/nightly add 1"):
+            answer, = self.run_command(text, **fork)
+            self.assertIn("12 Nightly builds today already", answer)
+        self.assertEqual((state["prs"], len(state["requests"])), ([], 2))
+        self.assertEqual(len(self.run_command("/nightly status", state=state, builds=builds)), 1)
+
+    def test_a_dry_run_that_can_not_build_takes_no_place(self):
+        state = {"prs": [], "blocked": []}
+        answer, = self.run_command("/nightly dry-run 1", state=state, prs=[pr(1)],
+                                   dispatch=mock.Mock(side_effect=AssertionError("built")))
+        self.assertIn("can't be built", answer)
+        self.assertEqual(state, {"prs": [], "blocked": []})
+
+    def test_a_real_build_counts_until_its_branch_does(self):
+        state = {"prs": [], "blocked": []}
+        builds = [f"nightly/build-today-{n}" for n in range(11)]
+        self.assertIn("Building: ", self.run_command("/nightly 1", state=state, prs=[pr(1)], builds=builds)[0])
+        first = state["requests"][0]["request"]
+        self.assertIn("12 Nightly builds", self.run_command("/nightly 1", state=state, prs=[pr(1)], builds=builds)[0])
+        # Its branch is there and builds.jsonl names it: one place, not two.
+        self.assertIn("Building: ", self.run_command("/nightly 1", state=state, prs=[pr(1)], builds=builds,
+                                                     records=[first])[0])
+        self.assertEqual(len(state["requests"]), 1)
+        # One that never started lets its place go.
+        state["requests"][0]["at"] = "2026-10-01T00:00:00+00:00"
+        self.assertIn("Building: ", self.run_command("/nightly 1", state=state, prs=[pr(1)], builds=builds)[0])
+
+    def test_a_command_that_waited_past_midnight_keeps_the_new_days_requests(self):
+        def at(day, time):
+            return ns.dt.datetime.fromisoformat(f"2026-12-{day}T{time}+00:00")
+
+        state = {"prs": [], "blocked": []}
+        other = {"at": at(28, "00:00:00").isoformat(), "request": "1-other-1", "dry_run": True}
+        clock = mock.Mock(wraps=ns.dt.datetime)
+        clock.now.return_value = at(27, "23:59:59")
+
+        def push(*_):
+            if "requests" in state and other in state["requests"]:
+                return True
+            # Another command got there first, and it is the next day by then. write_state has already put this try's
+            # state in place, so put back what the branch holds.
+            state.clear()
+            state.update({"prs": [], "blocked": [], "requests": [other]})
+            clock.now.return_value = at(28, "00:00:02")
+            return False
+
+        with mock.patch.object(ns.dt, "datetime", clock):
+            answer, = self.run_command("/nightly dry-run 1", state=state, prs=[pr(1)], push=push, repo="someone/horizon")
+        self.assertIn("Building: ", answer)
+        self.assertEqual([r["at"] for r in state["requests"]],
+                         [other["at"], at(28, "00:00:02").isoformat()])
+
+    def test_a_build_that_does_not_start_is_answered_with_what_starts_it(self):
+        def dispatch(*_):
+            raise RuntimeError("gh workflow run: HTTP 502 @everyone")
+
+        state = {"prs": [ns.entry(pr(1), "a", NOW), ns.entry(pr(2), "a", NOW)], "blocked": []}
+        answer, failed = self.run_command("/nightly remove 1", state=state, dispatch=dispatch)
+        self.assertEqual([e["number"] for e in state["prs"]], [2])
+        self.assertIn("The build didn't start", answer)
+        self.assertIn("`/nightly 2` asks for the same set again, at its newest heads", answer)
+        self.assertNotIn("@everyone", answer)
+        self.assertEqual(failed, "failed")  # and the workflow's run is red
+        answer, _ = self.run_command("/nightly remove 2", state=state, dispatch=dispatch)
+        self.assertIn("`/nightly clear` asks for the same set again.", answer)
+        state = {"prs": [], "blocked": []}
+        answer, _ = self.run_command("/nightly dry-run 1", state=state, prs=[pr(1)], dispatch=dispatch,
+                                     repo="someone/horizon")
+        self.assertIn("It counts toward the day's 12 builds all the same", answer)
+        self.assertIn("`/nightly dry-run 1` tries again", answer)
+        self.assertEqual(len(state["requests"]), 1)
+
+    def test_past_the_days_builds_the_council_can_still_empty_the_set(self):
+        held = {"prs": [ns.entry(pr(1), "kacpherek", NOW), ns.entry(pr(2), "kacpherek", NOW)], "blocked": []}
+        for body, author, left in (("/nightly clear", "member", []), ("/nightly remove 1", "member", [2]),
+                                   ("/nightly clear", "kacpherek", None), ("/nightly add 3", "member", None),
+                                   ("/nightly dry-run 1", "member", None)):
+            with self.subTest(body=body, author=author), \
+                    mock.patch.object(ns, "read_reviewers", return_value=listing("kacpherek")), \
+                    mock.patch.object(ns, "update_state") as update:
+                saved = []
+                update.side_effect = lambda change, token: saved.append(change(held, "")[0])
+                answers = self.run_command(body, author, builds=["b"] * ns.MAX_BUILDS_PER_DAY,
+                                           dispatch=mock.Mock(side_effect=AssertionError("built")),
+                                           repo="someone/horizon")
+                self.assertEqual([[e["number"] for e in state["prs"]] for state in saved], [] if left is None else [left])
+                self.assertEqual(len(answers), 1)
+                self.assertIn("12 Nightly builds today already", answers[0])
+                self.assertEqual(left is not None, "Saved, but no build started" in answers[0])
+
 
 class NoReviewNeededTests(unittest.TestCase):
-    """Ludovic, 2026-10-30, at the Team's request: a Nightly takes any open pull request to main, reviewed or not."""
+    """A Nightly takes any open pull request to main, reviewed or not."""
 
     def test_an_unreviewed_pull_request_is_accepted(self):
         for text in ("/nightly add 1", "/nightly 1", "/nightly dry-run 1"):
@@ -112,33 +228,35 @@ class ParseTests(unittest.TestCase):
 
     def test_answers_never_quote_markdown_or_mentions(self):
         with self.assertRaises(ns.Refused) as e:
-            ns.parse("/nightly @ludovic111`x`")
+            ns.parse("/nightly @member`x`")
         self.assertNotIn("@", str(e.exception).split("isn't")[0])
         self.assertNotIn("`x`", str(e.exception))
 
 
 class AllowTests(unittest.TestCase):
-    LIST = "# trusted\n101 kacpherek   # added by Ludovic\n102 rdbtCVS\n\nnot a login!\n"
+    LIST = "# trusted\n101 kacpherek   # trusted reviewer\n102 rdbtCVS\n\nnot a login!\n"
 
-    def test_listed_reviewers_and_ludovic(self):
+    @mock.patch.object(ns, "COUNCIL_IDS", frozenset({IDS["member"]}))
+    def test_listed_reviewers_and_council_member(self):
         reviewers = ns.read_reviewers(self.LIST)
         ns.authorize(actor("kacpherek"), reviewers)
         ns.authorize(actor("RDBTcvs"), reviewers)
-        ns.authorize(actor("ludovic111"), reviewers)
+        ns.authorize(actor("member"), reviewers)
         for login in ("levzzz5154", "someone", "not"):
             with self.assertRaises(ns.Refused):
                 ns.authorize(actor(login), reviewers)
 
+    @mock.patch.object(ns, "COUNCIL_IDS", frozenset({IDS["member"]}))
     def test_the_id_decides_not_the_login(self):
         reviewers = ns.read_reviewers(self.LIST)
         # Someone who claimed a listed login after a rename: same name, another account.
         with self.assertRaises(ns.Refused):
             ns.authorize(ns.Actor("kacpherek", 555), reviewers)
         with self.assertRaises(ns.Refused):
-            ns.authorize(ns.Actor("ludovic111", 556), reviewers)
+            ns.authorize(ns.Actor("member", 556), reviewers)
         # The listed account under a new name keeps its access.
         ns.authorize(ns.Actor("kacper-renamed", 101), reviewers)
-        ns.authorize(ns.Actor("new-name", LUDOVIC_ID), reviewers)
+        ns.authorize(ns.Actor("new-name", IDS["member"]), reviewers)
 
     def test_old_format_lines_grant_nothing(self):
         reviewers = ns.read_reviewers("kacpherek\n101\n101 kacpherek extra\n0 zero\n")
@@ -147,29 +265,29 @@ class AllowTests(unittest.TestCase):
         with self.assertRaises(ns.Refused):
             ns.authorize(actor("kacpherek"), reviewers)
 
-    def test_no_owner_id_and_no_council_means_no_owner(self):
-        saved = ns.OWNER_ID, ns.COUNCIL_IDS
-        try:
-            ns.OWNER_ID, ns.COUNCIL_IDS = None, frozenset()
-            self.assertFalse(ns.is_owner(ns.Actor("ludovic111", LUDOVIC_ID)))
-            self.assertFalse(ns.is_owner_id(None))
-        finally:
-            ns.OWNER_ID, ns.COUNCIL_IDS = saved
-
-    def test_every_council_member_holds_the_owner_powers(self):
-        council = ns.read_council("# the council\n54669067 kacpherek  # a note\nnot-an-id someone\nrdbtCVS\n12 a b\n")
-        self.assertEqual(council, frozenset({54669067}), "only `<id> <login>` lines count")
-        saved = ns.COUNCIL_IDS
-        try:
-            ns.COUNCIL_IDS = council
-            member = ns.Actor("kacpherek", 54669067)
-            self.assertTrue(ns.is_owner(member))
-            paused = ns.read_reviewers("paused\n")
-            ns.authorize(member, paused)  # a council member isn't stopped by the reviewers' pause
+    def test_council_access_follows_the_roster_even_during_a_pause(self):
+        paused = ns.read_reviewers("paused\n")
+        council = ns.read_council("100 member # a note\n200 second\nnot-an-id someone\nmissing-id\n12 a b\n")
+        self.assertEqual(council, {100, 200})
+        with mock.patch.object(ns, "COUNCIL_IDS", council):
+            for uid in (100, 200):
+                ns.authorize(ns.Actor("renamed", uid), paused)
             with self.assertRaises(ns.Refused):
-                ns.authorize(ns.Actor("kacpherek-imposter", 54669068), paused)
-        finally:
-            ns.COUNCIL_IDS = saved
+                ns.authorize(ns.Actor("member", 201), paused)
+
+    def test_removing_any_seat_revokes_council_access(self):
+        paused = ns.read_reviewers("paused\n")
+        roster = ns.COUNCIL_IDS
+        for uid in roster:
+            member = ns.Actor("renamed", uid)
+            ns.authorize(member, paused)
+            with self.subTest(uid=uid), mock.patch.object(ns, "COUNCIL_IDS", roster - {uid}):
+                with self.assertRaises(ns.Refused):
+                    ns.authorize(member, paused)
+        with mock.patch.object(ns, "COUNCIL_IDS", frozenset()):
+            for uid in roster:
+                with self.assertRaises(ns.Refused):
+                    ns.authorize(ns.Actor("renamed", uid), paused)
 
     def test_the_council_file_on_main_reads_whole(self):
         text = (ROOT / ns.COUNCIL).read_text()
@@ -184,12 +302,13 @@ class AllowTests(unittest.TestCase):
             checkout = text[text.index("sparse-checkout: |"):text.index("sparse-checkout-cone-mode")]
             self.assertIn(ns.COUNCIL, checkout, name)
 
-    def test_paused_stops_reviewers_not_ludovic(self):
-        reviewers = ns.read_reviewers(self.LIST + "paused  # Ludovic, 2026-10-29\n")
+    @mock.patch.object(ns, "COUNCIL_IDS", frozenset({IDS["member"]}))
+    def test_paused_stops_reviewers_not_council_member(self):
+        reviewers = ns.read_reviewers(self.LIST + "paused  # 2026-10-29\n")
         self.assertTrue(reviewers.paused)
         with self.assertRaises(ns.Refused):
             ns.authorize(actor("kacpherek"), reviewers)
-        ns.authorize(actor("ludovic111"), reviewers)
+        ns.authorize(actor("member"), reviewers)
 
     def test_the_author_id_comes_from_the_workflow(self):
         self.assertEqual(ns.actor_from_env({"AUTHOR": "kacpherek", "AUTHOR_ID": "101"}), ns.Actor("kacpherek", 101))
@@ -204,8 +323,6 @@ class AllowTests(unittest.TestCase):
         self.assertEqual(reviewers.skipped, [])
         self.assertEqual(reviewers.logins, {"kacpherek", "rdbtcvs", "online5277", "levzzz5154"})
         self.assertFalse(reviewers.paused)
-        source = (ROOT / "tools/ci/nightly_set.py").read_text()
-        self.assertRegex(source, r"(?m)^OWNER_ID: int \| None = [1-9][0-9]*$")
 
 
 class WorkflowIdTests(unittest.TestCase):
@@ -225,6 +342,16 @@ class RefusalTests(unittest.TestCase):
                      "crates/horizon-server/src/main.rs"):
             self.assertFalse(ns.guarded(path, PATTERNS), path)
         self.assertTrue(ns.guarded("tools/ci/x.py", ns.guarded_patterns("")))  # even without CODEOWNERS
+
+    def test_another_case_of_a_guarded_path_is_guarded(self):
+        for path in ("tools/CI/nightly_set.py", ".GITHUB/workflows/ci.yml", "crates/Horizon-Release-Sign/src/lib.rs",
+                     "launcher/SRC/backend.rs"):
+            self.assertTrue(ns.guarded(path, PATTERNS), path)
+            self.assertTrue(ns.guarded(path, ns.guarded_patterns("")), path)
+        for path, rule in (("PACKAGES/a/x.rs", "/packages/**/*.RS"), ("nested/Logs/today.txt", "**/logs"),
+                           ("docs/Notes/a.md", "docs/notes")):
+            self.assertTrue(ns.guarded(path, ns.guarded_patterns(f"{rule} @council\n")), path)
+        self.assertFalse(ns.guarded("Tools/CI.py", PATTERNS))
 
     def test_the_sdk_and_self_update_code_and_the_build_setup_are_guarded(self):
         # Siblings of the single files CODEOWNERS named first: they verify SDKs, install the launcher's own
@@ -379,14 +506,14 @@ class SetTests(unittest.TestCase):
         self.assertIs(dry.state, state)
         self.assertEqual([e["number"] for e in dry.dry_run], [2, 3])
 
-    def test_ludovics_remove_wins(self):
+    def test_council_remove_wins(self):
         state = run({}, "/nightly 1 2", "kacpherek", pr(1), pr(2)).state
-        state = run(state, "/nightly remove 2", "ludovic111").state
+        state = run(state, "/nightly remove 2", "member").state
         self.assertEqual(state["blocked"], [2])
         for text in ("/nightly add 2", "/nightly 1 2", "/nightly dry-run 2"):
             with self.assertRaises(ns.Refused):
                 run(state, text, "kacpherek", pr(1), pr(2))
-        state = run(state, "/nightly add 2", "ludovic111", pr(2)).state
+        state = run(state, "/nightly add 2", "member", pr(2)).state
         self.assertEqual(state["blocked"], [])
         self.assertEqual([e["number"] for e in run(state, "/nightly add 2", "kacpherek", pr(2)).state["prs"]], [1, 2])
 

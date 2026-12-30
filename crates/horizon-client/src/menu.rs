@@ -1004,6 +1004,8 @@ impl Menu {
                 brewed: Vec::new(),
                 brewed_potion_hook: false,
                 brewed_potion_takes: Vec::new(),
+                mod_result_hook: false,
+                mod_result_takes: Vec::new(),
                 item_smelted_hook: false,
                 item_smelted: Vec::new(),
                 item_smithed_hook: false,
@@ -2614,6 +2616,7 @@ impl Menu {
                 check_count = false;
                 let n = t.slots;
                 let inv_end = n + 36;
+                after_take = self.state.slots[index].role == Role::ModResult;
                 if index < n {
                     if !self.move_to(env, &mut stack, n, inv_end, true) {
                         return None;
@@ -3277,7 +3280,7 @@ impl Menu {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::{banner::Banners, brewing::Brewing, crafting::Recipes};
+    use crate::crafting::{Ingredient, Recipe, Template};
     use horizon_world::loot::PackOverlay;
 
     pub(crate) fn stack(item: &str, count: u32) -> Option<ItemStack> {
@@ -3517,6 +3520,129 @@ pub(crate) mod tests {
                     );
                 }
             }
+        });
+    }
+
+    #[test]
+    fn mod_result_take_records_the_stack_that_actually_moved() {
+        let kind = Kind::Mod(Box::leak(Box::new(crate::containers::ModMenuType {
+            id: "test:result_take",
+            slots: 2,
+            data_slots: 0,
+            results: vec![1],
+            inputs: vec![],
+            links: None,
+            crafting: None,
+            player_equipment: false,
+        })));
+        let mut original = ItemStack::new("minecraft:iron_ingot", 7);
+        original.data_mut().custom_name =
+            Some(horizon_core::nbt::Tag::String("press output".into()));
+        let counted = |count| ItemStack {
+            count,
+            ..original.clone()
+        };
+
+        bare_env(|env| {
+            for (input, button, moved) in [
+                (Input::Pickup, 0, 7),
+                (Input::Pickup, 1, 4),
+                (Input::QuickMove, 0, 7),
+                (Input::Swap, 0, 7),
+            ] {
+                let mut menu = Menu::new(kind);
+                menu.mod_result_hook = true;
+                menu.set_slot(env, 1, Some(original.clone()));
+                menu.click(env, 1, button, input).unwrap();
+                let left = (moved < 7).then(|| counted(7 - moved));
+                assert_eq!(
+                    menu.take_mod_result_notices(),
+                    [(1, counted(moved), left)],
+                    "{input:?} button {button}"
+                );
+                assert!(menu.take_mod_result_notices().is_empty());
+                assert_eq!(
+                    menu.slot(1).map(|s| s.count),
+                    (moved < 7).then_some(7 - moved)
+                );
+            }
+
+            // Only one item fits, even though the result contains seven. A
+            // second quick-move attempt (inventory now full) is not a take.
+            let mut menu = Menu::new(kind);
+            menu.mod_result_hook = true;
+            menu.set_slot(env, 1, Some(original.clone()));
+            for i in 2..38 {
+                menu.set_slot(env, i, stack("stone", 64));
+            }
+            menu.set_slot(env, 2, Some(counted(63)));
+            menu.click(env, 1, 0, Input::QuickMove).unwrap();
+            assert_eq!(menu.slot(1), Some(&counted(6)));
+            assert_eq!(
+                menu.take_mod_result_notices(),
+                [(1, counted(1), Some(counted(6)))]
+            );
+            menu.click(env, 1, 0, Input::QuickMove).unwrap();
+            assert!(menu.take_mod_result_notices().is_empty());
+
+            // Multiple real safe takes before a notice drain still describe
+            // one slot and the total removed, with its final remainder.
+            let mut menu = Menu::new(kind);
+            menu.mod_result_hook = true;
+            menu.set_slot(env, 1, Some(original.clone()));
+            assert_eq!(menu.safe_take(env, 1, 2, u32::MAX), Some(counted(2)));
+            assert_eq!(menu.safe_take(env, 1, 1, u32::MAX), Some(counted(1)));
+            assert_eq!(
+                menu.take_mod_result_notices(),
+                [(1, counted(3), Some(counted(4)))]
+            );
+            assert!(menu.take_mod_result_notices().is_empty());
+
+            // PickupAll may actually take from two declared result slots in
+            // one click. Each slot is told once, with its own final remainder.
+            let both_results = Kind::Mod(Box::leak(Box::new(crate::containers::ModMenuType {
+                id: "test:two_results",
+                slots: 2,
+                data_slots: 0,
+                results: vec![0, 1],
+                inputs: vec![],
+                links: None,
+                crafting: None,
+                player_equipment: false,
+            })));
+            let mut menu = Menu::new(both_results);
+            menu.mod_result_hook = true;
+            menu.set_slot(env, 0, Some(counted(2)));
+            menu.set_slot(env, 1, Some(counted(3)));
+            menu.carried = Some(counted(1));
+            menu.click(env, 2, 0, Input::PickupAll).unwrap();
+            assert_eq!(menu.carried, Some(counted(6)));
+            assert_eq!(
+                menu.take_mod_result_notices(),
+                [(0, counted(2), None), (1, counted(3), None)]
+            );
+
+            // Ordinary slots, empty results and menus with no listener are silent.
+            let mut menu = Menu::new(kind);
+            menu.mod_result_hook = true;
+            menu.set_slot(env, 0, Some(original.clone()));
+            menu.click(env, 0, 0, Input::QuickMove).unwrap();
+            menu.click(env, 1, 0, Input::Pickup).unwrap();
+            assert!(menu.take_mod_result_notices().is_empty());
+            menu.mod_result_hook = false;
+            menu.set_slot(env, 1, Some(original.clone()));
+            menu.click(env, 1, 0, Input::Pickup).unwrap();
+            assert!(menu.take_mod_result_notices().is_empty());
+        });
+
+        // A predicting client must never record an authoritative notification.
+        let context = crate::test_resources::loop_context(LoopSide::Client);
+        bare_env_in(&context, |env| {
+            let mut menu = Menu::new(kind);
+            menu.mod_result_hook = true;
+            menu.set_slot(env, 1, Some(original.clone()));
+            menu.click(env, 1, 0, Input::Pickup).unwrap();
+            assert!(menu.take_mod_result_notices().is_empty());
         });
     }
 
@@ -5822,7 +5948,6 @@ pub(crate) mod tests {
     /// crafting works even if the recipe is not known by the player.
     #[test]
     fn limited_crafting_disabled_allows_crafting_unknown_recipe() {
-        use crate::crafting::{Ingredient, Recipe, Template};
         let mut recipes = Recipes::empty();
         recipes.crafting.push((
             "oak_planks".into(),
@@ -5855,7 +5980,6 @@ pub(crate) mod tests {
     /// an unlearned recipe is blocked (result slot is None).
     #[test]
     fn limited_crafting_enabled_blocks_unknown_recipe() {
-        use crate::crafting::{Ingredient, Recipe, Template};
         let mut recipes = Recipes::empty();
         recipes.crafting.push((
             "oak_planks".into(),
@@ -5893,7 +6017,6 @@ pub(crate) mod tests {
     /// a learned recipe (present in `known_recipes`) crafts successfully.
     #[test]
     fn limited_crafting_enabled_allows_known_recipe() {
-        use crate::crafting::{Ingredient, Recipe, Template};
         let mut recipes = Recipes::empty();
         recipes.crafting.push((
             "oak_planks".into(),
@@ -5934,7 +6057,7 @@ pub(crate) mod tests {
     /// crafting gates it like any other recipe until it is known.
     #[test]
     fn limited_crafting_enabled_allows_special_recipe() {
-        use crate::crafting::{Ingredient, Recipe, Special, Template};
+        use crate::crafting::Special;
         let mut recipes = Recipes::empty();
         recipes.crafting.push((
             "firework_rocket".into(),

@@ -1,4 +1,7 @@
+use super::super::native_entity_refs::tests::run_fresh_cases;
 use super::{clone_item, picked_item};
+use horizon_client::chunk::Chunk;
+use std::sync::Arc;
 
 #[test]
 fn a_potted_plant_picks_its_plant_and_an_empty_pot_the_pot() {
@@ -96,11 +99,10 @@ fn blocks_without_an_item_pick_as_their_harvest() {
 #[test]
 #[ignore = "daily"]
 fn a_mod_block_entity_rides_its_item_through_the_game() {
-    use super::super::native_entity_refs::tests::{run_fresh_cases, with_game_at};
+    use super::super::native_entity_refs::tests::with_game_at;
     use super::components;
-    use horizon_client::{chunk::Chunk, containers::BlockEntity};
+    use horizon_client::containers::BlockEntity;
     use mod_api::{self, *};
-    use std::sync::Arc;
 
     const CHILD: &str = "HORIZON_MOD_BLOCK_ENTITY_ITEM_CHILD";
     if run_fresh_cases(
@@ -227,10 +229,8 @@ fn a_mod_block_entity_rides_its_item_through_the_game() {
 #[test]
 #[ignore = "daily"]
 fn a_content_blocks_pick_item_is_what_pick_block_takes() {
-    use super::super::native_entity_refs::tests::{run_fresh_cases, with_game_at};
-    use horizon_client::chunk::Chunk;
+    use super::super::native_entity_refs::tests::with_game_at;
     use mod_api::{self, *};
-    use std::sync::Arc;
 
     const CHILD: &str = "HORIZON_MOD_PICK_ITEM_CHILD";
     if run_fresh_cases(
@@ -299,11 +299,9 @@ fn a_content_blocks_pick_item_is_what_pick_block_takes() {
 #[test]
 #[ignore = "daily"]
 fn the_clone_item_stack_read_gives_the_pick_answer() {
-    use super::super::native_entity_refs::tests::run_fresh_cases;
     use super::super::native_guest_turn_tests::with_guests;
-    use horizon_client::chunk::Chunk;
     use mod_api::{self, *};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
 
     const CHILD: &str = "HORIZON_MOD_CLONE_ITEM_STACK_READ_CHILD";
     if run_fresh_cases(

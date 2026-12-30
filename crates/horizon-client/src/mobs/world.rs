@@ -1,7 +1,7 @@
 //! What mobs read from the level: block solidity, ray clipping for line of
 //! sight (`ClipContext.Block.COLLIDER`), sky visibility, light-dependent
 //! values and the positions of other entities.
-use super::{MobWorld, Seen, Species, Who, data};
+use super::{MobWorld, Seen, Species, Who, data, seen_grid};
 use crate::{
     blocks::{BlockFacts, Fluid},
     collisions::SceneCollisions,
@@ -220,7 +220,6 @@ impl<'a> MobWorld<'a> {
             others_solid: None,
             solid_entities: &[],
             player: None,
-            teams: std::sync::Arc::clone(&self.teams),
             ..self.clone()
         }
     }
@@ -745,7 +744,15 @@ impl MobWorld<'_> {
         if !biome.precipitation {
             return None;
         }
-        Some(biome.temperature_at(BlockPos::new(x, y, z), self.sea_level) >= 0.15)
+        let snow_start_offset =
+            horizon_world::level::client_tectonic_snow_start_offset_of(self.level);
+        Some(
+            biome.temperature_at_with_snow_start_offset(
+                BlockPos::new(x, y, z),
+                self.sea_level,
+                snow_start_offset,
+            ) >= 0.15,
+        )
     }
     /// `Entity.isInClouds`: a dimension whose `visual/cloud_color` is
     /// transparent has no clouds, else the cloud band is the four blocks from
@@ -823,7 +830,8 @@ impl MobWorld<'_> {
                 bounds: s.bounds,
                 hitbox: s.hitbox,
                 alive: s.alive,
-                can_be_seen_as_enemy: !s.playing_dead,
+                // `LivingEntity.canBeSeenAsEnemy` and `Axolotl`'s own.
+                can_be_seen_as_enemy: !s.invulnerable && !s.playing_dead,
                 is_player: false,
                 creative: false,
                 passenger: s.passenger,
@@ -833,6 +841,19 @@ impl MobWorld<'_> {
     /// The other mobs whose boxes may meet `area` (callers test the boxes),
     /// in snapshot order: through the grid when there is one, else all.
     pub fn others_near(&self, area: Aabb) -> NearIter<'_> {
+        self.others_by(area, seen_grid::SeenGrid::candidates)
+    }
+    /// [`Self::others_near`] with the boxes tested already where there is a grid, so a crowd's
+    /// query reads only the mobs it touches. Callers still test the boxes: without a grid it is
+    /// every mob.
+    pub fn others_touching(&self, area: Aabb) -> NearIter<'_> {
+        self.others_by(area, seen_grid::SeenGrid::overlapping)
+    }
+    fn others_by(
+        &self,
+        area: Aabb,
+        find: impl FnOnce(&seen_grid::SeenGrid, Aabb, &mut Vec<u32>) -> bool,
+    ) -> NearIter<'_> {
         let mut buf = NEAR_BUF_POOL.with(|pool| {
             pool.try_borrow_mut()
                 .ok()
@@ -841,7 +862,7 @@ impl MobWorld<'_> {
         });
         let indexed = self
             .others_grid
-            .is_some_and(|grid| grid.candidates(area, &mut buf));
+            .is_some_and(|grid| find(grid, area, &mut buf));
         if indexed {
             NearIter {
                 others: self.others,
@@ -1223,6 +1244,7 @@ pub(crate) fn test_player(position: Vec3) -> super::PlayerView {
         legs: None,
         feet: None,
         armor_cover: 0.0,
+        mob_visibility: Vec::new(),
         invisible: false,
         spectator: false,
         hidden: false,

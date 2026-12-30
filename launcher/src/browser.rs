@@ -1,4 +1,4 @@
-//! The mod browser's sources: search Modrinth (CurseForge support is coming soon) for what
+//! The mod browser's sources: search Modrinth and Horizon's registry for what
 //! Horizon loads, say how well each result runs, and download a file only after its checksum
 //! matches (docs/mod-browser.md).
 //!
@@ -6,7 +6,6 @@
 //! checked before install ([`java`]), modpacks (imported and ported), resource packs
 //! (`resourcepacks/`) and data packs (into a world, [`installed::install_datapack`]). Java code
 //! itself doesn't run in Horizon (docs/modding/src/how-to/content-mods.md).
-pub mod curseforge;
 pub mod details;
 pub mod download;
 pub mod horizon;
@@ -85,6 +84,16 @@ impl SourceId {
             SourceId::Modrinth => "Modrinth",
             SourceId::CurseForge => "CurseForge",
             SourceId::Horizon => "Horizon",
+        }
+    }
+
+    /// The one project search `text` names, by its slug or id, on a source that looks one up:
+    /// `#pvc-plus`, `#oKsOeGEg`. It finds unlisted projects, which a search leaves out. A `#`
+    /// alone names nothing.
+    pub fn named(self, text: &str) -> Option<&str> {
+        match self {
+            SourceId::Modrinth => horizon_modrinth::parse_named(text),
+            SourceId::CurseForge | SourceId::Horizon => None,
         }
     }
 
@@ -173,7 +182,9 @@ impl Project {
     pub fn as_datapack(self) -> Project {
         Project {
             page: match self.source {
-                SourceId::Modrinth => format!("https://modrinth.com/datapack/{}", self.slug),
+                SourceId::Modrinth => {
+                    horizon_modrinth::project_page_url(modrinth::SITE, "datapack", &self.slug)
+                }
                 _ => self.page,
             },
             kind: Kind::DataPack,
@@ -340,15 +351,15 @@ pub trait Source: Send + Sync {
 }
 
 /// What the launcher says wherever CurseForge would be.
-pub const CURSEFORGE_SOON: &str = "CurseForge support is coming soon.";
+pub const CURSEFORGE_UNAVAILABLE: &str =
+    "CurseForge search and downloads are unavailable in the mod browser.";
 /// What another source answers for shader packs: Horizon's own are on its registry only.
 pub const SHADERS_ON_HORIZON: &str =
     "Horizon's shader packs are on Horizon's registry: pick Horizon.";
 const SHADER_LOADERS: [&str; 2] = ["iris", "optifine"];
 
-/// The sources this launcher uses: Modrinth and Horizon's registry. CurseForge support is coming
-/// soon: its API needs a paid key, so no search or install goes to it; `curseforge` is kept for
-/// then.
+/// The sources this launcher uses: Modrinth and Horizon's registry. CurseForge is retained
+/// as a recognized source ID, but is not available for search or install.
 pub fn sources() -> Vec<Box<dyn Source>> {
     vec![Box::new(modrinth::Modrinth), Box::new(horizon::Registry)]
 }

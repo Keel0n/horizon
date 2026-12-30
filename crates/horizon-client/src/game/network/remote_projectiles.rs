@@ -429,32 +429,15 @@ impl Game<'_> {
         let (yaw, pitch) = rotation;
         match kind {
             "minecraft:evoker_fangs" => self.insert_fangs(id, position, yaw, 0, 0),
-            "minecraft:tnt" => self.tnts.push(super::tnt::PrimedTnt {
-                ticks: 0,
-                attachment_lifetime: Default::default(),
-                rotation: [0.0, 0.0],
-                join: Default::default(),
-                no_gravity: false,
-                id,
-                position: at,
-                previous: at,
-                velocity,
-                fuse: 80,
-                on_ground: false,
-                support: Default::default(),
-                fall_distance: 0.0,
-                stuck: Vec3::ZERO,
-                in_water: false,
-                owner: None,
-                guest: None,
-                primer: None,
-                power: 4.0,
-                used_portal: false,
-                block_state: None,
-                size_answer: None,
-            }),
+            "minecraft:tnt" => {
+                // AddEntity already installed the packet UUID.
+                let (mut tnt, _) = super::tnt::PrimedTnt::new_with_uuid(id, at);
+                tnt.velocity = velocity;
+                self.tnts.push(tnt);
+            }
             // FallingBlockEntity.recreateFromPacket: the block state is the data.
             "minecraft:falling_block" => self.falling.push(Box::new(FallingBlock {
+                random: FallingBlock::initial_random().0,
                 attachment_lifetime: Default::default(),
                 rotation: [0.0, 0.0],
                 join: Default::default(),
@@ -680,10 +663,14 @@ impl Game<'_> {
                     super::tnt_sync::apply_tnt_data(t, *index, value, self.pack.assets.registry);
                 }
             } else if let Some(i) = self.falling_index.find(&self.falling, |f| f.id, id) {
-                // FallingBlockEntity.DATA_START_POS (the model's seed).
-                if let (8, Value::Pos(p)) = (index, value) {
-                    self.falling
-                        .update(i, |f| f.start_pos = BlockPos::new(p[0], p[1], p[2]));
+                match (index, value) {
+                    // Entity.DATA_NO_GRAVITY applies between the server's position updates.
+                    (5, Value::Bool(flag)) => self.falling.update(i, |f| f.no_gravity = *flag),
+                    // FallingBlockEntity.DATA_START_POS (the model's seed).
+                    (8, Value::Pos(p)) => self
+                        .falling
+                        .update(i, |f| f.start_pos = BlockPos::new(p[0], p[1], p[2])),
+                    _ => {}
                 }
             } else if let Some(c) = self.crystals.iter_mut().find(|c| c.id == id) {
                 // EndCrystal.DATA_BEAM_TARGET and DATA_SHOW_BOTTOM.
@@ -891,8 +878,11 @@ impl Game<'_> {
         let mut falling = self.falling.lift();
         #[cfg(test)]
         nested_spawn_tests::after_lift(self, nested_spawn_tests::Point::Falling);
+        let mut air = self.air_moves(&falling).into_iter();
         falling.for_each_mut(|f| {
-            if let Ok(FallStep::Landed(_)) = self.fall_step(f, false, &[]) {
+            if let Some(moved) = air.next().flatten() {
+                moved.apply(f);
+            } else if let Ok(FallStep::Landed(_)) = self.fall_step(f, false, &[]) {
                 // Block.updateEntityMovementAfterFallOn, then getAirDrag 0.98F.
                 let drag = f64::from(0.98_f32);
                 f.velocity = Vec3::new(f.velocity.x * drag, 0.0, f.velocity.z * drag);
@@ -902,6 +892,10 @@ impl Game<'_> {
             falling,
             horizon_client::join_seq::RestoreOrder::SurvivorsFirst,
         );
+        // The frogspawn they broke.
+        if !self.level_events.is_empty() {
+            let _ = self.process_level_events();
+        }
         // Projectiles tick on the client too and fly on between the tracker's
         // updates (10 to 20 ticks apart); a block stops them there, and only
         // the server decides what they hit.

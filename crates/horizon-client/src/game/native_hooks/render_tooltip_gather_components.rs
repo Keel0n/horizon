@@ -8,10 +8,11 @@ impl Game<'_> {
     /// `item_tooltip` has run and before any wrapping or measuring. Add,
     /// change, reorder or remove elements; the lines draw in order, then the
     /// images in order, under any bundle's contents. `max_width` starts at -1,
-    /// no limit, which leaves the lines as they are; a mod that sets it
-    /// wraps every line wider than that, in GUI pixels. Set `cancel` and
-    /// nothing is drawn, and no `render_tooltip_texture` is asked. Asked each frame
-    /// the tooltip shows, never for one the stack hides. Client-side.
+    /// which wraps the lines only where vanilla does (`Tooltip.createForItem`);
+    /// a mod that sets it wraps every line wider than that, in GUI pixels. Set
+    /// `cancel` and nothing is drawn, and no `render_tooltip_texture` is asked.
+    /// Asked each frame the tooltip shows, never for one the stack hides.
+    /// Client-side.
     pub(in crate::game) fn native_render_tooltip_gather_components(
         &self,
         stack: &ItemStack,

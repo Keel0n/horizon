@@ -8,7 +8,6 @@ world boundaries while retaining real Mob.tick, damage, fluids and block effects
 import os
 from pathlib import Path
 import re
-import subprocess
 
 try:
     from . import lab, oracle_harness, test_rust_parity as base

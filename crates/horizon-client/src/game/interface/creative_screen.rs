@@ -304,8 +304,11 @@ impl Game<'_> {
             return;
         };
         let (x, y, w, h) = Self::tooltip_geometry(atlas, &lines, at, screen, [0.0; 2]);
-        self.tooltip_box(batch, None, x, y, w, h);
-        Self::tooltip_text(batch, atlas, &lines, x, y);
+        let (scale, offset) = self.tooltip_transform(None, [x, y, w, h], screen);
+        batch.draw_transformed([x, y], scale, offset, |batch| {
+            self.tooltip_box(batch, None, x, y, w, h);
+            Self::tooltip_text(batch, atlas, &lines, x, y);
+        });
     }
     /// `CreativeModeInventoryScreen.getTooltipFromContainerItem`: the lines
     /// that follow the item's name, none for a category tab's own grid slots
@@ -734,9 +737,10 @@ impl Game<'_> {
                 && cy < oy + ty + 32.0
         });
         if let Some(i) = clicked {
-            select_creative_tab(&mut self.creative_screen, &mut self.inv_clicks, i);
-            self.build_screen();
-            self.refresh_saved_hotbars();
+            if press_creative_tab(&mut self.creative_screen, &mut self.inv_clicks, i, right) {
+                self.build_screen();
+                self.refresh_saved_hotbars();
+            }
             self.inv_drag = None;
             self.last_inv_click = None;
             return;

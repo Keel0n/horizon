@@ -8,9 +8,10 @@ use loading_screen::{
     App, Loading, leave_fullscreen_after, missing_resources, run_event_loop, unclean_start_recovery,
 };
 use motion_ids::{motion_at, motion_block_entity};
+#[cfg(any(test, feature = "commands-bench", feature = "mob-tick-bench"))]
+use resource_load::load_resources;
 use resource_load::{
-    Progress, launch_world, load_resources, named_scope, owns_device_loss_marker,
-    synchronous_startup,
+    Progress, launch_world, named_scope, owns_device_loss_marker, synchronous_startup,
 };
 /// The content tables the world plays with, as field-level borrows: the
 /// world's data packs' over the game's own. The `Game::items`/`recipes`/
@@ -23,6 +24,21 @@ macro_rules! world_items {
             (Some(items), _) => &**items,
             (None, Some(t)) => &t.items,
             (None, None) => $s.res.items(),
+        }
+    };
+}
+/// As `Game::native_tag_items`, with disjoint borrows for in-write level views.
+/// A client's gameplay items are not its server-published tag snapshot.
+macro_rules! world_tag_items {
+    ($s:ident) => {
+        if $s.options.execution_role.is_client() {
+            $s.remote.as_ref().and_then(|remote| remote.tags.as_ref())
+        } else if $s.session_lock.is_some() || $s.regions.worker {
+            // collect_region_games copies the server's published tables before
+            // marking a worker. Only the server's main game holds the lock.
+            Some(world_items!($s))
+        } else {
+            None
         }
     };
 }
@@ -128,8 +144,8 @@ use horizon_client::{
     audio::Audio,
     biome::Biomes,
     block_entity_render::{
-        self, BlockEntityRenderer, CacheOptions, Scene as BlockEntityScene, StaticCacheFrameStats,
-        StaticSectionSnapshot,
+        self, BlockEntityRenderer, CacheOptions, Scene as BlockEntityScene, SkullWorld,
+        StaticCacheFrameStats, StaticSectionSnapshot, StillSkullFrame,
     },
     blocks::{BlockFacts, Fluid},
     clock::FixedStep,
@@ -198,7 +214,7 @@ use winit::{
     event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     keyboard::{KeyCode, PhysicalKey},
-    window::{CursorGrabMode, Window, WindowId},
+    window::{CursorGrabMode, CustomCursor, Window, WindowId},
 };
 use {
     horizon_core::dimension::Dimension as LevelDimension,
@@ -427,6 +443,8 @@ struct GameLevel<'w> {
     cake_probe: bool,
     cake_requested: std::cell::Cell<bool>,
     cake_answer: Option<bool>,
+    /// The stack being placed (`BlockPlaceContext.getItemInHand`), for `can_be_replaced`.
+    placed_stack: Option<ItemStack>,
     api_level: Option<mod_api::LevelRef>,
     positions: piston_carry_state::PositionState<'w>,
     border: &'w horizon_core::geometry::border::BorderGeometry,
@@ -447,6 +465,8 @@ struct GameLevel<'w> {
     /// The named clocks' total ticks this tick (`ClockManager.getTotalTicks`),
     /// for the level's timeline environment attributes.
     clock_times: Vec<(&'w str, i64)>,
+    /// The int providers a loot roll's `time_check` may name.
+    int_providers: Arc<HashMap<String, serde_json::Value>>,
     raining: bool,
     thundering: bool,
     /// The world's enabled feature flags as this side knows them (`LevelReader.enabledFeatures`).
@@ -482,6 +502,7 @@ struct GameLevel<'w> {
     seed: i64,
     behaviours: &'w Behaviours,
     items: &'w Items,
+    synced_tags: Option<horizon_protocol::registry::SyncedNames<'w>>,
     /// Cooking recipes' experience, which a removed furnace pays out.
     recipes: &'w horizon_client::crafting::Recipes,
     /// Container loot tables (`unpackLootTable`).
@@ -676,6 +697,8 @@ struct FallingBlock {
     pub(super) join: horizon_client::join_seq::JoinSeq,
     /// Its entity id: from the entity counter on the server, the server's on a client.
     id: u32,
+    /// `Entity.random`, already advanced past the two UUID longs.
+    random: horizon_core::random::EntityRandom,
     state: BlockStateId,
     /// `DATA_START_POS`: spawn position used to select weighted block models.
     start_pos: BlockPos,
@@ -880,13 +903,15 @@ use condition_reload_state::PreparedWorldReload;
 
 impl WorldTables {
     /// The registries [`WorldTables::pack_tags`] holds.
-    const PACK_TAG_REGISTRIES: [&'static str; 5] = [
+    const PACK_TAG_REGISTRIES: [&'static str; 6] = [
         "entity_type",
         "worldgen/biome",
         "worldgen/structure",
         "damage_type",
         // What a `minecraft:villager/variant` predicate's holder set names.
         "villager_type",
+        // What a `minecraft:jukebox_playable` predicate's `song` names.
+        "jukebox_song",
     ];
 }
 
@@ -953,15 +978,15 @@ pub struct PackResources {
     polytone_post: Option<Arc<horizon_client::polytone_post::PolytonePost>>,
     /// The packs' Polytone custom colours (`polytone/colors.json`).
     polytone_colors: Arc<horizon_client::pack_palette::PackColors>,
-    /// Whether any active local or server resource pack overrides or filters leaf assets.
+    /// Whether any active local or server resource pack prevents leaf culling.
     pub(crate) packs_override_leaves: bool,
 }
 
 /// A quick craft drag as the screen draws it: each dragged slot's count and
-/// whether the slot caps it (None: hidden), and what stays in hand.
+/// whether the slot caps it, and what stays in hand.
 struct DragView {
-    slots: HashMap<usize, Option<(u32, bool)>>,
-    left: Option<u32>,
+    slots: HashMap<usize, (u32, bool)>,
+    left: u32,
 }
 fn equipment_modifier_applies(group: &str, slot: &str) -> bool {
     group == slot
@@ -1040,6 +1065,21 @@ fn select_creative_tab(
     *clicks = Default::default();
     // Tabs are outside the panel; their release must not drop a carried stack.
     clicks.skip_release();
+}
+
+/// A press on a tab, and whether it selected it: `ItemTabButton` takes only the left button.
+fn press_creative_tab(
+    creative: &mut Creative,
+    clicks: &mut horizon_client::container_screen::Clicks,
+    tab: usize,
+    right: bool,
+) -> bool {
+    if right {
+        clicks.skip_release();
+    } else {
+        select_creative_tab(creative, clicks, tab);
+    }
+    !right
 }
 
 /// The icon the Select World list shows for the world in play
@@ -1137,12 +1177,27 @@ struct LoadingOverlayPreviewInput {
     buttons: HashSet<MouseButton>,
 }
 
+/// One block model as a falling or just-landed block draws it: nothing of it depends on the
+/// entity, so it is worked out once per state and selected models.
+struct FallingModel {
+    /// The selected baked-model slots, which tell a state's models apart.
+    slots: Vec<u32>,
+    /// The drawn faces' vertices at the origin.
+    vertices: Vec<Vertex>,
+    /// A face is blended, so it has to be sorted with the rest of the frame's.
+    blended: bool,
+    /// The drawn faces' quads, in the vertices' order, which light each face of a landed
+    /// block. None when such a block can't be an instance: blended, a tinted face (its colour
+    /// depends on where it is), or more faces than a cube.
+    faces: Option<Vec<horizon_assets::bake::ModelQuad>>,
+}
+
 /// Falling models by state and selected-model slot list, with a running
 /// count of every entry so the total cap is checked in O(1) instead of
 /// summing each state's list on every miss once the cap is reached.
 #[derive(Default)]
 struct FallingVertexCache {
-    entries: HashMap<BlockStateId, Vec<(Vec<u32>, Vec<Vertex>)>>,
+    entries: HashMap<BlockStateId, Vec<FallingModel>>,
     total: usize,
 }
 
@@ -1205,6 +1260,9 @@ struct Game<'a> {
     dialogs: dialogs::DialogState,
     /// Single player's server while it loads its world (`Minecraft.doWorldLoad`).
     integrated_starting: Option<integrated::Starting>,
+    /// Why the last world asked for did not open (`open_failed`), for the control
+    /// socket's `open`; the title may show it later, or not at all, if a mod answers so.
+    world_refused: Option<String>,
     world_renderer_ready: bool,
     collision: &'a BlockCollisionRegistry<'a>,
     motion: &'a MotionResources,
@@ -1264,6 +1322,8 @@ struct Game<'a> {
     /// The last update that unloaded columns while `release_when_settled` is set: the release
     /// waits for a quiet spell after it (`update_world`, #19332).
     release_last_unload: Option<Instant>,
+    /// When [`Game::trim_room`] last ran.
+    trimmed_at: Instant,
     /// The far terrain distance `apply_settings` last applied: a smaller one
     /// arms the same settled release as a smaller render distance (#19332).
     applied_far_distance: u32,
@@ -1287,6 +1347,9 @@ struct Game<'a> {
     selected: usize,
     carried: Option<ItemStack>,
     craft_grid: Vec<Option<ItemStack>>,
+    /// What the local player's inventory menu holds in its 2x2 while an open crafting table has
+    /// `craft_grid`: `Player.inventoryMenu` keeps its own grid behind another menu.
+    parked_inventory_grid: [Option<ItemStack>; 4],
     craft_size: usize,
     /// The crafting table the 3x3 grid belongs to (`CraftingMenu.access`).
     craft_table: Option<[i32; 3]>,
@@ -1352,6 +1415,9 @@ struct Game<'a> {
     cursor: GuiPointer,
     /// The cursor icon the window shows (`widgets::take_cursor` each frame).
     cursor_icon: horizon_client::widgets::Cursor,
+    /// A transparent one-pixel cursor used while the pointer is captured. Keeping an actual
+    /// cursor selected prevents Windows from drawing a stale system cursor after reconnects.
+    hidden_cursor: Option<CustomCursor>,
     captured: bool,
     /// Native grab mode used by winit. Linux window managers can drop the
     /// grab without a focus event, leaving `captured` true but stale.
@@ -1456,6 +1522,8 @@ struct Game<'a> {
         std::cell::RefCell<horizon_client::fast_hash::FxHashMap<u32, armor_stands::StandDraw>>,
     /// The glowing entities' silhouettes this frame (game/entities/glowing.rs).
     glowing_vertices: std::cell::RefCell<Vec<Vertex>>,
+    /// The hand's vertices a mod's pipeline shades this frame, with its slot (`shade_hand`).
+    hand_shading: Vec<(std::ops::Range<u32>, u32)>,
     /// Client mods' sounds (`play_local_sound`): those waiting for the next audio update
     /// (`tick_sound_engine`), the stops and fades asked of them, and their handles.
     mod_sounds: native_local_sounds::ModSounds,
@@ -1476,6 +1544,10 @@ struct Game<'a> {
     last_input: Instant,
     /// Controllers (Horizon's own).
     pad: pad::Pads,
+    /// Play touch controls (Android touch input, part 11a).
+    touch_play: android_touch::PlayTouch,
+    /// Menu touch gesture state (Android touch input, parts 9a/11b).
+    touch_menu: android_menu::MenuTouch,
     /// The registered input source, this player's own (`None`: the pad modules answer).
     input_source: Option<Box<dyn horizon_client::input_source::InputSource>>,
     frames: u64,
@@ -1495,6 +1567,8 @@ struct Game<'a> {
     text_patches: std::cell::RefCell<Vec<horizon_client::font::Patch>>,
     /// Prepared block-entity copies for this frame, in entity-stream order.
     prepared_model_draws: std::cell::RefCell<Vec<horizon_client::gfx::PreparedModelDraw>>,
+    /// The frame's falling blocks drawn as instances (`falling_drawer`).
+    block_instances: std::cell::RefCell<horizon_client::gfx::BlockInstances>,
     /// This frame's particle quads as records, when the renderer expands them
     /// (`Renderer::expands_particles`); empty otherwise.
     particle_quads: horizon_client::gfx::ParticleQuads,
@@ -1505,6 +1579,8 @@ struct Game<'a> {
     debug_renderers_version: Option<u64>,
     /// Reused storage for the frame-local native debug hitbox projection.
     debug_hitboxes: Vec<mod_api::DebugEntityHitbox>,
+    /// The last frame's gizmo lists, empty, kept for their room.
+    gizmo_scratch: horizon_client::gizmos::Gizmos,
     /// Next undrawn mod layer in HUD `gui_layers::order`; `None` while hidden or outside its pass.
     hud_layer_next: Option<usize>,
     /// What drew in this HUD pass, for the elements that show with a parent.
@@ -1513,6 +1589,8 @@ struct Game<'a> {
     hud_layers_drawn: horizon_client::gui_layers::LayerBounds,
     /// The mod block entities' view distances, asked of the parts once (`native_block_entity_draw`).
     mod_view_distances: std::cell::OnceCell<native_block_entity_draw::ViewDistances>,
+    /// Per-state pre/post subscriptions for vanilla block entity renderers.
+    mod_block_draws: std::cell::OnceCell<Option<Arc<[u8]>>>,
     /// `item_level` for one frame, game time, day time and dimension.
     item_level_cache: std::cell::RefCell<
         Option<(
@@ -1525,6 +1603,13 @@ struct Game<'a> {
     /// The last frame `render_with` presented was the startup loading overlay shown while a
     /// shader pack compiles, not the world: it doesn't count as a world frame.
     shader_overlay_frame: bool,
+    /// Shared reload overlay used for standalone shader-pack compiles (`K` toggle or
+    /// world entry finishing before shader pipelines build).
+    shader_reload_overlay: Option<horizon_client::level_loading::ReloadOverlay>,
+    /// `K` toggled `settings.horizon.shader_pack`; defer `tick_shader_pack_loading()`
+    /// until `shader_reload_overlay` hides the world so shaders/meshes don't blip out
+    /// during `Enter`.
+    shader_toggle_pending: bool,
     fps: f32,
     fps_frames: u64,
     fps_at: Instant,
@@ -1748,6 +1833,8 @@ struct Game<'a> {
     cooldowns: horizon_client::cooldowns::Cooldowns,
     /// The source of a command run through /execute (the player otherwise).
     command_source: Option<commands::execute::Source>,
+    /// The entity of an `anchored eyes` source and its eye height, read in the entity's own level.
+    command_source_eyes: Option<(commands::Target, f64)>,
     /// Whether the current mob damage command names a shulker bullet as its projectile source.
     command_damage_by_shulker_bullet: bool,
     native_command_filter: bool,
@@ -1776,10 +1863,14 @@ struct Game<'a> {
     orb_grid: item_entities::OrbGrid,
     xp_delay: u32,
     ordered: ordered_tick::OrderedTicks,
+    /// The current server level's dispatches, including entities gone by the dump walk.
+    #[cfg(feature = "state-digest")]
+    state_dispatch: Option<RefCell<Vec<serde_json::Value>>>,
     level_up_sound: horizon_client::entities::LevelUpSound,
     /// The arm swing (`LivingEntity.SwingState`) and how many swings started.
     swing: horizon_client::first_person::SwingState,
     swings_started: u32,
+    swings_asked: u32,
     /// The host's own swings already broadcast to the LAN guests
     /// (`LivingEntity.swing` to the tracking players): `swings_started`
     /// minus this is what the next flush sends.
@@ -1787,6 +1878,13 @@ struct Game<'a> {
     /// Swings of uses whose client predicts them (`SwingSource.PREDICTED`):
     /// a server does not send these back to the player who swung.
     predicted_swings: u32,
+    /// How many blocks `BlockItem.place` has set, for whoever ran a use to tell a placement from
+    /// a block the use changed.
+    blocks_placed: u32,
+    /// How the main and off hand swing for a click (`swing_arm`): their stacks'
+    /// `interact_animation` during a right click, else the default. None during a
+    /// guest's attack, whose Punch swings the arm.
+    click_animations: Option<[horizon_client::first_person::SwingAnimation; 2]>,
     /// The first-person equip heights and the items the hands show (with
     /// the slot each came from).
     heights: horizon_client::first_person::HandHeights,
@@ -1979,6 +2077,9 @@ struct Game<'a> {
     /// Collidable mod-declared general entities for this tick's mob movement
     /// ([`horizon_client::mobs::MobWorld::solid_entities`]), rebuilt with `leash_boats`.
     solid_general_entities: Vec<(u32, Option<u32>, horizon_core::geometry::Aabb)>,
+    /// The boats and minecarts for this tick's mob cramming
+    /// ([`horizon_client::mobs::MobWorld::vehicles`]), brought up to date with `leash_boats`.
+    vehicle_boxes: horizon_client::mobs::vehicle_boxes::VehicleBoxes,
     boat_models: boats::BoatModels,
     /// EndCrystalModel's baked layer.
     crystal_model: Option<horizon_client::mobs::Part>,
@@ -2095,6 +2196,8 @@ struct Game<'a> {
     mod_container_viewers: HashMap<(&'static str, (i32, i32, i32)), (u32, i64)>,
     /// Where item entities are, while the block entities tick (hoppers).
     item_columns: Option<machines::ItemColumns>,
+    /// The vehicle and item lists as the block entity pass in progress last looked at them.
+    pass_stamps: Option<block_entity_ticks::PassStamps>,
     /// The item columns for one pass of the players' pickups
     /// (`tick_guests`), rebuilt after any write to the items (a pickup, a
     /// command, an explosion): see `item_columns`.
@@ -2264,12 +2367,21 @@ struct Game<'a> {
     level_shapes: horizon_client::chunk::LevelShapes,
     /// This game is that server thread's (game/world/integrated.rs).
     serving: Option<integrated::Serving>,
+    /// The integrated window's flags, shared into region games so a region can publish the
+    /// F3 server values it holds.
+    serving_flags: Option<Arc<integrated::Flags>>,
     /// The dedicated server's run in flight, for a worker's panic to stop and
     /// save it (game/interface/dedicated/mod.rs, `EmergencyStop`).
     emergency_save: Option<std::sync::Arc<dedicated::EmergencyStop>>,
     /// The open world is shared behind an invite code (game/network/friends.rs).
     #[cfg(feature = "friends")]
     friends: Option<friends::Sharing>,
+    /// What friends may do, as the screen has it before sharing.
+    #[cfg(feature = "friends")]
+    friends_setup: Option<friends::Setup>,
+    /// The Friends screen as last drawn, which a click is on.
+    #[cfg(feature = "friends")]
+    friends_drawn: Option<friends::View>,
     /// The Social Interactions screen and the players whose chat is hidden (game/network/social.rs).
     social: social::Social,
     world_options: Option<lan_screen::WorldOptions>,
@@ -2311,9 +2423,8 @@ struct Game<'a> {
     debug_paint: RefCell<horizon_client::debug_overlay::PaintCache>,
     /// The F3 overlay's last reading of the refresh rate, and when it was taken.
     debug_refresh: std::cell::Cell<Option<(Instant, Option<u32>)>>,
-    /// `Minecraft.gpuUtilization`: the last timed frame's GPU time over its
-    /// CPU time, in percent.
-    gpu_utilization: f64,
+    /// `Minecraft.gpuUtilization`, for the F3 line.
+    gpu_utilization: horizon_client::perf_overlay::GpuUtilization,
     /// GPU Culling's Auto mode: what it has decided from the frames' CPU and GPU times.
     gpu_culling_auto: horizon_client::autotune::GpuCullingAuto,
     /// Dynamic Resolution: the scale it has the world at (`frame_autotune`).
@@ -2381,6 +2492,8 @@ struct Game<'a> {
     /// (`LocalPlayer.raycastHitResult`: a spear's `attack_range`), before the
     /// tick's number keys change it.
     tick_mob: Option<Option<(usize, f64, [f64; 3])>>,
+    /// The hotbar slot the tick's pick read, before its number keys selected another.
+    tick_selected: usize,
     /// Number keys queued by mods via `ClientHost::click_mapping`: FIFO, 64 per drain, 1,024 max.
     hotbar_presses: horizon_client::input_queue::InputQueue<(u64, usize)>,
     /// Physical keyboard/gamepad hotbar number keys (`keyHotbarSlots[i].consumeClick`):
@@ -2422,6 +2535,8 @@ struct Game<'a> {
     /// The `stabbed` keys this use stabbed on a projectile: the spear_mobs
     /// trigger counts only living entities among the stabbed.
     stabbed_projectiles: HashSet<(Option<u32>, u32)>,
+    /// End crystals are also excluded from the living-entity count.
+    stabbed_crystals: HashSet<(Option<u32>, u32)>,
     /// The other players the acting player's spear can reach this turn,
     /// taken from the hub before it (`spear_players`).
     stab_players: Vec<spear_players::StabPlayer>,
@@ -2823,7 +2938,12 @@ impl Game<'_> {
         if !self.res.behaviours().is_shulker_box(state) {
             return None;
         }
-        let progress = anims.shulkers.get(&pos).map_or(0.0, |s| s.progress);
+        // A ghost marked for targeting is drawn at rest, whatever lid the block it covers has.
+        let progress = if self.world.targeted_ghost_at(pos) == Some(state) {
+            0.0
+        } else {
+            anims.shulkers.get(&pos).map_or(0.0, |s| s.progress)
+        };
         let facing = self
             .pack
             .assets
@@ -2877,7 +2997,6 @@ impl Game<'_> {
         dir: [f64; 3],
         reach: f64,
     ) -> Option<Hit> {
-        use horizon_core::geometry::{Aabb, Vec3};
         use std::borrow::Cow;
         let facts = self.res.facts().get(state);
         let cached = self.collision.cached_shapes();
@@ -2969,16 +3088,11 @@ impl Game<'_> {
     fn clip_ray(&self, origin: [f64; 3], dir: [f64; 3], reach: f64) -> Option<Hit> {
         self.clip_ray_fluids(origin, dir, reach, false)
     }
-    /// `LocalPlayer.moveTowardsClosestSpace` at the body's four corners
-    /// (aiStep, unless a spectator or a passenger): a corner inside a
-    /// suffocating block sets a 0.1 speed towards the nearest side that is
-    /// free, on that side's axis; a later corner overwrites an earlier one.
-    /// Suffocating is a full collision cube that is also a full render cube,
-    /// as `in_wall` has it.
-    fn closest_space_nudge(&self) -> [Option<f64>; 2] {
+    /// Skip the shared push-out query for spectators and passengers.
+    fn closest_space_nudge(&self, mod_boxes: &[Aabb]) -> [Option<f64>; 2] {
         match self.player.as_ref() {
             Some(p) if !p.spectator && self.riding.is_none() => {
-                closest_space_nudge(p, &self.world, self.mob_suffocation())
+                closest_space_nudge(p, &self.world, self.mob_suffocation(), mod_boxes)
             }
             _ => [None; 2],
         }
@@ -2990,7 +3104,7 @@ impl Game<'_> {
     /// (PowderSnowBlock.canEntityWalkOnPowderSnow), freeze-immune wear
     /// (LivingEntity.canFreeze), the dimension's FAST_LAVA, the sleeping
     /// pose and blindness (Player.isMobilityRestricted, which stops a sprint).
-    pub(crate) fn sync_player_body(&mut self) {
+    pub(crate) fn sync_player_body(&mut self, mod_boxes: &[Aabb]) {
         let glider = self.glider_worn();
         let sleeping = self.sleeping.is_some();
         let item_in_use = self
@@ -3002,9 +3116,9 @@ impl Game<'_> {
                     self.inventory.get(slot)?.as_ref()
                 }
             })
-            .and_then(|s| self.items().get(&s.item));
-        let item_use_speed = item_in_use.map(|i| i.use_speed);
-        let item_use_slows_sprint = item_in_use.is_some_and(|i| !i.can_sprint);
+            .map(|s| s.use_slowdown(self.items().get(&s.item)));
+        let item_use_speed = item_in_use.map(|(speed, _)| speed);
+        let item_use_slows_sprint = item_in_use.is_some_and(|(_, slows)| slows);
         let respiration = self.armor[0]
             .as_ref()
             .map_or(0, |s| s.enchantment_level("minecraft:respiration") as i32);
@@ -3012,7 +3126,7 @@ impl Game<'_> {
         let freeze_immune = self.wears_freeze_immune();
         let burn_immune = self.wears_burn_from_stepping_immunity();
         let breathes_under_water = self.player_breathes_under_water();
-        let nudge = self.closest_space_nudge();
+        let nudge = self.closest_space_nudge(mod_boxes);
         let fast_lava = self.dimension_type().fast_lava;
         let blind = self.potions.effects.get("blindness").is_some();
         let Some(player) = self.player.as_mut() else {
@@ -3042,12 +3156,17 @@ impl Game<'_> {
     /// Joins an item only after drop hooks have seen its constructor's motion.
     fn add_item_entity_prepared(
         &mut self,
-        stack: ItemStack,
+        mut stack: ItemStack,
         position: [f64; 3],
         velocity: Option<[f64; 3]>,
         pickup_delay: u32,
         random: Option<spill::ItemRandom>,
     ) -> Option<(u32, [f64; 3])> {
+        // `ExplorationMapFunction.run` searches from the roll's ORIGIN: the broken block or
+        // the entity, which is where its drop appears.
+        if !self.search_loot_maps(&mut stack, Some(position)) {
+            return None;
+        }
         let (id, velocity) =
             self.try_push_item_entity(stack, position, velocity, pickup_delay, random)?;
         self.join_item_entity(id, position);
@@ -3179,6 +3298,8 @@ impl Game<'_> {
                 day_time: self.world.day_time,
                 raining: weather && rain > 0.2,
                 thundering: weather && thunder > 0.9,
+                clocks: self.loot_clocks(),
+                int_providers: world_providers!(self).shared_ints(),
             }),
             // `Level.getBiome` at ORIGIN: the chunk holds the biome even
             // outside the build height, so only a missing chunk has none.
@@ -3387,6 +3508,20 @@ impl Game<'_> {
     ) -> R {
         self.with_level_players(false, f)
     }
+    /// `with_level` for a placement from `stack`, which the mod blocks asked whether they may be
+    /// replaced (`can_be_replaced`) then see. It is copied only when one of them listens.
+    pub(super) fn with_placed_stack<R>(
+        &mut self,
+        stack: &ItemStack,
+        f: impl FnOnce(&Behaviours, &mut GameLevel<'_>, &mut Ticks) -> R,
+    ) -> R {
+        let placed = mod_api::__private::has_part_hook(mod_api::HookId::CanBeReplaced)
+            .then(|| stack.clone());
+        self.with_level(|behaviours, level, ticks| {
+            level.placed_stack = placed;
+            f(behaviours, level, ticks)
+        })
+    }
     /// Read-only `GameLevel` view for dry-run queries (such as `LevelRef::state_for_placement`):
     /// shares `GameLevel` construction with [`with_level`](Self::with_level), but skips entity/trigger/
     /// container snapshots and `ensure_stateful_entity_table`, passes `&GameLevel` and `&Ticks` shared,
@@ -3486,9 +3621,8 @@ impl Game<'_> {
             .map(|p| [p.position.x, p.position.y, p.position.z])
             .chain(guest_fire)
             .collect();
-        let mut trigger_hooks: Vec<(Aabb, bool)> = self
-            .hook
-            .iter()
+        let mut trigger_hooks: Vec<(Aabb, bool)> = fishing::hook_in(&self.hook, self.dim)
+            .into_iter()
             .map(|h| (h.bounds(), h.applies_block_effects()))
             .collect();
         trigger_hooks.extend(guest_hooks);
@@ -3611,6 +3745,7 @@ impl Game<'_> {
             cake_probe: false,
             cake_requested: std::cell::Cell::new(false),
             cake_answer: None,
+            placed_stack: None,
             api_level: self.level(self.dim.id()),
             command_block_transition: None,
             positions: piston_carry_state::PositionState {
@@ -3642,6 +3777,7 @@ impl Game<'_> {
             darken,
             environment,
             clock_times,
+            int_providers: world_providers!(self).shared_ints(),
             raining: rain > 0.2,
             thundering: thunder > 0.9,
             enabled_features: self
@@ -3656,6 +3792,13 @@ impl Game<'_> {
             seed: self.level.seed,
             behaviours: self.res.behaviours(),
             items: world_items!(self),
+            synced_tags: self
+                .remote
+                .as_ref()
+                .map(|r| horizon_protocol::registry::SyncedNames {
+                    builtin: &r.builtin,
+                    dynamic: &r.registries,
+                }),
             recipes: world_recipes!(self),
             // A client rolls no loot (LootTable.getRandomItems needs a
             // ServerLevel): it doesn't load the tables on its game thread.
@@ -3672,6 +3815,7 @@ impl Game<'_> {
                 facts: self.res.facts(),
                 behaviours: self.res.behaviours(),
                 items: world_items!(self),
+                tag_items: world_tag_items!(self),
                 motion: self.motion,
                 collision: self.collision,
                 suffocation: match &self.world_tables {
@@ -3833,8 +3977,13 @@ impl Game<'_> {
     /// `HORIZON_TERRAIN_TIERS=0` keeps every column as it is.
     fn tier_terrain(&mut self) {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let integrated = self.serving.is_some();
-        if !(integrated || self.is_dedicated_server())
+        let flags = self
+            .serving
+            .as_ref()
+            .map(integrated::Serving::debug_flags)
+            .or_else(|| self.serving_flags.clone());
+        let integrated = flags.is_some();
+        if !(integrated || self.is_dedicated_server() || self.regions.worker)
             || !*ON.get_or_init(|| std::env::var("HORIZON_TERRAIN_TIERS").as_deref() != Ok("0"))
         {
             return;
@@ -3857,7 +4006,11 @@ impl Game<'_> {
                 .filter(|g| g.address == horizon_client::lan::conn::MEMORY_ADDRESS && !g.is_fake())
                 .count()
         });
-        let swaps = (integrated && windows <= 1).then(|| &*horizon_client::lan::handoff::SWAPS);
+        let split_players = flags
+            .as_ref()
+            .is_some_and(|flags| flags.has_split_players());
+        let swaps = (integrated && windows <= 1 && !split_players)
+            .then(|| &*horizon_client::lan::handoff::SWAPS);
         self.terrain_tiers
             .tick(self.ticks, &mut self.world.chunks, reach, swaps);
     }
@@ -3984,7 +4137,7 @@ impl Game<'_> {
     /// so it stays linear in the pistons moving: a clock of a thousand pistons
     /// ends two thousand moves at once.
     fn sync_moving_pistons(&mut self) {
-        use horizon_client::fast_hash::{FxHashMap, FxHashSet};
+        use horizon_client::fast_hash::FxHashSet;
         let previous = std::mem::take(&mut self.world.moving_pistons);
         let current: Vec<_> = self
             .block_ticks
@@ -4022,6 +4175,11 @@ impl Game<'_> {
         self.world.moving_piston_fallback = fallback;
         self.world.moving_pistons = current;
     }
+    /// The food effect of one slice, shared by the server and the predicting client.
+    fn eat_cake_slice(food: &mut horizon_world::food::FoodData) {
+        food.eat(2, 0.1);
+    }
+
     /// Side effects reported by the behaviour library, in vanilla order.
     fn process_level_events(&mut self) -> Result<()> {
         // Blasts a level write queued go off first, as `LevelRef::explode` sets them off
@@ -4437,6 +4595,15 @@ impl Game<'_> {
                         _ => {}
                     }
                 }
+                LevelEvent::OperatorSignText { pos } => {
+                    let key = (pos.x, pos.y, pos.z);
+                    // The sign stays in the world meanwhile: its own lines may read it.
+                    if let Some(mut entity) = self.world.block_entities.get(&key).cloned() {
+                        self.resolve_loaded_sign([pos.x, pos.y, pos.z], &mut entity);
+                        self.world.block_entities.insert(key, entity);
+                        self.world.mark_dirty((pos.x >> 4, pos.z >> 4));
+                    }
+                }
                 LevelEvent::ContainerLootTable { pos, tag } => {
                     let key = (pos.x, pos.y, pos.z);
                     if let Some(mut entity) = self.world.block_entities.remove(&key) {
@@ -4495,30 +4662,7 @@ impl Game<'_> {
                         f64::from(pos.y),
                         f64::from(pos.z) + 0.5,
                     );
-                    self.next_entity += 1;
-                    self.falling.push(Box::new(FallingBlock {
-                        attachment_lifetime: Default::default(),
-                        rotation: [0.0, 0.0],
-                        join: Default::default(),
-                        id: self.next_entity,
-                        state,
-                        start_pos: pos,
-                        position: p,
-                        previous: p,
-                        velocity: Vec3::ZERO,
-                        age: 0,
-                        no_gravity: false,
-                        portal: Default::default(),
-                        drop_item: true,
-                        fall_distance: 0.0,
-                        on_ground: false,
-                        support: Default::default(),
-                        stuck: Vec3::ZERO,
-                        touched_water: false,
-                        damage,
-                        saved: None,
-                        size_answer: None,
-                    }));
+                    self.add_falling_block(state, pos, p, Vec3::ZERO, damage, true);
                 }
                 LevelEvent::Player { pos, effect, .. } => match effect {
                     PlayerEffect::OpenMenu => self.open_block_effect_menu([pos.x, pos.y, pos.z]),
@@ -4535,12 +4679,9 @@ impl Game<'_> {
                     // Popped as the behaviour emits it (GameLevel::emit).
                     PlayerEffect::DropItem(_) => {}
                     PlayerEffect::EatCake => {
-                        // CakeBlock.eat
                         self.award_custom_stat("eat_cake_slice", 1);
-                        if let Some(p) = self.player.as_mut() {
-                            let food = &mut p.health.food;
-                            food.food = (food.food + 2).min(20);
-                            food.saturation = (food.saturation + 0.4).min(food.food as f32);
+                        if let Some(player) = self.player.as_mut() {
+                            Self::eat_cake_slice(&mut player.health.food);
                         }
                     }
                     PlayerEffect::RespawnAnchor => {
@@ -4549,6 +4690,26 @@ impl Game<'_> {
                     PlayerEffect::InteractLoot(_) => {}
                 },
                 LevelEvent::PrimeTnt { pos, rot } => self.prime_tnt_event(pos, rot),
+                LevelEvent::BlockEvent {
+                    pos,
+                    state,
+                    kind: "feature_block_entity",
+                } => {
+                    let key = (pos.x, pos.y, pos.z);
+                    // A later edit may have removed the entity before this event drained.
+                    if self.world.block_entities.contains_key(&key)
+                        && self
+                            .res
+                            .facts()
+                            .get(self.world.block(pos.x, pos.y, pos.z))
+                            .name
+                            == self.res.facts().get(state).name
+                    {
+                        self.update_spawner_display(key);
+                        self.block_entity_updated(key);
+                        self.container_changed(key);
+                    }
+                }
                 LevelEvent::BlockEvent {
                     pos,
                     state,
@@ -4799,8 +4960,7 @@ impl Game<'_> {
             return;
         }
         if &*name == "minecraft:crafting_table" {
-            self.craft_size = 3;
-            self.craft_table = Some(pos);
+            self.use_table_grid(pos);
         } else if &*name == "minecraft:ender_chest" {
             self.open_ender_chest(key);
             // EnderChestBlock.useWithoutItem
@@ -5025,7 +5185,15 @@ impl Game<'_> {
         if !creative {
             // The stack as the removal left it: a listener may have swapped it.
             let held = self.held().cloned();
-            if removed {
+            // `ServerPlayerGameMode.destroyBlock` calls `mineBlock` for a block already
+            // gone too, also when a `break_block` listener took it. A block a mod's part
+            // kept is still there.
+            let there = self.world.block(pos[0], pos[1], pos[2]);
+            let gone = matches!(
+                &*self.res.facts().get(there).name,
+                "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
+            );
+            if removed || gone {
                 self.mine_block_with_held(&facts.name, facts.hardness);
             }
             if removed && harvest {
@@ -5551,6 +5719,10 @@ impl Game<'_> {
             // placed boat) joins before the entities tick.
             span("mods_joins_flush", || self.native_joins_flush(false, 0));
             span("lan_mark_synced", || self.lan_mark_synced());
+            // `ServerLevel.addDuringTeleport`: arrivals from an earlier-ticked
+            // level must join before both entity-pass cutoffs, so they tick
+            // here in the same server tick.
+            span("portal_arrivals", || self.tick_portal_arrivals());
             // `EntityTickList.forEach`: what joined before the entity pass
             // (function summons, dropped or dispensed items) ticks in it;
             // what joins during it waits for the next tick
@@ -5561,6 +5733,8 @@ impl Game<'_> {
         // ChunkMap still ticks while /tick freeze holds block/entity ticks.
         if !running {
             self.land_frozen_level();
+            // Retry any landed region save obligation or crossed-entity resave that failed earlier.
+            self.retry_pending_landed_saves();
             span("save_chunks_eagerly", || self.save_chunks_eagerly());
         }
         self.begin_ordered_ticks();
@@ -5571,6 +5745,8 @@ impl Game<'_> {
             horizon_client::spans::time("tick_item_frames", || self.tick_item_frames());
             self.tick_explicit_knots();
             self.tick_summoned_eyes();
+            // Each vehicle, stand, rocket, TNT and orb handles its portal as its own tick opens.
+            span("vehicle_portals", || self.handle_vehicle_portals());
             self.ordered_before(ordered_tick::Batch::ArmorStands)?;
             // Stands an earlier-joined shulker can reach wait for the mobs
             // below, so its lid push lands before they travel, as in
@@ -5578,15 +5754,11 @@ impl Game<'_> {
             // `entityTickList.forEach`); the rest tick here, ahead of a
             // later shulker's push.
             late_stands = self.late_armor_stand_joins();
+            self.ordered.hold_after_late_stands(&late_stands);
             horizon_client::spans::time("tick_armor_stands", || {
                 self.tick_armor_stands_if(|a| !late_stands.contains(&a.join))
             })?;
             horizon_client::spans::time("tick_cushions", || self.tick_cushions());
-            // ServerLevel.tick: the arrivals of this server tick are in the level
-            // (`addDuringTeleport`), and each vehicle handles its portal as its
-            // own tick opens.
-            span("portal_arrivals", || self.tick_portal_arrivals());
-            span("vehicle_portals", || self.handle_vehicle_portals());
             self.ordered_before(ordered_tick::Batch::Boats)?;
             horizon_client::spans::time("tick_boats", || self.tick_boats());
             self.ordered_before(ordered_tick::Batch::Carts)?;
@@ -5631,23 +5803,51 @@ impl Game<'_> {
         if running {
             self.ordered_before(ordered_tick::Batch::Mobs)?;
             horizon_client::spans::time("tick_mobs", || self.tick_mobs())?;
+            let late_cut = self.ordered.late_stand_cut();
             // The stands an earlier shulker can reach travel now, behind its
             // lid push (delivered with the mobs' events above); stands that
             // joined during the tick wait for the next one, as in vanilla.
-            if !late_stands.is_empty() {
-                let born = self.ordered.born;
+            // Each stand ticks at its own join, with the ordered entities that
+            // joined before it drained first.
+            let mut late_joins: Vec<_> = late_stands.iter().copied().collect();
+            late_joins.sort_unstable();
+            let born = self.ordered.born;
+            let mut moved_stands = Vec::new();
+            for join in late_joins {
+                let cut = join.min(self.ordered.general_min());
+                self.ordered_before_cut(cut)?;
                 let moved = horizon_client::spans::time("tick_armor_stands_late", || {
-                    self.tick_armor_stands_if(|a| late_stands.contains(&a.join) && a.join < born)
+                    self.tick_armor_stands_if(|a| a.join == join && a.join < born)
                 })?;
-                if !moved.is_empty() {
-                    // `positionRider` for the late stands' passengers: the
-                    // mobs' seating ran before these stands travelled, so a
-                    // rider would sit where its stand stood last tick. Only
-                    // the moved stands' passengers are re-seated (their
-                    // chains included) — a second full seating pass would
-                    // re-run the boat seats, which are not idempotent.
-                    self.position_stand_riders(&moved);
-                }
+                moved_stands.extend(moved);
+            }
+            if !moved_stands.is_empty() {
+                // `positionRider` for the late stands' passengers: the
+                // mobs' seating ran before these stands travelled, so a
+                // rider would sit where its stand stood last tick. Only
+                // the moved stands' passengers are re-seated (their
+                // chains included) — a second full seating pass would
+                // re-run the boat seats, which are not idempotent.
+                self.position_stand_riders(&moved_stands);
+            }
+            if late_cut < horizon_client::join_seq::JoinSeq::MAX {
+                let late_projectile_min = self
+                    .creatures
+                    .projectiles
+                    .iter()
+                    .filter(|p| p.join >= late_cut)
+                    .map(|p| p.join)
+                    .min()
+                    .unwrap_or(horizon_client::join_seq::JoinSeq::MAX);
+                let cut = late_projectile_min.min(self.ordered.general_min());
+                self.ordered_before_cut(cut)?;
+                horizon_client::spans::time("tick_projectiles_late", || {
+                    self.tick_projectiles_until(
+                        late_cut,
+                        horizon_client::join_seq::JoinSeq::MAX,
+                        false,
+                    )
+                })?;
             }
             // Dead, despawned or gone into a hive.
             span("mods_leaves_flush", || self.native_leaves_flush());
@@ -5740,6 +5940,7 @@ impl Game<'_> {
         if running {
             horizon_client::spans::time("lan_note_joined", || self.lan_note_joined());
         }
+        self.take_vehicle_baselines();
         self.regions.prof.add(region_profile::Step::Late, after_lan);
         Ok(())
     }
@@ -5764,6 +5965,41 @@ impl Game<'_> {
         }
     }
 
+    /// The crafting table at `pos` opens: its 3x3 takes `craft_grid`, and the local player's 2x2
+    /// waits in `parked_inventory_grid` until `close_container`.
+    fn use_table_grid(&mut self, pos: [i32; 3]) {
+        if self.craft_size == 2 && self.lan_acting.is_none() && self.remote.is_none() {
+            self.craft_grid[..4].swap_with_slice(&mut self.parked_inventory_grid);
+        }
+        self.craft_size = 3;
+        self.craft_table = Some(pos);
+    }
+
+    /// The cursor and the crafting grid go back to the acting player's inventory, or to the ground
+    /// when it is full (`AbstractContainerMenu.removed`, `clearContainer`).
+    fn return_menu_items(&mut self) {
+        let mut returned: Vec<ItemStack> = self.carried.take().into_iter().collect();
+        returned.extend(self.craft_grid.iter_mut().filter_map(Option::take));
+        for stack in returned {
+            if let Some(rest) = self.add_stack_to_inventory(stack)
+                && let Some(eye) = self.eye_position()
+            {
+                // AbstractContainerMenu.dropOrPlaceInInventory: `drop(stack, false)`.
+                self.throw_from_eyes(rest, eye, false, false);
+            }
+        }
+    }
+
+    /// `return_menu_items`; behind a crafting table, the local player's 2x2 comes back.
+    fn leave_grid(&mut self) {
+        self.return_menu_items();
+        if self.craft_size == 3 && self.lan_acting.is_none() {
+            self.craft_grid[..4].swap_with_slice(&mut self.parked_inventory_grid);
+        }
+        self.craft_size = 2;
+        self.craft_table = None;
+    }
+
     pub(super) fn close_container(&mut self) {
         // `Gui.setScreen` clears the old screen's focus before it goes: the
         // key that closed the container (Tab bound to the inventory) has
@@ -5777,18 +6013,7 @@ impl Game<'_> {
         if self.remote.is_some() {
             return self.remote_close_container();
         }
-        let mut returned: Vec<ItemStack> = self.carried.take().into_iter().collect();
-        returned.extend(self.craft_grid.iter_mut().filter_map(Option::take));
-        for stack in returned {
-            if let Some(rest) = self.add_stack_to_inventory(stack)
-                && let Some(eye) = self.eye_position()
-            {
-                // AbstractContainerMenu.dropOrPlaceInInventory: `drop(stack, false)`.
-                self.throw_from_eyes(rest, eye, false, false);
-            }
-        }
-        self.craft_size = 2;
-        self.craft_table = None;
+        self.leave_grid();
         self.open_container_slots = None;
         if let Some(key) = self.container.take() {
             // A cart's or chest boat's items go back to it.
@@ -5892,12 +6117,14 @@ impl Game<'_> {
         Arc<[StaticSectionSnapshot]>,
         Vec<[i32; 3]>,
         StaticCacheFrameStats,
+        StillSkullFrame,
     ) {
         // Its steps as spans (HORIZON_SPIKES): each lap names the step that just ended.
         let mut laps = horizon_client::spans::laps();
         let mut static_block_entities = std::sync::Arc::from([]);
         let mut visible_static_block_entity_sections = Vec::new();
         let mut static_block_entity_stats = StaticCacheFrameStats::default();
+        let mut still_skulls = StillSkullFrame::default();
         self.clear_entity_marks();
         self.maps.slots.next_frame();
         // LevelExtractor.extract: the transient blocks queued since the last frame.
@@ -5931,6 +6158,9 @@ impl Game<'_> {
                 if !fire_visible([at.x, at.y, at.z], 0.5 * scale, 1.975 * scale) {
                     continue;
                 }
+                if self.entity_flames_hidden(stand.id, "minecraft:armor_stand") {
+                    continue;
+                }
                 horizon_client::fire_render::flames(
                     [at.x, at.y, at.z],
                     0.5 * scale,
@@ -5958,7 +6188,6 @@ impl Game<'_> {
         // What crates draw around players: first person, see-through (game/player_hooks.rs).
         self.players_after_geometry(camera, alpha, &mut out);
         self.block_item_display_geometry(camera, alpha, &mut out);
-        self.general_entity_geometry(camera, alpha, &mut out);
         self.bolt_render_hooks(camera, alpha as f32, &mut out);
         laps.lap("eg_entities");
         let mut see_through = std::mem::take(&mut self.see_through_vertices);
@@ -5987,9 +6216,9 @@ impl Game<'_> {
                 .view_frustum
                 .as_ref()
                 .filter(|_| self.pack_ids.is_none() && self.native_shaders.picked.is_empty());
-            for (pos, radius, strength) in casters {
+            for caster in casters {
                 if let Some(view) = shadow_view
-                    && !horizon_client::shadows::in_view(view, camera, pos, radius, strength)
+                    && !horizon_client::shadows::in_view(view, camera, &caster)
                 {
                     continue;
                 }
@@ -6007,9 +6236,7 @@ impl Game<'_> {
                     },
                     sprite,
                     camera,
-                    pos,
-                    radius,
-                    strength,
+                    &caster,
                     ambient,
                     darken,
                     &mut out,
@@ -6093,6 +6320,7 @@ impl Game<'_> {
                 !self.block_entity_occluded(bounds)
             };
             let anim = |p: [i32; 3], kind| self.block_anim_for(p, kind, alpha as f32);
+            let draws = self.world_block_draws(camera, alpha as f32, &cracks);
             let scene = BlockEntityScene {
                 camera,
                 spyglass_outline: self.camera_type.is_first_person() && self.scoping(),
@@ -6109,10 +6337,7 @@ impl Game<'_> {
                 atlas_revision: self.gui.atlas.revision,
                 nether: self.nether_lighting(),
                 lid: &|p: [i32; 3]| self.chest_lid(p, alpha as f32),
-                sign: &|p| match self.world.block_entities.get(&(p[0], p[1], p[2])) {
-                    Some(BlockEntity::Sign(sign)) => Some(sign),
-                    _ => None,
-                },
+                sign: &|p| self.drawn_sign(p),
                 sign_revision: Some(self.world.block_entities.sign_revision()),
                 banner: &|p, visit| self.visit_banner_layers_at(p, visit),
                 skull: &|p| self.skull_skin_at(p),
@@ -6123,6 +6348,9 @@ impl Game<'_> {
                 ),
                 font: Some(&self.gui.atlas.font),
                 dynamic_visible: Some(&dynamic_visible),
+                submission: draws
+                    .as_ref()
+                    .map(|draw| draw as &dyn horizon_client::block_entity_render::Submission),
                 simple_from: self.settings.horizon.simple_distant_decorations,
             };
             let block_entity_cache = CacheOptions {
@@ -6186,8 +6414,68 @@ impl Game<'_> {
                             |_, _, _, _| {},
                         )
                 };
+            } else if r.instances_still_skulls() {
+                // Still skulls and heads are kept and drawn as instances; the rest goes on.
+                let renderer = self.res.block_entity_render();
+                let section_revision = |pos| r.block_entity_section_revision(pos);
+                let occludes = !self.occlusion.bypasses(self.entity_culling_mode());
+                let profile = |p: [i32; 3]| self.skull_profile_at(p);
+                let skull_world = SkullWorld {
+                    data_revision: self.world.block_entities.sign_revision(),
+                    live: &|pos, state| self.live_block_entity_render(pos, state),
+                    profile: &profile,
+                    profiles_every_frame: self.settings.improved_transparency,
+                };
+                let (visible, candidates, frame) = r.block_entities_around_still_skulls(
+                    self.settings.chunk_fade,
+                    camera,
+                    view,
+                    &reach,
+                    |pos, state| self.live_block_entity_render(pos, state),
+                    |[x, y, z]: [i32; 3]| {
+                        let [x, y, z] = [x, y, z].map(f64::from);
+                        let low = Vec3::new(x, y, z);
+                        let high = Vec3::new(x + 16.0, y + 16.0, z + 16.0);
+                        occludes && self.terrain_sections_occlude(Aabb::new(low, high))
+                    },
+                    |sections| renderer.still_skulls(&scene, &skull_world, sections.into_iter()),
+                );
+                still_skulls = frame;
+                let candidates = if block_entity_cache.any_model_cache() {
+                    candidates
+                } else {
+                    Vec::new()
+                };
+                (
+                    static_block_entities,
+                    visible_static_block_entity_sections,
+                    static_block_entity_stats,
+                ) = renderer.render_with_gpu_cache_and_banners(
+                    &scene,
+                    visible
+                        .iter()
+                        .filter(|block| self.block_entity_section_reached(&reach, block)),
+                    candidates.iter(),
+                    block_entity_cache,
+                    r.block_entity_revision(),
+                    section_revision,
+                    &mut out,
+                    // Waving flags still need the moving-block eligibility checks.
+                    self.instances_blocks()
+                        .then_some(horizon_client::gfx::BannerDraws::new(
+                            &mut self.block_instances.borrow_mut(),
+                            &mut self.prepared_model_draws.borrow_mut(),
+                            &|blocks| r.reserve_block_instances(blocks, 1),
+                        )),
+                );
+                static_block_entity_stats.static_entities_drawn += still_skulls
+                    .sections
+                    .iter()
+                    .map(|section| section.instances.len() as u64)
+                    .sum::<u64>();
             } else {
                 let renderer = self.res.block_entity_render();
+                renderer.forget_still_skulls();
                 let section_revision = |pos| r.block_entity_section_revision(pos);
                 (
                     static_block_entities,
@@ -6261,7 +6549,7 @@ impl Game<'_> {
         self.transient_block_geometry(camera, &mut out);
         // Beams: `gbuffers_beaconbeam`, not a block entity's program (5.4 has no stage for them).
         self.mark_stage(out.len(), "NONE");
-        self.beacon_geometry(camera, alpha, &mut out);
+        self.beacon_geometry(camera, alpha, billboard_frustum, &mut out);
         // Breaking progress overlays (destroy_stage_0..9): ours and the other players'.
         self.mark_stage(out.len(), "DESTROY");
         for &(pos, stage) in &cracks {
@@ -6300,6 +6588,7 @@ impl Game<'_> {
             static_block_entities,
             visible_static_block_entity_sections,
             static_block_entity_stats,
+            still_skulls,
         )
     }
 
@@ -6488,14 +6777,15 @@ impl Game<'_> {
         // ProjectileUtil.getEntityHitResult also skips whatever shares the
         // camera entity's root vehicle chain: resolve that root and the
         // passenger links once for the whole pick.
-        let parents = self.vehicle_parents();
+        let camera_root = self.camera_root_vehicle();
+        let parents = self.vehicle_parents(camera_root);
         pick_entity::pick_mob_within(
             &self.mobs,
             eye,
             dir,
             reach,
             [self.riding, self.remote_camera_id()],
-            self.camera_root_vehicle(),
+            camera_root,
             &|id| parents.get(&id).copied(),
         )
     }
@@ -6563,17 +6853,13 @@ impl Game<'_> {
         &self,
         chunks: impl IntoIterator<Item = &'a Arc<horizon_client::chunk::Chunk>>,
     ) -> Vec<Arc<horizon_client::chunk::Chunk>> {
-        horizon_client::save::chunks_with_revised_block_entities(
+        let mut chunks = horizon_client::save::chunks_with_revised_block_entities(
             chunks,
             &self.world.block_entities,
             &self.world.block_names,
-        )
-        .into_iter()
-        .map(|mut c| {
-            self.attach_save_data(&mut c);
-            Arc::new(c)
-        })
-        .collect()
+        );
+        self.attach_save_data_batch(&mut chunks);
+        chunks.into_iter().map(Arc::new).collect()
     }
     fn tick_mobs(&mut self) -> Result<()> {
         self.sync_mob_death_protection();
@@ -6605,7 +6891,6 @@ impl Game<'_> {
         prepared: world_loading::PreparedWorld,
         sync: Option<lan::sync::SyncPreload>,
     ) -> Result<()> {
-        use horizon_client::spans::startup;
         self.reset_tutorial();
         // Another world: its generator, not the last one's Density line.
         self.debug_density.borrow_mut().clear();
@@ -6621,6 +6906,7 @@ impl Game<'_> {
             rand_sequences,
             locator,
             loot,
+            registry_files,
             owner_migration,
         } = prepared;
         self.server_loot = loot;
@@ -6641,8 +6927,9 @@ impl Game<'_> {
         self.end.set_locator(locator);
         self.share_spawn_conditions();
         self.score = Default::default();
-        let stack = startup::time("open.datapacks", || {
-            self.open_world_datapacks(&level.enabled_features)
+        let stack = startup::time("open.datapacks", || match registry_files {
+            Some(files) => self.open_world_datapacks_with(&level.enabled_features, Some(files)),
+            None => self.open_world_datapacks(&level.enabled_features),
         })?;
         if let Some(tables) = &self.world_tables {
             for id in [
@@ -6651,7 +6938,7 @@ impl Game<'_> {
                 "minecraft:the_end",
             ]
             .into_iter()
-            .chain(shapes.extra.iter().map(|level| level.id))
+            .chain(self.level_shapes.extra().iter().map(|level| level.id))
             {
                 if let Ok(key) = horizon_core::LevelKey::parse(id) {
                     tables.bound.publish_level(key);
@@ -6931,11 +7218,13 @@ impl Game<'_> {
         self.item_activation.reset();
         self.kept_block_entities.get_mut().clear();
         self.mod_view_distances.take();
+        self.mod_block_draws.take();
         self.bosses = Default::default();
         // The window's streaming keeps the world's generator (and the shared
         // worldgen bundle) alive; the empty generator lets them go (#19332).
         self.forget_streaming_terrain();
         self.world = Game::world_for_mods(self.res.facts().air, 0);
+        self.level_shapes = Default::default();
         self.player = None;
         self.native_camera_frame = None;
         // `LocalPlayer`'s constructor: `KeyMapping.resetToggleKeys`, so a sneak or sprint toggled
@@ -6944,9 +7233,6 @@ impl Game<'_> {
         self.sleeping = None;
         self.sleep_timer = 0;
         self.player_beds.clear();
-        // Every write is finished and no save follows: forget the failed
-        // entity reads before the parked levels they belong to are dropped.
-        self.clear_failed_entity_reads();
         self.clear_entities();
         self.set_screen(Screen::Playing);
         self.clear_lod();
@@ -7019,65 +7305,65 @@ impl Game<'_> {
     }
     /// Voxel traversal that also stops at fluid source blocks (bucket pick).
     fn pick_fluid(&self) -> Option<Hit> {
+        use horizon_core::geometry::{Vec3, traverse_blocks};
         let (origin, dir) = self.aim()?;
-        let mut t = 0.0;
-        let mut last = origin.map(|v| v.floor() as i32);
-        let mut first = true;
-        while t <= self.reach() {
-            let p = [
-                origin[0] + dir[0] * t,
-                origin[1] + dir[1] * t,
-                origin[2] + dir[2] * t,
-            ];
-            let b = p.map(|v| v.floor() as i32);
-            // `BlockGetter.traverseBlocks` visits the block the ray starts in
-            // first: the eyes' own water, under water (#3787).
-            if first || b != last {
-                let state = self.world.block(b[0], b[1], b[2]);
-                let f = self.res.facts().get(state);
-                let face = [last[0] - b[0], last[1] - b[1], last[2] - b[2]];
-                if f.fluid != Fluid::None
-                    && f.fluid_level == 8
-                    && !f.fluid_falling
-                    && !f.waterlogged
-                {
-                    if !first {
-                        return Some(Hit {
-                            pos: b,
-                            face,
-                            point: p,
-                            inside: false,
-                        });
-                    }
-                    let above = self.world.block(b[0], b[1] + 1, b[2]);
-                    let same_above = self.res.facts().get(above).fluid == f.fluid;
-                    if let Some((face, point)) =
-                        clip_start_source(origin, dir, self.reach(), b, same_above)
-                    {
-                        return Some(Hit {
-                            pos: b,
-                            face,
-                            point,
-                            // A start in the shape hits at the eyes.
-                            inside: point == origin,
-                        });
-                    }
-                } else if !first && !self.res.facts().is_air(state) && f.fluid == Fluid::None {
-                    // `ClipContext.Block.OUTLINE`: the ray stops at the block's
-                    // outline, not its cell; it passes through the empty part
-                    // of a torch, a fence or a flower to the water behind.
-                    if let Some(hit) =
-                        outline_stop(origin, dir, self.reach(), b, face, || self.outline_boxes(b))
-                    {
-                        return Some(hit);
-                    }
-                }
-                last = b;
-                first = false;
+        let reach = self.reach();
+        let end: [f64; 3] = std::array::from_fn(|i| origin[i] + dir[i] * reach);
+        let [start, end] = [origin, end].map(|p| Vec3::new(p[0], p[1], p[2]));
+        // The block before, for the face the ray enters by. `BlockGetter.traverseBlocks`
+        // visits the block the ray starts in first: the eyes' own water, under water (#3787).
+        let mut last: Option<[i32; 3]> = None;
+        let hit = traverse_blocks(start, end, 1_000_000, |p| {
+            let b = [p.x, p.y, p.z];
+            let state = self.world.block(b[0], b[1], b[2]);
+            let f = self.res.facts().get(state);
+            let entered = last
+                .replace(b)
+                .map(|l| std::array::from_fn(|i| l[i] - b[i]));
+            if f.fluid != Fluid::None && f.fluid_level == 8 && !f.fluid_falling {
+                // `BlockGetter.clip` tests the fluid's shape along with the block's outline
+                // (`pick`'s hit, which the callers compare): a ray through the gap of
+                // waterlogged bars or a fence stops at the water in it.
+                let height = self.fluid_shape_height(state, b);
+                let Some(face) = entered else {
+                    let (face, point) = clip_start_source(origin, dir, reach, b, height)?;
+                    return Some(Hit {
+                        pos: b,
+                        face,
+                        point,
+                        // A start in the shape hits at the eyes.
+                        inside: point == origin,
+                    });
+                };
+                let [x, y, z] = b.map(f64::from);
+                let shape = [x, y, z, x + 1.0, y + height, z + 1.0];
+                outline_stop(origin, dir, reach, b, face, || vec![shape])
+            } else if !self.res.facts().is_air(state) && f.fluid == Fluid::None {
+                // `ClipContext.Block.OUTLINE`: the ray stops at the block's
+                // outline, not its cell; it passes through the empty part
+                // of a torch, a fence or a flower to the water behind.
+                outline_stop(origin, dir, reach, b, entered?, || self.outline_boxes(b))
+            } else {
+                None
             }
-            t += 0.05;
-        }
-        None
+        });
+        hit.ok().flatten()
+    }
+    /// How tall the fluid's `FlowingFluid.getShape` is at `pos`. The game keeps the shape of
+    /// each fluid state's first query, so a source first met under more water stays a whole
+    /// block tall in the open, and one first met in the open stays 8/9 tall under water.
+    fn fluid_shape_height(&self, state: BlockStateId, pos: [i32; 3]) -> f64 {
+        use horizon_client::motion::{FluidClip, FluidRayProvider};
+        let fluids = &self.res.motion().fluids;
+        let mut clip = FluidClip {
+            world: &self.world,
+            fluids: fluids.states(),
+            water_tag: None,
+            shapes: &fluids.shapes,
+        };
+        let at = horizon_core::position::BlockPos::new(pos[0], pos[1], pos[2]);
+        clip.fluid_shape(fluids.fluid(state), at)
+            .map_or(0.0, |shape| shape.max(horizon_core::geometry::Axis::Y))
     }
     /// The cauldron at `pos`, and whether water is above it
     /// (`CauldronInteractions.isUnderWater`).
@@ -7294,6 +7580,17 @@ impl Game<'_> {
             .transformers()
             .apply(self.items(), registry, id, face_name, &around)
             .map(|(_, t, state)| (t, state))
+            .or_else(|| {
+                // `DataMapHooks.appendDatamapTransformers`: appenders after the
+                // transformer's own list, then transformables.
+                self.block_transform_appenders()?.apply(
+                    self.items(),
+                    registry,
+                    id,
+                    face_name,
+                    &around,
+                )
+            })
             .or_else(|| {
                 // `DataMapHooks.getAllTransformers`: the data map's after vanilla's.
                 self.transformables()?
@@ -7967,11 +8264,11 @@ impl Game<'_> {
         // unless this run proves healthy (`gfx::safe_start`).
         if owns_device_loss_marker(&self.options)
             && let Some(renderer) = &self.renderer
-            && renderer.mark_device_lost(
-                &Self::options_path().with_file_name(horizon_client::gfx::safe_start::MARKER),
-            )
         {
-            self.safe_start_proof.lost();
+            renderer.mark_device_lost(
+                &Self::options_path().with_file_name(horizon_client::gfx::safe_start::MARKER),
+                &mut self.safe_start_proof,
+            );
         }
         let now = Instant::now();
         if self
@@ -7981,10 +8278,6 @@ impl Game<'_> {
             return Err("the graphics device was lost again after recovery".into());
         }
         self.last_device_recovery = Some(now);
-        let window = self
-            .window
-            .clone()
-            .ok_or("no window for graphics recovery")?;
         log::warn!("Horizon: rebuilding the renderer after graphics device loss");
         // Drop the old surface and device before opening another on this window.
         let mut old = self
@@ -8019,7 +8312,8 @@ impl Game<'_> {
             Renderer::graphics_api,
             |api| {
                 build_renderer(
-                    window.clone(),
+                    self.render_target()
+                        .ok_or("no target for graphics recovery")?,
                     self.options.offscreen,
                     &self.pack,
                     &self.gui,
@@ -8394,6 +8688,15 @@ impl Game<'_> {
                     ),
                 );
                 map.insert("Air".into(), horizon_core::nbt::Tag::Short(p.air as i16));
+                // Entity.saveWithoutId writes TicksFrozen only above 0.
+                if p.ticks_frozen > 0 {
+                    map.insert(
+                        "TicksFrozen".into(),
+                        horizon_core::nbt::Tag::Int(p.ticks_frozen),
+                    );
+                } else {
+                    map.remove(&"TicksFrozen".into());
+                }
                 // Entity.saveWithoutId: the live portal cooldown, as for Fire/Air.
                 map.insert(
                     "PortalCooldown".into(),
@@ -8818,7 +9121,7 @@ impl Game<'_> {
         // Begin compiling the selected shader pack while the world-opening screen is still
         // covering the frame. Otherwise the first gameplay frame can be shown without the pack
         // while its pipelines compile in the background.
-        if self.title.is_none() && self.player.is_some() {
+        if self.title.is_none() && self.player.is_some() && !self.shader_toggle_pending {
             self.tick_shader_pack_loading();
         }
         self.observe_screen();
@@ -8942,6 +9245,8 @@ impl Game<'_> {
         // during both transitions. Skip preparing the world only when fully covered.
         let reload_checkpoint = self.pack_reload.as_ref().map(packs::PackReload::checkpoint);
         let reload_frame = if let Some((line, progress, stage)) = reload_checkpoint {
+            self.shader_reload_overlay = None;
+            self.shader_toggle_pending = false;
             let mut canceled = false;
             let mut draw = None;
             if mod_api::__private::listened(mod_api::HookId::ReloadOverlay) {
@@ -8976,12 +9281,71 @@ impl Game<'_> {
                 );
                 (frame, style, logo)
             })
-        } else {
+        } else if self.title.is_some() || self.screen != Screen::Playing || self.player.is_none() {
+            // The title and disconnect screens never run the shader build, so drop any
+            // shader overlay rather than letting it stick.
+            self.shader_reload_overlay = None;
+            self.shader_toggle_pending = false;
             None
+        } else {
+            let shaders_loading = self.shader_toggle_pending
+                || self
+                    .renderer
+                    .as_ref()
+                    .is_some_and(|r| r.shader_pack_loading());
+            if shaders_loading
+                && self
+                    .shader_reload_overlay
+                    .as_ref()
+                    .is_none_or(|o| o.is_finished())
+            {
+                let spec = self.reload_transition_spec().for_shader_compile();
+                self.shader_reload_overlay = Some(
+                    horizon_client::level_loading::ReloadOverlay::with_spec(spec),
+                );
+            }
+            let now = Instant::now();
+            let mut active = None;
+            if let Some(overlay) = &mut self.shader_reload_overlay {
+                if !shaders_loading && !overlay.is_finished() && overlay.ready_to_finish(now) {
+                    overlay.finish(now);
+                }
+                if overlay.complete(now) {
+                    self.shader_reload_overlay = None;
+                } else {
+                    let actual = if shaders_loading { 0.75 } else { 1.0 };
+                    let frame = overlay.frame(now, actual, self.frame_ticks);
+                    self.shader_overlay_frame = shaders_loading;
+                    active = Some(frame);
+                }
+            }
+            active.map(|frame| {
+                let gui = Self::gui_metrics(size, self.settings.gui_scale_inputs());
+                let (style, logo) = Self::native_loading_overlay_brand(
+                    self.settings.file.bool("darkMojangStudiosBackground"),
+                    gui.width,
+                    gui.height,
+                    mod_api::LoadingOverlayPhase::Startup,
+                    frame.progress,
+                );
+                (frame, style, logo)
+            })
         };
+        if self.shader_toggle_pending
+            && let Some((frame, style, _)) = &reload_frame
+            && (frame.is_opaque(style)
+                || !matches!(
+                    frame.phase,
+                    horizon_client::level_loading::OverlayPhase::Enter { .. }
+                ))
+        {
+            self.shader_toggle_pending = false;
+            if self.title.is_none() && self.player.is_some() {
+                self.tick_shader_pack_loading();
+            }
+        }
         if let Some((frame, style, logo)) = &reload_frame
-            && frame.background_alpha == 255
-            && style.background >> 24 == 255
+            && frame.is_opaque(style)
         {
             let mut hud = HudBatch::new(size, self.settings.gui_scale_inputs());
             frame.draw(&mut hud, &self.gui.atlas, style, logo);
@@ -9099,12 +9463,15 @@ impl Game<'_> {
             camera.y.floor() as i32,
             camera.z.floor() as i32,
         ];
+        // LevelRenderer.compileSections uses the positioned camera, including a
+        // spectator's view and third-person pullback, to identify nearby edits.
+        self.flush_immediate_meshes(Some(block));
         // The camera inside an opaque block sees nothing through it: disable.
         let cave_culling = self.settings.horizon.cave_culling
             && !self
                 .res
                 .facts()
-                .get(self.world.block(block[0], block[1], block[2]))
+                .get(self.world.drawn_block(block[0], block[1], block[2]))
                 .solid_render;
         // The cave culling search runs on its worker while the frame is prepared.
         if cave_culling
@@ -9321,13 +9688,13 @@ impl Game<'_> {
                 .as_ref()
                 .filter(|h| self.block_outline_allowed(h))
                 .filter(|h| {
-                    let state = self.world.block(h.pos[0], h.pos[1], h.pos[2]);
+                    let state = self.crosshair_state(h.pos);
                     let mut canceled = false;
                     self.native_block_highlight(h.pos, state, alpha as f32, &mut canceled);
                     !canceled
                 })
                 .map(|h| {
-                    let state = self.world.block(h.pos[0], h.pos[1], h.pos[2]);
+                    let state = self.crosshair_state(h.pos);
                     let f = self.res.facts().get(state);
                     outline_after_terrain = self
                         .pack
@@ -9559,6 +9926,7 @@ impl Game<'_> {
         let mut static_block_entities = std::sync::Arc::from([]);
         let mut visible_static_block_entity_sections = Vec::new();
         let mut static_block_entity_stats = StaticCacheFrameStats::default();
+        let mut still_skulls = StillSkullFrame::default();
         self.see_through_vertices.clear();
         self.glowing_vertices.get_mut().clear();
         self.shadow_only_vertices.get_mut().clear();
@@ -9573,14 +9941,21 @@ impl Game<'_> {
         if !title
             && self.screen == Screen::Playing
             && self.player.is_some()
-            && let Some(renderer) = &mut self.renderer
-            && renderer.shader_pack_loading()
+            && self.pack_reload.is_none()
+            && self.shader_reload_overlay.is_none()
+            && self
+                .renderer
+                .as_ref()
+                .is_some_and(|r| r.shader_pack_loading())
         {
-            // The pack was started from the level-loading screen but the server may finish
-            // first. Keep showing a loading frame instead of presenting the world without its
-            // shader for one or more redraws. The title and disconnect screens never show it:
-            // their own frames leave the pack's build alone, so the overlay would never lift.
+            // Building `pack_inputs` above can kick off a shader-pack compile mid-frame.
+            // Show the covered opaque fallback immediately so no unshaded frame flashes,
+            // and arm the shared overlay for subsequent frames.
             self.shader_overlay_frame = true;
+            let spec = self.reload_transition_spec().for_shader_compile();
+            self.shader_reload_overlay = Some(
+                horizon_client::level_loading::ReloadOverlay::with_spec(spec),
+            );
             Self::draw_native_loading_overlay(
                 &mut hud,
                 &self.gui.atlas,
@@ -9591,7 +9966,7 @@ impl Game<'_> {
             );
             pr.lap("pr_loading");
             drop(prepare);
-            return renderer.render(&loading_frame(&hud));
+            return self.renderer.as_mut().unwrap().render(&loading_frame(&hud));
         }
         // Building the frame inputs can install a native pack on this frame.
         if !entity_targeted
@@ -9607,14 +9982,13 @@ impl Game<'_> {
                 spectator_hit.or_else(|| self.pick())
             };
             pack_inputs.selected_block = selected_hit.map(|hit| {
-                let [x, y, z] = hit.pos;
-                let state = self.world.block(x, y, z);
+                let state = self.crosshair_state(hit.pos);
                 (hit.pos, Self::block_particle_layer(&self.pack, state))
             });
         }
         let mut additive = self.particles.take_additive();
         if !title {
-            let (built, static_sections, visible_static_sections, static_stats) =
+            let (built, static_sections, visible_static_sections, static_stats, skulls) =
                 spans::time("entity_geometry", || {
                     self.entity_geometry(camera, alpha, billboard_frustum, entities, &mut additive)
                 });
@@ -9622,6 +9996,7 @@ impl Game<'_> {
             static_block_entities = static_sections;
             visible_static_block_entity_sections = visible_static_sections;
             static_block_entity_stats = static_stats;
+            still_skulls = skulls;
         } else {
             // No level behind the panorama, so no entity either: the GPU path's
             // draws are started by `begin_skinning`, which only `entity_geometry`
@@ -9656,6 +10031,7 @@ impl Game<'_> {
         self.custom_sky_frame([camera.x, camera.y, camera.z], &sky, (rain, thunder), title);
         pr.lap("pr_celestial");
         let (mut hand, hand_items) = if title || self.scoping() {
+            self.hand_shading.clear();
             Default::default()
         } else {
             self.hand_geometry(camera_alpha)
@@ -9718,7 +10094,7 @@ impl Game<'_> {
             self.client_particle_geometry(camera, alpha, fov_degrees, &mut entities);
         }
         let mut world_geometry = self.world_geometry.take().expect("view storage");
-        let g = self.fill_world_geometry(
+        let mut g = self.fill_world_geometry(
             title,
             camera.to_array(),
             view,
@@ -9730,13 +10106,25 @@ impl Game<'_> {
         // hitboxes (F3+G, F3+B) and mod rims in their usual order.
         let have_rims = lines.len() != fishing_end;
         let gizmo_count = g.lines.len();
-        lines.extend(g.lines);
+        // Without other lines the gizmos' list is the frame's: nothing to copy.
+        if lines.is_empty() {
+            std::mem::swap(&mut lines, &mut g.lines);
+        } else {
+            lines.append(&mut g.lines);
+        }
         if have_rims {
             lines[fishing_end..].rotate_right(gizmo_count);
         }
         let debug_lines_on_top = horizon_client::gizmos::camera_relative(&g.on_top, at, view);
         pr.lap("pr_debug");
         let debug_lines = horizon_client::gizmos::camera_relative(&lines, at, view);
+        // The larger of the two lists takes the next frame's gizmos.
+        lines.clear();
+        if lines.capacity() > g.lines.capacity() {
+            g.lines = lines;
+        }
+        g.on_top.clear();
+        self.gizmo_scratch = g;
         let colored_lights = if self.title.is_none() {
             visuals.finish(self, camera)
         } else {
@@ -9755,7 +10143,9 @@ impl Game<'_> {
         let entity_motion_posed = std::mem::take(self.entity_motion_posed.get_mut());
         let glowing = std::mem::take(self.glowing_vertices.get_mut());
         let shadow_only = std::mem::take(self.shadow_only_vertices.get_mut());
-        let skin = std::mem::take(self.skin_frame.get_mut());
+        let mut skin = std::mem::take(self.skin_frame.get_mut());
+        skin.separate_cutouts();
+        let outline_radius = self.ask_outline_radius(&glowing, skin.outline_vertices);
         let shader_game_time =
             horizon_client::gfx::shader_game_time(self.world.game_time, alpha as f32);
         let frame = Frame {
@@ -9848,6 +10238,7 @@ impl Game<'_> {
             static_block_entities: &static_block_entities,
             visible_static_block_entity_sections: &visible_static_block_entity_sections,
             static_block_entity_stats,
+            still_skulls: Some(&still_skulls),
             entity_motion: &entity_motion,
             entity_motion_posed: &entity_motion_posed,
             entity_spans: &entity_spans,
@@ -9941,7 +10332,10 @@ impl Game<'_> {
                     );
                 }
                 renderer.stage_prepared_draws(&prepared_draws);
+                renderer.stage_block_instances(&mut self.block_instances.borrow_mut());
                 renderer.stage_particle_quads(&mut self.particle_quads);
+                renderer.set_outline_radius(outline_radius);
+                renderer.set_hand_shading(&self.hand_shading);
                 consume(renderer, &frame)
             }
             None => Err("renderer".into()),
@@ -9969,7 +10363,6 @@ impl Game<'_> {
         *self.entity_motion_posed.get_mut() = entity_motion_posed;
         *self.glowing_vertices.get_mut() = glowing;
         *self.shadow_only_vertices.get_mut() = shadow_only;
-        let mut skin = skin;
         // The renderer took the new models when its store grew by them; otherwise they stay
         // pending, or the stores restart (`SkinModels::begin`).
         if self
@@ -10097,7 +10490,16 @@ impl Game<'_> {
     /// shortcut, a special case) never reaches a controller. If a player could want it on one, give
     /// it a handler both can call and a `gamepad::Route` (screenshot and fullscreen do this). A
     /// screen's own raw keys, text and mods' key hooks stay raw on purpose.
-    fn handle_window_event_inner(&mut self, event_loop: &dyn EventLoopCtl, mut event: WindowEvent) {
+    fn handle_window_event_inner(&mut self, event_loop: &dyn EventLoopCtl, event: WindowEvent) {
+        self.dispatch_window_event(event_loop, event, input_trace::InputOrigin::User);
+    }
+
+    fn dispatch_window_event(
+        &mut self,
+        event_loop: &dyn EventLoopCtl,
+        mut event: WindowEvent,
+        origin: input_trace::InputOrigin,
+    ) {
         let pressed = match &event {
             WindowEvent::KeyboardInput { event, .. } => {
                 event.state == ElementState::Pressed && !event.repeat
@@ -10359,6 +10761,7 @@ impl Game<'_> {
         // The pack reload's progress overlay takes no input
         // (`LoadingOverlay`): `spawn_pack_reload` released what was held.
         // A mod that hid it in `reload_overlay` keeps input live instead.
+        // Movement mappings still reach `KeyMapping.set` while it is up.
         if self.reload_overlay_shown()
             && !matches!(
                 &event,
@@ -10368,6 +10771,9 @@ impl Game<'_> {
                     | WindowEvent::RedrawRequested
             )
         {
+            if let WindowEvent::KeyboardInput { event, .. } = &event {
+                let _ = self.dispatch_window_key(event.physical_key, event.state, event.repeat);
+            }
             return;
         }
         if self.pending_save.is_some() {
@@ -10397,6 +10803,9 @@ impl Game<'_> {
                     }
                 }
                 WindowEvent::RedrawRequested => {
+                    if let Some(timing) = &mut self.profile.perf.redraw {
+                        timing.skip("closing_save");
+                    }
                     if let Err(error) = self.render_closing_save() {
                         self.error = Some(error.into());
                         self.exit_on_error(event_loop);
@@ -10575,6 +10984,12 @@ impl Game<'_> {
                     );
                 }
                 if canceled {
+                    self.note_button_cancel(
+                        origin,
+                        "screen_mouse_button_pre",
+                        button,
+                        *state == ElementState::Pressed,
+                    );
                     return Ok(());
                 }
                 mouse_post = Some(native_hooks::ScreenMousePost::Button {
@@ -11097,13 +11512,18 @@ impl Game<'_> {
                             if pressed {
                                 self.shader_pack_key_press(&input);
                             }
+                            let source = if origin == input_trace::InputOrigin::Agent {
+                                Source::Agent
+                            } else {
+                                Source::Keyboard
+                            };
                             for mapped in self.settings.keys.translate_mouse_all(button) {
                                 match mapped {
                                     Err(b)
                                         if !self.shared_default_acts(b, Some(input.as_str())) => {}
-                                    Err(b) => self.mouse_mapping(b, pressed, Source::Keyboard)?,
+                                    Err(b) => self.mouse_mapping(b, pressed, source)?,
                                     Ok(k) => {
-                                        self.mapped_key(k, pressed, false, k, Source::Keyboard)?;
+                                        self.mapped_key(k, pressed, false, k, source)?;
                                     }
                                 }
                             }
@@ -11406,100 +11826,29 @@ impl Game<'_> {
                             self.title_shortcut(shortcut);
                             return Ok(());
                         }
-                        // `TabNavigationBar.keyPressed` comes before the open
-                        // tab's own widgets: Ctrl plus a digit or Tab picks a
-                        // tab instead of reaching them.
-                        if let PhysicalKey::Code(key) = event.physical_key {
-                            let ctrl = self.has_control_down_with_quirk();
-                            let shift = self.has_shift_down();
-                            let tab = self
-                                .title
-                                .as_mut()
-                                .and_then(|t| t.tab_bar_key(key, ctrl, shift));
-                            if let Some(sound) = tab {
-                                if sound {
-                                    self.audio.play_button_click();
-                                }
-                                return Ok(());
-                            }
-                        }
-                        let (w, h) = self.gui_size();
-                        match event.physical_key {
-                            // `WorldListEntry.keyPressed`: Space joins too, with the button click sound.
-                            PhysicalKey::Code(
-                                code @ (KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space),
-                            ) if code != KeyCode::Space
-                                || self.title.as_mut().is_some_and(|t| {
-                                    !t.has_caret_field()
-                                        && (t.list_focused()
-                                            || t.focused_button.is_some()
-                                            || t.player_action_focused())
-                                }) =>
-                            {
-                                let (action, sound) = self
-                                    .title
-                                    .as_mut()
-                                    .map_or((Action::None, false), |t| t.confirm_key_size((w, h)));
-                                self.save_title_options();
-                                if sound {
-                                    self.audio.play_button_click();
-                                }
-                                self.title_action(event_loop, action)?;
-                            }
-                            PhysicalKey::Code(
-                                key @ (KeyCode::Backspace
-                                | KeyCode::Delete
-                                | KeyCode::ArrowLeft
-                                | KeyCode::ArrowRight
-                                | KeyCode::Home
-                                | KeyCode::End),
-                            ) if self.title.as_mut().is_some_and(|t| t.has_caret_field()) => {
-                                self.title_caret_key(key);
-                            }
-                            PhysicalKey::Code(
-                                key @ (KeyCode::ArrowLeft
-                                | KeyCode::ArrowRight
-                                | KeyCode::ArrowUp
-                                | KeyCode::ArrowDown),
-                            ) => {
-                                let shift = self.has_shift_down();
-                                if let Some(t) = self.title.as_mut() {
-                                    t.arrow_key(key, (w, h), shift);
-                                }
-                            }
-                            PhysicalKey::Code(key)
-                                if self
-                                    .title
-                                    .as_mut()
-                                    .is_some_and(|t| t.page_missing_mods(key, (w, h))) => {}
-                            PhysicalKey::Code(KeyCode::Backspace) => self.title_edit(None, true),
-                            PhysicalKey::Code(KeyCode::Tab) => {
-                                let shift = self.has_shift_down();
-                                if let Some(t) = self.title.as_mut() {
-                                    t.tab_dir(shift, (w, h));
-                                }
-                            }
-                            PhysicalKey::Code(KeyCode::Escape) => {
-                                if let Some(t) = self.title.as_mut() {
-                                    t.escape();
-                                    self.reopen_data_packs(event_loop)?;
-                                }
-                                self.save_title_options();
-                            }
-                            PhysicalKey::Code(KeyCode::F5) => {
-                                if let Some(t) = self.title.as_mut() {
-                                    t.refresh_servers();
-                                }
-                            }
-                            _ => self.title_edit(event.text.as_deref(), false),
-                        }
+                        self.dispatch_title_press(
+                            event_loop,
+                            event.physical_key,
+                            event.text.as_deref(),
+                        )?;
                     }
                 }
                 WindowEvent::RedrawRequested => {
+                    if let Some(timing) = &mut self.profile.perf.redraw {
+                        timing.skip(if self.export.is_some() {
+                            "export"
+                        } else {
+                            "frame_error"
+                        });
+                    }
                     horizon_client::spans::time("recover_device", || self.recover_device())?;
                     self.observe_fullscreen();
                     self.sync_ime();
                     let now = Instant::now();
+                    let pointer =
+                        self.profile.perf.redraw.as_ref().map(|_| {
+                            (self.os_pointer_visible(), self.captured, self.pad_in_menu())
+                        });
                     horizon_threads::work::tick_start();
                     // The simulation delta: every pass advances `previous`, so ticking,
                     // camera and animations see the whole wall time even when a pass
@@ -11591,21 +11940,38 @@ impl Game<'_> {
                         self.tick_world_icon();
                     }
                     let ticked = Instant::now();
-                    self.flush_immediate_meshes();
-                    let framerate_limit = if exporting {
-                        options::FrameLimit::UNLIMITED
+                    let context = (!exporting).then(|| self.frame_context());
+                    let framerate_limit = if let Some(context) = context {
+                        self.framerate_limit_and_cap(context)
                     } else {
-                        self.framerate_limit_and_cap()
+                        options::FrameLimit::UNLIMITED
                     };
                     self.framerate_limit_answer = Some(framerate_limit);
                     let rendered = if exporting {
                         self.shader_overlay_frame = false;
                         self.export.is_some() && self.export_draw()
                     } else if self.skips_render(framerate_limit.value) {
+                        if let Some(timing) = &mut self.profile.perf.redraw {
+                            timing.skip("mod_frame_limit");
+                        }
+                        self.slowdown.mod_skipped();
                         false
                     } else {
-                        self.render_and_flip(elapsed)?
+                        let drawn = self.render_and_flip(elapsed)?;
+                        if !drawn && let Some(timing) = &mut self.profile.perf.redraw {
+                            timing.skip(match &self.renderer {
+                                None => "no_renderer",
+                                Some(r) if r.device_lost() => "device_lost",
+                                Some(r) => r.not_drawn().map_or("no_draw", |why| why.as_str()),
+                            });
+                        }
+                        drawn
                     };
+                    // Even when the world pass was skipped, finish the player's
+                    // edits before the next update hands them to the workers.
+                    if !self.world.immediate_sections.is_empty() {
+                        self.flush_immediate_meshes(None);
+                    }
                     if !exporting || rendered {
                         self.native_frame_end()?;
                     }
@@ -11625,6 +11991,18 @@ impl Game<'_> {
                         self.last_presented.on_skipped(refused);
                         None
                     };
+                    if rendered
+                        && let Some((visible, grabbed, menu)) = pointer
+                        && let Some(timing) = &mut self.profile.perf.redraw
+                    {
+                        timing.presented(
+                            now,
+                            visible,
+                            grabbed,
+                            menu,
+                            !exporting && presented_elapsed.is_some(),
+                        );
+                    }
                     // The frame's spans, taken every frame they are recorded so they never
                     // pile up: the slow-frame line's.
                     let frame_spans = if horizon_client::spans::recording_here() {
@@ -11637,7 +12015,21 @@ impl Game<'_> {
                         .profiler
                         .frame(self.debug, now.elapsed(), &frame_spans);
                     let mut perf_times = None;
-                    let overlay = self.screen_over_playing();
+                    let (settled, playing) = frame_autotune::frame_activity(
+                        context,
+                        self.screen,
+                        || self.streaming.terrain_loading(),
+                        self.screen_over_playing()
+                            || self.remote_screen_up()
+                            || self.integrated_starting.is_some()
+                            || self.pending_entry.is_some()
+                            || self.pack_reload.is_some(),
+                    );
+                    let refresh = self.renderer.as_ref().filter(|_| playing).and_then(|r| {
+                        frame_autotune::synced_refresh(r.config.present_mode, || {
+                            self.debug_refresh_rate()
+                        })
+                    });
                     if let Some(r) = self.renderer.as_mut() {
                         let cpu = now.elapsed().saturating_sub(r.last_wait);
                         horizon_threads::work::tick_end(cpu.as_nanos() as u64);
@@ -11652,12 +12044,6 @@ impl Game<'_> {
                                     ms(r.last_wait),
                                 );
                             }
-                            if let Some(&gpu) = r.gpu_times.last() {
-                                self.gpu_utilization =
-                                    f64::from(gpu) * 100.0 / f64::from(ms(cpu).max(0.001));
-                            }
-                            let settled =
-                                self.screen == Screen::Playing && !self.streaming.terrain_loading();
                             if !exporting && let Some(presented) = presented_elapsed {
                                 frame_autotune::observe(
                                     &self.settings.horizon,
@@ -11671,15 +12057,6 @@ impl Game<'_> {
                             if self.title.is_some() {
                                 self.slowdown.leave_world();
                             }
-                            // Idle or in the background the frame limit is lower, and a GPU that
-                            // rests lowers its clocks. Frames that load terrain count: in flight
-                            // some always loads.
-                            let counts = !exporting
-                                && self.title.is_none()
-                                && !overlay
-                                && self.screen == Screen::Playing
-                                && self.focused
-                                && self.last_input.elapsed() < Duration::from_secs(60);
                             self.slowdown.frame(
                                 (
                                     &self.settings.horizon,
@@ -11688,8 +12065,11 @@ impl Game<'_> {
                                     self.settings.vsync,
                                 ),
                                 r,
+                                &self.gpu_culling_auto,
+                                framerate_limit,
+                                refresh,
                                 presented_elapsed
-                                    .filter(|_| counts)
+                                    .filter(|_| playing)
                                     .map(|presented| (ms(cpu), ms(presented))),
                             );
                             // The frame's CPU, phase and block-entity series align with its
@@ -11709,20 +12089,15 @@ impl Game<'_> {
                             }
                         }
                         self.frame_stats.record_gpu(&r.gpu_times);
+                        // An export's interval is the video's step, not the time the frame took.
+                        self.gpu_utilization
+                            .frame(&r.gpu_times, presented_elapsed.filter(|_| !exporting));
                         r.gpu_times.clear();
                     }
                     if !exporting {
                         self.limit_frame(framerate_limit.value);
                     }
-                    let paused = self.pauses_game();
-                    if paused != self.pause {
-                        let mut cancel = false;
-                        self.native_client_pause_change_pre(paused, &mut cancel);
-                        if !cancel {
-                            self.pause = paused;
-                            self.native_client_pause_change_post(paused);
-                        }
-                    }
+                    self.update_pause_state();
                     self.service_integrated_lod_eviction();
                     if let Some(server) = &self.integrated {
                         server.set_paused(self.pause);
@@ -11844,6 +12219,102 @@ impl Game<'_> {
         }
     }
 
+    /// Title navigation after any edit shortcut, shared with the virtual keyboard.
+    fn dispatch_title_press(
+        &mut self,
+        event_loop: &dyn EventLoopCtl,
+        physical_key: PhysicalKey,
+        text: Option<&str>,
+    ) -> Result<()> {
+        // `TabNavigationBar.keyPressed` comes before the open
+        // tab's own widgets: Ctrl plus a digit or Tab picks a
+        // tab instead of reaching them.
+        if let PhysicalKey::Code(key) = physical_key {
+            let ctrl = self.has_control_down_with_quirk();
+            let shift = self.has_shift_down();
+            let tab = self
+                .title
+                .as_mut()
+                .and_then(|t| t.tab_bar_key(key, ctrl, shift));
+            if let Some(sound) = tab {
+                if sound {
+                    self.audio.play_button_click();
+                }
+                return Ok(());
+            }
+        }
+        let (w, h) = self.gui_size();
+        match physical_key {
+            // `WorldListEntry.keyPressed`: Space joins too, with the button click sound.
+            PhysicalKey::Code(code @ (KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space))
+                if code != KeyCode::Space
+                    || self.title.as_mut().is_some_and(|t| {
+                        !t.has_caret_field()
+                            && (t.list_focused()
+                                || t.focused_button.is_some()
+                                || t.player_action_focused())
+                    }) =>
+            {
+                let (action, sound) = self
+                    .title
+                    .as_mut()
+                    .map_or((Action::None, false), |t| t.confirm_key_size((w, h)));
+                self.save_title_options();
+                if sound {
+                    self.audio.play_button_click();
+                }
+                self.title_action(event_loop, action)?;
+            }
+            PhysicalKey::Code(
+                key @ (KeyCode::Backspace
+                | KeyCode::Delete
+                | KeyCode::ArrowLeft
+                | KeyCode::ArrowRight
+                | KeyCode::Home
+                | KeyCode::End),
+            ) if self.title.as_mut().is_some_and(|t| t.has_caret_field()) => {
+                self.title_caret_key(key);
+            }
+            PhysicalKey::Code(
+                key @ (KeyCode::ArrowLeft
+                | KeyCode::ArrowRight
+                | KeyCode::ArrowUp
+                | KeyCode::ArrowDown),
+            ) => {
+                let shift = self.has_shift_down();
+                if let Some(t) = self.title.as_mut() {
+                    t.arrow_key(key, (w, h), shift);
+                }
+            }
+            PhysicalKey::Code(key)
+                if self
+                    .title
+                    .as_mut()
+                    .is_some_and(|t| t.page_missing_mods(key, (w, h))) => {}
+            PhysicalKey::Code(KeyCode::Backspace) => self.title_edit(None, true),
+            PhysicalKey::Code(KeyCode::Tab) => {
+                let shift = self.has_shift_down();
+                if let Some(t) = self.title.as_mut() {
+                    t.tab_dir(shift, (w, h));
+                }
+            }
+            PhysicalKey::Code(KeyCode::Escape) => {
+                if let Some(t) = self.title.as_mut() {
+                    t.escape();
+                    self.reopen_data_packs(event_loop)?;
+                }
+                self.save_title_options();
+            }
+            PhysicalKey::Code(KeyCode::F5) => {
+                if let Some(t) = self.title.as_mut() {
+                    t.refresh_servers();
+                }
+            }
+            _ => self.title_edit(text, false),
+        }
+        Ok(())
+    }
+
     /// Dispatch a window key left by the screen-specific handlers. Return true
     /// when the title needs the full event for text and edit shortcuts. A release
     /// over the title is consumed without reaching the mappings.
@@ -11860,7 +12331,21 @@ impl Game<'_> {
         let PhysicalKey::Code(key) = physical_key else {
             return Ok(false);
         };
+        // The resource reload's `LoadingOverlay` gates clicks, scroll, IME and
+        // `Minecraft.handleKeybinds`, but `KeyMapping.set` for movement mappings does not
+        // check `gui.overlay() == null`: in multiplayer the player can walk while it fades out.
+        if self.reload_overlay_shown() {
+            let canceled = self.key_press_canceled(key, pressed, repeat);
+            self.reload_overlay_key(key, pressed, repeat, canceled);
+            return Ok(false);
+        }
         if self.key_press_canceled(key, pressed, repeat) {
+            if self.options.agent_session.is_some() {
+                self.events.note(self.ticks, serde_json::json!({
+                    "event":"input-canceled", "hook":"key_mapping_pre",
+                    "key":horizon_client::keybinds::key_name(key), "input_seq":self.input_trace.events(), "frame":self.frames
+                }));
+            }
             return Ok(false);
         }
         self.native_panel_key_event(key, pressed, repeat);
@@ -11991,6 +12476,7 @@ impl<'a> Game<'a> {
         let inventory = vec![None; 36];
         let now = Instant::now();
         let (look, role) = (options.look, options.execution_role);
+        let isolated_desktop = options.agent_session.is_some();
         let slow_frame_ms = options
             .spikes
             .unwrap_or(horizon_client::client_perf::SLOW_FRAME_MS);
@@ -12027,6 +12513,7 @@ impl<'a> Game<'a> {
             code_of_conduct: None,
             dialogs: Default::default(),
             integrated_starting: None,
+            world_refused: None,
             world_renderer_ready: false,
             collision: res.collision(),
             motion: res.motion(),
@@ -12059,6 +12546,7 @@ impl<'a> Game<'a> {
             view_arriving: false,
             release_when_settled: false,
             release_last_unload: None,
+            trimmed_at: Instant::now(),
             applied_far_distance: 0,
             options,
             command_harness_scheduled_tick_range: false,
@@ -12075,6 +12563,7 @@ impl<'a> Game<'a> {
             selected: 0,
             carried: None,
             craft_grid: vec![None; 9],
+            parked_inventory_grid: Default::default(),
             craft_size: 2,
             craft_table: None,
             inv_drag: None,
@@ -12112,6 +12601,7 @@ impl<'a> Game<'a> {
             legacy_block_suppressed: None,
             cursor: GuiPointer::default(),
             cursor_icon: horizon_client::widgets::Cursor::Arrow,
+            hidden_cursor: None,
             captured: false,
             capture_mode: None,
             regrab_on_refocus: false,
@@ -12146,7 +12636,7 @@ impl<'a> Game<'a> {
             resize_state: None,
             renderer: None,
             last_device_recovery: None,
-            safe_start_proof: Default::default(),
+            safe_start_proof: settings.device_loss_proof.clone(),
             entity_vertices: Vec::new(),
             entity_draw: Default::default(),
             dynamic_lights: Vec::new(),
@@ -12161,6 +12651,7 @@ impl<'a> Game<'a> {
             distant_entities: Default::default(),
             stand_draws: Default::default(),
             glowing_vertices: Default::default(),
+            hand_shading: Default::default(),
             mod_sounds: Default::default(),
             mod_clear_particles: Default::default(),
             pack_ids: None,
@@ -12176,7 +12667,13 @@ impl<'a> Game<'a> {
             last_presented: horizon_client::perf_overlay::PresentedClock::new(now),
             last_input: now,
             pad: Default::default(),
-            input_source: play_input::input_source(role),
+            touch_play: Default::default(),
+            touch_menu: Default::default(),
+            input_source: if isolated_desktop {
+                None
+            } else {
+                play_input::input_source(role)
+            },
             frames: 0,
             framerate_limit_answer: None,
             glint_frame: Default::default(),
@@ -12185,19 +12682,24 @@ impl<'a> Game<'a> {
             scene_world_cache: Default::default(),
             text_patches: Default::default(),
             prepared_model_draws: Default::default(),
+            block_instances: Default::default(),
             particle_quads: Default::default(),
             // Only a client draws a view. Region games never submit world geometry.
             world_geometry: (!role.is_logical_server()).then(Default::default),
             debug_renderers: Vec::new(),
             debug_renderers_version: None,
             debug_hitboxes: Vec::new(),
+            gizmo_scratch: Default::default(),
             hud_layer_next: None,
             hud_pass: Default::default(),
             hud_layers_drawn: Default::default(),
             mod_view_distances: Default::default(),
+            mod_block_draws: Default::default(),
             item_level_cache: Default::default(),
             world_frames: 0,
             shader_overlay_frame: false,
+            shader_reload_overlay: None,
+            shader_toggle_pending: false,
             fps: 0.0,
             fps_frames: 0,
             fps_at: now,
@@ -12303,6 +12805,7 @@ impl<'a> Game<'a> {
             shield_cooldown: 0,
             cooldowns: Default::default(),
             command_source: None,
+            command_source_eyes: None,
             command_damage_by_shulker_bullet: false,
             native_command_filter: false,
             titles: Default::default(),
@@ -12319,11 +12822,16 @@ impl<'a> Game<'a> {
             orb_grid: Default::default(),
             xp_delay: 0,
             ordered: Default::default(),
+            #[cfg(feature = "state-digest")]
+            state_dispatch: None,
             level_up_sound: Default::default(),
             swing: Default::default(),
             swings_started: 0,
+            swings_asked: 0,
             host_swings_sent: 0,
             predicted_swings: 0,
+            blocks_placed: 0,
+            click_animations: Some(Default::default()),
             heights: Default::default(),
             sway: Default::default(),
             visible_hands: [(0, None), (0, None)],
@@ -12421,6 +12929,7 @@ impl<'a> Game<'a> {
             leash_boats: Vec::new(),
             stand_targets: Vec::new(),
             solid_general_entities: Vec::new(),
+            vehicle_boxes: Default::default(),
             boat_models: prepared.boat_models,
             crystal_model: prepared.crystal_model,
             cushion_model: prepared.cushion_model,
@@ -12495,6 +13004,7 @@ impl<'a> Game<'a> {
             mod_screen: None,
             mod_container_viewers: HashMap::new(),
             item_columns: None,
+            pass_stamps: None,
             pickup_columns: None,
             pass_mobs: None,
             geyser_early_launches: Vec::new(),
@@ -12576,6 +13086,7 @@ impl<'a> Game<'a> {
             integrated: None,
             level_shapes: Default::default(),
             serving: None,
+            serving_flags: None,
             emergency_save: None,
             world_options: None,
             options_to_world_options: false,
@@ -12589,6 +13100,10 @@ impl<'a> Game<'a> {
             game_tests: game_tests::GameTests::default(),
             #[cfg(feature = "friends")]
             friends: None,
+            #[cfg(feature = "friends")]
+            friends_setup: None,
+            #[cfg(feature = "friends")]
+            friends_drawn: None,
             social: Default::default(),
             debug_keys: Default::default(),
             debug_charts: Default::default(),
@@ -12601,7 +13116,7 @@ impl<'a> Game<'a> {
             debug_columns: Default::default(),
             debug_paint: Default::default(),
             debug_refresh: Default::default(),
-            gpu_utilization: 0.0,
+            gpu_utilization: Default::default(),
             gpu_culling_auto: horizon_client::autotune::GpuCullingAuto::with_integrated(
                 horizon_client::gfx::adapter().is_some_and(|a| a.kind == "integrated"),
             ),
@@ -12620,7 +13135,7 @@ impl<'a> Game<'a> {
             focus_screen: 0,
             previous_mode: None,
             gamemode_switcher: None,
-            clipboard: Default::default(),
+            clipboard: horizon_client::clipboard::SystemClipboard::for_session(isolated_desktop),
             user_input: Default::default(),
             text_selection: Default::default(),
             saved_for_exit: false,
@@ -12634,6 +13149,7 @@ impl<'a> Game<'a> {
             forced_hit: None,
             tick_hit: Default::default(),
             tick_mob: None,
+            tick_selected: 0,
             hotbar_presses: horizon_client::input_queue::InputQueue::new(hand::HOTBAR_PRESSES),
             physical_hotbar_presses: horizon_client::input_queue::HotbarQueue::new(
                 hand::PHYSICAL_HOTBAR_PRESSES,
@@ -12655,6 +13171,7 @@ impl<'a> Game<'a> {
             lan_kinetic_hits: Vec::new(),
             stabbed: HashMap::new(),
             stabbed_projectiles: HashSet::new(),
+            stabbed_crystals: HashSet::new(),
             stab_players: Vec::new(),
             player_stabs: Vec::new(),
             known_movement: Vec3::ZERO,
@@ -12877,22 +13394,18 @@ pub(crate) fn run_with(
     if let Some(dir) = &marker_dir {
         horizon_client::gfx::safe_start::arm_watchdog_dir(dir);
     }
-    let device_loss_hold = marker_dir
-        .as_deref()
-        .and_then(horizon_client::gfx::safe_start::take);
     let watchdog_api = marker_dir
         .as_deref()
         .and_then(|dir| horizon_client::gfx::safe_start::take_watchdog(dir, std::env::consts::OS));
     let mut early_settings = Settings::load(&Game::options_path());
-    if device_loss_hold.is_some() {
-        early_settings.horizon.safe_start = device_loss_hold;
-    }
     if let Some(api) = watchdog_api {
         early_settings.horizon.watchdog_api = Some(api);
         early_settings.horizon.watchdog_driver = None;
     }
     if let Some(dir) = &marker_dir {
         graphics_api::try_chosen(dir, &mut early_settings);
+        early_settings.device_loss_proof =
+            horizon_client::gfx::safe_start::take(dir, &mut early_settings.horizon);
     }
     let disabled = early_settings.mods.effective_disabled(&options.mods.native);
     options.mods.capture_code_switches(&disabled);
@@ -12984,7 +13497,7 @@ pub(crate) fn run_with(
         early_settings.save(&Game::options_path());
     }
     // Minecraft's constructor opens the narrator; a server has none.
-    if options.execution_role.is_client() {
+    if options.execution_role.is_client() && options.agent_session.is_none() {
         narrator::start(&early_settings);
     }
     // Someone is playing: the anonymous ping behind the launcher's "N playing now", and the
@@ -13026,8 +13539,9 @@ pub(crate) fn run_with(
         dedicated::preload_provenance(std::path::Path::new(dir));
     }
     let prepared = selected_root.prepared().to_path_buf();
-    let mut loaded = load_resources(
+    let mut loaded = resource_load::load_resources_with_source(
         selected_root,
+        Some(&options.mods),
         pack_finders::data_packs(&options.mods),
         world.as_deref(),
         &vanilla_root,
@@ -13036,7 +13550,7 @@ pub(crate) fn run_with(
         false,
         mods::LoadRole::startup(options.execution_role),
         &Progress::new(),
-        &mut |_, _| {},
+        &mut |_, _, _| {},
     )
     .map_err(|error| {
         horizon_client::mod_content::discard_if_named(&prepared, &error.to_string())
@@ -13044,7 +13558,7 @@ pub(crate) fn run_with(
     })?;
     let gui = loaded.gui.ok_or("missing menu bundle")?;
     options.resources = loaded.root.clone();
-    let audio = if !options.execution_role.is_client() || options.headless {
+    let audio = if !options.execution_role.is_client() || options.windowless() {
         Audio::silent(&loaded.pack.source)
     } else {
         Audio::with_device(
@@ -13140,8 +13654,7 @@ fn outline_stop(
 }
 /// `VoxelShape.clip` of a fluid source's shape for a ray that starts in the
 /// source's own block `cell`: the face and point it hits, in `pick_fluid`'s
-/// `Hit` terms. `FlowingFluid.getShape` is the whole block under the same
-/// fluid and `getOwnHeight` (8/9) tall otherwise. A start inside the shape
+/// `Hit` terms. The shape is `height` tall (`fluid_shape_height`). A start inside the shape
 /// (tested 1e-7 of the way along) hits at the start, on the face opposite
 /// `Direction.getApproximateNearest(dir)`; from above it, a ray going down
 /// enters through the top while still in this block.
@@ -13150,13 +13663,8 @@ fn clip_start_source(
     dir: [f64; 3],
     reach: f64,
     cell: [i32; 3],
-    same_above: bool,
+    height: f64,
 ) -> Option<([i32; 3], [f64; 3])> {
-    let height = if same_above {
-        1.0
-    } else {
-        f64::from(8.0f32 / 9.0f32)
-    };
     let probe_y = eye[1] + dir[1] * reach * 1.0e-7;
     if probe_y - f64::from(cell[1]) < height {
         // Direction.values() order; the first of equal dot products wins.

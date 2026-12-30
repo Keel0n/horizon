@@ -165,6 +165,7 @@ pub fn fox_pick_up<L: MobLevel + ?Sized>(l: &mut L, fox_index: usize, item_index
     if count > 1 {
         let mut rest = stack.clone();
         rest.count = count - 1;
+        l.rekey_copied_stack(&mut rest);
         stack.count = 1;
         l.spawn_item_own(rest, at, 10);
     }

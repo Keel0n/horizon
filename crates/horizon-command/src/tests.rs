@@ -104,24 +104,31 @@ fn reg() -> Registries {
     );
     r
 }
-fn run(input: &str) -> CmdResult<(String, Vec<String>)> {
+fn run_on(tree: &Dispatcher, input: &str) -> CmdResult<(String, Vec<String>)> {
     let reg = reg();
-    let parse = vanilla::dispatcher().parse(input, &reg);
+    let parse = tree.parse(input, &reg);
     let (ctx, id) = parse.executable()?;
     Ok((
         id.to_owned(),
         ctx.args.iter().map(|a| a.name.clone()).collect(),
     ))
 }
-fn suggestions(input: &str) -> Vec<String> {
-    let reg = reg();
-    let d = vanilla::dispatcher();
-    let parse = d.parse(input, &reg);
-    d.suggestions(&parse, input.len(), &reg)
+
+fn run(input: &str) -> CmdResult<(String, Vec<String>)> {
+    run_on(vanilla::dispatcher(), input)
+}
+
+fn suggest_on(d: &Dispatcher, reg: &Registries, input: &str) -> Vec<String> {
+    let parse = d.parse(input, reg);
+    d.suggestions(&parse, input.len(), reg)
         .1
         .into_iter()
         .map(|s| s.text)
         .collect()
+}
+
+fn suggestions(input: &str) -> Vec<String> {
+    suggest_on(vanilla::dispatcher(), &reg(), input)
 }
 
 #[test]
@@ -562,14 +569,7 @@ fn suggestions_like_vanilla() {
 #[test]
 fn coordinates_suggest_the_crosshair_block_or_hit_point() {
     let d = vanilla::dispatcher();
-    let suggest = |reg: &Registries, input: &str| -> Vec<String> {
-        let parse = d.parse(input, reg);
-        d.suggestions(&parse, input.len(), reg)
-            .1
-            .into_iter()
-            .map(|s| s.text)
-            .collect()
-    };
+    let suggest = |reg: &Registries, input: &str| suggest_on(d, reg, input);
     let mut hit = reg();
     hit.target_block = Some([-29, 73, 8]);
     hit.target_point = Some(["-28.77".into(), "73.28".into(), "8.00".into()]);
@@ -604,14 +604,7 @@ fn entity_arguments_suggest_the_selected_entity() {
     let mut reg = reg();
     reg.selected_entities = vec![uuid.into()];
     let d = vanilla::dispatcher();
-    let suggest = |input: &str| -> Vec<String> {
-        let parse = d.parse(input, &reg);
-        d.suggestions(&parse, input.len(), &reg)
-            .1
-            .into_iter()
-            .map(|s| s.text)
-            .collect()
-    };
+    let suggest = |input: &str| suggest_on(d, &reg, input);
     assert_eq!(
         suggest("tp "),
         [
@@ -674,6 +667,23 @@ fn whitespace_is_what_java_character_is_whitespace_says() {
     assert!(parse("@e[ type=minecraft:pig]"));
     assert!(parse("@e[\u{1F}type=minecraft:pig]"));
     assert!(!parse("@e[\u{A0}type=minecraft:pig]"));
+}
+/// Reading past the end returns '\0' (where Java's reader would throw), and
+/// the cursor it leaves behind is still a position the rest of the reader can
+/// use: `remaining` and `read_token` see the empty rest instead of panicking.
+#[test]
+fn reading_past_the_end_leaves_the_reader_at_the_end() {
+    let mut r = Reader::new("ab");
+    assert_eq!([r.read(), r.read(), r.read()], ['a', 'b', '\0']);
+    assert!(!r.can_read());
+    assert_eq!(r.remaining(), "");
+    assert_eq!(r.read_token(), "");
+    assert_eq!(r.peek(), '\0');
+
+    let mut r = Reader::new("a");
+    r.skip();
+    r.skip();
+    assert_eq!(r.remaining(), "");
 }
 #[test]
 fn a_registered_token_reads_as_a_whole_word_before_the_vanilla_letter() {
@@ -1090,13 +1100,7 @@ fn horizon_commands_are_off_unless_the_server_turns_them_on() {
 }
 /// `run` on a dedicated server's tree.
 fn run_dedicated(input: &str) -> CmdResult<(String, Vec<String>)> {
-    let reg = reg();
-    let parse = vanilla::game_tree(true, false, true).parse(input, &reg);
-    let (ctx, id) = parse.executable()?;
-    Ok((
-        id.to_owned(),
-        ctx.args.iter().map(|a| a.name.clone()).collect(),
-    ))
+    run_on(vanilla::game_tree(true, false, true), input)
 }
 #[test]
 fn profile_commands_parse_like_vanilla() {
@@ -1150,14 +1154,7 @@ fn the_dedicated_commands_complete_from_the_servers_lists() {
         ..reg()
     };
     let d = vanilla::game_tree(false, false, true);
-    let suggest = |input: &str| -> Vec<String> {
-        let parse = d.parse(input, &reg);
-        d.suggestions(&parse, input.len(), &reg)
-            .1
-            .into_iter()
-            .map(|s| s.text)
-            .collect()
-    };
+    let suggest = |input: &str| suggest_on(d, &reg, input);
     // Only the online players who are not operators (the match ignores case).
     assert_eq!(suggest("op "), ["Alex", "Zed"]);
     assert_eq!(suggest("op z"), ["Zed"]);
@@ -1783,6 +1780,11 @@ fn a_greedy_custom_argument_takes_the_rest_of_the_line() {
     );
 }
 
+fn execute_with_count(dispatcher: &mut Dispatcher, parent: usize, name: &str, min: i32) {
+    let count = dispatcher.argument(parent, name, ArgType::Integer { min, max: i32::MAX });
+    dispatcher.executes(count, "test");
+}
+
 #[test]
 fn a_token_custom_argument_takes_one_space_free_token_and_the_arguments_after_it_still_parse() {
     let argument = ArgType::Custom(CustomArgument::new(
@@ -1795,15 +1797,7 @@ fn a_token_custom_argument_takes_one_space_free_token_and_the_arguments_after_it
     let eco = dispatcher.literal(0, "eco");
     let give = dispatcher.literal(eco, "give");
     let who = dispatcher.argument(give, "who", argument);
-    let amount = dispatcher.argument(
-        who,
-        "amount",
-        ArgType::Integer {
-            min: 0,
-            max: i32::MAX,
-        },
-    );
-    dispatcher.executes(amount, "test");
+    execute_with_count(&mut dispatcher, who, "amount", 0);
 
     let registries = reg();
     for (line, token) in [
@@ -1837,15 +1831,7 @@ fn a_quotable_custom_argument_reads_a_word_or_a_quoted_phrase_before_the_next_ar
     let quests = dispatcher.literal(0, "quests");
     let open = dispatcher.literal(quests, "open");
     let object = dispatcher.argument(open, "object", argument);
-    let count = dispatcher.argument(
-        object,
-        "count",
-        ArgType::Integer {
-            min: 0,
-            max: i32::MAX,
-        },
-    );
-    dispatcher.executes(count, "test");
+    execute_with_count(&mut dispatcher, object, "count", 0);
 
     let registries = reg();
     for (line, expected) in [
@@ -1893,15 +1879,7 @@ fn a_quotable_custom_argument_refuses_a_bad_quote_with_brigadiers_cursor_errors(
     let mut dispatcher = Dispatcher::new();
     let quests = dispatcher.literal(0, "quests");
     let object = dispatcher.argument(quests, "object", argument);
-    let count = dispatcher.argument(
-        object,
-        "count",
-        ArgType::Integer {
-            min: 0,
-            max: i32::MAX,
-        },
-    );
-    dispatcher.executes(count, "test");
+    execute_with_count(&mut dispatcher, object, "count", 0);
 
     let registries = reg();
     let unclosed = dispatcher
@@ -2016,15 +1994,7 @@ fn an_id_custom_argument_reads_vanilla_identifier_preserves_spelling_and_suggest
     let mut dispatcher = Dispatcher::new();
     let root = dispatcher.literal(0, "modifier");
     let id = dispatcher.argument(root, "modifier", argument);
-    let level = dispatcher.argument(
-        id,
-        "level",
-        ArgType::Integer {
-            min: 1,
-            max: i32::MAX,
-        },
-    );
-    dispatcher.executes(level, "test");
+    execute_with_count(&mut dispatcher, id, "level", 1);
 
     let registries = reg();
     // Original spelling is passed to mod code (no default `minecraft:` added before `parse`)

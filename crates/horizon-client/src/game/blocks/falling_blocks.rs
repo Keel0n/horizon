@@ -10,6 +10,117 @@ const FALLING_CACHE_PER_STATE: usize = 16;
 /// cache however many states a server sends falling blocks of.
 const FALLING_CACHE_TOTAL: usize = 2048;
 
+/// The fewest falling blocks whose in-air ticks are worth waking the frame's helpers for.
+const SHARED_AIR_MOVES: usize = 512;
+
+/// What a tick that only moves a falling block writes ([`AirScene::air_move`]).
+pub(in crate::game) struct AirMove {
+    from: Vec3,
+    next: Vec3,
+    wanted: Vec3,
+    age: i32,
+    support: horizon_world::ground_support::GroundState,
+}
+
+impl AirMove {
+    pub(in crate::game) fn apply(&self, f: &mut FallingBlock) {
+        f.previous = self.from;
+        f.position = self.next;
+        f.age = self.age;
+        f.velocity = horizon_client::entity_rules::scale_air_drag(self.wanted);
+        f.on_ground = false;
+        f.support = self.support;
+        if self.wanted.y < 0.0 {
+            f.fall_distance -= self.wanted.y;
+        }
+    }
+}
+
+/// The parts of the game an in-air tick reads, none of them changed by one.
+struct AirScene<'a> {
+    world: &'a World,
+    collision: &'a horizon_world::block_collision::BlockCollisionRegistry<'a>,
+    border: &'a horizon_core::geometry::border::BorderGeometry,
+    facts: &'a horizon_items::blocks::BlockFacts,
+    entities: &'a [Aabb],
+}
+
+impl AirScene<'_> {
+    /// `f`'s tick when it only moves the block: every cell its box crosses is air and nothing
+    /// stops it, so no block or entity can act on it. None for any other tick.
+    fn air_move(&self, f: &FallingBlock) -> Option<AirMove> {
+        if self.facts.is_air(f.state)
+            || f.stuck.length_squared() > 1.0e-7
+            || f.portal.cooldown != 0
+            || f.portal.process.is_some()
+            || f.touched_water
+        {
+            return None;
+        }
+        let mut wanted = f.velocity;
+        wanted.y -= horizon_client::entity_rules::EntityRules::get_gravity(f);
+        let from = f.position;
+        let next = Vec3::new(from.x + wanted.x, from.y + wanted.y, from.z + wanted.z);
+        // Where it would be placed or dropped for leaving the world or its age is a full tick.
+        let age = f.age.wrapping_add(1);
+        let y = next.y.floor() as i32;
+        let outside = y <= self.world.bottom_y() || y >= self.world.top_y();
+        if age > 600 || age > 100 && outside {
+            return None;
+        }
+        // With the block's own size too: a mod may shrink it, and the portal step still sweeps
+        // that box.
+        let block = horizon_client::falling_block::bounds(from);
+        let swept = f.bounds().union_bounds(block).expand_towards(wanted);
+        let mut blocks = collisions::SceneCollisions {
+            world: self.world,
+            binding: self.collision,
+            subject: Some(collisions::PowderSnowSubject {
+                fall_distance: f.fall_distance,
+                falling_block: true,
+                ..Default::default()
+            }),
+        };
+        let near = swept.inflate(Vec3::new(1.0e-7, 1.0e-7, 1.0e-7));
+        if self.border.is_inside_close_to_border(from.x, from.z, swept)
+            || self.entities.iter().any(|e| e.intersects(near))
+            || !blocks.cells_without_collision(swept)
+        {
+            return None;
+        }
+        let (min, max) = (swept.min_position(), swept.max_position());
+        // The cells of the whole move, which its effects, fall damage and concrete's water clip
+        // read. After the collision test, which refuses a box of too many cells to walk.
+        let cell = |v: f64| v.floor() as i32;
+        for x in cell(min.x - 1.0e-7)..=cell(max.x + 1.0e-7) {
+            for z in cell(min.z - 1.0e-7)..=cell(max.z + 1.0e-7) {
+                for y in cell(min.y - 1.0e-7)..=cell(max.y + 1.0e-7) {
+                    if !self.facts.is_air(self.world.block(x, y, z)) {
+                        return None;
+                    }
+                }
+            }
+        }
+        let mut support = f.support;
+        horizon_client::entities::check_body_support(
+            &mut blocks,
+            next,
+            horizon_client::falling_block::bounds(next),
+            false,
+            Some(wanted),
+            None,
+            &mut support,
+        );
+        Some(AirMove {
+            from,
+            next,
+            wanted,
+            age,
+            support,
+        })
+    }
+}
+
 /// The cell under the feet of a box that stands in one column of cells.
 fn one_column(bounds: Aabb) -> Option<BlockPos> {
     let (min, max) = (bounds.min_position(), bounds.max_position());
@@ -22,8 +133,102 @@ fn one_column(bounds: Aabb) -> Option<BlockPos> {
     })
 }
 
+impl FallingBlock {
+    /// `Entity.<init>` makes the UUID from the block's own random even when
+    /// `Entity.load` or `Entity.recreateFromPacket` will replace that UUID.
+    pub(super) fn initial_random() -> (horizon_core::random::EntityRandom, [i32; 4]) {
+        let mut random =
+            horizon_core::random::EntityRandom::own(horizon_client::random_source::entity());
+        let uuid = horizon_client::save::insecure_uuid(&mut random);
+        (random, uuid)
+    }
+}
+
 impl Game<'_> {
-    /// Cache only model-dependent work, never an entity's seed, light or pose.
+    /// `FallingBlockEntity.<init>`: both a block released by the level and
+    /// one thrown by a mod have a UUID before the first track or save.
+    pub(super) fn add_falling_block(
+        &mut self,
+        state: BlockStateId,
+        start_pos: BlockPos,
+        position: Vec3,
+        velocity: Vec3,
+        damage: horizon_client::falling_block::Damage,
+        drop_item: bool,
+    ) {
+        let id = self.take_entity_id();
+        let (random, uuid) = FallingBlock::initial_random();
+        self.persist.uuids.insert(id, uuid);
+        self.falling.push(Box::new(FallingBlock {
+            attachment_lifetime: Default::default(),
+            rotation: [0.0, 0.0],
+            join: Default::default(),
+            id,
+            random,
+            state,
+            start_pos,
+            position,
+            previous: position,
+            velocity,
+            age: 0,
+            no_gravity: false,
+            portal: Default::default(),
+            drop_item,
+            fall_distance: 0.0,
+            on_ground: false,
+            support: Default::default(),
+            stuck: Vec3::ZERO,
+            touched_water: false,
+            damage,
+            saved: None,
+            size_answer: None,
+        }));
+    }
+
+    /// The cached model a falling `state` shows that started at
+    /// `start_pos`, given to `with` along with which of the state's cached models it is (None
+    /// past the cache's caps). Cache only model-dependent work, never an entity's seed, light or pose.
+    fn falling_mesh<R>(
+        &self,
+        state: BlockStateId,
+        start_pos: BlockPos,
+        with: impl FnOnce(Option<usize>, &FallingModel) -> R,
+    ) -> Option<R> {
+        // `FallingBlockRenderer`: the model is picked by the block's starting position.
+        // The slot list is written into the reused scratch, so a cache hit
+        // allocates nothing; a miss collects the models once to build it.
+        let seed = horizon_core::random::position_seed(start_pos);
+        let mut slots = self.falling_slots.borrow_mut();
+        self.pack
+            .render
+            .model_catalog
+            .model_slots_at(state, start_pos, &mut slots)
+            .ok()?;
+        // Baked-model slots are stable until the pack is replaced, which
+        // clears the cache. Keep multipart order and duplicates: both affect
+        // the emitted vertices. Past the caps a miss is built uncached and
+        // not stored, so the cache stays bounded however many states and
+        // variants a server sends falling blocks of.
+        let mut cache = self.falling_vertices.borrow_mut();
+        let hit = cache
+            .entries
+            .get(&state)
+            .and_then(|entries| entries.iter().position(|model| model.slots == *slots));
+        if let Some(i) = hit {
+            return Some(with(Some(i), &cache.entries.get(&state)?[i]));
+        }
+        let model = self.falling_model_uncached(state, seed, slots.clone());
+        let per_state = cache.entries.get(&state).map_or(0, Vec::len);
+        if per_state < FALLING_CACHE_PER_STATE && cache.total < FALLING_CACHE_TOTAL {
+            cache.total += 1;
+            let entry = cache.entries.entry(state).or_default();
+            entry.push(model);
+            Some(with(Some(per_state), entry.last()?))
+        } else {
+            Some(with(None, &model))
+        }
+    }
+
     pub(super) fn falling_model_vertices(
         &self,
         state: BlockStateId,
@@ -32,52 +237,10 @@ impl Game<'_> {
         light: u32,
         out: &mut Vec<Vertex>,
     ) {
-        // `FallingBlockRenderer`: the model is picked by the block's starting position.
-        // The slot list is written into the reused scratch, so a cache hit
-        // allocates nothing; a miss collects the models once to build it.
-        let seed = horizon_core::random::position_seed(start_pos);
-        let mut slots = self.falling_slots.borrow_mut();
-        if self
-            .pack
-            .render
-            .model_catalog
-            .model_slots_at(state, start_pos, &mut slots)
-            .is_err()
-        {
-            return;
-        }
-        // Baked-model slots are stable until the pack is replaced, which
-        // clears the cache. Keep multipart order and duplicates: both affect
-        // the emitted vertices. Past the caps a miss is built uncached and
-        // not stored, so the cache stays bounded however many states and
-        // variants a server sends falling blocks of.
         let start = out.len();
-        {
-            let mut cache = self.falling_vertices.borrow_mut();
-            let hit = cache.entries.get(&state).and_then(|entries| {
-                entries
-                    .iter()
-                    .position(|(key, _)| key.as_slice() == slots.as_slice())
-            });
-            match hit {
-                Some(i) => {
-                    let vertices = &cache.entries.get(&state).unwrap()[i].1;
-                    out.extend_from_slice(vertices);
-                }
-                None => {
-                    let vertices = self.falling_model_uncached(state, seed);
-                    let per_state = cache.entries.get(&state).map_or(0, Vec::len);
-                    if per_state < FALLING_CACHE_PER_STATE && cache.total < FALLING_CACHE_TOTAL {
-                        cache.total += 1;
-                        let entry = cache.entries.entry(state).or_default();
-                        entry.push((slots.clone(), vertices));
-                        out.extend_from_slice(&entry.last().unwrap().1);
-                    } else {
-                        out.extend_from_slice(&vertices);
-                    }
-                }
-            }
-        }
+        self.falling_mesh(state, start_pos, |_, model| {
+            out.extend_from_slice(&model.vertices)
+        });
         let matrix = glam::Mat4::from_translation(origin);
         for vertex in &mut out[start..] {
             vertex.pos = matrix
@@ -88,33 +251,151 @@ impl Game<'_> {
         self.lit_entity(start..out.len());
     }
 
-    /// One falling model's vertices at the origin, as the cache builds them
+    /// [`Self::instance_falling_block`] for a block [`Self::moving_block_vertices`] would write:
+    /// each face lit at its own cell. False when a face is tinted, which depends on where it is.
+    pub(super) fn instance_moving_block(
+        &self,
+        state: BlockStateId,
+        pos: BlockPos,
+        origin: glam::Vec3,
+        out: &[Vertex],
+    ) -> bool {
+        let tables = &self.pack.context.tables;
+        let mut blocks = self.block_instances.borrow_mut();
+        let mut lights = [0; 6];
+        let mesh = self.falling_mesh(state, pos, |entry, model| {
+            for (light, quad) in lights.iter_mut().zip(model.faces.as_ref()?) {
+                let coords = tables.flat_light(state, [pos.x, pos.y, pos.z], quad, |p| {
+                    self.world.light(p[0], p[1], p[2])
+                });
+                // Light coords (block << 4 | sky << 20) as the vertex packs them.
+                *light = ((coords >> 16 & 0xF0) | ((coords & 0xF0) << 8)) as u16;
+            }
+            // Keys of their own: a falling block's mesh carries the entity's tint.
+            let key = (u64::from(state.0) << 32) | 1 << 31 | entry? as u64;
+            blocks.mesh(key, || Some(model.vertices.clone()))
+        });
+        let Some(Some(mesh)) = mesh else {
+            return false;
+        };
+        self.push_block_instance(&mut blocks, mesh, origin, lights, out)
+    }
+
+    /// Whether this frame's blocks can be drawn as instances: nothing wants their vertices,
+    /// neither a pack nor the renderer's own passes over them.
+    pub(super) fn instances_blocks(&self) -> bool {
+        self.pack_ids.is_none()
+            && self.native_shaders.picked.is_empty()
+            && self.renderer.as_ref().is_some_and(|r| r.instances_blocks())
+    }
+
+    /// Stages the block [`Self::falling_model_vertices`] would write, tinted `tint`, as an
+    /// instance drawn after `out`. False when its model can't be one: not a plain cube, blended,
+    /// or one model too many this frame.
+    pub(super) fn instance_falling_block(
+        &self,
+        state: BlockStateId,
+        start_pos: BlockPos,
+        tint: u32,
+        origin: glam::Vec3,
+        light: u32,
+        out: &[Vertex],
+    ) -> bool {
+        let mut blocks = self.block_instances.borrow_mut();
+        let mesh = self.falling_mesh(state, start_pos, |entry, model| {
+            let key = (u64::from(state.0) << 32) | entry? as u64;
+            blocks.mesh(key, || {
+                // Blended faces are sorted with the rest of the frame's from the stream.
+                (!model.blended).then(|| {
+                    let mut vertices = model.vertices.clone();
+                    for v in &mut vertices {
+                        v.color = horizon_client::hud_layout::multiply(v.color, tint);
+                    }
+                    vertices
+                })
+            })
+        });
+        let Some(Some(mesh)) = mesh else {
+            return false;
+        };
+        self.push_block_instance(&mut blocks, mesh, origin, [light as u16; 6], out)
+    }
+
+    // Moving and falling blocks share the buffer with flag layers and beams.
+    // Reserve first so a failed growth leaves earlier draws intact and the
+    // caller can still emit this block's ordinary vertices.
+    fn push_block_instance(
+        &self,
+        blocks: &mut horizon_client::gfx::BlockInstances,
+        mesh: u32,
+        origin: glam::Vec3,
+        lights: [u16; 6],
+        out: &[Vertex],
+    ) -> bool {
+        if !self
+            .renderer
+            .as_ref()
+            .is_some_and(|r| r.reserve_block_instances(blocks, 1))
+        {
+            return false;
+        }
+        blocks.push(
+            &mut self.prepared_model_draws.borrow_mut(),
+            out.len() as u32,
+            mesh,
+            origin.to_array(),
+            lights,
+        );
+        true
+    }
+
+    /// One falling model, as the cache builds it
     /// on a miss: the seeded models' faces in order, at their own untransformed
     /// positions.
-    fn falling_model_uncached(&self, state: BlockStateId, seed: i64) -> Vec<Vertex> {
+    fn falling_model_uncached(
+        &self,
+        state: BlockStateId,
+        seed: i64,
+        slots: Vec<u32>,
+    ) -> FallingModel {
         let Ok(models) = self.pack.render.model_catalog.collect_seeded(state, seed) else {
-            return Vec::new();
+            return FallingModel {
+                slots,
+                vertices: Vec::new(),
+                blended: false,
+                faces: None,
+            };
         };
         let mut vertices = Vec::new();
         self.block_model_vertices(state, seed, glam::Mat4::IDENTITY, 0, false, &mut vertices);
         // Preserve the original coordinates, including signed zero, rather
         // than composing an identity transform with the frame's translation.
-        let positions = models.iter().flat_map(|(_, model)| {
-            model
-                .faces
-                .iter()
-                .filter(|face| {
-                    self.pack
-                        .layer_names
-                        .get(&face.layer)
-                        .is_some_and(|name| self.gui.atlas.sprites.contains_key(name))
-                })
-                .flat_map(|face| face.quad.positions)
-        });
+        let drawn: Vec<_> = models
+            .iter()
+            .flat_map(|(_, model)| &model.faces)
+            .filter(|face| {
+                self.pack
+                    .layer_names
+                    .get(&face.layer)
+                    .is_some_and(|name| self.gui.atlas.sprites.contains_key(name))
+            })
+            .collect();
+        let positions = drawn.iter().flat_map(|face| face.quad.positions);
         for (vertex, pos) in vertices.iter_mut().zip(positions) {
             vertex.pos = pos;
         }
-        vertices
+        let blended = models
+            .iter()
+            .any(|(_, model)| model.faces.iter().any(|face| face.translucent));
+        let faces =
+            (!blended && drawn.len() <= 6 && drawn.iter().all(|face| face.quad.tint_index < 0))
+                .then(|| drawn.iter().map(|face| face.quad.clone()).collect());
+        FallingModel {
+            slots,
+            vertices,
+            blended,
+            faces,
+        }
     }
     /// Whether every cell inside `bounds` holds air: no fluid or `entityInside`.
     /// Cells it only touches don't count (`checkInsideBlocks` deflates the box).
@@ -151,7 +432,7 @@ impl Game<'_> {
     fn falling_block_landed(&mut self, f: &mut FallingBlock) {
         if f.fall_distance > 0.0 {
             let bounds = f.bounds();
-            if let Some((distance, _)) = self.non_living_fall_on(
+            if let Some((distance, _, _)) = self.non_living_fall_on(
                 f.id,
                 f.position,
                 bounds,
@@ -208,119 +489,69 @@ impl Game<'_> {
         self.falling.retire_extracted(id, join);
         Ok(())
     }
-    /// [`Self::tick_one_falling`] for a tick that only moves the block: every cell its box crosses
-    /// is air, nothing stops it and no mod hears of the move, so no block, entity or listener can
-    /// tell the block from the list while it moves. It is written where it stands: `extract` and
-    /// `put_back` move the shorter side of the list, for thousands of blocks half of it each time.
-    /// False, with nothing changed, for any other tick.
+    /// [`Self::tick_one_falling`] for a tick that only moves the block, when no mod hears of
+    /// the move ([`air_move`]). It is written where it stands: `extract` and `put_back` move the
+    /// shorter side of the list, for thousands of blocks half of it each time. False, with
+    /// nothing changed, for any other tick.
     fn tick_falling_in_air(&mut self, i: usize, entities: &[Aabb]) -> Result<bool> {
-        let f = &self.falling[i];
         if mod_api::__private::listened(mod_api::HookId::EntityMove)
             || self.entity_section_scope().is_some()
-            || self.res.facts().is_air(f.state)
-            || f.stuck.length_squared() > 1.0e-7
-            || f.portal.cooldown != 0
-            || f.portal.process.is_some()
-            || f.touched_water
         {
             return Ok(false);
         }
-        let mut wanted = f.velocity;
-        wanted.y -= horizon_client::entity_rules::EntityRules::get_gravity(f);
-        let from = f.position;
-        let next = Vec3::new(from.x + wanted.x, from.y + wanted.y, from.z + wanted.z);
-        // Where it would be placed or dropped for leaving the world or its age is a full tick.
-        let age = f.age.wrapping_add(1);
-        let y = next.y.floor() as i32;
-        let outside = y <= self.world.bottom_y() || y >= self.world.top_y();
-        if age > 600 || age > 100 && outside {
+        let f = &self.falling[i];
+        let Some(moved) = self.air_scene(entities).air_move(f) else {
             return Ok(false);
-        }
-        let bounds = f.bounds();
-        // With the block's own size too: a mod may shrink it, and the portal step still sweeps
-        // that box.
-        let block = horizon_client::falling_block::bounds(from);
-        let swept = bounds.union_bounds(block).expand_towards(wanted);
-        let (min, max) = (swept.min_position(), swept.max_position());
-        // The cells of the whole move, which its effects, fall damage and concrete's water clip
-        // read; the collision below also reads the shapes that reach in from outside them.
-        let cell = |v: f64| v.floor() as i32;
-        for x in cell(min.x - 1.0e-7)..=cell(max.x + 1.0e-7) {
-            for z in cell(min.z - 1.0e-7)..=cell(max.z + 1.0e-7) {
-                for y in cell(min.y - 1.0e-7)..=cell(max.y + 1.0e-7) {
-                    if !self.res.facts().is_air(self.world.block(x, y, z)) {
-                        return Ok(false);
-                    }
-                }
-            }
-        }
-        let context = CollisionContext::for_entity(
-            CollisionEntity {
-                identity: EntityIdentity(0),
-                kind: horizon_world::collision_context::EntityContextKind::Other,
-                y: from.y,
-                descending: false,
-                main_hand: None,
-            },
-            false,
-        );
-        let mut gate = horizon_client::move_gate::armed(
-            &self.loop_context,
-            f.id,
-            "minecraft:falling_block",
-            MoverType::SelfMovement,
-            wanted,
-        );
-        let mut collisions = collisions::EntityCollisions {
-            blocks: collisions::SceneCollisions {
-                world: &self.world,
-                binding: self.collision,
-                subject: Some(collisions::PowderSnowSubject {
-                    fall_distance: f.fall_distance,
-                    falling_block: true,
-                    ..Default::default()
-                }),
-            },
-            entities,
-            border: Some((self.border.geometry(), [from.x, from.z])),
         };
-        let movement = horizon_client::move_gate::entities_resolve_with_context(
-            &mut gate,
-            &mut collisions,
-            bounds,
-            wanted,
-            0.0,
-            false,
-            context,
-        )?;
-        if movement != wanted {
-            return Ok(false);
-        }
-        let mut support = f.support;
-        horizon_client::entities::check_body_support(
-            &mut collisions.blocks,
-            next,
-            horizon_client::falling_block::bounds(next),
-            false,
-            Some(movement),
-            None,
-            &mut support,
-        );
         let (id, join, state) = (f.id, f.join, f.state);
-        self.falling.update(i, |f| {
-            f.previous = from;
-            f.position = next;
-            f.age = age;
-            f.velocity = horizon_client::entity_rules::scale_air_drag(wanted);
-            f.on_ground = false;
-            f.support = support;
-            if movement.y < 0.0 {
-                f.fall_distance -= movement.y;
-            }
-        });
+        self.falling.update(i, |f| moved.apply(f));
         self.note_falling_tick(id, join, state);
         Ok(true)
     }
+
+    /// What [`AirScene::air_move`] reads, the blocks moving among `entities`.
+    fn air_scene<'a>(&'a self, entities: &'a [Aabb]) -> AirScene<'a> {
+        AirScene {
+            world: &self.world,
+            collision: self.collision,
+            border: self.border.geometry(),
+            facts: self.res.facts(),
+            entities,
+        }
+    }
+
+    /// Each block's in-air tick, or None for one that needs [`Self::fall_step`], worked out on
+    /// the frame's pool: a tick that only moves a block reads the world and that block alone, so
+    /// the blocks are independent of each other. Empty when a mod hears of every move.
+    pub(in crate::game) fn air_moves(&self, falling: &[Box<FallingBlock>]) -> Vec<Option<AirMove>> {
+        let mut moves = Vec::new();
+        if !mod_api::__private::listened(mod_api::HookId::EntityMove) {
+            let scene = self.air_scene(&[]);
+            horizon_client::par::extend_frame(
+                falling,
+                falling.len() >= SHARED_AIR_MOVES,
+                &mut moves,
+                |part, out| out.extend(part.iter().map(|f| scene.air_move(f))),
+            );
+        }
+        moves
+    }
+
+    /// `FrogspawnBlock.entityInside` at each of `cells`, which `f` is inside. The vanilla client's
+    /// own falling block breaks them too, so a guest does not wait for the server. The level events
+    /// stay queued for the pass that moves `f`: what they set off could change its entity lists.
+    pub(super) fn falling_block_breaks(&mut self, f: &FallingBlock, cells: Vec<BlockPos>) {
+        if cells.is_empty() {
+            return;
+        }
+        let _cause = self.falling_block_cause(f);
+        self.with_level(|b, level, ticks| {
+            for pos in cells {
+                b.falling_block_inside(level, ticks, pos);
+            }
+        });
+    }
+
     /// One `FallingBlockEntity.tick` move of `f`.
     pub(super) fn fall_step(
         &mut self,
@@ -470,6 +701,8 @@ impl Game<'_> {
         let facts = self.res.facts();
         let (registry, collision) = (self.pack.assets.registry, self.collision);
         let mut tops = Vec::new();
+        let behaviours = self.res.behaviours();
+        let mut spawn = Vec::new();
         let dims = horizon_client::pose::Dimensions::from_array(f.dims());
         let effects = if through_air {
             Default::default()
@@ -486,14 +719,18 @@ impl Game<'_> {
                 &mut tops,
                 |p| {
                     use horizon_client::falling_block::Inside;
-                    let name = &*facts.get(world.block(p.x, p.y, p.z)).name;
+                    let state = world.block(p.x, p.y, p.z);
+                    if behaviours.breaks_for_falling_block(state) {
+                        spawn.push(p);
+                    }
+                    let name = &*facts.get(state).name;
                     if name == "minecraft:cobweb" {
                         Inside::Cobweb
                     } else if name == "minecraft:lava_cauldron" {
                         Inside::LavaCauldron
-                    } else if let Some(column) =
-                        horizon_client::motion::bubble_column_at(world, registry, facts, collision, p)
-                    {
+                    } else if let Some(column) = horizon_client::motion::bubble_column_at(
+                        world, registry, facts, collision, p,
+                    ) {
                         Inside::BubbleColumn(column)
                     } else {
                         Inside::Nothing
@@ -501,6 +738,8 @@ impl Game<'_> {
                 },
             )
         };
+        // Before the landing below reads the cell it broke the spawn in.
+        self.falling_block_breaks(f, spawn);
         if let Some(multiplier) = effects.stuck {
             f.stuck = multiplier;
         }
@@ -707,7 +946,7 @@ impl Game<'_> {
                 context,
                 clip_data: None,
             },
-            fluids: super::boats::OutlineFluidRay(self),
+            fluids: super::boats::OutlineFluidRay(self, false),
         };
         let hit = clip_world(
             &mut rays,

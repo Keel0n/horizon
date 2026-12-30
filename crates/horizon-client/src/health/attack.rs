@@ -41,7 +41,7 @@ impl Attack {
         }
     }
 
-    fn is_projectile(&self, direct: i32) -> bool {
+    pub(super) fn is_projectile(&self, direct: i32) -> bool {
         direct != 0 && self.projectile == Some(direct)
     }
 

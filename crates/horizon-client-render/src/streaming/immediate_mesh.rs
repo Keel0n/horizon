@@ -1,14 +1,16 @@
 //! Synchronous section meshing for individual block edits (`World::immediate_sections`).
 //!
-//! Vanilla's `LevelRenderer.compileSections` / `SectionRenderDispatcher.rebuildSectionSync`
+//! Vanilla's `LevelRenderer.compileSections` / `SectionRenderDispatcher.RenderSection.compileSync`
 //! rebuilds player-edited sections on the render thread before drawing the frame so a placed
 //! or broken block appears on the same frame as its selection outline instead of lagging one
 //! or more frames behind on worker threads. With `prioritizeChunkUpdates == 2` nearby dirty
 //! sections are rebuilt there too, within `NEARBY_MESH_BUDGET`.
-use super::{INLINE_RELIGHT_MAX, Streaming, mesh_section, model_data_snapshot};
+use super::{INLINE_RELIGHT_MAX, Streaming, StreamingCommit, mesh_section, model_data_snapshot};
 use crate::{
+    chunk::Chunk,
     fast_hash::{FxHashMap, FxHashSet},
-    mesher::{Region, SectionMesh},
+    ghost_blocks::DrawnRegion,
+    mesher::SectionMesh,
     section_mask::SectionMask,
     world::{DirtySections, World},
 };
@@ -22,7 +24,7 @@ use std::{sync::Arc, time::Duration};
 /// pool via `World::dirty_sections` so they never stall a frame.
 pub const IMMEDIATE_MESH_LIMIT: usize = 8;
 
-/// Vanilla `SectionRenderDispatcher` squared distance threshold for `PrioritizeChunkUpdates.NEARBY`.
+/// Vanilla `LevelRenderer.compileSections` squared distance threshold for `PrioritizeChunkUpdates.NEARBY`.
 pub const NEARBY_IMMEDIATE_DIST_SQ: f64 = 768.0;
 
 /// Render-thread time per frame after which nearby (`prioritizeChunkUpdates == 2`) sections
@@ -48,6 +50,10 @@ pub const NEARBY_COOLDOWN_FRAMES: u8 = 8;
 #[derive(Default)]
 pub(super) struct NearbyCooldown {
     frames_left: u8,
+    #[cfg(feature = "test-support")]
+    test_budget: Option<Duration>,
+    /// Edits offered to the last frame that it has not meshed yet.
+    offered: Vec<(i32, i32, i32)>,
 }
 
 impl NearbyCooldown {
@@ -62,6 +68,29 @@ impl NearbyCooldown {
     }
     fn arm(&mut self) {
         self.frames_left = NEARBY_COOLDOWN_FRAMES;
+    }
+
+    /// Keep a small set of edits for the render pass. A section it missed
+    /// last frame goes to the workers this time, even if rendering is paused.
+    fn reserve(&mut self, world: &mut World, meshed: &FxHashSet<(i32, i32)>, camera: [i32; 3]) {
+        if self.frames_left != 0 || world.dirty_sections.is_empty() {
+            self.offered.clear();
+            return;
+        }
+        let mut edits =
+            world.nearby_dirty_sections(camera, NEARBY_IMMEDIATE_DIST_SQ, IMMEDIATE_MESH_LIMIT);
+        edits.retain(|&(x, y, z)| {
+            meshed.contains(&(x, z))
+                && !self.offered.contains(&(x, y, z))
+                && world.dirty_sections.remove((x, y, z))
+        });
+        self.offered = edits;
+    }
+
+    fn restore(&self, dirty: &mut DirtySections) {
+        for &key in &self.offered {
+            dirty.insert(key);
+        }
     }
 }
 
@@ -93,10 +122,10 @@ fn neighbours_lit(
 /// ones, i.e. a handful of columns, so a linear scan beats hashing into a map
 /// allocated (and grown) per frame.
 fn region_for(
-    regions: &[((i32, i32), Arc<Region>, Arc<crate::mesher::ModelData>)],
+    regions: &[((i32, i32), Arc<DrawnRegion>, Arc<crate::mesher::ModelData>)],
     x: i32,
     z: i32,
-) -> Option<(&Arc<Region>, &Arc<crate::mesher::ModelData>)> {
+) -> Option<(&Arc<DrawnRegion>, &Arc<crate::mesher::ModelData>)> {
     regions
         .iter()
         .find(|&&(c, _, _)| c == (x, z))
@@ -167,12 +196,35 @@ fn mesh_within_budget(
             meshed_nearby = true;
         }
     }
+    cooldown.offered.retain(|key| dirty.contains(key));
     if meshed_nearby && elapsed() > budget {
         cooldown.arm();
     }
 }
 
 impl Streaming {
+    /// Let a cross-crate camera test exercise one full frame independent of machine speed.
+    #[cfg(feature = "test-support")]
+    pub fn set_nearby_mesh_budget_for_test(&mut self, budget: Duration) {
+        self.nearby_cooldown.test_budget = Some(budget);
+    }
+
+    /// Server changes arrive before worker dispatch. Give Fully Blocking a
+    /// chance to take nearby edits before that dispatch consumes them. Use
+    /// the previous frame's camera only to reserve work: the new camera
+    /// decides what to rebuild. Initial column meshes stay with the workers.
+    pub fn complete_nearby_commit(
+        &mut self,
+        world: &mut World,
+        commit: StreamingCommit,
+        camera: [i32; 3],
+    ) -> (Vec<((i32, i32, i32), SectionMesh)>, Vec<Arc<Chunk>>) {
+        self.nearby_cooldown.reserve(world, &self.meshed, camera);
+        let result = self.complete_commit(world, commit);
+        self.nearby_cooldown.restore(&mut world.dirty_sections);
+        result
+    }
+
     /// Called once per `prioritizeChunkUpdates == 2` frame before collecting nearby sections:
     /// false while `NEARBY_COOLDOWN_FRAMES` is counting down, when the caller passes none.
     pub fn nearby_meshing_due(&mut self) -> bool {
@@ -230,7 +282,8 @@ impl Streaming {
                 |x, z| chunks.contains_key(&(x, z)),
             )
         };
-        let mut regions: Vec<((i32, i32), Arc<Region>, Arc<crate::mesher::ModelData>)> = Vec::new();
+        let mut regions: Vec<((i32, i32), Arc<DrawnRegion>, Arc<crate::mesher::ModelData>)> =
+            Vec::new();
         let mut player = Vec::with_capacity(
             ready_columns
                 .iter()
@@ -238,8 +291,10 @@ impl Streaming {
                 .sum(),
         );
         for ((x, z), sections) in ready_columns {
-            let Some(region) = Self::region(world, x, z) else {
-                // Keep sections dirty for workers if a neighbour column disappeared.
+            let region = Self::region(world, x, z).filter(|region| region.drawn_inline());
+            let Some(region) = region else {
+                // Keep sections dirty for workers if a neighbour column disappeared, or a mod has
+                // too many ghost blocks there to put in on this thread.
                 for sy in sections.iter().map(|sy| sy as i32) {
                     world.dirty_sections.insert((x, sy, z));
                 }
@@ -271,7 +326,8 @@ impl Streaming {
                     if region_for(&regions, x, z).is_some() {
                         return true;
                     }
-                    let Some(region) = Self::region(world, x, z) else {
+                    let region = Self::region(world, x, z).filter(|region| region.drawn_inline());
+                    let Some(region) = region else {
                         return false;
                     };
                     regions.push(((x, z), region, model_data_snapshot(world, x, z)));
@@ -285,12 +341,15 @@ impl Streaming {
         let context = self.shared.context.read().unwrap().clone();
         let settings = self.mesh_settings();
         let mut uploads = Vec::with_capacity(player.len() + nearby.len());
+        let budget = NEARBY_MESH_BUDGET;
+        #[cfg(feature = "test-support")]
+        let budget = self.nearby_cooldown.test_budget.unwrap_or(budget);
         mesh_within_budget(
             &player,
             &nearby,
             &mut world.dirty_sections,
             &mut self.nearby_cooldown,
-            NEARBY_MESH_BUDGET,
+            budget,
             || start.elapsed(),
             |(x, sy, z)| {
                 // Invalidate any older in-flight worker job for this section so its stale
@@ -304,7 +363,8 @@ impl Streaming {
                     &mut self.immediate_scratch,
                     region_for(&regions, x, z)
                         .expect("region built for every meshed column")
-                        .0,
+                        .0
+                        .drawn(),
                     region_for(&regions, x, z)
                         .expect("region built for every meshed column")
                         .1,
@@ -325,7 +385,6 @@ impl Streaming {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chunk::Chunk;
     use horizon_world::registry::BlockStateId;
     use std::sync::Arc;
 
@@ -421,6 +480,39 @@ mod tests {
             world.nearby_dirty_sections([8, 72, 8], NEARBY_IMMEDIATE_DIST_SQ, 1),
             vec![(0, sy, 0)]
         );
+    }
+
+    #[test]
+    fn a_skipped_nearby_edit_returns_to_workers_on_the_next_update() {
+        let mut world = World::new(BlockStateId(0), 0);
+        let sy = (72 - world.bottom_y()) >> 4;
+        let edit = (0, sy, 0);
+        let arrival = (1, sy, 0);
+        let loaded = FxHashSet::from_iter([(0, 0)]);
+        let mut frame = NearbyCooldown::default();
+        world.dirty_sections.insert(edit);
+        world.dirty_sections.insert(arrival);
+
+        frame.reserve(&mut world, &loaded, [8, 72, 8]);
+        assert!(!world.dirty_sections.contains(&edit));
+        assert!(world.dirty_sections.contains(&arrival));
+        frame.restore(&mut world.dirty_sections);
+
+        // No world was drawn between these updates.
+        frame.reserve(&mut world, &loaded, [8, 72, 8]);
+        assert!(world.dirty_sections.contains(&edit));
+    }
+
+    #[test]
+    fn nearby_excludes_a_section_at_exactly_the_distance_limit() {
+        let mut world = World::new(BlockStateId(0), 0);
+        let section = (1, (72 - world.bottom_y()) >> 4, 1);
+        world.dirty_sections.insert(section);
+        // From [8, 56, 8] the centre [24, 72, 24] is 16 blocks away on
+        // each axis. LevelRenderer.compileSections tests 16² * 3 < 768.
+        let nearby = |y| world.nearby_dirty_sections([8, y, 8], NEARBY_IMMEDIATE_DIST_SQ, 1);
+        assert!(nearby(56).is_empty());
+        assert_eq!(nearby(57), vec![section]);
     }
 
     #[test]

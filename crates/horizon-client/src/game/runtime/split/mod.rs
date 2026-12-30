@@ -643,13 +643,53 @@ pub(crate) fn register() {
 
 impl ApplicationHandler for Split<'_> {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(target_os = "android")]
+        let needs_surfaces = self.host.window.is_none();
         self.host.resumed(event_loop);
+        #[cfg(target_os = "android")]
+        if self.host.window.is_none() {
+            return;
+        }
+        #[cfg(target_os = "android")]
+        if needs_surfaces {
+            if let Some(renderer) = &self.host.renderer {
+                for surface in &mut self.surfaces {
+                    match renderer.compositor(surface.window.clone()) {
+                        Ok(compositor) => {
+                            surface.compositor = compositor;
+                            surface.size = surface.window.inner_size();
+                        }
+                        Err(error) => {
+                            self.host.error = Some(error.into());
+                            event_loop.exit();
+                            return;
+                        }
+                    }
+                }
+            }
+            for guest in &mut self.guests {
+                guest.game.reset_android_frame_timing();
+            }
+        }
         if !self.surfaces.is_empty() {
             self.relayout(event_loop);
         }
     }
 
+    #[cfg(target_os = "android")]
+    fn suspended(&mut self, event_loop: &ActiveEventLoop) {
+        self.host.suspended(event_loop);
+        for surface in &mut self.surfaces {
+            surface.compositor.suspend_android_surface();
+        }
+        self.frame_started = None;
+    }
+
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        #[cfg(target_os = "android")]
+        if self.host.window.is_none() {
+            return;
+        }
         if self.surfaces.is_empty() {
             return self.host.window_event(event_loop, id, event);
         }
@@ -769,6 +809,10 @@ impl ApplicationHandler for Split<'_> {
     }
 
     fn device_event(&mut self, event_loop: &ActiveEventLoop, id: DeviceId, event: DeviceEvent) {
+        #[cfg(target_os = "android")]
+        if self.host.window.is_none() {
+            return;
+        }
         // Alone: exactly P1's path, as in window_event (no GUI-scale store per mouse motion).
         if self.surfaces.is_empty() {
             return self.host.device_event(event_loop, id, event);
@@ -780,6 +824,10 @@ impl ApplicationHandler for Split<'_> {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(target_os = "android")]
+        if self.host.window.is_none() {
+            return self.host.about_to_wait(event_loop);
+        }
         let on = self.host.settings.extras.splitscreen || self.forced;
         // Only splitscreen places windows on monitors. Listing them is a round trip to the
         // window server (macOS: 0.1-0.3 ms, more on a busy machine), so not every frame.

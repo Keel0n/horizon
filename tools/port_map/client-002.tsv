@@ -25,7 +25,7 @@ ClientPacketListener.handleDisguisedChat	port	crates/horizon-client/src/game/net
 ClientPacketListener.handleDeleteChat	port	crates/horizon-client/src/game/network/remote/chat.rs::Game::handle_delete_chat_body
 ClientPacketListener.handleAnimate	port	crates/horizon-client/src/game/network/remote/level_state.rs::Game::remote_animate_body	action 0 stops sleeping, 1 and 2 emit crit and enchanted hit particles
 ClientPacketListener.handleHurtAnimation	port	crates/horizon-client/src/game/network/remote/apply_packet.rs::Game::apply_packet_body	HurtAnimation arm: own player's hurt tilt, or a mob's hurt time
-ClientPacketListener.handleSetSpawn	port	crates/horizon-client/src/game/network/remote/apply_packet.rs::Game::apply_packet_body	SetDefaultSpawnPosition arm; gap: minor: only an overworld spawn is kept, other dimensions are dropped
+ClientPacketListener.handleSetSpawn	port	crates/horizon-client/src/game/network/remote/apply_packet.rs::Game::apply_packet_body	SetDefaultSpawnPosition arm, dimension included
 ClientPacketListener.handleAddTransientBlockPacket	port	crates/horizon-client/src/game/blocks/transient_blocks.rs::Game::add_transient_block	the block is queued, shown for its time to live and dropped once its section is drawn again
 ClientPacketListener.findTotem	port	crates/horizon-client/src/game/items/totem.rs::Game::find_totem	the first hand's item with death_protection, else a new totem, then LocalPlayer.displayItemActivation
 ClientPacketListener.handleSetExperience	port	crates/horizon-client/src/game/network/remote/apply_packet.rs::Game::apply_packet_body	SetExperience arm

@@ -689,6 +689,10 @@ pub mod tests {
                 r.item_capability(&ITEM_ITEMS, "test:ordered_item", |_, _| {
                     Some(Box::new(Marked(1)))
                 });
+                let declared = r.item_key("test:bag");
+                r.item_container(&declared, |_: &dyn crate::Host| {
+                    panic!("coverage must not evaluate the slot callback")
+                });
             }
         }
         let mods: crate::Mods = vec![ModEntry::new("pouches", Box::new(Pouches))].into();
@@ -697,14 +701,23 @@ pub mod tests {
         mark_game_thread();
         let host = ordered_world();
         let pouch = super::super::items::tests::stack("test:ordered_item", 1, 0).item();
-        // The type a provider names, for that capability only.
+        // The type a provider names, for that capability only, and for ITEM_STORAGE,
+        // whose default wraps the slot provider.
         assert!(ITEM_ITEMS.covers(&host, pouch));
+        assert!(crate::ITEM_STORAGE.covers(&host, pouch));
         assert!(!ITEM_FLUIDS.covers(&host, pouch));
+        // A declared item_container counts for both, callback unevaluated.
+        let declared = super::super::items::tests::stack("test:bag", 1, 0).item();
+        assert!(ITEM_ITEMS.covers(&host, declared));
+        assert!(crate::ITEM_STORAGE.covers(&host, declared));
         // A switched-off mod's provider answers nothing.
         assert!(crate::__private::set_mod_enabled("pouches", false));
         assert!(!ITEM_ITEMS.covers(&host, pouch));
+        assert!(!crate::ITEM_STORAGE.covers(&host, pouch));
+        assert!(!crate::ITEM_STORAGE.covers(&host, declared));
         assert!(crate::__private::set_mod_enabled("pouches", true));
         assert!(ITEM_ITEMS.covers(&host, pouch));
+        assert!(crate::ITEM_STORAGE.covers(&host, pouch));
     }
 
     #[test]

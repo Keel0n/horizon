@@ -332,6 +332,8 @@ impl<'a> Case<'a> {
                 surface: self.columns(),
                 preliminary_surface: self.preliminary(),
                 density_context: &mut SamplerContext::cached(),
+                // Every hill and pool ends below: rows above are air.
+                rows: 96,
             },
             &test_extensions(self.root()),
             WATER,
@@ -571,6 +573,7 @@ fn a_floor_cutoff_keeps_the_outer_temperature_error_on_the_second_block() {
             surface: case.columns(),
             preliminary_surface: case.preliminary(),
             density_context: &mut SamplerContext::default(),
+            rows: HEIGHT as usize,
         },
         &test_extensions(case.root()),
         WATER,

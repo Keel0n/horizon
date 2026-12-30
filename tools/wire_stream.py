@@ -28,6 +28,8 @@ class Reader:
         self.data, self.pos = data, 0
 
     def take(self, n):
+        if n < 0:
+            raise ValueError('negative packet length')
         out = self.data[self.pos:self.pos + n]
         if len(out) < n:
             raise ValueError('short packet')
@@ -85,6 +87,15 @@ def flags(v):
 def decode(name, data):
     """The fields of one serverbound play packet (vanilla's codecs); `raw` holds what isn't decoded."""
     r = Reader(data)
+    fields = _decode_fields(name, r)
+    # Full captures contain exactly one packet payload. A known layout must consume it entirely,
+    # or the unused bytes could disappear from the parity comparison. Partial layouts consume rest().
+    if r.pos != len(data):
+        raise ValueError(f'{name}: trailing packet bytes')
+    return fields
+
+
+def _decode_fields(name, r):
     if name == 'move_player_pos':
         return {'x': r.double(), 'y': r.double(), 'z': r.double(), **flags(r.ubyte())}
     if name == 'move_player_pos_rot':
@@ -126,7 +137,7 @@ def decode(name, data):
         return {'container': r.varint()}
     if name == 'chat_command':
         return {'command': r.string()}
-    return {'raw': r.rest()} if data else {}
+    return {'raw': r.rest()} if r.pos < len(r.data) else {}
 
 
 def self_id(entries):

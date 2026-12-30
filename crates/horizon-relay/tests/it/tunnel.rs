@@ -111,6 +111,7 @@ fn join(code: &str, relay: Option<&str>, path: PathMode) -> Result<guest::Tunnel
         protocol: PROTOCOL,
         game: "26.3".into(),
         path,
+        loopback: true,
     })
 }
 
@@ -141,6 +142,39 @@ fn long(code: &str) -> Invite {
     match invite::parse(code) {
         Some(Parsed::Long(i)) => i,
         other => panic!("{other:?}"),
+    }
+}
+
+/// A crafted code can't aim the guest at the services of its own computer.
+#[test]
+fn a_code_naming_this_computer_dials_nothing() {
+    let endpoint = TcpListener::bind("127.0.0.1:0").unwrap();
+    let relay = TcpListener::bind("127.0.0.1:0").unwrap();
+    let code = invite::Invite {
+        secret: [7; invite::SECRET],
+        port: 25580,
+        endpoints: vec![endpoint.local_addr().unwrap()],
+        relay: Some(invite::RelayRef {
+            address: relay.local_addr().unwrap().to_string(),
+            code: Code::parse("K7QM-3XPD").unwrap(),
+        }),
+    }
+    .encode();
+    let joined = guest::join(&GuestConfig {
+        code,
+        relay: None,
+        protocol: PROTOCOL,
+        game: "26.3".into(),
+        path: PathMode::Auto,
+        loopback: false,
+    });
+    assert!(matches!(joined, Err(JoinError::NotReachable)));
+    for listener in [endpoint, relay] {
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
 }
 
@@ -396,6 +430,7 @@ fn bad_codes_unknown_codes_versions_and_ended_invites() {
         protocol: PROTOCOL - 1,
         game: "26.2".into(),
         path: PathMode::Auto,
+        loopback: true,
     });
     match other {
         Err(e @ JoinError::VersionMismatch { .. }) => {
@@ -552,4 +587,44 @@ fn slow_first_lines_and_too_many_connections_are_closed() {
         "the slow first line held on for {closed:?}"
     );
     drop(held);
+}
+
+/// A code that went too far is replaced: it opens nothing any more, the new one does, and a
+/// friend already in plays on. The relay's short code changes with it.
+#[test]
+fn a_new_code_ends_the_old_one_and_keeps_the_guests() {
+    let host = start(None, PathMode::DirectOnly);
+    let (old, _) = invite_of(&host, false);
+    let playing = join(&old, None, PathMode::DirectOnly).unwrap();
+    // In: a guest still on the way as the code changes is refused.
+    wait_event(&host, |e| {
+        matches!(e, HostEvent::Connected { .. }).then_some(())
+    });
+    host.renew().unwrap();
+    let (new, _) = invite_of(&host, false);
+    assert_ne!(old, new);
+    assert!(join(&old, None, PathMode::DirectOnly).is_err());
+    round_trip(
+        join(&new, None, PathMode::DirectOnly).unwrap(),
+        &payload(1000),
+    );
+    round_trip(playing, &payload(1000));
+}
+
+#[test]
+fn a_new_code_changes_the_relays_short_code() {
+    let (_relay, address) = relay(generous());
+    let host = start(Some(&address), PathMode::RelayOnly);
+    let (_, old) = invite_of(&host, true);
+    let old = old.unwrap().to_string();
+    host.renew().unwrap();
+    let (_, new) = invite_of(&host, true);
+    let new = new.unwrap().to_string();
+    assert_ne!(old, new);
+    assert!(join(&old, Some(&address), PathMode::RelayOnly).is_err());
+    round_trip(
+        join(&new, Some(&address), PathMode::RelayOnly).unwrap(),
+        &payload(1000),
+    );
+    assert_eq!(host.state().relay_problem, None);
 }

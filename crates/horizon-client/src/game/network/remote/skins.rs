@@ -269,26 +269,17 @@ impl Game<'_> {
             &r.skin_textures,
             &mut r.level_player_textures,
         );
-        let own = match &r.own_profile {
-            OwnProfile::Done(Some(t)) => Some(t.clone()),
-            _ => None,
-        };
         // Minecraft.profileFuture: the signed-in account's active skin and cape
         // from `/minecraft/profile` when the server sent none (single player) or
         // only a skin without the equipped cape.
-        if let Some(own) = own.filter(|_| !replay) {
-            if let Some((_, stored)) = entries.iter_mut().find(|(u, _)| *u == local) {
-                fill_from_account(&mut stored.textures, &own);
+        let mut combined;
+        if !replay && let OwnProfile::Done(Some(own)) = &r.own_profile {
+            if let Some((_, textures)) = entries.iter_mut().find(|(u, _)| *u == local) {
+                combined = (*textures).clone();
+                fill_from_account(&mut combined, own);
+                *textures = &combined;
             } else if own.skin.is_some() || own.cape.is_some() {
-                entries.retain(|(u, _)| *u != local);
-                entries.push((
-                    local,
-                    super::StoredTextures {
-                        textures: own,
-                        property: None,
-                        verified: true,
-                    },
-                ));
+                entries.push((local, own));
             }
         }
         let mut resolved: Vec<(u128, String)> = Vec::new();
@@ -297,14 +288,13 @@ impl Game<'_> {
         let mut slim = std::collections::HashSet::new();
         // PlayerSkin.cape of each resolved skin.
         let mut capes: HashMap<u128, String> = HashMap::new();
-        for (uuid, stored) in entries {
-            let textures = stored.textures;
+        for (uuid, textures) in entries {
             // PlayerInfo.createSkinLookup: only the local player's own skin
             // may be unsigned (`requireSecure`); the signature state itself
             // was verified against the profile-property keys, not presence.
             let skin = {
                 let mut downloads = self.skin_downloads.borrow_mut();
-                horizon_client::skins::lookup(&textures, uuid != local, |kind, url| {
+                horizon_client::skins::lookup(textures, uuid != local, |kind, url| {
                     downloads.state(kind, url)
                 })
             };
@@ -318,7 +308,7 @@ impl Game<'_> {
                     }
                     resolved.push((uuid, skin));
                 }
-                if let Some(cape) = horizon_client::skins::cape(&textures) {
+                if let Some(cape) = horizon_client::skins::cape(textures) {
                     capes.insert(uuid, cape);
                 }
             }

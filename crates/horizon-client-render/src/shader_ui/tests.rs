@@ -1,5 +1,5 @@
 use super::*;
-use crate::hud::{HudAtlas, HudBatch};
+use crate::hud::HudBatch;
 use crate::settings_shell::{Hosted, Part, Screen as _, Shell, Target};
 use crate::shader_options::ShaderOptions;
 use crate::shader_pack_list::Entry;
@@ -10,12 +10,7 @@ const SIZE: (f32, f32) = (854.0, 480.0);
 const CLICK: Output = Output::Event(Event::ButtonClick);
 const CHANGED: Output = Output::Event(Event::Changed);
 
-fn atlas() -> HudAtlas {
-    HudAtlas::build(&horizon_assets::resource_source::ResourceSource::directory(
-        "/nonexistent/horizon-test-assets".into(),
-    ))
-    .unwrap()
-}
+use crate::hud::test_atlas as atlas;
 
 fn entry(file: &str, kind: Kind) -> Entry {
     Entry {
@@ -104,6 +99,51 @@ fn shell_at(tab: Tab) -> Shell<ShaderScreen> {
 fn press(shell: &mut Shell<ShaderScreen>, s: &mut Settings, item: Item) -> Vec<Output> {
     let at = shell.point_at(s, SIZE, item);
     shell.click(s, at, SIZE, false, false, false)
+}
+
+#[test]
+fn refused_native_pick_is_off_until_recovery_and_can_still_be_cleared() {
+    let mut s = Settings {
+        shader_packs: vec![
+            entry("broken", Kind::Horizon),
+            entry("other", Kind::Classic),
+        ],
+        ..Settings::default()
+    };
+    s.horizon.shader_pack = "broken".into();
+    let mut screen = ShaderScreen::default();
+    let before = screen.stamp(&s);
+    assert_eq!(
+        screen.sheets(&s)[0].groups[0].rows[0].value,
+        Value::Switch(true)
+    );
+    screen.refused = Some(("broken".into(), "broken".into()));
+    assert_ne!(screen.stamp(&s), before);
+    let sheets = screen.sheets(&s);
+    let row = &sheets[0].groups[0].rows[0];
+    assert_eq!(row.value, Value::Switch(false));
+    assert!(row.about.contains("refused"));
+    assert_eq!(s.horizon.shader_pack, "broken");
+    screen.refused = None;
+    assert_eq!(screen.stamp(&s), before);
+    assert_eq!(
+        screen.sheets(&s)[0].groups[0].rows[0].value,
+        Value::Switch(true)
+    );
+    // The saved id survives a refresh that can now only list the file.
+    s.horizon.shader_pack = "horizon:probe".into();
+    s.shader_packs[0].file = "broken".into();
+    screen.refused = Some(("horizon:probe".into(), "broken".into()));
+    let sheets = screen.sheets(&s);
+    assert!(sheets[0].groups[0].rows[0].about.contains("refused"));
+    assert!(!sheets[0].groups[0].rows[1].about.contains("refused"));
+    screen.press(&mut s, Item::Pack(0), false);
+    assert!(s.horizon.shader_pack.is_empty());
+    screen.press(&mut s, Item::Pack(1), false);
+    assert_eq!(
+        screen.sheets(&s)[0].groups[0].rows[1].value,
+        Value::Switch(true)
+    );
 }
 
 #[test]

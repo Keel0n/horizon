@@ -21,7 +21,7 @@ class FixtureTest(unittest.TestCase):
 
 
 class PackageDiscoveryTests(unittest.TestCase):
-    def run_cli(self, inputs):
+    def run_cli(self, inputs, subprocess_workers=False):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             script = root / "tools/ci/unittest_parallel.py"
@@ -36,9 +36,13 @@ class PackageDiscoveryTests(unittest.TestCase):
                 [sys.executable, "-m", "unittest", "discover", "-s", "tests"],
                 cwd=root, capture_output=True, encoding="utf-8", timeout=30,
             )
+            command = [sys.executable, str(script), "--jobs", "2"]
+            if subprocess_workers:
+                command = [sys.executable, "-c",
+                           "import sys; sys.path.insert(0, 'tools/ci'); import unittest_parallel as runner; "
+                           "sys.exit(runner.run_all(list(runner.workloads(runner.ROOT / 'tests')), 2))"]
             result = subprocess.run(
-                [sys.executable, str(script), "--jobs", "2"],
-                cwd=root, capture_output=True, encoding="utf-8", timeout=30,
+                command, cwd=root, capture_output=True, encoding="utf-8", timeout=30,
             )
         return expected, result
 
@@ -119,6 +123,41 @@ def load_tests(loader, tests, pattern):
         self.assertRegex(result.stdout, r"package\.inner \(2 tests,")
         self.assertIn("FAILED: package.inner.deeper", result.stdout)
         self.assertIn("AssertionError: nested initializer failed", result.stdout)
+
+    def test_cli_rejects_workers_that_exit_before_unittest_completes(self):
+        clean = {"test_regular.py": PASSING_TEST, "test_empty.py": ""}
+        premature = {
+            "test_early.py": "import os, unittest\nclass Test(unittest.TestCase):\n"
+                             "    def test_abort(self): os._exit(0)\n"
+                             "    def test_later(self): self.fail('must not be lost')\n",
+            "test_import_exit.py": "raise SystemExit(5)\n",
+        }
+        for subprocess_workers in (False, True):
+            with self.subTest(subprocess_workers=subprocess_workers):
+                _, control = self.run_cli(clean, subprocess_workers)
+                self.assertEqual(control.returncode, 0, control.stdout + control.stderr)
+                self.assertIn("Ran 1 tests in 2 groups", control.stdout)
+                _, result = self.run_cli({**clean, **premature}, subprocess_workers)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("FAILED: test_early, test_import_exit", result.stdout)
+                self.assertEqual(result.stdout.count("worker exited without a completed test run"), 2)
+
+    def test_cli_fails_like_discovery_when_no_test_runs_at_all(self):
+        skipped = ("import unittest\nclass Test(unittest.TestCase):\n    @classmethod\n"
+                   "    def setUpClass(cls): raise unittest.SkipTest('not here')\n    def test_a(self): pass\n")
+        for name, inputs, status in (
+            ("an empty module", {"test_empty.py": "x = 1\n"}, 5),
+            ("an empty package", {"package/__init__.py": "", "package/helper.py": ""}, 5),
+            ("only a helper", {"helper.py": "x = 1\n"}, 5),
+            ("an empty module beside a test", {"test_empty.py": "", "test_regular.py": PASSING_TEST}, 0),
+            ("only a skipped class", {"test_skipped.py": skipped}, 0),
+        ):
+            for subprocess_workers in (False, True):
+                with self.subTest(name, subprocess_workers=subprocess_workers):
+                    expected, result = self.run_cli(inputs, subprocess_workers)
+                    self.assertEqual(expected.returncode, status, expected.stderr)
+                    self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+                    self.assertEqual("NO TESTS RAN" in result.stdout, status == 5)
 
     def test_cli_accepts_a_latin1_package_initializer(self):
         initializer = "# coding: latin-1\n# caf\xe9\n" + PASSING_TEST

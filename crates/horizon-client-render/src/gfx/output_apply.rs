@@ -367,20 +367,24 @@ impl Present for Applying<'_> {
         };
         if let Some(surface) = &r.surface {
             r.frame_gen.stop_to_configure();
-            // The submit thread may still present to the old swapchain.
-            r.queue.wait();
-            let hdr = built.as_ref().or(r.hdr.as_ref());
-            let configured = Renderer::configure(
-                &r.device,
-                surface,
-                &surface_config(&r.config, output.encoding),
-                hdr.filter(|_| output.encoding.is_some()),
-                super::window_on_wayland(&r.window),
-                &r.device_lost,
-            );
-            r.frame_gen.refused = configured.is_err();
-            configured?;
-            r.surface_unconfigured = false;
+            if r.frame_gen.surface_busy() {
+                r.surface_unconfigured = true;
+            } else {
+                // The submit thread may still present to the old swapchain.
+                r.queue.wait();
+                let hdr = built.as_ref().or(r.hdr.as_ref());
+                let configured = Renderer::configure(
+                    &r.device,
+                    surface,
+                    &surface_config(&r.config, output.encoding),
+                    hdr.filter(|_| output.encoding.is_some()),
+                    r.on_wayland(),
+                    &r.device_lost,
+                );
+                r.frame_gen.refused = configured.is_err();
+                configured?;
+                r.surface_unconfigured = false;
+            }
         }
         if output.encoding.is_none() {
             r.hdr = None;
@@ -428,13 +432,17 @@ impl Renderer {
         self.drop_hdr_marker();
         if let Some(surface) = &self.surface {
             self.frame_gen.stop_to_configure();
+            if self.frame_gen.surface_busy() {
+                self.surface_unconfigured = true;
+                return;
+            }
             self.queue.wait();
             self.surface_unconfigured = Self::configure(
                 &self.device,
                 surface,
                 &self.config,
                 None,
-                super::window_on_wayland(&self.window),
+                self.on_wayland(),
                 &self.device_lost,
             )
             .is_err();
@@ -573,9 +581,10 @@ impl Renderer {
             self.display_fresh = false;
             self.reading.stop_watching();
             self.follow_reference_80();
-        } else if self.display.is_none() {
-            let (watch, now) =
-                DisplayWatch::new(&self.window, self.surface.as_deref(), &self.adapter);
+        } else if self.display.is_none()
+            && let Some(window) = &self.window
+        {
+            let (watch, now) = DisplayWatch::new(window, self.surface.as_deref(), &self.adapter);
             self.display = Some(watch);
             self.start_display_reader();
             let offer = offer(self.surface.as_deref(), &self.adapter);

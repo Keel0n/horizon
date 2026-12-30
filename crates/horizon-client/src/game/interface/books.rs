@@ -606,6 +606,8 @@ impl Game<'_> {
                 generation: 0,
                 pages,
                 page_tags: Vec::new(),
+                title_filtered: None,
+                pages_filtered: Vec::new(),
                 // `signBook`'s `new WrittenBookContent(..., true)`: the pages
                 // are literals, so the content is already resolved.
                 resolved: true,
@@ -690,6 +692,7 @@ impl Game<'_> {
         let text = event
             .text
             .as_deref()
+            .filter(|_| self.types_text())
             .and_then(|text| self.editor_text_pre(text));
         self.book_input(key, text.as_deref());
     }
@@ -2621,7 +2624,7 @@ mod lectern_page_resolution_tests {
             generation: 0,
             pages: vec![String::new(), String::new(), String::new()],
             page_tags: vec![selector("1"), selector("3"), score],
-            resolved: false,
+            ..Default::default()
         });
         book
     }
@@ -2774,26 +2777,9 @@ mod lectern_page_resolution_tests {
 
 #[cfg(test)]
 mod quirk_tests {
-    use super::{BookScreen, Game, book_page_box, book_title_box};
-    use std::sync::Arc;
+    use super::{BookScreen, book_page_box, book_title_box};
+    use crate::game::editbox_quirk_tests::{hold_edit_modifier, test_game};
     use winit::keyboard::KeyCode;
-
-    fn test_game(resources: &mut Option<Arc<crate::game::Resources>>) -> Option<Game<'_>> {
-        std::env::var_os("HORIZON_TEST_RESOURCES")?;
-        Some(crate::game::game_tests::tests::server_game(resources))
-    }
-
-    /// The edit modifier held as a physical key only, with no modifiers word
-    /// bit: Cmd (Super) on macOS, Control elsewhere — only that one, so the
-    /// test fails if the platform choice is inverted.
-    fn hold_edit_modifier(game: &mut Game<'_>) {
-        game.modifiers = winit::keyboard::ModifiersState::empty();
-        if cfg!(target_os = "macos") {
-            game.physical_keys.insert(KeyCode::SuperLeft);
-        } else {
-            game.physical_keys.insert(KeyCode::ControlLeft);
-        }
-    }
 
     fn edit_book(signing: bool) -> BookScreen {
         let mut title_edit = book_title_box();

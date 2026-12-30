@@ -80,8 +80,8 @@ carry over, so add them each time. The event also tells what renderers this load
 - A layer attaches only to a living renderer, a mod's own included. `add` refuses a target that is no
   entity type, a type whose renderer isn't a living one (a boat, a display, a projectile),
   `minecraft:player`, whose layers go to a player model, and a living type that draws through a route
-  of its own which doesn't run layers yet (the armour stand, the ender dragon): the `Err` names the
-  target, and the game logs it too.
+  of its own which doesn't run layers yet (the ender dragon): the `Err` names the target, and the
+  game logs it too.
 - Several mods may add to one target: the layers draw in the order they were added, after the
   entity's model and its vanilla layers. On a type a mod registered a renderer for
   ([entity renderers](entity-renderers.md)), they draw after that renderer, which replaces the model
@@ -107,13 +107,30 @@ no lookup by name and no scan over the mods; with no layer at all, it checks one
 builds nothing. A humanoid model's posed parts are kept from its draw only for a type or player model
 that has a layer (or while a mod listens to the render hook pair), so a layer on one type costs the
 other mobs nothing. The layers draw on the mobs (vanilla's and the content mods' living types) and on the players,
-this window's own in third person included. The armour stand and the ender dragon have draws of their
-own that don't run layers, so `add` refuses them.
+this window's own in third person included, and on armour stands ([below](#on-an-armour-stand)). The
+ender dragon has a draw of its own that doesn't run layers, so `add` refuses it.
 
-`render_living_post` and `render_player_post` are a different moment: they are asked for every mob
-and player in view each frame, after their layers (NeoForge's `RenderLivingEvent.Post` and
+`render_living_post` and `render_player_post` are a different moment: they are asked for every mob,
+player and armour stand in view each frame, after their layers (NeoForge's `RenderLivingEvent.Post` and
 `RenderPlayerEvent.Post`), for a mod that draws over every entity rather than over one type's renderer
 ([model drawing](model-drawing.md)).
+
+## On an armour stand
+
+Add to `LayerTarget::Entity("minecraft:armor_stand".into())` what a player's or mob's layer draws, so gear
+with a model of its own shows on a stand too. Vanilla's stand is a humanoid living renderer like any other:
+
+- `parts` has the stand's head, body, arms and legs in the pose the stand is set to. The arms of a
+  stand without `ShowArms` keep their pose and have `visible` false; what it holds still draws.
+- `entity.living` has `is_baby` and an `age_scale` of 0.5 for a small stand, whose model is one of its
+  own: pose a small tree from `parts`. Its head follows its pose, not a head yaw, so `y_rot` is 0.
+- `draw.model_frame()` includes the stand's scale and its wobble after a hit.
+- An invisible stand draws its layers, as it draws its armour. A marker does too.
+- Hide the parts your gear covers with `render_living_pre`: `head`, `body`, `right_arm`, `left_arm`,
+  `right_leg`, `left_leg`, and the stand's own `right_body_stick`, `left_body_stick`,
+  `shoulder_stick` and `base_plate`.
+- Its stock layers can't be hidden yet: `stock_layers` is empty and `hide` refuses it.
+- The smithing table's preview stand is drawn without the mods' layers.
 
 ## Vanilla's model frame
 

@@ -441,8 +441,16 @@ pub struct LevelTicks {
     already_run: Vec<ScheduledTick>,
     to_run_set: FxHashSet<(TickTypeId, BlockPos)>,
     collecting: bool,
+    /// The most ticks one pass collected since the last [`Self::trim`].
+    pass_peak: usize,
 }
 impl LevelTicks {
+    /// Whether a pass owns ticks outside the chunk queues. A move of
+    /// queued work must wait until the pass finishes or stops.
+    pub fn is_collecting(&self) -> bool {
+        self.collecting
+    }
+
     pub fn add_chunk(&mut self, pos: ChunkPos, ticks: ChunkTicks) -> Result<(), TickError> {
         let key = pos.pack();
         if self.chunks.contains_key(&key) {
@@ -466,6 +474,20 @@ impl LevelTicks {
     pub fn shrink_to_fit(&mut self) {
         self.chunks.shrink_to_fit();
         self.dirty_chunks.shrink_to_fit();
+    }
+    /// Gives back room far above what the chunks here and the passes since the last call needed:
+    /// the pass buffers are empty between passes, so their lengths now say nothing.
+    pub fn trim(&mut self) {
+        crate::room::map(&mut self.chunks);
+        let need = self.dirty_chunks.len();
+        crate::room::set(&mut self.dirty_chunks, need);
+        let need =
+            std::mem::take(&mut self.pass_peak).max(self.to_run.len() + self.already_run.len());
+        crate::room::vec(&mut self.polled_chunks, need);
+        crate::room::vec(&mut self.polled_arena, need);
+        crate::room::deque(&mut self.to_run, need);
+        crate::room::vec(&mut self.already_run, need);
+        crate::room::set(&mut self.to_run_set, need);
     }
     /// LevelTicks.removeContainer: ticks of the chunk already collected for this pass still run.
     pub fn remove_chunk(&mut self, pos: ChunkPos) -> Option<ChunkTicks> {
@@ -589,19 +611,16 @@ impl LevelTicks {
         let chunks = &mut self.chunks;
         let compare = |a: DueChunk, b: DueChunk| a.order.cmp(&b.order);
         self.deadlines.visit(|key, deadline| {
-            if *deadline > game_time {
+            // A chunk outside simulation distance can stay overdue for many
+            // ticks. Check eligibility before looking up its queue.
+            if *deadline > game_time || !can_tick(ChunkPos::unpack(key)) {
                 return false;
             }
-            let Some(head) = chunks.get(&key).and_then(ChunkTicks::peek) else {
-                return true;
-            };
-            if head.trigger_tick > game_time {
-                *deadline = head.trigger_tick;
-                return false;
-            }
-            if !can_tick(ChunkPos::unpack(key)) {
-                return false;
-            }
+            // LevelTicks keeps each indexed deadline in sync with its head.
+            let head = chunks[&key]
+                .peek()
+                .expect("deadline without a scheduled tick");
+            debug_assert_eq!(*deadline, head.trigger_tick);
             containers.push(DueChunk::new(key, head), compare);
             true
         });
@@ -651,6 +670,7 @@ impl LevelTicks {
         }
         containers.values.clear();
         self.containers_to_tick = containers;
+        self.pass_peak = self.pass_peak.max(self.to_run.len());
         // Collection is done and nothing has observed the deferred removals;
         // settle each polled chunk now, before dispatch can schedule again.
         let mut polled = std::mem::take(&mut self.polled_chunks);
@@ -726,6 +746,11 @@ impl LevelTicks {
         for (key, again) in replaced {
             if let Some(chunk) = self.chunks.get_mut(&key) {
                 chunk.remove_if(|tick| again.contains(&tick.key()));
+                // The removed replacement may have been the head, with the
+                // restored tick due later than the next tick still queued.
+                if let Some(head) = chunk.peek() {
+                    self.deadlines.put(key, head.trigger_tick);
+                }
             }
         }
         while let Some(tick) = self.to_run.pop_front() {
@@ -811,7 +836,8 @@ impl LevelTicks {
         self.to_run.retain(|tick| !area.contains(tick.pos));
         // Vanilla clearArea leaves its lazily computed membership set intact.
     }
-    fn area_ticks(&self, area: TickArea) -> Vec<ScheduledTick> {
+    /// The ticks `copyAreaFrom` reads in its source level.
+    pub fn area_ticks(&self, area: TickArea) -> Vec<ScheduledTick> {
         let mut ticks: Vec<_> = self
             .already_run
             .iter()
@@ -832,7 +858,8 @@ impl LevelTicks {
         }
         ticks
     }
-    fn schedule_copy(&mut self, ticks: Vec<ScheduledTick>, offset: BlockPos) {
+    /// Schedules another level's `area_ticks` here, `offset` away and after one another.
+    pub fn schedule_copy(&mut self, ticks: Vec<ScheduledTick>, offset: BlockPos) {
         let Some(min) = ticks.iter().map(|t| t.sub_tick_order).min() else {
             return;
         };
@@ -932,6 +959,21 @@ mod tests {
         let chunk = &level.chunks[&key];
         assert_eq!(chunk.positions().len(), 1);
         assert!(chunk.positions().capacity() < 64);
+    }
+    #[test]
+    fn pass_buffers_keep_their_room_while_batches_stay_large() {
+        let mut level = level();
+        for order in 0..40_000_u32 {
+            level.schedule(tick(order, 0, 0, 0, i64::from(order)));
+        }
+        level.tick(0, 40_000, |_| true, |_, _| {}).unwrap();
+        level.trim();
+        assert!(
+            level.already_run.capacity() >= 40_000,
+            "a pass just used it"
+        );
+        level.trim();
+        assert_eq!(level.already_run.capacity(), 0, "idle since the last trim");
     }
     #[test]
     fn due_chunks_compete_by_priority_not_trigger_time() {
@@ -1263,6 +1305,25 @@ mod tests {
         level.finish_tick().unwrap();
     }
     #[test]
+    fn stopping_a_pass_does_not_leave_a_replacements_earlier_deadline() {
+        let mut level = level();
+        let original = tick(0, 0, 10, 0, 0);
+        let other = tick(0, 1, 5, 0, 1);
+        level.schedule(original);
+        level.begin_tick(10, 10, |_| true).unwrap();
+        level.schedule(tick(0, 0, 1, 0, 2));
+        level.schedule(other);
+        level.stop_tick().unwrap();
+
+        let mut ran = Vec::new();
+        for time in [1, 5, 10] {
+            level
+                .tick(time, 10, |_| true, |_, t| ran.push((time, t)))
+                .unwrap();
+        }
+        assert_eq!(ran, [(5, other), (10, original)]);
+    }
+    #[test]
     fn a_stopped_pass_keeps_duplicate_ticks_and_drops_a_removed_chunks() {
         let mut level = LevelTicks::default();
         let dup_a = SavedTick {
@@ -1511,9 +1572,7 @@ mod tests {
         index.put(2, 200);
         index.put(3, 150);
         index.remove(1);
-        let mut scans = 0usize;
         if index.has_due(50) {
-            scans += 1;
             let mut visited = 0usize;
             index.visit(|_, deadline| {
                 visited += 1;
@@ -1521,7 +1580,6 @@ mod tests {
             });
             assert_eq!(visited, 2);
         }
-        assert!(scans <= 1);
         assert!(!index.has_due(149));
         assert!(index.has_due(150));
     }

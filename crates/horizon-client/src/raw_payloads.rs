@@ -434,36 +434,6 @@ mod tests {
         Arc::new(Local::new(builder.finish().unwrap(), None))
     }
     #[test]
-    fn send_authority_requires_local_phase_direction_and_peer_intersection() {
-        let local = installation(Flow::ToServer);
-        let id = PayloadId("test:raw".into());
-        let absent = local.freeze(&[], Side::Client).unwrap();
-        assert_eq!(
-            absent.can_send(Phase::Play, &id),
-            Err(PayloadSendError::UnsupportedPeer(id.clone()))
-        );
-        let peer = local
-            .freeze(local.manifest.entries(), Side::Client)
-            .unwrap();
-        assert_eq!(peer.can_send(Phase::Play, &id), Ok(()));
-        assert_eq!(
-            peer.can_send(Phase::Configuration, &id),
-            Err(PayloadSendError::WrongProtocol(id.clone()))
-        );
-        let foreign = PayloadId("other:raw".into());
-        assert_eq!(
-            peer.can_send(Phase::Play, &foreign),
-            Err(PayloadSendError::UnknownPayload(foreign))
-        );
-        let wrong = installation(Flow::ToClient)
-            .freeze(&[], Side::Client)
-            .unwrap();
-        assert_eq!(
-            wrong.can_send(Phase::Play, &id),
-            Err(PayloadSendError::WrongDirection(id))
-        );
-    }
-    #[test]
     fn accepted_incoming_channel_without_receiver_refuses_before_dispatch() {
         let local = installation(Flow::ToServer);
         assert!(

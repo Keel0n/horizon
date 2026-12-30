@@ -66,5 +66,4 @@ fn instance_status_and_runtime_keep_developer_provenance() {
         }
     }
     assert!(developer_install::instance_status("v2026.11.10", true).is_none());
-    assert!(!backend::select_after_update(Some(developer), &[]));
 }

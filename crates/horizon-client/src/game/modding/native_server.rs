@@ -1676,6 +1676,9 @@ impl Game<'_> {
         }
         (self.native_acting_player() == Some(player)).then_some(false)
     }
+    pub(super) fn player_locale(&self, player: PlayerRef) -> Option<String> {
+        Some(self.online_player_record(player)?.info.language.clone())
+    }
     /// `ServerPlayer.getRespawnConfig`: the player's respawn point as the
     /// game keeps it (the guest's record, or the acting player's in place),
     /// `Some(None)` when they have none. None for a stale or unavailable
@@ -2989,7 +2992,7 @@ impl Drop for Acting {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use horizon_client::items::ItemStack;
+    use horizon_client::chunk::block_entity::BlockEntity;
 
     /// A stack the API can't express is kept for the world instead of ending the action:
     /// an item it has no key for, or components it has no value for; the rest converts.
@@ -3109,9 +3112,7 @@ mod tests {
     }
 
     fn with_command_sources(test: impl FnOnce(&mut Game<'_>)) {
-        use horizon_client::{
-            chunk::Chunk, chunk::block_entity::BlockEntity, command_block::CommandBlock,
-        };
+        use horizon_client::{chunk::Chunk, command_block::CommandBlock};
         use horizon_core::geometry::Vec3;
         super::super::native_guest_turn_tests::with_guests(|game| {
             game.build_registries();
@@ -3149,7 +3150,6 @@ mod tests {
     #[ignore = "daily"]
     fn native_command_feedback_respects_track_output_and_silence() {
         use super::super::commands::execute::Source;
-        use horizon_client::chunk::block_entity::BlockEntity;
         with_command_sources(|game| {
             let source = Source {
                 block: Some((1, 64, 1)),
@@ -3289,10 +3289,7 @@ mod tests {
     fn player_guest() -> Guest {
         use horizon_client::lan::{Joined, PlayerSender};
         use horizon_protocol::packets::configuration::ClientInformation;
-        use std::sync::{
-            Arc,
-            atomic::{AtomicI32, AtomicUsize},
-        };
+        use std::sync::atomic::{AtomicI32, AtomicUsize};
         let (tx, _rx) = std::sync::mpsc::channel();
         Guest::new(
             Joined {
@@ -4116,7 +4113,6 @@ mod tests {
     #[ignore = "daily"]
     fn mod_command_feedback_broadcast_reaches_operators_and_respects_silence() {
         use super::super::commands::execute::Source;
-        use horizon_client::chunk::block_entity::BlockEntity;
         use horizon_client::gamerules::Value as RuleValue;
         struct BroadcastMod;
         #[mod_api::__subscriptions]
@@ -4918,7 +4914,7 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn command_refresh_rebuilds_the_typed_dispatcher_only_on_request() {
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::atomic::AtomicUsize;
         struct ChangingCommands {
             changed: Arc<AtomicBool>,
             registrations: Arc<AtomicUsize>,
@@ -5576,11 +5572,7 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn native_commands_keep_function_block_and_cart_sources() {
-        use horizon_client::{
-            chunk::block_entity::BlockEntity,
-            datapack::{Function, FunctionLine},
-        };
-        use horizon_core::position::BlockPos;
+        use horizon_client::datapack::{Function, FunctionLine};
         use mod_api::{CommandSource, PermissionLevel as Permission};
         struct Commands(Arc<Mutex<Vec<CommandSource>>>);
         #[mod_api::__subscriptions]
@@ -6150,9 +6142,12 @@ mod tests {
 #[cfg(test)]
 pub(super) mod fake_action_tests {
     use super::super::Game;
+    use super::super::native_entity_refs::tests::with_game;
     use super::{Acting, ActionOutcome, ActionRefused, FakeEffect, PlayerAction};
     use horizon_client::items::ItemStack;
+    use mod_api::PlayerActionSetup;
     use mod_api::{BlockHit, Hand, PlayerRef};
+    use std::sync::Arc;
 
     /// A server with a real guest (uuid 1) and a fake (uuid 2) standing at (0.5, 64, 0.5) on
     /// a stone floor, holding `item`, in game mode `mode`: the fake's handle and both conns.
@@ -6166,7 +6161,7 @@ pub(super) mod fake_action_tests {
         for (x, z) in (-1..=1).flat_map(|x| (-1..=1).map(move |z| (x, z))) {
             let mut chunk = horizon_client::chunk::Chunk::empty(x, z);
             chunk.lit = true;
-            game.world.chunks.insert((x, z), std::sync::Arc::new(chunk));
+            game.world.chunks.insert((x, z), Arc::new(chunk));
         }
         let stone = game
             .pack
@@ -6262,7 +6257,7 @@ pub(super) mod fake_action_tests {
     #[test]
     #[ignore = "daily"]
     fn a_trader_a_fake_player_used_trades_with_the_next_one() {
-        super::super::native_entity_refs::tests::with_game(|game| {
+        with_game(|game| {
             let (player, ..) = fake(game, Some("minecraft:stick"), 0);
             let id = 6000;
             let target = trader(game, id, [2.5, 64.0, 0.5]);
@@ -6295,7 +6290,7 @@ pub(super) mod fake_action_tests {
     #[test]
     #[ignore = "daily"]
     fn a_vehicles_chest_a_fake_player_used_keeps_its_items_and_no_stand_in() {
-        super::super::native_entity_refs::tests::with_game(|game| {
+        with_game(|game| {
             let (player, fake_conn, _) = fake(game, None, 0);
             let at = horizon_core::geometry::Vec3::new(2.5, 64.0, 0.5);
             let diamonds = Some(ItemStack::new("minecraft:diamond", 5));
@@ -6358,7 +6353,7 @@ pub(super) mod fake_action_tests {
     fn a_viewer_keeps_the_vehicle_menu_a_fake_player_used() {
         use horizon_client::containers::BlockEntity;
         use horizon_client::lan::menu::Slots;
-        super::super::native_entity_refs::tests::with_game(|game| {
+        with_game(|game| {
             let (player, fake_conn, real_conn) = fake(game, None, 0);
             let at = horizon_core::geometry::Vec3::new(2.5, 64.0, 0.5);
             let mut cart = Minecart::new(6110, CartKind::Chest, at);
@@ -6456,7 +6451,7 @@ pub(super) mod fake_action_tests {
     #[test]
     #[ignore = "daily"]
     fn a_shulker_box_and_an_ender_chest_a_fake_player_used_are_left_shut() {
-        super::super::native_entity_refs::tests::with_game(|game| {
+        with_game(|game| {
             let (player, ..) = fake(game, None, 0);
             let shulker = [1, 64, 0];
             place(game, shulker, "minecraft:shulker_box");
@@ -6516,8 +6511,7 @@ pub(super) mod fake_action_tests {
     #[test]
     #[ignore = "daily"]
     fn the_servers_own_player_state_comes_back_after_a_fake_use() {
-        use mod_api::PlayerActionSetup;
-        super::super::native_entity_refs::tests::with_game(|game| {
+        with_game(|game| {
             let (player, ..) = fake(game, None, 0);
             let dim = game.dim;
             let config = RespawnConfig {
@@ -6576,7 +6570,6 @@ pub(super) mod fake_action_tests {
     #[test]
     #[ignore = "daily"]
     fn scoped_fake_player_attack_starts_fully_charged() {
-        use super::super::native_entity_refs::tests::with_game;
         with_game(|game| {
             let (player, ..) = fake(game, None, 0);
             let kind = game.res.mob_types().get("minecraft:cow").unwrap().clone();
@@ -6587,7 +6580,7 @@ pub(super) mod fake_action_tests {
                 0.0,
             ));
             let target = game.entity(5001).unwrap();
-            let setup = mod_api::PlayerActionSetup::new(
+            let setup = PlayerActionSetup::new(
                 Some(crate::game::api_values::test_snapshot(&ItemStack::new(
                     "minecraft:diamond_sword",
                     1,
@@ -6615,7 +6608,6 @@ pub(super) mod fake_action_tests {
     #[test]
     #[ignore = "daily"]
     fn a_fake_uses_items_through_the_players_own_path() {
-        use super::super::native_entity_refs::tests::with_game;
         // A log on stone: placed, one used up.
         with_game(|game| {
             let (player, ..) = fake(game, Some("minecraft:oak_log"), 0);
@@ -6692,8 +6684,7 @@ pub(super) mod fake_action_tests {
     #[test]
     #[ignore = "daily"]
     fn scoped_fake_use_returns_items_and_restores_persistent_state() {
-        use mod_api::PlayerActionSetup;
-        super::super::native_entity_refs::tests::with_game(|game| {
+        with_game(|game| {
             let (player, conn, _) = fake(game, Some("minecraft:diamond"), 1);
             game.lan
                 .as_mut()
@@ -6785,7 +6776,7 @@ pub(super) mod fake_action_tests {
     #[test]
     #[ignore = "daily"]
     fn scoped_fake_use_restores_the_persistent_menu_owner() {
-        super::super::native_entity_refs::tests::with_game(|game| {
+        with_game(|game| {
             let (player, conn, _) = fake(game, Some("minecraft:diamond"), 1);
             let mut menu = Box::new(horizon_client::menu::Menu::new(
                 horizon_client::menu::Kind::Inventory,
@@ -6802,7 +6793,7 @@ pub(super) mod fake_action_tests {
                 .crafting
                 .inventory = Some(menu);
             place(game, [1, 64, 0], "minecraft:chest");
-            let setup = mod_api::PlayerActionSetup::new(
+            let setup = PlayerActionSetup::new(
                 Some(crate::game::api_values::test_snapshot(&ItemStack::new(
                     "minecraft:oak_log",
                     1,
@@ -6832,8 +6823,7 @@ pub(super) mod fake_action_tests {
     #[test]
     #[ignore = "daily"]
     fn scoped_fake_use_uses_viewpoint_secondary_use_and_restores_on_refusal() {
-        use mod_api::PlayerActionSetup;
-        super::super::native_entity_refs::tests::with_game(|game| {
+        with_game(|game| {
             let (player, conn, _) = fake(game, Some("minecraft:diamond"), 1);
             let setup = |item, sneaking| {
                 PlayerActionSetup::new(
@@ -6943,7 +6933,7 @@ pub(super) mod fake_action_tests {
     #[test]
     #[ignore = "daily"]
     fn fake_entity_interaction_checks_targets_and_does_not_use_items_in_air() {
-        super::super::native_entity_refs::tests::with_game(|game| {
+        with_game(|game| {
             let (player, ..) = fake(game, Some("minecraft:ender_pearl"), 0);
             let near = zombie(game, 5000, [2.0, 64.0, 0.5]);
             let far = zombie(game, 5001, [20.0, 64.0, 0.5]);
@@ -6982,7 +6972,7 @@ pub(super) mod fake_action_tests {
     #[test]
     #[ignore = "daily"]
     fn a_panic_inside_a_scoped_action_puts_the_fake_back() {
-        use mod_api::{Flow, Hooks, HostSide, PlayerActionSetup, RightClickBlockEvent};
+        use mod_api::{Flow, Hooks, HostSide, RightClickBlockEvent};
         #[derive(Default)]
         struct Boom;
         #[mod_api::horizon_mod]
@@ -6994,7 +6984,7 @@ pub(super) mod fake_action_tests {
         mod_platform::testing::with_mods(
             vec![mod_api::ModEntry::new("boom", Box::new(Boom))].into(),
             || {
-                super::super::native_entity_refs::tests::with_game(|game| {
+                with_game(|game| {
                     let (player, conn, _) = fake(game, Some("minecraft:diamond"), 0);
                     let setup = PlayerActionSetup::new(
                         Some(crate::game::api_values::test_snapshot(&ItemStack::new(
@@ -7023,11 +7013,8 @@ pub(super) mod fake_action_tests {
     #[test]
     #[ignore = "daily"]
     fn scoped_fake_use_hooks_see_the_setup_and_fail_is_not_consumed() {
-        use mod_api::{Flow, Hooks, HostSide, PlayerActionSetup, RightClickBlockEvent};
-        use std::sync::{
-            Arc,
-            atomic::{AtomicBool, Ordering},
-        };
+        use mod_api::{Flow, Hooks, HostSide, RightClickBlockEvent};
+        use std::sync::atomic::{AtomicBool, Ordering};
         #[derive(Default)]
         struct Deny(Arc<AtomicBool>);
         #[mod_api::horizon_mod]
@@ -7057,7 +7044,7 @@ pub(super) mod fake_action_tests {
             )]
             .into(),
             || {
-                super::super::native_entity_refs::tests::with_game(|game| {
+                with_game(|game| {
                     let (player, ..) = fake(game, Some("minecraft:diamond"), 0);
                     game.use_failed = true;
                     let result = player
@@ -7104,7 +7091,7 @@ pub(super) mod fake_action_tests {
     #[test]
     #[ignore = "daily"]
     fn mob_target_setters_refuse_persistent_and_acting_fakes() {
-        super::super::native_entity_refs::tests::with_game(|game| {
+        with_game(|game| {
             let (player, conn, _) = fake(game, None, 0);
             let entity = zombie(game, 5000, [2.0, 64.0, 0.5]);
             let mob = game.mob(entity).unwrap();
@@ -7123,7 +7110,6 @@ pub(super) mod fake_action_tests {
     #[test]
     #[ignore = "daily"]
     fn a_fake_attacks_through_the_players_own_path() {
-        use super::super::native_entity_refs::tests::with_game;
         with_game(|game| {
             let (player, fake_conn, _) = fake(game, None, 0);
             game.lan.as_mut().unwrap().hub.guests.update_all(|g| {
@@ -7209,9 +7195,8 @@ pub(super) mod fake_action_tests {
     #[test]
     #[ignore = "daily"]
     fn attack_entity_runs_before_the_blow_resets_the_attack_charge() {
-        use super::super::native_entity_refs::tests::with_game;
         use std::sync::{
-            Arc, Mutex,
+            Mutex,
             atomic::{AtomicBool, Ordering},
         };
 
@@ -7301,7 +7286,6 @@ pub(super) mod fake_action_tests {
     #[test]
     #[ignore = "daily"]
     fn attack_strength_rejects_non_finite_partial_without_restricting_finite_ticks() {
-        use super::super::native_entity_refs::tests::with_game;
         with_game(|game| {
             let (player, conn, _) = fake(game, None, 0);
             game.as_guest(conn, |g| g.attack_ticks = 2).unwrap();
@@ -7356,8 +7340,7 @@ pub(super) mod fake_action_tests {
     #[test]
     #[ignore = "daily"]
     fn attack_strength_scale_reads_the_charge_at_the_hook_and_not_after_the_swing() {
-        use super::super::native_entity_refs::tests::with_game;
-        use std::sync::{Arc, Mutex};
+        use std::sync::Mutex;
 
         let seen = Arc::new(Mutex::new(Vec::new()));
         let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
@@ -7411,7 +7394,6 @@ pub(super) mod fake_action_tests {
     #[test]
     #[ignore = "daily"]
     fn a_fake_breaks_blocks_at_once_by_the_game_modes_rules() {
-        use super::super::native_entity_refs::tests::with_game;
         let level_block = |game: &mut Game<'_>, pos| {
             let level = game.level(game.dim.id()).unwrap();
             game.level_block(level, pos)
@@ -7490,7 +7472,7 @@ pub(super) mod fake_action_tests {
     #[ignore = "daily"]
     fn a_turn_at_a_place_is_refused_for_another_guest() {
         use super::super::lan_actions::TurnRefused;
-        super::super::native_entity_refs::tests::with_game(|game| {
+        with_game(|game| {
             let (_, fake_conn, real_conn) = fake(game, None, 0);
             let gi = game
                 .lan
@@ -7518,7 +7500,6 @@ pub(super) mod fake_action_tests {
     #[test]
     #[ignore = "daily"]
     fn a_fakes_effects_are_stopped_where_they_start() {
-        use super::super::native_entity_refs::tests::with_game;
         // A chest's menu (Game::open_menu).
         with_game(|game| {
             let (player, ..) = fake(game, None, 0);
@@ -7586,7 +7567,7 @@ pub(super) mod fake_action_tests {
     #[test]
     #[ignore = "daily"]
     fn a_fakes_action_is_refused_before_anything_runs() {
-        super::super::native_entity_refs::tests::with_game(|game| {
+        with_game(|game| {
             let (player, ..) = fake(game, Some("minecraft:water_bucket"), 0);
             // Out of reach: nothing used, the bucket still full.
             let far = PlayerAction::UseOn {
@@ -7632,7 +7613,7 @@ pub(super) mod fake_action_tests {
         }
         for kind in [Kind::UseOn, Kind::Attack, Kind::BreakBlock] {
             for count in [1u128, 64, 256] {
-                super::super::native_entity_refs::tests::with_game(|game| {
+                with_game(|game| {
                     let (first, ..) = fake(game, None, 0);
                     let level = game.level(game.dim.id()).unwrap();
                     let mut players = vec![first];
@@ -7691,7 +7672,7 @@ pub(super) mod fake_action_tests {
 
     #[test]
     fn the_acting_mark_clears_on_a_panic_and_each_action_starts_unblocked() {
-        let action = std::sync::Arc::new(super::FakeAction::default());
+        let action = Arc::new(super::FakeAction::default());
         let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _acting = Acting::start(&action);
             panic!("a mod's hook panics");
@@ -7711,7 +7692,7 @@ pub(super) mod fake_action_tests {
     #[test]
     #[ignore = "daily"]
     fn a_fakes_action_leaves_the_per_action_state_as_it_was() {
-        super::super::native_entity_refs::tests::with_game(|game| {
+        with_game(|game| {
             let (player, ..) = fake(game, Some("minecraft:oak_log"), 0);
             let before = super::super::Hit {
                 pos: [7, 7, 7],
@@ -7736,7 +7717,7 @@ pub(super) mod fake_action_tests {
     #[test]
     #[ignore = "daily"]
     fn a_real_player_is_unaffected_at_every_effect_site() {
-        super::super::native_entity_refs::tests::with_game(|game| {
+        with_game(|game| {
             let (_, _, real_conn) = fake(game, None, 0);
             for effect in [
                 FakeEffect::Menu,
@@ -7800,7 +7781,7 @@ pub(super) mod fake_action_tests {
         }
 
         crate::entry::install_client_hooks();
-        super::super::native_entity_refs::tests::with_game(|game| {
+        with_game(|game| {
             let (player, fake_conn, _) = fake(game, Some("minecraft:oak_log"), 0);
             let far = [10, 63, 0];
             let beside = [10, 63, 1];
@@ -7872,7 +7853,7 @@ pub(super) mod fake_action_tests {
     #[test]
     #[ignore = "daily"]
     fn fake_player_creation_continues_past_i32_max() {
-        super::super::native_entity_refs::tests::with_game(|game| {
+        with_game(|game| {
             super::super::bossbars::audience_tests::add_real_and_fake(game);
             let level = game.level(game.dim.id()).unwrap();
             game.next_entity = i32::MAX as u32;
@@ -8266,14 +8247,13 @@ mod network_settings_tests {
             Joined, Lan, NetConfig, PlayerSender,
             chunks::ChunkEncoder,
             data::SyncData,
-            guest::Guest,
             hub::{Hub, HubConfig},
         };
         use horizon_protocol::packets::configuration::ClientInformation;
         use horizon_world::native_load_context::{
             DataLoadOrigin, LoadContext, LoadInputs, LoopSide,
         };
-        use std::sync::{Arc, atomic::AtomicI32, mpsc};
+        use std::sync::{atomic::AtomicI32, mpsc};
 
         let config = NetConfig {
             announce: false,

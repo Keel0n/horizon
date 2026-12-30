@@ -84,8 +84,8 @@ set `HORIZON_GAME_BUILD_ID` to the full commit hash of that archive before build
 You still need the prepared game files in step 2.
 
 **On a board with 8 GB or less** (a Raspberry Pi, for example), the second command can run out of memory. The release
-profile builds `horizon-client-lib` and `horizon-client` with thin LTO and one codegen unit, and one `rustc` for them
-took up to about 7 GB. With several jobs and the default 2 GB of swap, the kernel kills it (`signal: 9`,
+profile builds `horizon-client-lib` and `horizon-client` with thin LTO, and one `rustc` for them took up to
+about 7 GB. With several jobs and the default 2 GB of swap, the kernel kills it (`signal: 9`,
 `Out of memory: Killed process ... (rustc)` in `dmesg`). Build the engine with one job and a temporary swap file:
 
 ```sh
@@ -115,7 +115,7 @@ from there too.
 ## 2. Prepare the game files
 
 Horizon reads Minecraft's data from your own copy of the game. You need Minecraft Java Edition 26.4.1, played
-once from the official launcher on this computer, a Java 25 runtime, and the 26.4 `server.jar`: it's the
+once from the official launcher on this computer, a Java 25 runtime, and the 26.4.1 `server.jar`: it's the
 `downloads.server.url` in your launcher's `versions/26.4.1/26.4.1.json`. Then:
 
 ```sh
@@ -671,8 +671,9 @@ for a kick, only the reason `multiplayer.disconnect.server_shutdown` is held; ba
 player as they are.
 
 It is not a general proxy: one game, the one this server runs, and no routing (for several servers, see
-[#7484](https://github.com/horizon-rust/horizon/issues/7484)). Clients of an older release (`accept_older_clients`)
-can't join through it. The game's own port is private: a login that doesn't come from the proxy is refused.
+[#7484](https://github.com/horizon-rust/horizon/issues/7484)). With `accept_older_clients` on, the proxy translates
+for clients of an older release and tells the game which release each one is on. The game's own port is private: a
+login that doesn't come from the proxy is refused.
 
 The server restarts the game by itself if it crashes: after 5 s, then waiting longer each time, up to 5
 minutes. It keeps the crash report and gives up after 5 crashes in 10 minutes, and `status` says why.

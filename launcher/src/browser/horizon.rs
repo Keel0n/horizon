@@ -27,8 +27,8 @@ const REPORT: &str = "https://github.com/horizon-rust/horizon-mods/issues/new?te
 pub const LOADER: &str = "horizon";
 /// How long the registry list (or a test registry's index) is used before it is fetched again.
 const FRESH: Duration = Duration::from_secs(600);
-/// Larger than any index (or ratings file) should be.
-const MAX_INDEX: u64 = index::record::MAX_INDEX;
+/// Larger than any ratings file should be.
+const MAX_RATINGS: u64 = 16 << 20;
 /// Where games from before the signed registry list read the index: written for them, never read.
 const CACHE: &str = "mod-browser/horizon-index.json";
 /// Players' ratings of every project (the registry service, crates/horizon-mod-registry).
@@ -121,7 +121,10 @@ pub fn is_native_mod(id: &str) -> bool {
 /// passes the index's rules (mods published for the earlier mod system), by the index already
 /// read (never the network): None when no index was read.
 pub fn projects_left_out() -> Option<usize> {
-    let index = known_index()?;
+    known_index().map(|index| mods_left_out(&index))
+}
+
+fn mods_left_out(index: &Index) -> usize {
     // With those listed whose versions for this game all are (`Blocked::EarlierSystem`), which
     // the list hides too.
     let mut ids: Vec<&str> = index
@@ -133,13 +136,16 @@ pub fn projects_left_out() -> Option<usize> {
             index
                 .projects
                 .iter()
-                .filter(|p| matches!(blocked(&index, p), Some(Blocked::EarlierSystem)))
+                // Checking shader compatibility resolves the game and can read every native
+                // archive. This count is drawn every frame and only describes mods.
+                .filter(|p| kind_of(&p.kind) == Some(Kind::Mod))
+                .filter(|p| matches!(blocked(index, p), Some(Blocked::EarlierSystem)))
                 .map(|p| p.id.as_str()),
         )
         .collect();
     ids.sort_unstable();
     ids.dedup();
-    Some(ids.len())
+    ids.len()
 }
 
 /// The GitHub stars of the registry's project `id`, by the index already read (never the
@@ -215,21 +221,15 @@ pub(super) fn from_list(
 
 /// A test registry's index, at `at`.
 fn fetch_index(at: &str) -> Result<Index, String> {
-    use std::io::Read;
     let text = if at.starts_with("https://") {
         let response = download::agent(at).get(at).call().map_err(|e| match e {
             ureq::Error::Status(code, _) => format!("The mod registry answered {code}."),
             ureq::Error::Transport(t) => format!("The mod registry can't be reached: {t}"),
         })?;
-        let mut text = String::new();
-        response
-            .into_reader()
-            .take(MAX_INDEX)
-            .read_to_string(&mut text)
-            .map_err(|e| e.to_string())?;
-        text
+        index::read_index_text(response.into_reader())?
     } else {
-        fs::read_to_string(at).map_err(|e| format!("{at}: {e}"))?
+        let file = fs::File::open(at).map_err(|e| format!("{at}: {e}"))?;
+        index::read_index_text(file).map_err(|e| format!("{at}: {e}"))?
     };
     match local() {
         true => Index::parse_local(&text),
@@ -285,7 +285,7 @@ fn refresh_ratings() {
             use std::io::Read;
             let mut text = String::new();
             r.into_reader()
-                .take(MAX_INDEX)
+                .take(MAX_RATINGS)
                 .read_to_string(&mut text)
                 .ok()
                 .map(|_| text)
@@ -581,15 +581,14 @@ fn blocked_single(index: &Index, p: &index::Project) -> Option<Blocked> {
         .iter()
         .filter(|v| v.targets(&p.kind, GAME))
         .collect();
-    if for_game.is_empty()
-        && p.kind == index::Kind::Mod
-        && p.versions
-            .iter()
-            .any(|v| index::previous_game(&v.game, GAME))
-    {
-        return Some(Blocked::EarlierSystem);
+    if for_game.is_empty() {
+        let earlier = p.kind == index::Kind::Mod
+            && p.versions
+                .iter()
+                .any(|v| index::previous_game(&v.game, GAME));
+        return earlier.then_some(Blocked::EarlierSystem);
     }
-    if for_game.is_empty() || installable(index, p).is_some() {
+    if installable(index, p).is_some() {
         return None;
     }
     if p.kind == index::Kind::Shader {
@@ -1205,9 +1204,7 @@ impl Source for Registry {
 
     fn versions(&self, project: &Project) -> Result<Vec<Version>, String> {
         let index = index()?;
-        let p = index
-            .project(&project.id)
-            .ok_or_else(|| format!("{} isn't in Horizon's registry.", project.title))?;
+        let p = project_in(&index, project)?;
         Ok(p.versions
             .iter()
             .map(|v| version_of(&index, p, v))
@@ -1233,9 +1230,7 @@ impl Source for Registry {
     fn details(&self, project: &Project) -> Result<Details, String> {
         refresh_ratings();
         let index = index()?;
-        let p = index
-            .project(&project.id)
-            .ok_or_else(|| format!("{} isn't in Horizon's registry.", project.title))?;
+        let p = project_in(&index, project)?;
         let newest_any = p.versions.first();
         let body = details_body(&index, p);
         // Who publishes it: the GitHub accounts the registry checked at submission.
@@ -1286,7 +1281,7 @@ impl Source for Registry {
         folder: &Path,
         progress: &dyn Fn(f32),
     ) -> Result<PathBuf, String> {
-        fetch(file, folder, &loaded()?.files, progress)
+        fetch(file, folder, &loaded()?.files, progress).map_err(String::from)
     }
 }
 
@@ -1305,7 +1300,7 @@ fn fetch(
     folder: &Path,
     files: &Files,
     progress: &dyn Fn(f32),
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf, crate::download_retry::Failure> {
     match file.url.strip_prefix("file://").filter(|_| files.local) {
         Some(path) => {
             let path = local_path(path);
@@ -1399,7 +1394,8 @@ struct InstallPlanner<'a> {
     steps: Vec<InstallStep<'a>>,
     downloads: Option<Downloads<'a>>,
     /// Takes no Wasm build the game can't be compared with ([`wasm::unverified`]), not even the
-    /// newest one.
+    /// newest one. Native replacements must be known to fit too. The update only warns
+    /// about trials of files that were already installed.
     only_compared: bool,
 }
 
@@ -1432,7 +1428,7 @@ struct Downloads<'a> {
     folder: &'a Path,
     progress: &'a dyn Fn(&str, f32),
     paths: HashMap<String, PathBuf>,
-    /// Why a file couldn't be had, when nobody answered for it ([`download::unanswered`]).
+    /// The error to report when no mirror answered for a file.
     unanswered: std::cell::RefCell<Option<String>>,
 }
 
@@ -1448,10 +1444,13 @@ impl Downloads<'_> {
             .keep();
         let line = format!("{} {}", p.name, v.version);
         let file = &version_of(index, p, v).files[0];
-        fetch(file, &folder, self.files, &|f| (self.progress)(&line, f)).inspect_err(|why| {
-            if download::unanswered(why) {
-                self.unanswered.replace(Some(why.clone()));
+        fetch(file, &folder, self.files, &|f| (self.progress)(&line, f)).map_err(|error| {
+            let unanswered = error.unanswered();
+            let message = String::from(error);
+            if unanswered {
+                self.unanswered.replace(Some(message.clone()));
             }
+            message
         })
     }
 }
@@ -1539,7 +1538,10 @@ impl<'a> InstallPlanner<'a> {
         let build = build.ok_or_else(|| fit::not_checked(p))?;
         if let Some(v) = installed.filter(|v| offered.contains(v)) {
             let verdict = fit::fits(p, v, build, || self.checked_file(p, v))?;
-            if verdict.is_some_and(fit::Verdict::installs) {
+            if verdict == Some(fit::Verdict::Fits)
+                || (verdict == Some(fit::Verdict::Untested)
+                    && (!self.only_compared || self.keeps_enabled(p, v)))
+            {
                 return Ok(Some(v));
             }
         }
@@ -1549,7 +1551,7 @@ impl<'a> InstallPlanner<'a> {
         for v in fit::compared(offered) {
             match fit::fits(p, v, build, || self.checked_file(p, v))? {
                 Some(fit::Verdict::Fits) => return Ok(Some(v)),
-                Some(fit::Verdict::Untested) => {
+                Some(fit::Verdict::Untested) if !self.only_compared => {
                     untested.get_or_insert(v);
                 }
                 Some(_) => refused += 1,
@@ -1632,6 +1634,22 @@ impl<'a> InstallPlanner<'a> {
             }
         }
         Ok(why)
+    }
+
+    /// The dependency requires no install step. It is the same enabled file
+    /// that the instance's update check already included in its world warning.
+    fn keeps_enabled(&self, p: &index::Project, v: &index::Version) -> bool {
+        self.installed
+            .find(SourceId::Horizon, &p.id)
+            .is_some_and(|e| {
+                e.version == v.version
+                    && e.checksum.strip_prefix("SHA-256:") == Some(v.file.sha256.as_str())
+                    && !installed::file_missing(self.home, e)
+                    && index::sha256_file(&self.home.join(&e.file))
+                        .is_ok_and(|s| s == v.file.sha256)
+                    && (!matches!(p.kind, index::Kind::Mod | index::Kind::NativeMod)
+                        || java::is_enabled(self.home, &p.id))
+            })
     }
 
     /// The installed version of `dep` when it satisfies `req` (any version when `None`) and
@@ -1790,6 +1808,11 @@ impl<'a> InstallPlanner<'a> {
                             &[("mod", &dep.name), ("version", &dep_version.version)],
                         ));
                     }
+                    // A checksum-pinned dependency bypasses choose(), even when it would
+                    // re-enable a disabled file. Apply the same update rule here too.
+                    if self.only_compared && dep.kind == index::Kind::NativeMod {
+                        self.choose_native(dep, &[dep_version], Some(dep_version))?;
+                    }
                     if let Some(why) = self.probe(dep, dep_version, None)? {
                         return Err(format!("{}: {why}", dep.name));
                     }
@@ -1797,20 +1820,7 @@ impl<'a> InstallPlanner<'a> {
                 self.add(dep, dep_version, true, depth + 1)?;
             }
         }
-        if dependency
-            && self
-                .installed
-                .find(SourceId::Horizon, &p.id)
-                .is_some_and(|e| {
-                    e.version == v.version
-                        && e.checksum.strip_prefix("SHA-256:") == Some(v.file.sha256.as_str())
-                        && !installed::file_missing(self.home, e)
-                        && index::sha256_file(&self.home.join(&e.file))
-                            .is_ok_and(|s| s == v.file.sha256)
-                        && (!matches!(p.kind, index::Kind::Mod | index::Kind::NativeMod)
-                            || java::is_enabled(self.home, &p.id))
-                })
-        {
+        if dependency && self.keeps_enabled(p, v) {
             return Ok(());
         }
         self.steps.push(InstallStep {

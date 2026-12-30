@@ -1,8 +1,11 @@
 use super::*;
+use horizon_client::title::Mode;
+use horizon_protocol::packets::play::{self, Clientbound as C, Serverbound as S};
 use mod_api::{
     ClientHost, Flow, Hooks, InteractionKeyMappingTriggeredEvent, KeyMappingPreEvent, ModEntry,
     ScreenClosingEvent, ScreenOpeningEvent,
 };
+use mod_api::{ScreenInitPostEvent, ScreenTarget};
 use mod_platform::testing::with_mods;
 use std::sync::{Arc, Mutex};
 
@@ -624,7 +627,6 @@ fn disabling_mod_screen_replacement_falls_back_to_the_stock_screen() {
 #[test]
 #[ignore = "daily"]
 fn title_main_page_replacement_records_title_and_close_returns_to_stock() {
-    use horizon_client::title::Mode;
     run(|game, _log, answer| {
         let saves = std::env::temp_dir().join("horizon-title-gate-test-no-saves");
         game.title = Some(game.new_title(saves));
@@ -659,7 +661,6 @@ fn title_main_page_replacement_records_title_and_close_returns_to_stock() {
 #[test]
 #[ignore = "daily"]
 fn protected_title_modes_fall_back_and_preempt_the_replacement() {
-    use horizon_client::title::Mode;
     run(|game, _log, answer| {
         let saves = std::env::temp_dir().join("horizon-title-gate-test-no-saves");
         game.title = Some(game.new_title(saves));
@@ -690,7 +691,6 @@ fn protected_title_modes_fall_back_and_preempt_the_replacement() {
 #[test]
 #[ignore = "daily"]
 fn disabling_replacement_also_governs_the_title_main_page() {
-    use horizon_client::title::Mode;
     run(|game, _log, answer| {
         let saves = std::env::temp_dir().join("horizon-title-gate-test-no-saves");
         game.title = Some(game.new_title(saves));
@@ -845,7 +845,6 @@ fn an_overlay_fires_opening_before_it_opens() {
 #[test]
 #[ignore = "daily"]
 fn a_title_screen_opens_through_screen_opening() {
-    use horizon_client::title::Mode;
     run(|game, log, answer| {
         // No saves: Singleplayer opens Create New World.
         let saves = std::env::temp_dir().join("horizon-title-gate-test-no-saves");
@@ -900,7 +899,6 @@ fn the_title_appears_and_goes_through_screen_opening() {
 #[test]
 #[ignore = "daily"]
 fn an_overlay_fires_init_post_after_it_opens() {
-    use mod_api::ScreenInitPostEvent;
     /// Hears Opening and Init.Post, in one log.
     struct Ordered(Arc<Mutex<Vec<String>>>);
     #[mod_api::__subscriptions]
@@ -935,7 +933,7 @@ fn an_overlay_fires_init_post_after_it_opens() {
 #[test]
 #[ignore = "daily"]
 fn an_overlay_fires_init_pre_before_init_post() {
-    use mod_api::{ScreenInitPostEvent, ScreenInitPreEvent};
+    use mod_api::ScreenInitPreEvent;
     /// Hears Opening, Init.Pre and Init.Post, in one log.
     struct Ordered(Arc<Mutex<Vec<String>>>);
     #[mod_api::__subscriptions]
@@ -987,7 +985,6 @@ fn client_gui_state_matches_screen_init_hook() {
     ) {
         return;
     }
-    use mod_api::ScreenInitPostEvent;
     struct Observe(Arc<Mutex<Vec<(String, Option<String>)>>>);
     #[mod_api::__subscriptions]
     impl Hooks for Observe {
@@ -1125,32 +1122,25 @@ fn no_mods_is_a_plain_assignment() {
 #[test]
 #[ignore = "daily"]
 fn vanilla_target_switches_to_another_vanilla_screen_and_keeps_pointer_free() {
-    use mod_api::{ScreenInitPostEvent, ScreenInitPostV2Event, ScreenTarget};
+    use mod_api::ScreenInitPostV2Event;
     struct VanillaProbe {
-        log: Arc<Mutex<Vec<String>>>,
-        answer: Arc<Mutex<Option<ScreenOpening>>>,
+        probe: Probe,
     }
     #[mod_api::__subscriptions]
     impl Hooks for VanillaProbe {
         fn screen_opening(
             &self,
-            _host: &dyn ClientHost,
+            host: &dyn ClientHost,
             event: &mut ScreenOpeningEvent<'_>,
         ) -> Option<ScreenOpening> {
-            self.log
-                .lock()
-                .unwrap()
-                .push(format!("opening {}->{}", event.current.id, event.new.id));
-            self.answer.lock().unwrap().clone()
+            self.probe.screen_opening(host, event)
         }
-        fn screen_closing(&self, _host: &dyn ClientHost, event: &mut ScreenClosingEvent<'_>) {
-            self.log
-                .lock()
-                .unwrap()
-                .push(format!("closing {}", event.screen.id));
+        fn screen_closing(&self, host: &dyn ClientHost, event: &mut ScreenClosingEvent<'_>) {
+            self.probe.screen_closing(host, event);
         }
         fn screen_init_post(&self, _host: &dyn ClientHost, event: &mut ScreenInitPostEvent<'_>) {
-            self.log
+            self.probe
+                .log
                 .lock()
                 .unwrap()
                 .push(format!("init {}", event.screen.id));
@@ -1160,7 +1150,8 @@ fn vanilla_target_switches_to_another_vanilla_screen_and_keeps_pointer_free() {
             _host: &dyn ClientHost,
             event: &mut ScreenInitPostV2Event<'_>,
         ) {
-            self.log
+            self.probe
+                .log
                 .lock()
                 .unwrap()
                 .push(format!("init_v2 {}", event.screen.id));
@@ -1174,8 +1165,10 @@ fn vanilla_target_switches_to_another_vanilla_screen_and_keeps_pointer_free() {
     let mods = vec![ModEntry::new(
         "vanilla_probe",
         Box::new(VanillaProbe {
-            log: log.clone(),
-            answer: answer.clone(),
+            probe: Probe {
+                log: log.clone(),
+                answer: answer.clone(),
+            },
         }),
     )]
     .into();
@@ -1266,7 +1259,6 @@ fn vanilla_target_switches_to_another_vanilla_screen_and_keeps_pointer_free() {
 #[test]
 #[ignore = "daily"]
 fn a_chat_link_over_a_book_opens_its_prompt_not_vanilla_pause() {
-    use mod_api::ScreenTarget;
     run(|game, log, answer| {
         game.open_book(crate::game::books::BookScreen::View {
             pages: Vec::new(),
@@ -1309,8 +1301,7 @@ fn opening_options_over_the_title_does_not_close_it_twice() {
 #[test]
 #[ignore = "daily"]
 fn death_screen_to_title_replaced_by_vanilla_multiplayer() {
-    use horizon_client::{multiplayer, title::Mode};
-    use mod_api::{ScreenInitPostEvent, ScreenTarget};
+    use horizon_client::multiplayer;
     struct Redirect(Arc<Mutex<Vec<String>>>);
     #[mod_api::__subscriptions]
     impl Hooks for Redirect {
@@ -1354,7 +1345,6 @@ fn death_screen_to_title_replaced_by_vanilla_multiplayer() {
 #[test]
 #[ignore = "daily"]
 fn mod_screen_opens_over_title_and_closes_back_to_title_mode() {
-    use horizon_client::title::Mode;
     run(|game, log, answer| {
         let saves = std::env::temp_dir().join("horizon-mod-over-title-test");
         game.player = None;
@@ -1474,7 +1464,6 @@ fn a_title_mod_owns_its_screen_across_client_ticks() {
 fn drain_sent(
     reader: &mut horizon_protocol::connection::ConnReader,
 ) -> Vec<horizon_protocol::packets::play::Serverbound> {
-    use horizon_protocol::packets::play::Serverbound as S;
     reader
         .set_read_timeout(Some(std::time::Duration::from_millis(200)))
         .unwrap();
@@ -1486,7 +1475,6 @@ fn drain_sent(
 }
 
 fn connect_logged_in(game: &mut Game<'_>) -> horizon_protocol::connection::ConnReader {
-    use horizon_protocol::packets::play::{self, Clientbound as C};
     let (mut reader, _writer) = crate::game::remote::tests::connect_menu_test(game);
     game.handle_packet(C::Login(play::Login {
         player_id: 7,
@@ -1539,7 +1527,6 @@ fn menu_type_id(game: &Game<'_>, name: &str) -> i32 {
 }
 
 fn open_remote_menu(game: &mut Game<'_>, container: i32, menu_name: &str, title: &str) {
-    use horizon_protocol::packets::play::{self, Clientbound as C};
     let menu = menu_type_id(game, menu_name);
     game.handle_packet(C::OpenScreen(play::OpenScreen {
         container,
@@ -1556,7 +1543,6 @@ fn open_remote_menu(game: &mut Game<'_>, container: i32, menu_name: &str, title:
 #[test]
 #[ignore = "daily"]
 fn a_mod_screen_over_a_menu_keeps_it_and_escape_returns_to_its_screen() {
-    use horizon_protocol::packets::play::Serverbound as S;
     run(|game, log, _| {
         let mut reader = connect_logged_in(game);
         game.title = None;
@@ -1696,7 +1682,6 @@ fn a_mod_screen_over_a_menu_keeps_it_and_escape_returns_to_its_screen() {
 #[test]
 #[ignore = "daily"]
 fn the_menu_closing_or_replacing_ends_a_mod_screen_over_it() {
-    use horizon_protocol::packets::play::{self, Clientbound as C, Serverbound as S};
     run(|game, _log, _| {
         let mut reader = connect_logged_in(game);
         game.title = None;
@@ -1753,7 +1738,6 @@ fn the_menu_closing_or_replacing_ends_a_mod_screen_over_it() {
 #[test]
 #[ignore = "daily"]
 fn screen_opening_answer_decides_what_opens_over_a_menu() {
-    use horizon_protocol::packets::play::{self, Clientbound as C, Serverbound as S};
     run(|game, log, answer| {
         let mut reader = connect_logged_in(game);
         game.title = None;

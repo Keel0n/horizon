@@ -1091,7 +1091,9 @@ impl Chat {
         let visible = total
             .saturating_sub(self.scroll)
             .min(self.lines_per_page(focused));
-        let lines: Vec<(usize, &Line, f32, f32)> = (0..visible)
+        // Both passes share one inline page (180 px at 9 px per line).
+        // Larger custom pages spill without clipping rows.
+        let lines: smallvec::SmallVec<[(usize, &Line, f32, f32); 20]> = (0..visible)
             .rev()
             .map(|i| (i, &self.lines[i + self.scroll]))
             .map(|(i, line)| {
@@ -1249,15 +1251,7 @@ impl Chat {
         offset: [f32; 2],
     ) {
         let paint = |batch: &mut HudBatch, draws: Vec<GuiDraw>| {
-            if offset == [0.0; 2] {
-                hud_layout::paint(batch, atlas, &draws);
-            } else {
-                let mut moved = Vec::with_capacity(draws.len() + 2);
-                moved.push(GuiDraw::Push(vec![PoseOp::Translate(offset[0], offset[1])]));
-                moved.extend(draws);
-                moved.push(GuiDraw::Pop);
-                hud_layout::paint(batch, atlas, &moved);
-            }
+            hud_layout::paint_translated(batch, atlas, &draws, offset);
         };
         paint(batch, self.layout(batch.height as i32, ticks, focused));
         let restricted = focused && self.abilities.any_restriction();
@@ -2024,16 +2018,28 @@ impl ChatScreen {
                         .client_suggestions_asking(parse, cursor_b, c.registries);
                 if ask {
                     // ClientSuggestionProvider.customSuggestion: the
-                    // suggestions are done when the server answers.
+                    // suggestions are done when the server answers. Until
+                    // then the locally collected completions stay on show
+                    // as the fallback; the reply merges into them.
                     let id = SUGGESTION_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                     let truncated = command[..cursor_b].to_owned();
                     self.request = Some((id, truncated.clone()));
+                    self.pending = if list.is_empty() {
+                        None
+                    } else {
+                        Some((range.0, list.clone()))
+                    };
+                    let has_local = self.pending.is_some();
                     self.awaiting = Some(Awaiting {
                         id,
                         truncated,
                         local: list,
                     });
-                    self.pending = None;
+                    if has_local {
+                        // Automatic suggestions come from update_usage_info,
+                        // as in the branch below; Tab asks explicitly.
+                        self.update_usage_info(m, c);
+                    }
                 } else {
                     self.awaiting = None;
                     self.pending = Some((range.0, list));
@@ -2314,6 +2320,11 @@ impl ChatScreen {
     /// `SuggestionsList.useSuggestion`.
     fn use_suggestion(&mut self, m: &Measure, c: &Commands, l: &mut SuggestionList) {
         let s = l.list[l.current].clone();
+        // A local completion can win the race with a server reply. Its
+        // replacement range belongs to the old input, so keep cycling
+        // this list against its original text until the next edit.
+        self.awaiting = None;
+        self.request = None;
         self.keep_suggestions = true;
         let value = s.apply(&l.original);
         self.suggestions = Some(l.clone());

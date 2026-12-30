@@ -13,6 +13,13 @@ const GL_UNMASKED_VENDOR_WEBGL: u32 = 0x9245;
 const GL_UNMASKED_RENDERER_WEBGL: u32 = 0x9246;
 
 impl super::Adapter {
+    /// Horizon: desktop GL 4.3+ with the actual entry point used by the queue.
+    /// Older contexts may accelerate individual lists through an extension,
+    /// but keep their existing terrain layout.
+    pub fn supports_core_multi_draw(&self) -> bool {
+        self.core_multi_draw
+    }
+
     pub fn get_glsl_version(&self) -> naga::back::glsl::Version {
         self.shared.shading_language_version
     }
@@ -196,6 +203,8 @@ impl super::Adapter {
         context: super::AdapterContext,
         backend_options: wgt::GlBackendOptions,
     ) -> Option<crate::ExposedAdapter<super::Api>> {
+        // Before the lock: WGL keeps it behind the same one.
+        let multi_draw_elements_indirect = context.multi_draw_elements_indirect();
         let gl = context.lock();
         let extensions = gl.supported_extensions();
 
@@ -307,10 +316,16 @@ impl super::Adapter {
             es_supported || full_supported
         };
 
-        let supports_storage =
-            supported((3, 1), (4, 3)) || extensions.contains("GL_ARB_shader_storage_buffer_object");
-        let supports_compute =
-            supported((3, 1), (4, 3)) || extensions.contains("GL_ARB_compute_shader");
+        // Horizon patch: naga writes `layout(binding = N)` from GLSL 4.20 (ES 3.10). Below it,
+        // wgpu assigns the slots after linking, which it can't do for storage blocks, and naga
+        // refuses compute shaders. Drivers still list both extensions on such a context (3.3 on
+        // NVIDIA and Mesa), and taking them at their word left every slot at zero.
+        let explicit_bindings = shading_language_version.supports_explicit_locations();
+        let supports_storage = explicit_bindings
+            && (supported((3, 1), (4, 3))
+                || extensions.contains("GL_ARB_shader_storage_buffer_object"));
+        let supports_compute = explicit_bindings
+            && (supported((3, 1), (4, 3)) || extensions.contains("GL_ARB_compute_shader"));
         let supports_work_group_params = supports_compute;
 
         // ANGLE provides renderer strings like: "ANGLE (Apple, Apple M1 Pro, OpenGL 4.1)"
@@ -674,7 +689,7 @@ impl super::Adapter {
         );
         private_caps.set(
             super::PrivateCapabilities::SHADER_BINDING_LAYOUT,
-            supports_compute,
+            explicit_bindings,
         );
         private_caps.set(
             super::PrivateCapabilities::SHADER_TEXTURE_SHADOW_LOD,
@@ -985,6 +1000,13 @@ impl super::Adapter {
         let downlevel_defaults = wgt::DownlevelLimits {};
         let max_samples = unsafe { gl.get_parameter_i32(glow::MAX_SAMPLES) };
 
+        // Loaders may return a pointer for a function the context lacks.
+        let core_multi_draw = full_ver.is_some_and(|version| version >= (4, 3));
+        let multi_draw_elements_indirect = multi_draw_elements_indirect.filter(|_| {
+            core_multi_draw
+                || full_ver.is_some() && extensions.contains("GL_ARB_multi_draw_indirect")
+        });
+
         // Drop the GL guard so we can move the context into AdapterShared
         // ( on Wasm the gl handle is just a ref so we tell clippy to allow
         // dropping the ref )
@@ -1004,6 +1026,7 @@ impl super::Adapter {
 
         Some(crate::ExposedAdapter {
             adapter: super::Adapter {
+                core_multi_draw: core_multi_draw && multi_draw_elements_indirect.is_some(),
                 shared: Arc::new(super::AdapterShared {
                     context,
                     private_caps,
@@ -1016,6 +1039,7 @@ impl super::Adapter {
                     program_cache: Default::default(),
                     es: es_ver.is_some(),
                     max_msaa_samples: max_samples,
+                    multi_draw_elements_indirect,
                 }),
             },
             info: Self::make_info(vendor, renderer, version),

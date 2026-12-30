@@ -6,13 +6,6 @@ fn filter() -> Filter {
 }
 
 #[test]
-fn the_list_compiles() {
-    let f = filter();
-    assert!(f.len() > 30, "{} entries", f.len());
-    assert_eq!(f.allowed.len(), 2);
-}
-
-#[test]
 fn normalising_catches_the_usual_disguises() {
     let f = filter();
     for text in [

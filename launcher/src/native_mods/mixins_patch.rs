@@ -153,6 +153,10 @@ fn build(rust: &Toolchain, dir: &Path, verbose: bool) -> Result<(), String> {
     rust.configure_cargo(&mut cmd);
     cmd.args(["install", "--locked", "--path"])
         .arg(top.join("crates/horizon-mixins-cli"))
+        // Not the source's own `target`: in Windows' ProgramData build folder its build scripts'
+        // paths pass 260 characters, and Windows can't start them.
+        .arg("--target-dir")
+        .arg(partial.join("t"))
         .arg("--root")
         .arg(dir);
     let built = run_verbose(cmd, "Building horizon-mixins", verbose, |_| {});

@@ -4,6 +4,48 @@ use horizon_mod_package::selection::{Argument, LaunchArguments};
 pub(crate) mod dedicated_arguments;
 pub(crate) mod runtime_environment;
 
+/// ios: the command line a host gave instead of the process's own (the iOS app, which starts the
+/// game from a button rather than as a process). Set once, before [`prepare`].
+static ARGS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+/// ios: use `args` (without the program name) as the game's command line.
+pub fn set_args(args: Vec<String>) {
+    let _ = ARGS.set(args);
+}
+
+/// ios: the game's command line without the program name: the host's, else the process's.
+pub fn args() -> Vec<std::ffi::OsString> {
+    ARGS.get().map_or_else(
+        || std::env::args_os().skip(1).collect(),
+        |args| args.iter().map(Into::into).collect(),
+    )
+}
+
+/// ios: shows a title, a message and one button over the game until the player taps it: `true` while
+/// it is up. The host's, since the game's own screens may be what failed.
+#[cfg(target_os = "ios")]
+pub type Notice = fn(title: &str, message: &str, button: &str) -> bool;
+#[cfg(target_os = "ios")]
+static NOTICE: std::sync::OnceLock<Notice> = std::sync::OnceLock::new();
+
+/// ios: how the host shows why loading failed. Set once, before [`prepare`].
+#[cfg(target_os = "ios")]
+pub fn set_notice(notice: Notice) {
+    let _ = NOTICE.set(notice);
+}
+
+/// ios: whether the player is still reading why loading failed.
+#[cfg(target_os = "ios")]
+pub(crate) fn failure_shown(error: &str) -> bool {
+    NOTICE.get().is_some_and(|notice| {
+        notice(
+            "Horizon",
+            error,
+            &horizon_client::lang::get("horizon.no_resources.quit"),
+        )
+    })
+}
+
 /// Validated startup state. No native hooks or workers may run before prepare returns.
 pub struct Startup {
     launch: LaunchArguments,
@@ -27,7 +69,7 @@ pub fn prepare() -> Startup {
     game::exit_if_supervisor_is_gone();
     let result: crate::Result<_> = (|| {
         let mut command = std::process::Command::new(std::env::current_exe()?);
-        command.args(std::env::args_os().skip(1));
+        command.args(args()); // ios: the host's command line
         let launch = LaunchArguments::for_command(&command)?;
         let options = game::Options::validate(launch.clone())?;
         Ok((launch, options))
@@ -39,6 +81,20 @@ pub fn prepare() -> Startup {
     let Some(options) = options else {
         std::process::exit(0);
     };
+    if launch
+        .rest
+        .iter()
+        .any(|arg| matches!(arg, Argument::Value(name, _) if name == "--agent-session"))
+    {
+        horizon_client::desktop::enter_agent_session();
+        if !launch
+            .rest
+            .iter()
+            .any(|arg| matches!(arg, Argument::Value(name, _) if matches!(name.as_str(), "--server" | "--quickPlayMultiplayer")))
+        {
+            horizon_client::skins::disable_downloads();
+        }
+    }
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     let capture = horizon_mod_package::holder::acquire(&launch);
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
@@ -140,6 +196,7 @@ pub fn start<G>(
     horizon_client::lang::install_crate_files(horizon_hooks::lang::engine::all());
     horizon_client::spans::startup::init(started);
     logging::set_game_home(launch.context.home.clone());
+    horizon_client::net::keep_releases_in(&launch.context.home);
     let is_convert = launch
         .rest
         .iter()
@@ -176,7 +233,7 @@ pub fn start<G>(
     // reporting about the machine (its energy saver, or a CPU held below full speed;
     // `horizon_system::power`, docs/graphics.md). A dedicated server has no window and no page,
     // so it doesn't start the thread.
-    if side == "client" {
+    if side == "client" && !horizon_client::desktop::agent_session() {
         horizon_system::power::start();
     }
     // Mods' startup bars and lines (`RegistrationContext::progress`), before they register.
@@ -493,6 +550,14 @@ pub(crate) fn install_client_hooks() {
             let reader = horizon_client_render::api_context::LoopReader(context);
             let context = reader.context();
             mod_api::dispatch_player_stays_on_ground_surface(&context, entity, staying);
+        },
+        powder_snow_walkable: |context, entity, pos, can_walk| {
+            if !mod_api::__private::listened(mod_api::HookId::PowderSnowWalkable) {
+                return;
+            }
+            let reader = horizon_client_render::api_context::LoopReader(context);
+            let context = reader.context();
+            mod_api::dispatch_powder_snow_walkable(&context, entity, pos, can_walk);
         },
         ender_entity_teleport: |context, entity, kind, from, target, cancel| {
             if !mod_api::__private::listened(mod_api::HookId::EnderEntityTeleport) {

@@ -125,7 +125,13 @@ impl Game<'_> {
         let fx = &self.screen_fx;
         let portal = fx.o_portal + partial * (fx.portal - fx.o_portal);
         let scale = self.screen_effect_scale();
-        let intensity = portal.max(self.nausea_blend(partial)) * (scale * scale);
+        let mut nausea = self.nausea_blend(partial);
+        if nausea > 0.0 && scale > 0.0 {
+            nausea = self
+                .ask_nausea_distortion(mod_api::NauseaDistortion::Spin, nausea)
+                .unwrap_or(0.0);
+        }
+        let intensity = portal.max(nausea) * (scale * scale);
         spinning_effect_matrix(intensity, fx.spinning_time + partial * fx.spinning_speed)
     }
     /// What `AbstractClientPlayer.getFieldOfViewModifier` reads.
@@ -289,32 +295,45 @@ impl Game<'_> {
             vanilla
         }
     }
-    /// View parameters for far-terrain 3D screen-space error planning
-    /// (`lod::LodView`). Passes the live zoomed field of view when
-    /// `lodZoomDetail` is enabled, otherwise `settings.fov`.
+    /// The render pose and projection used for far-terrain planning.
     pub(super) fn lod_view(
         &self,
-        camera: [f64; 3],
         surface_size: [u32; 2],
-    ) -> horizon_client::lod::LodView {
+    ) -> Option<([f64; 3], horizon_client::lod::LodView)> {
+        let player = self.player.as_ref()?;
+        let (camera, yaw, pitch) = if let Some(cam) = self.control_camera {
+            (
+                [cam.position.x, cam.position.y, cam.position.z],
+                cam.yaw,
+                cam.pitch,
+            )
+        } else if let Some((camera, yaw, pitch, _)) = self.locator_camera {
+            (camera, yaw, pitch)
+        } else {
+            let (yaw, pitch) = super::camera_angles(self.camera_type, self.yaw, self.pitch);
+            (
+                [player.position.x, player.position.y, player.position.z],
+                yaw,
+                pitch,
+            )
+        };
         let base_fov = self.settings.fov;
         let live_fov = if self.settings.extras.lod_zoom_detail {
             self.fov_degrees(1.0, camera)
         } else {
             base_fov
         };
-        let (yaw, pitch) = match self.control_camera {
-            Some(cam) => (cam.yaw, cam.pitch),
-            None => super::camera_angles(self.camera_type, self.yaw, self.pitch),
-        };
-        build_lod_view(
-            yaw,
-            pitch,
-            base_fov,
-            live_fov,
-            self.settings.extras.lod_zoom_detail,
-            surface_size,
-        )
+        Some((
+            camera,
+            build_lod_view(
+                yaw,
+                pitch,
+                base_fov,
+                live_fov,
+                self.settings.extras.lod_zoom_detail,
+                surface_size,
+            ),
+        ))
     }
     /// `Camera.calculateHudFov`: the first-person hand's field of view.
     pub(super) fn hud_fov_degrees(&self, partial: f32, camera: [f64; 3]) -> f32 {

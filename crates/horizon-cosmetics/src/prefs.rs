@@ -146,7 +146,7 @@ impl Prefs {
             Err(e) => return Err(e),
         };
         fs::create_dir_all(home)?;
-        fs::write(path, self.write_into(&text))
+        horizon_platform::settings_file::write(&path, &self.write_into(&text))
     }
 }
 
@@ -275,6 +275,33 @@ mod tests {
             })
             .collect();
         assert_eq!(seen, [Others::NameTags, Others::Hidden, Others::Shown]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_preferences_keeps_the_previous_file_readable() {
+        let home =
+            std::env::temp_dir().join(format!("cosmetics-prefs-save-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(&home).unwrap();
+        let path = home.join(FILE);
+        let before = "noAi:true\ncosmeticsMine:true\n";
+        fs::write(&path, before).unwrap();
+        let mut open = fs::File::open(&path).unwrap();
+
+        let prefs = Prefs {
+            mine: false,
+            ..Prefs::default()
+        };
+        prefs.save(&home).unwrap();
+        let mut old = String::new();
+        std::io::Read::read_to_string(&mut open, &mut old).unwrap();
+        assert_eq!(old, before);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "noAi:true\ncosmeticsMine:false\ncosmeticsHideFx:false\n"
+        );
+        let _ = fs::remove_dir_all(&home);
     }
 
     #[test]

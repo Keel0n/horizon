@@ -240,9 +240,6 @@ impl Game<'_> {
         let back = self.dim;
         self.enter_level(dim)?;
         let save = std::sync::Arc::clone(&self.save);
-        // Discarded without a save and reopened from a new seed: its failed
-        // entity reads go with the level.
-        self.save.clear_failed_entity_reads();
         // A border changed since the last save lives only in memory, and the border is kept.
         self.save_border();
         let chunks: Vec<_> = self.world.chunks.values().cloned().collect();

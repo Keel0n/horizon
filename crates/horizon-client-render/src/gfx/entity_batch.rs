@@ -93,6 +93,27 @@ pub fn collect_dynamic_texture_runs(
     out.push((handle, start..quads.len() as u32));
 }
 
+/// Append the posed copies in the same coordinate system as the CPU
+/// runs. They can follow a gap of other materials and outlines.
+pub(super) fn append_cutout_runs(
+    out: &mut Vec<(u32, std::ops::Range<u32>)>,
+    start: u32,
+    cutouts: &[(u32, super::entity_skin::SkinJob)],
+) {
+    for &(handle, ref job) in cutouts {
+        let first = start + job.dst / 4;
+        let end = first + job.count / 4;
+        if let Some((last, range)) = out.last_mut()
+            && *last == handle
+            && range.end == first
+        {
+            range.end = end;
+        } else {
+            out.push((handle, first..end));
+        }
+    }
+}
+
 /// Coalesces consecutive hand quads into `(Option<dynamic_handle>, quad_range)` runs when at
 /// least one quad samples a standalone dynamic GPU texture; leaves `out` empty otherwise.
 pub fn collect_hand_dynamic_runs(
@@ -124,6 +145,8 @@ pub fn collect_hand_dynamic_runs(
 
 /// Shared renderer resources passed into [`EntityDynamicTextures::prepare`].
 pub(super) struct EntityDynamicContext<'a> {
+    pub cutouts: &'a [(u32, super::entity_skin::SkinJob)],
+    pub cutout_start: u32,
     pub device: &'a wgpu::Device,
     pub entity_bindings: &'a wgpu::BindGroupLayout,
     pub globals: &'a wgpu::Buffer,
@@ -205,7 +228,7 @@ impl EntityDynamicTextures {
         self.hand_groups
             .retain(|handle, (revision, _)| store.revision(*handle) == Some(*revision));
         collect_hand_dynamic_runs(hand.as_chunks::<4>().0, &mut self.hand_runs);
-        let has_world = opaque_quads > 0 || translucent_quads > 0;
+        let has_world = opaque_quads > 0 || translucent_quads > 0 || !ctx.cutouts.is_empty();
         let has_hand = !self.hand_runs.is_empty();
         if !has_world && !has_hand {
             return;
@@ -223,6 +246,7 @@ impl EntityDynamicTextures {
                     &mut self.translucent_runs,
                 );
             }
+            append_cutout_runs(&mut self.opaque_runs, ctx.cutout_start, ctx.cutouts);
         }
         let make_group = |globals: &wgpu::Buffer,
                           view: &wgpu::TextureView,
@@ -474,7 +498,7 @@ pub(super) struct ParticleRoom<'a> {
 }
 
 #[inline]
-fn quad_distance_sq(q: &[Vertex; 4]) -> f32 {
+pub(super) fn quad_distance_sq(q: &[Vertex; 4]) -> f32 {
     let dx = (q[0].pos[0] + q[2].pos[0]) * 0.5;
     let dy = (q[0].pos[1] + q[2].pos[1]) * 0.5;
     let dz = (q[0].pos[2] + q[2].pos[2]) * 0.5;
@@ -782,6 +806,30 @@ impl EntityBatch {
         self.oit = oit;
         self.tag_kinds(&counts);
         counts.map(|count| count as u32)
+    }
+
+    /// Keep a common UV origin for each cutout held-item quad in the upload copy. The low
+    /// two light bytes are still sky and block. `vs_entity` uses the other two to interpolate
+    /// small offsets from the origin instead of coordinates thousands of texels into the atlas.
+    pub(super) fn set_hand_uv_origins(&mut self, made_hand_start: usize) {
+        // Above SIGN_OFFSET. Native terrain uses the entire high half for its layer,
+        // so this flag is only valid on the two cutout item overlays.
+        const HAND_UV_ORIGIN: u32 = 1 << 31;
+        for range in [self.hand.clone(), made_hand_start..self.combined.len()] {
+            for quad in self.combined[range].as_chunks_mut::<4>().0 {
+                if quad[0].normal != crate::mesher::CULL_BACK
+                    || !matches!(quad[0].layer & 0xffff, 0 | 7)
+                    || quad.iter().any(|v| v.light >> 16 != 0)
+                {
+                    continue;
+                }
+                let [u, v] = quad[0].uv.map(|x| u32::from((x * 256.0) as u8));
+                for vertex in quad {
+                    vertex.layer |= HAND_UV_ORIGIN;
+                    vertex.light |= (u << 16) | (v << 24);
+                }
+            }
+        }
     }
 
     /// After `update`: the hand's quads take its kind, for the entity stage that lights them, and

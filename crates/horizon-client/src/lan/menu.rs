@@ -1796,7 +1796,7 @@ pub(crate) mod tests {
 
         test_hooks::install();
         let context = test_hooks::answering("max_stack_size", "16");
-        let rules = ItemRules(Items::for_tests(Default::default()));
+        let rules = bare_rules();
         let mut chest = [None];
         let mut guest = guest();
         let mut view = test_view(&mut guest, Some(&mut chest), &context);
@@ -2929,7 +2929,7 @@ pub(crate) mod tests {
     /// goes to the hotbar.
     #[test]
     fn inventory_quick_move_equips_an_off_hand_item() {
-        let rules = ItemRules(Items::for_tests(Default::default()));
+        let rules = bare_rules();
         let mut g = guest();
         let mut drag = None;
         let context = crate::test_resources::loop_context(LoopSide::Server);
@@ -3223,7 +3223,7 @@ pub(crate) mod tests {
     /// hand, the stack fills the main inventory before the hotbar.
     #[test]
     fn inventory_quick_move_wears_armor_from_the_off_hand() {
-        let rules = ItemRules(Items::for_tests(Default::default()));
+        let rules = bare_rules();
         let mut g = guest();
         let mut drag = None;
         let context = crate::test_resources::loop_context(LoopSide::Server);
@@ -3261,7 +3261,7 @@ pub(crate) mod tests {
     /// stack where it is.
     #[test]
     fn container_override_caps_guest_pickup_and_shift_click() {
-        let rules = ItemRules(Items::for_tests(Default::default()));
+        let rules = bare_rules();
         let mut g = guest();
         let mut chest = vec![None; 3];
         let context = crate::test_resources::loop_context(
@@ -3341,7 +3341,7 @@ pub(crate) mod tests {
     /// drop nothing from the cursor. The other modes are not buttons' business.
     #[test]
     fn guest_clicks_with_a_button_other_than_0_or_1_move_nothing() {
-        let rules = ItemRules(Items::for_tests(Default::default()));
+        let rules = bare_rules();
         let mut g = guest();
         let mut drag = None;
         let context = crate::test_resources::loop_context(LoopSide::Server);

@@ -164,7 +164,7 @@ fn can_defend(m: &mut Mob, w: &MobWorld, who: Who) -> bool {
             let Some(p) = w.selected_player() else {
                 return false;
             };
-            let visibility = w.player_visibility(p, m.id, p.visibility_percent(m.species()));
+            let visibility = w.player_visibility(p, m.id, p.visibility_percent(&m.kind.id));
             let scaled = (range * visibility).max(2.0);
             m.distance_sqr(t.position) <= scaled * scaled
         }
@@ -419,7 +419,7 @@ impl Consumption {
         &self,
         m: &mut Mob,
         expected: Vec3,
-        remainder: Option<std::sync::Arc<str>>,
+        remainder: Option<crate::items::ItemStack>,
     ) -> bool {
         if !self.same_item_use(m) || m.position != expected {
             return false;
@@ -431,7 +431,7 @@ impl Consumption {
             // LivingEntity.handleExtraItemsCreatedOnUse is empty for a fox:
             // an additional use remainder is discarded while food remains.
         } else {
-            m.extra.set_main_hand(remainder);
+            m.extra.set_main_hand_stack(remainder);
         }
         m.extra.ints[TICKS_SINCE_EATEN] = 0;
         true
@@ -482,8 +482,7 @@ pub fn apply_consumption(
         w.items
             .and_then(|items| items.items.get(&decision.stack.item))
             .and_then(|info| info.use_remainder.clone()),
-    )
-    .map(Into::into);
+    );
     let position = m.position;
     decision.finish(m, position, remainder)
 }
@@ -898,9 +897,8 @@ fn alertable(m: &Mob, w: &MobWorld) -> bool {
             && !p.sneaking
             && (p.position.y - y).abs() <= 6.0
             && {
-                let range = (12.0
-                    * w.player_visibility(p, m.id, p.visibility_percent(m.species())))
-                .max(2.0);
+                let range = (12.0 * w.player_visibility(p, m.id, p.visibility_percent(&m.kind.id)))
+                    .max(2.0);
                 m.distance_sqr(p.position) <= range * range
             }
     })
@@ -2316,7 +2314,6 @@ mod consume_tests {
     #[ignore = "daily"]
     fn a_sheltered_fox_never_sleeps_in_a_fixed_time_dimension() {
         use crate::mobs::sensor_scan_tests::kind;
-        use crate::mobs::world::with_built_test_world;
         use std::sync::Arc;
         let shade =
             |world: &mut crate::world::World, registry: &horizon_world::registry::BlockRegistry| {

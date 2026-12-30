@@ -417,3 +417,44 @@ fn standing_on_a_baby_happy_ghast_is_kicked_for_floating() {
         assert!(play(&mut hub, ctx, 200, hover).is_some());
     });
 }
+
+#[test]
+fn a_guest_a_mod_holds_up_is_not_kicked_until_it_lets_go() {
+    // Hovering where the server knows of nothing to stand on: a mod's platform.
+    in_air(|ctx| {
+        let mut hub = standing(false, vec![]);
+        on_top_of(&mut hub, [0.5, 68.0, 0.5]);
+        let conn = hub.guests[0].conn;
+        for _ in 0..200 {
+            assert!(hub.hold_up(conn));
+            assert_eq!(play(&mut hub, ctx, 1, hover), None);
+            assert!(!hub.guests[0].client_is_floating);
+        }
+        // Standing still, its client sends no moves.
+        for _ in 0..200 {
+            assert!(hub.hold_up(conn));
+            assert_eq!(silent(&mut hub, ctx, 1), None);
+        }
+        // Let go, it floats: vanilla's kick after its 80 ticks, no sooner.
+        let at = hub.ticks;
+        let kicked = silent(&mut hub, ctx, 200).expect("kicked for floating");
+        assert!(kicked - at > 80, "{}", kicked - at);
+    });
+    assert!(!hub_with_a_guest().0.hold_up(99), "no such guest");
+}
+
+#[test]
+fn holding_up_a_guest_that_already_floats_starts_its_flying_ticks_again() {
+    in_air(|ctx| {
+        let mut hub = standing(false, vec![]);
+        on_top_of(&mut hub, [0.5, 68.0, 0.5]);
+        assert_eq!(play(&mut hub, ctx, 70, hover), None);
+        assert!(hub.guests[0].client_is_floating);
+        // It says nothing more: only the hold can end the floating of its last move.
+        assert!(hub.hold_up(hub.guests[0].conn));
+        assert_eq!(silent(&mut hub, ctx, 1), None);
+        assert_eq!(hub.guests[0].above_ground_ticks, 0);
+        assert_eq!(silent(&mut hub, ctx, 70), None);
+        assert!(silent(&mut hub, ctx, 30).is_some());
+    });
+}

@@ -226,10 +226,11 @@ const WORKERS: &[&str] = &[
 
 /// What a call of `method` is to the runtime, for its limits and its wait. A method given the
 /// worldgen context (`alter_ground`, a worldgen Part method) runs on the worldgen workers too.
+/// Registry readers decode the whole table at registration seal, without a Host or context.
 pub(super) fn call_class(types: &ty::Types<'_>, method: &Method) -> &'static str {
     if WORKERS.contains(&method.owner) || takes(types, method, &["WorldgenHost"]) {
         "super::Call::Worker"
-    } else if takes(types, method, LOAD_CONTEXTS) {
+    } else if method.owner == "ModRegistrySink" || takes(types, method, LOAD_CONTEXTS) {
         "super::Call::Load"
     } else {
         "super::Call::Hook"
@@ -481,7 +482,12 @@ pub(super) fn surface_with_index<'a>(
         for (module, via, function) in &members {
             let name = function.sig.ident.to_string();
             let subscription = SUBSCRIBED.iter().any(|(o, n)| o == owner && *n == name);
-            if (hidden(&function.attrs) && !subscription) || computed_in_mod(owner, &name) {
+            // A hidden game call crosses too: the API's own functions make it
+            // (`RegistryEntry::as_block_key`).
+            let game_call = function.attrs.iter().any(|a| a.path().is_ident("access"));
+            if (hidden(&function.attrs) && !subscription && !game_call)
+                || computed_in_mod(owner, &name)
+            {
                 continue;
             }
             let native_only = not_on_wasm(&function.attrs);

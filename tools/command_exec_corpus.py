@@ -510,6 +510,7 @@ def player_state():
         cmd('/enchant @s minecraft:efficiency 3'),
         cmd('/enchant @s minecraft:sharpness'),
         cmd('/enchant @s minecraft:efficiency 9'),
+        cmd('/enchant @e[tag=absent_target] minecraft:protection 7'),
         cmd('/item replace entity @s armor.head with minecraft:golden_helmet'),
         cmd('/clear @s minecraft:golden_helmet 0'),
         cmd('/item modify entity @s weapon.mainhand {type:"minecraft:set_count",count:1}'),
@@ -593,6 +594,19 @@ def world_blocks():
         cmd('/clone 0 205 0 4 207 4 6 205 6 masked'),
         cmd('/execute if blocks 0 205 0 4 207 4 6 205 6 all'),
         cmd('/data get block 9 206 9 CustomName'),
+        cmd('/setblock 3 206 3 minecraft:air'),
+        # Block entity NumericTag accessors: is_waxed (getBooleanOr -> byteValue)
+        # and spawner Delay (getShortOr -> shortValue) saturate floats; frozen
+        # ticks keep spawner Delay from counting down before it is read.
+        cmd('/setblock 3 206 3 minecraft:oak_sign'),
+        cmd('/data merge block 3 206 3 {is_waxed:256.0d}'),
+        cmd('/data get block 3 206 3 is_waxed'),
+        cmd('/setblock 3 206 3 minecraft:air'),
+        *setup('/tick freeze'),
+        cmd('/setblock 3 206 3 minecraft:spawner'),
+        cmd('/data merge block 3 206 3 {Delay:40000.0d}'),
+        cmd('/data get block 3 206 3 Delay'),
+        *setup('/tick unfreeze'),
         cmd('/setblock 3 206 3 minecraft:air'),
         # A container keeps its loot table and seed until its items change
         # (RandomizableContainer.tryLoadLootTable / trySaveLootTable).
@@ -2913,6 +2927,23 @@ def world_misc():
         cmd('/summon minecraft:arrow 16.5 230 12.5 {NoGravity:1b,inGround:1b,Motion:[0.0d,0.0d,0.0d],Tags:[\"rotarrow\"]}'),
         cmd('/rotate @e[type=minecraft:arrow,tag=rotarrow,limit=1] 90 -45'),
         cmd('/data get entity @e[type=minecraft:arrow,tag=rotarrow,limit=1] Rotation'),
+        # A relative angle rounds through the entity's own rotation (#28275).
+        *[op for own, turn in (('-135 0', '~-52.774 ~-98.423'), ('-135 0', '~-46.935 ~43.907'), ('33.3 12.7', '~-253.083 ~-57.935'))
+          for kind, tag in (('pig', 'rotpig'), ('armor_stand', 'rotstand'), ('item', 'rotitem'),
+                            ('experience_orb', 'rotororb'), ('arrow', 'rotarrow'))
+          for op in (cmd(f'/rotate @e[type=minecraft:{kind},tag={tag},limit=1] {own}'),
+                     cmd(f'/execute rotated 0 0 run rotate @e[type=minecraft:{kind},tag={tag},limit=1] {turn}'),
+                     cmd(f'/data get entity @e[type=minecraft:{kind},tag={tag},limit=1] Rotation'))],
+        # An absolute yaw with a relative pitch, from a source that looks up or down itself.
+        cmd('/rotate @e[type=minecraft:armor_stand,tag=rotstand,limit=1] 33.3 -88.8'),
+        cmd('/execute rotated 5 17.9 run rotate @e[type=minecraft:armor_stand,tag=rotstand,limit=1] 41.7 ~-9.41'),
+        cmd('/data get entity @e[type=minecraft:armor_stand,tag=rotstand,limit=1] Rotation'),
+        # `/execute at` takes the rotation of an item, an orb and a projectile too.
+        *[op for kind, tag in (('item', 'rotitem'), ('experience_orb', 'rotororb'), ('arrow', 'rotarrow'))
+          for op in (cmd(f'/rotate @e[type=minecraft:{kind},tag={tag},limit=1] 90 -45'),
+                     cmd(f'/execute at @e[type=minecraft:{kind},tag={tag},limit=1] run summon minecraft:marker ^ ^ ^2 {{Tags:["rotat"]}}'),
+                     cmd('/data get entity @e[type=minecraft:marker,tag=rotat,limit=1] Pos'),
+                     cmd('/kill @e[type=minecraft:marker,tag=rotat]'))],
         # /rotate on the remaining kinds turns the slot each save reads Rotation from.
         cmd('/summon minecraft:tnt 18.5 230 12.5 {NoGravity:1b,Fuse:10000,Tags:["rottnt"]}'),
         cmd('/rotate @e[type=minecraft:tnt,tag=rottnt,limit=1] 90 -45'),
@@ -3071,6 +3102,20 @@ def advancement_reward_fixtures(group_names):
         fixtures.update({'h24861:worn': sword({'minecraft:damage': {'damage': 5}}),
                          'h24861:sharp': sword({'minecraft:enchantments': [{'enchantments': 'minecraft:sharpness'}]}),
                          'h24861:smite': sword({'minecraft:enchantments': [{'enchantments': 'minecraft:smite'}]})})
+        for name, remaining in [('worn', 95), ('new', 100)]:
+            damage = {'minecraft:damage': {'damage': 5, 'durability': remaining}}
+            fixtures[f'h28906:{name}'] = sword(damage)
+            nested = {'items': 'minecraft:iron_sword', 'predicates': damage}
+            box = {'items': 'minecraft:shulker_box', 'predicates': {
+                'minecraft:container': {'items': {'contains': [nested]}}}}
+            fixtures[f'h28906:box_{name}'] = {'criteria': {'held': {
+                'trigger': 'minecraft:inventory_changed', 'conditions': {'items': [box]}}}}
+        for name, potion in [('short', 'swiftness'), ('full', 'minecraft:swiftness'), ('wrong', 'poison')]:
+            nested = {'items': 'minecraft:potion', 'components': {'minecraft:potion_contents': potion}}
+            box = {'items': 'minecraft:shulker_box', 'predicates': {
+                'minecraft:container': {'items': {'contains': [nested]}}}}
+            fixtures[f'h28906:potion_{name}'] = {'criteria': {'held': {
+                'trigger': 'minecraft:inventory_changed', 'conditions': {'items': [box]}}}}
         fixtures['h12904:both'] = {'criteria': {'held': {'trigger': 'minecraft:inventory_changed',
             'conditions': {'items': [{'items': 'minecraft:iron_sword'}, {'items': 'minecraft:stone'}]}}}}
         fixtures['h12904:helmet'] = {'criteria': {'held': {'trigger': 'minecraft:inventory_changed',
@@ -3079,6 +3124,25 @@ def advancement_reward_fixtures(group_names):
         fixtures.update({f'h295:{name}': {'criteria': {'crafted': {
                              'trigger': 'minecraft:crafter_recipe_crafted', 'conditions': {'recipes': recipe}}}}
                          for name, recipe in [('custom_crafted', 'parity:aaa_star'), ('wrong_recipe', 'parity:zzz_star')]})
+        # `ingredients` take a stack each, from the grid before the craft uses it up (#28909).
+        fixtures.update({f'h28909:{name}': {'criteria': {'crafted': {
+                             'trigger': 'minecraft:crafter_recipe_crafted', 'conditions': {
+                                 'recipes': 'parity:aaa_star',
+                                 'ingredients': [{'items': 'minecraft:' + item, 'count': 1} for item in items]}}}}
+                         for name, items in [('both', ['blue_dye', 'gunpowder']), ('absent', ['diamond']),
+                                             ('twice', ['gunpowder', 'gunpowder'])]})
+    if 'advancement player conditions' in group_names:
+        def entity_test(predicate):
+            return {'type': 'minecraft:entity_properties', 'entity': 'this', 'predicate': predicate}
+        for trigger in ('placed_block', 'item_used_on_block', 'recipe_unlocked'):
+            for kind in ('player', 'pig'):
+                conditions = {'player': entity_test({'minecraft:entity_type': 'minecraft:' + kind})}
+                if trigger == 'recipe_unlocked':
+                    conditions['recipes'] = ['minecraft:stick'] if kind == 'player' else 'minecraft:stick'
+                else:
+                    conditions['location'] = entity_test({'minecraft:distance': {'horizontal': {'min': 1.9}}})
+                fixtures[f'h28916:{trigger}_{kind}'] = {'criteria': {'event': {
+                    'trigger': 'minecraft:' + trigger, 'conditions': conditions}}}
     if 'advancement reward functions' in group_names:
         def advancement(function=None):
             value = {'criteria': {'never': {'trigger': 'minecraft:impossible'}}}
@@ -3628,6 +3692,15 @@ def end_clock_commands():
             # End pause/rate operations must leave the Overworld state alone.
             cmd('/time pause'), cmd('/time pause'), cmd('/time resume'),
             cmd('/time rate 2'), cmd('/time rate 2'), cmd('/time rate 1'),
+            # The shipped early_game timeline does not repeat. queryTimelineTicks
+            # prints all its ticks, but wraps the command result modulo Integer.MAX_VALUE.
+            cmd('/time of minecraft:overworld set 2147483647t', expect_result=2147483647),
+            cmd('/time of minecraft:overworld query minecraft:early_game', expect_result=0),
+            cmd('/time of minecraft:overworld add 1t', expect_result=1),
+            cmd('/time of minecraft:overworld query minecraft:early_game', expect_result=1),
+            cmd('/time of minecraft:overworld query minecraft:day', expect_result=11648),
+            cmd('/time of minecraft:overworld query minecraft:day repetition', expect_result=89478),
+            cmd('/time of minecraft:overworld set 30000', expect_result=30000),
             cmd('/time set day'), cmd('/time query minecraft:day'),
             *setup('/execute store result score elapsed audit_time run time query gametime',
                    '/scoreboard players operation elapsed audit_time -= before audit_time'),
@@ -4741,6 +4814,9 @@ def marker_data_mutation():
     ops += setup('/kill @e[type=minecraft:pig]')
     ops += [cmd('/summon pig 10.5 200 10.5 {UUID:[I;0,0,0,2],NoAI:1b,NoGravity:1b}', expect_result=1)]
     ops += names(pig)
+    # An empty final selector changes nothing. The same selector as a parent is a path error.
+    ops += [cmd(f'/data modify entity {pig} fz.a[0] prepend value [I;1,2]'),
+            cmd(f'/data modify entity {pig} fz.a[0].b prepend value [I;1,2]')]
     ops += stored(f'data modify entity {pig} Pos set value [10.25d,201d,11.75d]', 1)
     ops += stored(f'data get entity {pig} Pos', 3)
     ops += [cmd('/execute if entity @e[type=pig]', expect_result=1),
@@ -6013,6 +6089,11 @@ def numeric_array_edits(include_storage_side_effects=False):
             if value != '"bad"' or include_storage_side_effects:
                 modify(initial, f'value[] set value {value}', 0 if value == '"bad"' else 2)
         modify(initial, 'value[0] set value 1.0f')
+        if kind == 'B':
+            # ByteArrayTag.setTag uses NumericTag.byteValue: floats saturate into
+            # [-128, 127] while integral tags keep their low byte (258 -> 2).
+            for value in ('256.0d', '-300.5f', '258'):
+                modify(initial, f'value[0] set value {value}', 1)
         modify(initial, 'value[] set value 1', 1 if kind == 'I' else 2)
         # AllElementsNode's empty collection branch returns 1 even on rejection.
         modify(empty, 'value[] set value "bad"')
@@ -6689,6 +6770,14 @@ def structured_item_slots():
     ops += [cmd('/item fill entity @e[tag=h247,sort=nearest] ' + feet + ' with iron_boots')]
     for i in (1, 2):
         ops += [cmd(f'/execute if items entity 000000f7-0000-0000-0000-{i:012x} armor.feet iron_boots')]
+    # Every limit counts on its own, and one inside a filter counts before the filter.
+    one = '{type:"minecraft:limit_slots",limit:1,slot_source:' + all_slots + '}'
+    after = '{type:"minecraft:filtered",item_filter:{items:"minecraft:apple"},slot_source:' + limit + '}'
+    ops += clear() + [cmd('/item fill block 4 200 4 [' + one + ',' + limit + '] with gold_ingot')] + state()
+    ops += clear() + setup('/item replace block 4 200 4 container.1 with apple',
+                           '/item replace block 4 200 4 container.2 with apple')
+    ops += [cmd('/item fill block 4 200 4 ' + after + ' with emerald')] + state()
+    ops += [cmd('/item modify block 4 200 4 ' + after + ' {type:"minecraft:set_count",count:3}')] + state()
     # Named controls and composition boundaries; all expected replies come
     # from the same fresh official server, including rejection callbacks.
     ops += clear() + [cmd('/item fill block 4 200 4 container.3 with apple'),
@@ -7262,7 +7351,8 @@ def crafting_recipe_priority(world=True):
     if world:
         # Open-air ejection exercises the existing trigger route, independently
         # of insertion into a chest. The wrong recipe is a negative control.
-        for advancement in ['h295:custom_crafted', 'h295:wrong_recipe']:
+        for advancement in ['h295:custom_crafted', 'h295:wrong_recipe', 'h28909:both', 'h28909:absent',
+                            'h28909:twice']:
             ops += [cmd('/advancement grant @s only ' + advancement, expect_result=1),
                     cmd('/advancement revoke @s only ' + advancement, expect_result=1),
                     cmd('/execute unless entity @s[advancements={' + advancement + '=true}]', expect_result=1)]
@@ -7285,7 +7375,10 @@ def crafting_recipe_priority(world=True):
                 cmd('/execute unless data block 4 200 4 Items[]', expect_result=1),
                 cmd('/execute if entity @e[type=item,nbt={Item:{id:"minecraft:diamond",count:1}}]', expect_result=1),
                 cmd('/execute if entity @s[advancements={h295:custom_crafted=true}]', expect_result=1),
-                cmd('/execute unless entity @s[advancements={h295:wrong_recipe=true}]', expect_result=1)]
+                cmd('/execute unless entity @s[advancements={h295:wrong_recipe=true}]', expect_result=1),
+                cmd('/execute if entity @s[advancements={h28909:both=true}]', expect_result=1),
+                cmd('/execute unless entity @s[advancements={h28909:absent=true}]', expect_result=1),
+                cmd('/execute unless entity @s[advancements={h28909:twice=true}]', expect_result=1)]
         ops += setup('/execute store result score elapsed recipe_order run time query gametime',
                      '/scoreboard players operation elapsed recipe_order -= start recipe_order')
         ops += [cmd('/scoreboard players get elapsed recipe_order', expect_result=10)]
@@ -7365,6 +7458,22 @@ def inventory_changed_components():
             granted('h24861:worn', False), granted('h12904:both', True),
             cmd('/item replace entity @s hotbar.3 with iron_sword[damage=5]'), {'op': 'tick', 'n': 2},
             granted('h24861:worn', True)]
+    # The same worn sword in a player slot and in a box. Both predicates agree on damage,
+    # only one agrees on durability (#28906).
+    for name in ('worn', 'new', 'box_worn', 'box_new'):
+        ops += setup('/advancement revoke @s only h28906:' + name)
+    ops += [cmd('/item replace entity @s hotbar.4 with iron_sword[max_damage=100,damage=5]', expect_result=1),
+            {'op': 'tick', 'n': 2}, granted('h28906:worn', True), granted('h28906:new', False),
+            cmd('/item replace entity @s hotbar.5 with shulker_box[container=[{slot:0,item:{id:"minecraft:iron_sword",'
+                'count:1,components:{"minecraft:max_damage":100,"minecraft:damage":5}}}]]', expect_result=1),
+            {'op': 'tick', 'n': 2}, granted('h28906:box_worn', True), granted('h28906:box_new', False)]
+    # The potion inside the box uses the compound form. Both spellings of its ID must match.
+    for name in ('short', 'full', 'wrong'):
+        ops += setup('/advancement revoke @s only h28906:potion_' + name)
+    ops += [cmd('/item replace entity @s hotbar.5 with shulker_box[container=[{slot:0,item:{id:"minecraft:potion",'
+                'count:1,components:{"minecraft:potion_contents":{potion:"minecraft:swiftness"}}}}]]', expect_result=1),
+            {'op': 'tick', 'n': 2}, granted('h28906:potion_short', True), granted('h28906:potion_full', True),
+            granted('h28906:potion_wrong', False)]
     # A chest has no armor or offhand slots. The next player menu broadcast
     # sees both changes against the equipment held before opening the chest.
     ops += setup('/setblock 8 229 8 stone', '/tp @s 8.5 230 8.5 0 0', '/setblock 10 230 8 chest',
@@ -7378,6 +7487,25 @@ def inventory_changed_components():
             granted('h12904:helmet', True), granted('h24861:smite', True)]
     ops += setup('/setblock 10 230 8 air', '/setblock 8 229 8 air')
     return ops + setup('/clear @s')
+
+
+def advancement_player_conditions():
+    """Both the placed block and the clicked campfire are two blocks from the player (#28916)."""
+    ops = setup('/gamemode creative', '/clear @s', '/fill 8 229 8 10 229 8 stone',
+                '/setblock 10 230 8 air', '/tp @s 8.5 230 8.5 0 0', '/recipe take @s minecraft:stick')
+    for trigger in ('recipe_unlocked', 'placed_block', 'item_used_on_block'):
+        for kind in ('player', 'pig'):
+            ops += setup(f'/advancement revoke @s only h28916:{trigger}_{kind}')
+        if trigger == 'recipe_unlocked':
+            ops += [cmd('/recipe give @s minecraft:stick', expect_result=1)]
+        else:
+            place = trigger == 'placed_block'
+            ops += setup('/item replace entity @s weapon.mainhand with ' + ('campfire' if place else 'beef'))
+            ops += [{'op': 'use_block', 'pos': [10, 229 if place else 230, 8], 'face': 1},
+                    cmd('/execute if block 10 230 8 campfire', expect_result=1)]
+        for kind, sign in [('player', 'if'), ('pig', 'unless')]:
+            ops += [cmd(f'/execute {sign} entity @s[advancements={{h28916:{trigger}_{kind}=true}}]', expect_result=1)]
+    return ops + setup('/clear @s', '/fill 8 229 8 10 230 8 air', '/recipe take @s minecraft:stick')
 
 
 def advancement_reward_functions():
@@ -9441,6 +9569,7 @@ def groups():
         ('mob team command names', mob_team_command_names()),
         ('bell server glow', bell_server_glow()),
         ('advancement reward functions', advancement_reward_functions()),
+        ('advancement player conditions', advancement_player_conditions()),
         ('projectile nbt predicates', projectile_nbt_predicates()),
         ('inventory changed components', inventory_changed_components()),
         ('named weather predicates', named_weather_predicates()),

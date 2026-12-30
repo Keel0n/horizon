@@ -233,12 +233,13 @@ mod tests {
             assert!(horizon_client::mobs::equine::controlled(mob(game, horse)));
             tick(game, 1);
             assert!(
-                mob(game, horse).ai.zza > 0.5,
-                "the rider's input lands while it eats: {}",
-                mob(game, horse).ai.zza
+                mob(game, horse).velocity.z > 0.0,
+                "the rider's input lands while it eats: {:?}",
+                mob(game, horse).velocity
             );
             assert_eq!(horse.set_ai_paused(game, true), Ok(()));
             let m = mob_mut(game, horse);
+            m.velocity = Vec3::ZERO;
             m.ai.xxa = 0.7;
             m.ai.zza = 0.8;
             m.ai.jumping = true;
@@ -252,7 +253,7 @@ mod tests {
             assert_eq!(horse.set_ai_paused(game, false), Ok(()));
             tick(game, 1);
             assert!(
-                mob(game, horse).ai.zza > 0.5,
+                mob(game, horse).velocity.z > 0.0,
                 "resumed: the rider steers it again"
             );
         });

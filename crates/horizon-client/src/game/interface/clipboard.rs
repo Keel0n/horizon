@@ -38,10 +38,17 @@ impl Game<'_> {
         if event.state != ElementState::Pressed {
             return None;
         }
+        self.held_shortcut(clipboard::shortcut_letter(
+            &event.logical_key,
+            event.physical_key,
+        ))
+    }
+    /// The edit shortcut `letter` makes with the modifiers held now.
+    pub(super) fn held_shortcut(&self, letter: Option<char>) -> Option<EditShortcut> {
         let m = self.modifiers;
         let held = |keys: [KeyCode; 2]| keys.iter().any(|k| self.physical_keys.contains(k));
         clipboard::edit_shortcut(
-            clipboard::shortcut_letter(&event.logical_key, event.physical_key),
+            letter,
             self.has_control_down_with_quirk(),
             m.shift_key() || held([KeyCode::ShiftLeft, KeyCode::ShiftRight]),
             m.alt_key() || held([KeyCode::AltLeft, KeyCode::AltRight]),
@@ -178,6 +185,7 @@ pub(super) const CREATIVE_SEARCH_CHARS: usize = 50;
 
 #[cfg(test)]
 mod tests {
+    use crate::game::event_loop::NoEventLoop;
     use mod_api::{
         ClientHost, ClientTickPreEvent, Flow, Hooks, ModEntry, MouseButtonPreEvent,
         RenderGuiPreEvent,
@@ -196,12 +204,6 @@ mod tests {
         }
     }
     struct Mod(Reads);
-    /// A step of an event loop that is never asked to stop.
-    struct NoEventLoop;
-    impl crate::game::event_loop::EventLoopCtl for NoEventLoop {
-        fn exit(&self) {}
-        fn set_control_flow(&self, _: winit::event_loop::ControlFlow) {}
-    }
     #[mod_api::__subscriptions]
     impl Hooks for Mod {
         fn client_tick_pre(&self, host: &mut dyn ClientHost, _: &mut ClientTickPreEvent) {

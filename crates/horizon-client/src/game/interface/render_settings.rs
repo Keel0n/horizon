@@ -1,6 +1,7 @@
 //! The renderer and its settings: building it for the window, applying the video settings and a
 //! shader pack's translucent layers, and the far terrain (LOD) distances.
 use super::*;
+use horizon_client::text::{self, Text};
 
 #[derive(Default)]
 pub(super) struct FrameAttempt<K = FrameKey>(Option<K>);
@@ -23,9 +24,20 @@ impl<K: PartialEq> FrameAttempt<K> {
 }
 
 impl Game<'_> {
-    pub(super) fn renderer_for(
+    /// The window (including a hidden one) or the size of the agent's virtual framebuffer.
+    pub(super) fn render_target(&self) -> Option<horizon_client::gfx::RendererWindow<'static>> {
+        if self.options.agent_rendered() {
+            Some(horizon_client::gfx::RendererWindow::windowless(
+                self.options.window_size,
+            ))
+        } else {
+            self.window.clone().map(Into::into)
+        }
+    }
+
+    pub(super) fn renderer_for<'a>(
         &self,
-        window: Arc<Window>,
+        window: impl Into<horizon_client::gfx::RendererWindow<'a>>,
         pack: &PackResources,
         gui: &UiResources,
     ) -> Result<Renderer> {
@@ -87,6 +99,7 @@ impl Game<'_> {
                 shader_packs::dev_pack().is_some(),
             );
             let available = self.native_shaders.resolved_exists()
+                && !self.native_shaders.switched_off()
                 && path.file_name().is_none_or(|f| {
                     !shader_packs::active_pack(&f.to_string_lossy(), &self.settings.mods).is_empty()
                 });
@@ -122,6 +135,8 @@ impl Game<'_> {
         {
             return;
         }
+        // A pack picked before this one makes room for the new renderer.
+        self.follow_pick();
         if let Err(e) = self.rebuild_renderer() {
             log::warn!("Horizon: the renderer for the new frame could not be made: {e}");
         }
@@ -131,7 +146,7 @@ impl Game<'_> {
     /// pipelines that come out the same and the world the old one holds (`Renderer::take_world`):
     /// only what draws in the frame is made again, and no section is meshed again.
     fn rebuild_renderer(&mut self) -> Result<()> {
-        let Some(window) = self.window.clone() else {
+        let Some(window) = self.render_target() else {
             return Ok(());
         };
         let started = std::time::Instant::now();
@@ -144,6 +159,8 @@ impl Game<'_> {
                 if let Some(renderer) = &mut self.renderer {
                     renderer.recreate_surface()?;
                 }
+                let refused = Text::tr("horizon.graphics.frame_refused", &[&error]);
+                self.system_message(refused.with_color(text::RED));
                 return Err(error);
             }
         };
@@ -331,7 +348,10 @@ impl Game<'_> {
         horizon_client::ui_theme::reset_atlas();
     }
 
-    pub(super) fn new_renderer(&self, window: Arc<Window>) -> Result<Renderer> {
+    pub(super) fn new_renderer<'a>(
+        &self,
+        window: impl Into<horizon_client::gfx::RendererWindow<'a>>,
+    ) -> Result<Renderer> {
         self.renderer_for(window, &self.pack, &self.gui)
     }
 

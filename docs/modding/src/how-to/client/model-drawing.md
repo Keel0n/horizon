@@ -280,6 +280,79 @@ if draw.block_entity(state, &entity) {
   drew (a vanilla block entity among them), and for a call from inside such a draw: a block
   entity that draws itself stops there.
 
+## Before and after a vanilla block entity draws
+
+A client mod can hide or replace a single chest and draw extra geometry on the others.
+In `Hooks::register`, attach a `BlockEntityPart` to each block you want to draw.
+A part on `minecraft:chest` covers both halves of a double chest, each at its own position.
+Register separately for `minecraft:trapped_chest` or for each sign or banner block you need.
+
+```rust,ignore
+use mod_api::{
+    BlockEntityPart, BlockPart, ClientHost, Flow, Hooks, Registrar, RegistrationContext,
+    RenderBlockEntityPostEvent, RenderBlockEntityPreEvent,
+};
+
+#[derive(Default)]
+struct Chests;
+struct Chest;
+
+#[mod_api::horizon_mod]
+impl Hooks for Chests {
+    fn register(&self, r: &mut dyn Registrar, _: &RegistrationContext) {
+        let chest = r.block_key("minecraft:chest");
+        r.block_entity_part_on_block(chest, Chest);
+    }
+}
+
+#[mod_api::horizon_part]
+impl BlockPart for Chest {}
+
+#[mod_api::horizon_part]
+impl BlockEntityPart for Chest {
+    fn render_block_entity_pre(
+        &self, _: &dyn ClientHost, event: &mut RenderBlockEntityPreEvent<'_>,
+    ) -> Flow {
+        if event.pos == [3, 64, 1] {
+            // Draw a replacement with event.draw here, or leave this chest invisible.
+            return Flow::Cancel;
+        }
+        Flow::Continue
+    }
+
+    fn render_block_entity_post(
+        &self, _: &dyn ClientHost, event: &mut RenderBlockEntityPostEvent<'_>,
+    ) {
+        // A small marker above the lid, facing south.
+        event.draw.quad(
+            "block/white_concrete",
+            [[0.4, 1.2, 0.5], [0.4, 1.0, 0.5], [0.6, 1.0, 0.5], [0.6, 1.2, 0.5]],
+            [0., 0., 16., 16.],
+            0x00ffff,
+        );
+    }
+}
+```
+
+Both events have the block name, `pos`, the current `BlockState` and an optional `BlockEntityRef`
+for reading the live record. The renderer can draw from a state alone, including a ghost block.
+Each phase starts with a fresh pose at the lower north-west corner, in blocks, with that position's
+light. A canceled pre draw keeps its geometry and skips the stock draw and the post event for that
+frame. It leaves the world's data and interactions alone.
+
+The hooks follow the world renderer after its visibility checks. They cover a chest's whole model,
+a banner's pole, cloth and patterns, and the text on a sign. They also cover separate draws such
+as items on shelves or campfires, a vault's display item, a spawner's mob and a loaded beacon's
+beam. The sign board and a bed in 26.4.1 are terrain models. To hide a state's terrain, set
+`event.hidden = true` in `block_render_visibility` on a `BlockPart` and call
+`refresh_render_visibility` when the answer changes. To hide its block entity too, return
+`Flow::Cancel` from `RenderBlockEntityPre` without drawing a replacement.
+
+Selected models are submitted every frame they draw. Their stock geometry stays out of the
+section and still-head caches so a mod can change its answer each frame. `draw.keep()` has
+no effect here. Cache warmups, inventory previews, nested draws, unloaded distant beams and
+debug overlays do not fire these hooks. Use `block_entity_submit` for your own block entities.
+
 ## Before and after a living entity draws
 
 Each mob and player in view gets the render hook pair once a frame, NeoForge's
@@ -305,12 +378,18 @@ renderer has the same order, the renderer in the model's place, so it changes wi
 `draw` starts at the entity's feet, turned with its body (+z the way it faces, +x its left, +y up,
 in blocks), and keeps what each hook draws. Setting `canceled` in a pre hook skips the entity's own
 drawing this frame: its model (or its type's registered renderer), its layers, its name tag, leash and
-glowing outline, and the post hooks. Its shadow and its flames while it burns stay, as in NeoForge. A mod that draws one entity's model of
+glowing outline, and the post hooks. Its shadow and its flames while it burns stay, as in NeoForge
+(hide the flames with `render_entity_flames_pre`, [below](#hiding-an-entitys-flames)). A mod that draws one entity's model of
 its own draws it in `render_living_pre` and cancels; one that draws every entity of a type registers
 a renderer for the type instead; one that wants the name tag then draws it itself, or doesn't cancel.
 Canceling only `render_living_pre` of a player still asks its `render_player_post`. An entity the
 frame culls gets neither hook. The game asks once a frame whether any mod listens to the four (and
 to `render_worn_equipment`), and with none builds nothing for them.
+
+An armour stand in view gets `render_living_pre` and `render_living_post` too, with
+`entity.kind` `minecraft:armor_stand`, `entity.baby` for a small one and a humanoid's `parts`: a pre hook hides
+the parts a mod's gear covers, or cancels the stand's own drawing. `render_worn_equipment` and
+`render_living_tint` aren't asked about it yet.
 
 ## Models the game keeps
 
@@ -388,7 +467,7 @@ if let (Some(model), Some(tree)) = (BODY.get(), BODY_TREE.get()) {
 `render_living_post` and `render_player_post` get a humanoid's parts as vanilla posed them this frame (`parts`,
 `HumanoidModel.setupAnim`), read-only, to attach geometry to an arm or the head without
 animating it again. Only `HumanoidMobRenderer`'s families have them (players, zombies and their
-kin, skeletons, piglins); every other mob gets `None`, a cow included, though its model has a
+kin, skeletons, piglins) and armour stands; every other mob gets `None`, a cow included, though its model has a
 head and a body. `PosedParts` is a fixed-size snapshot: `get(part)` or `iter()`. It is taken
 from the vanilla body's own draw, so a part `render_player_pre` hid (below) has `visible` false.
 
@@ -458,6 +537,24 @@ hand; the main arm is left when `host.gui_options().main_hand_left` is true,
 and the off arm is the opposite. Pose the part in the draw context's hand space
 (blocks, +x right, +y up, -z away). Return `Flow::Continue` to keep the default
 held item in addition to the arm you drew.
+
+## Hiding an entity's flames
+
+`render_entity_flames_pre(id, kind, canceled)` is asked before the flames on a burning entity are drawn: mobs, armor
+stands, players (this window's own in third person and in the inventory's preview too), dropped items, arrows, tridents
+and thrown items. Cancel it to leave them out, as a Java mod does with the render state's `displayFireAnimation`:
+
+```rust,ignore
+fn render_entity_flames_pre(&self, _: &dyn ClientHost, event: &mut RenderEntityFlamesPreEvent<'_>) -> Flow {
+    if event.kind == "minecraft:zombie" { Flow::Cancel } else { Flow::Continue }
+}
+```
+
+The inventory's preview of your own player asks separately from the world, so in third person with the inventory open
+the same player is asked twice in a frame: answer both the same way.
+
+Only the flames go: the entity and its shadow are drawn as before and it keeps burning. The fire over the screen in
+first person is `extract_block_screen_effect`'s.
 
 ## A living entity's armour and held items
 

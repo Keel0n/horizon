@@ -113,13 +113,19 @@ impl<R: StackedResource> AttachedStacks<R> {
     /// Index `index` set to `now`: whether the write went through. Indices past the handler's
     /// `size` that the holder keeps are preserved, so a write through a smaller view never
     /// deletes them.
+    ///
+    /// An unreadable saved list refuses the write and leaves it untouched: the write moves
+    /// nothing rather than overwriting a value it could not read. A mod that wants to discard
+    /// the saved value can call [`AttachmentType::remove`].
     fn write(&self, host: &mut dyn ServerHost, index: usize, now: Option<(R, u32)>) -> bool {
-        let mut list = self
-            .attachment
-            .get_existing(host, self.holder)
-            .ok()
-            .flatten()
-            .unwrap_or_default();
+        let mut list = match self.attachment.get_existing(host, self.holder) {
+            Ok(Some(list)) => list,
+            Ok(None) => Vec::new(),
+            Err(error) => {
+                warn_unreadable(self.attachment, error);
+                return false;
+            }
+        };
         if list.len() <= index {
             list.resize(index + 1, None);
         }
@@ -196,6 +202,29 @@ impl<R: StackedResource> ResourceHandler<R> for AttachedStacks<R> {
     }
 }
 
+/// Warns, once per attachment type, that a saved value could not be read: the write that met it
+/// moved nothing and left the saved value untouched, and a mod wanting to discard it can call
+/// [`AttachmentType::remove`].
+#[cold]
+fn warn_unreadable<T>(attachment: &AttachmentType<T>, error: AttachmentError) {
+    static WARNED: std::sync::Mutex<
+        Option<std::collections::HashSet<(&'static str, &'static str)>>,
+    > = std::sync::Mutex::new(None);
+    let mut warned = WARNED.lock().unwrap_or_else(|e| e.into_inner());
+    if warned
+        .get_or_insert_with(std::collections::HashSet::new)
+        .insert((attachment.namespace, attachment.name))
+    {
+        log::warn!(
+            "the saved attachment {namespace}:{name} could not be read ({error:?}): the write \
+             moved nothing and left the saved value untouched; a mod wanting to discard it can \
+             call AttachmentType::remove",
+            namespace = attachment.namespace,
+            name = attachment.name,
+        );
+    }
+}
+
 /// Energy kept in an int attachment of a holder (`SimpleEnergyHandler`): up to `capacity`,
 /// moving at most `max_insert` in and `max_extract` out per call.
 // no wire: a mod-side handler, invoked where it was built; never crosses the boundary.
@@ -247,7 +276,14 @@ impl EnergyHandler for AttachedEnergy {
         self.capacity
     }
     fn insert(&self, host: &mut dyn ServerHost, _: &Transaction, amount: u32) -> u32 {
-        let held = self.amount(host);
+        let held = match self.attachment.get_existing(host, self.holder) {
+            Ok(Some(held)) => held,
+            Ok(None) => 0,
+            Err(error) => {
+                warn_unreadable(self.attachment, error);
+                return 0;
+            }
+        };
         match amount
             .min(self.max_insert)
             .min(self.capacity.saturating_sub(held))
@@ -270,6 +306,7 @@ impl EnergyHandler for AttachedEnergy {
 /// saves (`i32::MAX`) fails the encode rather than wrapping; the handler's capacity is far
 /// below it.
 /// At most 4096 indices (slots 0 through 4095) can be encoded or decoded.
+/// A zero `count` decodes as an empty slot (skipped, so the other slots still load).
 pub const ITEM_STACKS: AttachmentCodec<StackList<ItemResource>> = AttachmentCodec {
     encode: |list| {
         encode_stacks(list, |item, amount| {
@@ -292,19 +329,26 @@ pub const ITEM_STACKS: AttachmentCodec<StackList<ItemResource>> = AttachmentCode
     },
     decode: |saved| {
         decode_stacks(saved, |entry| {
+            let Some(&Tag::Int(count)) = entry.get(&"count".into()) else {
+                return None;
+            };
+            if count == 0 {
+                return Some(None);
+            }
+            let count = u32::try_from(count).ok()?;
             let Some(Tag::String(id)) = entry.get(&"id".into()) else {
                 return None;
             };
             let item = item_key_by_identifier(&Identifier::parse(&id.to_string_lossy()).ok()?)?;
-            let Some(&Tag::Int(count)) = entry.get(&"count".into()) else {
-                return None;
-            };
-            let count = u32::try_from(count).ok()?;
             let mut stack = ItemStack::new(item, 1)?;
-            if let Some(Tag::Compound(patch)) = entry.get(&"components".into()) {
-                stack.set_components(patch.clone()).ok()?;
+            match entry.get(&"components".into()) {
+                None => {}
+                Some(Tag::Compound(patch)) => {
+                    stack.set_components(patch.clone()).ok()?;
+                }
+                Some(_) => return None,
             }
-            Some((ItemResource::of(&stack), count))
+            Some(Some((ItemResource::of(&stack), count)))
         })
     },
 };
@@ -314,6 +358,7 @@ pub const ITEM_STACKS: AttachmentCodec<StackList<ItemResource>> = AttachmentCode
 /// An amount past what a signed `Int` saves (`i32::MAX`) fails the encode, as the items codec
 /// does; a fluid tank that can hold more carries it in a mod's own codec (NeoForge saves the
 /// same `Int`).
+/// A zero `amount` decodes as an empty slot (skipped, so the other slots still load).
 pub const FLUID_STACKS: AttachmentCodec<StackList<FluidResource>> = AttachmentCodec {
     encode: |list| {
         encode_stacks(list, |fluid, amount| {
@@ -334,22 +379,27 @@ pub const FLUID_STACKS: AttachmentCodec<StackList<FluidResource>> = AttachmentCo
     },
     decode: |saved| {
         decode_stacks(saved, |entry| {
-            let Some(Tag::String(id)) = entry.get(&"id".into()) else {
-                return None;
-            };
             let Some(&Tag::Int(amount)) = entry.get(&"amount".into()) else {
                 return None;
             };
+            if amount == 0 {
+                return Some(None);
+            }
+            let amount = u32::try_from(amount).ok()?;
+            let Some(Tag::String(id)) = entry.get(&"id".into()) else {
+                return None;
+            };
             let components = match entry.get(&"components".into()) {
+                None => None,
                 Some(Tag::Compound(patch)) => Some(Box::new(Components::from(patch.clone()))),
-                _ => None,
+                Some(_) => return None,
             };
             let stack = FluidStack {
                 fluid: FluidIdentity::Resolved(fluid_key(&id.to_string_lossy())?),
                 amount: 1,
                 components,
             };
-            Some((FluidResource::of(&stack), u32::try_from(amount).ok()?))
+            Some(Some((FluidResource::of(&stack), amount)))
         })
     },
 };
@@ -385,13 +435,19 @@ const MAX_SLOTS: usize = 4096;
 
 /// The list `saved` holds, each index read by `entry`; one it can't read fails the decode. A
 /// `Slot` past [`MAX_SLOTS`] fails the decode before anything is allocated to its size.
+///
+/// `entry` returns `None` for an entry it can't decode, `Some(None)` for a zero-count entry
+/// (an empty slot: skipped, so it neither resizes the list nor loses the other slots), and
+/// `Some(Some(held))` for a held one.
 fn decode_stacks<R: Clone>(
     saved: &Compound,
-    entry: impl Fn(&Compound) -> Option<(R, u32)>,
+    entry: impl Fn(&Compound) -> Option<Option<(R, u32)>>,
 ) -> Result<StackList<R>, AttachmentError> {
     let mut list = StackList::new();
-    let Some(Tag::List(stacks)) = saved.get(&JavaString::from("stacks")) else {
-        return Ok(list);
+    let stacks = match saved.get(&JavaString::from("stacks")) {
+        None => return Ok(list),
+        Some(Tag::List(stacks)) => stacks,
+        Some(_) => return Err(AttachmentError::Decode),
     };
     for stack in stacks {
         let Tag::Compound(stack) = stack else {
@@ -404,7 +460,9 @@ fn decode_stacks<R: Clone>(
         if slot >= MAX_SLOTS {
             return Err(AttachmentError::Decode);
         }
-        let held = entry(stack).ok_or(AttachmentError::Decode)?;
+        let Some(held) = entry(stack).ok_or(AttachmentError::Decode)? else {
+            continue;
+        };
         if list.len() <= slot {
             list.resize(slot + 1, None);
         }

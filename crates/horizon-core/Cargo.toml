@@ -23,6 +23,10 @@ unicode_names2 = "=2.0.0"
 # `no_follow::open`: O_NOFOLLOW and ELOOP for the target. `settings_file::write`: fsync.
 rustix = { version = "1.1.6", features = ["fs"] }
 
+[target.'cfg(windows)'.dependencies]
+# Link count for settings files with multiple names.
+winapi-util = "0.1.11"
+
 # The binaries hold no tests (the library does): `cargo test` builds no empty test harness for them, each of which
 # linked the whole crate again. They still build for integration tests (CARGO_BIN_EXE_*) and clippy --all-targets.
 [[bin]]

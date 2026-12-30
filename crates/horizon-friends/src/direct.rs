@@ -64,6 +64,30 @@ pub fn listen(port: u16) -> io::Result<(Vec<TcpListener>, u16)> {
     Ok((out, port))
 }
 
+/// The metadata services of cloud hosts that aren't at a link-local address: Alibaba Cloud's and
+/// AWS's over IPv6. The networks around them can be a friend's (CGNAT, unique local addresses).
+const METADATA: [IpAddr; 2] = [
+    IpAddr::V4(Ipv4Addr::new(100, 100, 100, 200)),
+    IpAddr::V6(Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254)),
+];
+
+/// Whether an address another player's code or client names may be dialled. This computer's own
+/// services (`loopback` allows them, for tests with both ends on one machine), link-local ones and
+/// a cloud host's metadata are never where a friend's world is; a LAN's are.
+pub fn dialable(ip: IpAddr, loopback: bool) -> bool {
+    let ip = ip.to_canonical();
+    let refused = match ip {
+        // 0.0.0.0/8 is "this host", which a system may take for 127.0.0.1.
+        IpAddr::V4(ip) => ip.is_link_local() || ip.is_broadcast() || ip.octets()[0] == 0,
+        IpAddr::V6(ip) => ip.is_unicast_link_local(),
+    };
+    !refused
+        && !METADATA.contains(&ip)
+        && !ip.is_unspecified()
+        && !ip.is_multicast()
+        && (loopback || !ip.is_loopback())
+}
+
 /// Connect to `to` from local `port` (shared with the listener), or from any
 /// port when that one can't be used (the same pair already connected).
 pub fn connect_from(port: Option<u16>, to: SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
@@ -337,6 +361,44 @@ mod tests {
         drop(held);
         drop(_extra);
         assert_eq!(counter.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn only_addresses_a_friend_can_be_at_are_dialled() {
+        let dialable = |ip: &str, loopback| dialable(ip.parse().unwrap(), loopback);
+        for ip in [
+            "203.0.113.5",
+            "192.168.1.20",
+            "10.0.0.2",
+            "100.64.0.7",
+            "100.100.100.201",
+            "fd00:ec2::253",
+            "2001:db8::1",
+            "fd00::1",
+        ] {
+            assert!(dialable(ip, false), "{ip}");
+        }
+        for ip in ["127.0.0.1", "127.8.8.8", "::1", "::ffff:127.0.0.1"] {
+            assert!(!dialable(ip, false), "{ip}");
+            assert!(dialable(ip, true), "{ip}");
+        }
+        for ip in [
+            "0.0.0.0",
+            "0.0.0.1",
+            "0.127.0.1",
+            "::ffff:0.0.0.1",
+            "100.100.100.200",
+            "fd00:ec2::254",
+            "::",
+            "169.254.169.254",
+            "::ffff:169.254.169.254",
+            "fe80::1",
+            "255.255.255.255",
+            "224.0.0.1",
+            "ff02::1",
+        ] {
+            assert!(!dialable(ip, true), "{ip}");
+        }
     }
 
     #[test]

@@ -28,7 +28,7 @@ fn cell_of(p: [f64; 3]) -> [i32; 3] {
 /// The index of the entity `join` in `items`, looked for at `hint` and then before it in doubling steps (a list in
 /// join order whose earlier entities were removed has it there). None when it is not found that way, which says
 /// nothing about the list: the caller then asks the list's own search.
-fn locate_near<T: Joined>(items: &[T], join: JoinSeq, hint: usize) -> Option<usize> {
+pub(super) fn locate_near<T: Joined>(items: &[T], join: JoinSeq, hint: usize) -> Option<usize> {
     let at = hint.min(items.len().checked_sub(1)?);
     let here = items[at].join_seq();
     if here == join {

@@ -377,6 +377,64 @@ fn a_scaled_upside_down_mob_flips_by_its_scaled_height() {
     }
 }
 
+/// A player or mannequin lies down by `Pose.SLEEPING` alone: along its body
+/// yaw with no bed (`ints[1]` 0, or 5 for a sleeping position that is no
+/// bed), along the bed when there is one, and never by the bed without the
+/// pose. The points are what the pinned client's own
+/// `AvatarRenderer.submit` gives for the model's feet (0, 1.501, 0), the
+/// point one above them and the one at their side, with the eyes at 1.62.
+#[test]
+fn an_avatar_lies_down_by_its_pose_as_vanilla_submits_it() {
+    use crate::pose::Pose::{Sleeping, Standing};
+    use horizon_core::geometry::Vec3;
+    const ALIVE: (i32, bool) = (0, false);
+    const DYING: (i32, bool) = (10, false);
+    const SPINNING: (i32, bool) = (0, true);
+    #[rustfmt::skip]
+    let cases = [
+        (Standing, 0, 30.0, ALIVE, [[0.0, 0.0, 0.0], [0.0, 0.9375, 0.0], [0.8119, 0.0, 0.4688]]),
+        (Standing, 1, 30.0, ALIVE, [[0.0, 0.0, 0.0], [0.0, 0.9375, 0.0], [0.8119, 0.0, 0.4688]]),
+        (Standing, 1, 30.0, DYING, [[0.0, 0.0, 0.0], [0.8008, 0.1548, 0.4623], [0.1340, -0.9246, 0.0774]]),
+        (Sleeping, 0, 0.0, ALIVE, [[0.0, 0.0, 0.0], [-0.9375, 0.0, 0.0], [0.0, 0.0, -0.9375]]),
+        (Sleeping, 0, 30.0, ALIVE, [[0.0, 0.0, 0.0], [-0.8119, 0.0, 0.4688], [-0.4688, 0.0, -0.8119]]),
+        (Sleeping, 5, 200.0, ALIVE, [[0.0, 0.0, 0.0], [0.8810, 0.0, -0.3206], [0.3206, 0.0, 0.8810]]),
+        (Sleeping, 1, 30.0, ALIVE, [[0.0, 0.0, 1.52], [0.0, 0.0, 0.5825], [0.9375, 0.0, 1.52]]),
+        (Sleeping, 2, 30.0, ALIVE, [[0.0, 0.0, -1.52], [0.0, 0.0, -0.5825], [-0.9375, 0.0, -1.52]]),
+        (Sleeping, 3, 30.0, ALIVE, [[1.52, 0.0, 0.0], [0.5825, 0.0, 0.0], [1.52, 0.0, -0.9375]]),
+        (Sleeping, 4, 30.0, ALIVE, [[-1.52, 0.0, 0.0], [-0.5825, 0.0, 0.0], [-1.52, 0.0, 0.9375]]),
+        (Sleeping, 0, 30.0, DYING, [[0.0, 0.0, 0.0], [-0.9246, 0.1548, 0.0], [-0.1548, -0.9246, 0.0]]),
+        (Sleeping, 1, 30.0, DYING, [[0.0, 0.0, 1.52], [-0.9246, 0.1548, 1.52], [-0.1548, -0.9246, 1.52]]),
+        (Sleeping, 0, 30.0, SPINNING, [[0.0, 0.0, 0.0], [0.0, 0.0, -0.9375], [0.2426, -0.9056, 0.0]]),
+    ];
+    for id in ["minecraft:player", "minecraft:mannequin"] {
+        let mut kind = (*crate::mobs::sensor_scan_tests::kind()).clone();
+        kind.id = id.into();
+        kind.eye_height = 1.62;
+        let kind = std::sync::Arc::new(kind);
+        for (pose, bed, body, (death_time, spin), want) in cases {
+            let mut m = Mob::new(1, kind.clone(), Vec3::ZERO, 0.0);
+            (m.body_yaw, m.previous_body_yaw) = (body, body);
+            m.extra.avatar_pose = pose;
+            m.extra.ints[1] = bed;
+            m.death_time = death_time;
+            m.extra.auto_spin_attack = spin;
+            m.age = 10;
+            let drawn = base_transform_at(&m, 1.0, glam::Mat4::IDENTITY);
+            for (point, want) in [[0.0, 1.501, 0.0], [0.0, 0.501, 0.0], [1.0, 1.501, 0.0]]
+                .into_iter()
+                .zip(want)
+            {
+                let got = drawn.transform_point3(point.into());
+                assert!(
+                    got.abs_diff_eq(want.into(), 2.0e-4),
+                    "{id} {pose:?}, bed {bed}, body {body}, death {death_time}, spin {spin}: \
+                     {point:?} at {got}, not {want:?}"
+                );
+            }
+        }
+    }
+}
+
 /// `setupRotations` checks `Pose.SLEEPING` ahead of `isUpsideDown`, so a
 /// sleeping mob named Dinnerbone keeps its bed pose: it draws exactly as
 /// the same sleeper unnamed, while an awake namesake still flips.
@@ -598,7 +656,7 @@ fn living_model_posed_edits_and_resets_parts_refuses_bad_edits_and_skips_when_un
                 .take_while(|part| part.name != name)
                 .map(count)
                 .sum::<usize>();
-            glam::Mat4::from_cols_array(&frame.parts[frame.jobs[0].part as usize + index].matrix)
+            frame.parts[frame.jobs[0].part as usize + index].transform()
         };
         assert!(submitted("head").abs_diff_eq(expected_head, 1e-5));
         assert!(submitted("right_arm").abs_diff_eq(expected_arm, 1e-5));

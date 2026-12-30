@@ -53,6 +53,59 @@ class WireStreamTest(unittest.TestCase):
                 self.assertLessEqual(len(encoded), 5)
                 self.assertEqual(wire_stream.Reader(encoded).varint(), v)
 
+    def test_known_packet_payloads_must_be_consumed_in_full(self):
+        # Full captures preserve every packet byte. Extra bytes must not disappear during decoding,
+        # including after a valid variable-length field. Partial decoders keep their raw tail instead.
+        fixtures = (
+            ('move_player_pos', struct.pack('>dddB', 1, 2, 3, 1)),
+            ('move_player_pos_rot', struct.pack('>dddffB', 1, 2, 3, 4, 5, 1)),
+            ('move_player_rot', struct.pack('>ffB', 1, 2, 1)),
+            ('move_player_status_only', b'\x01'),
+            ('player_input', b'\x01'),
+            ('player_command', b'\x08\x01\x00'),
+            ('set_carried_item', b'\x00\x02'),
+            ('attack', b'\x07'),
+            ('use_item', b'\x00\x00' + struct.pack('>ff', 1, 2)),
+            ('use_item_on', b'\x00' + bytes(8) + b'\x00' + struct.pack('>fff', 1, 2, 3) + bytes(3)),
+            ('player_action', b'\x00' + bytes(8) + b'\x01\x00'),
+            ('container_close', b'\x00'),
+            ('chat_command', b'\x02hi'),
+        )
+        for name, payload in fixtures:
+            with self.subTest(name=name):
+                self.assertIsInstance(wire_stream.decode(name, payload), dict)
+                with self.assertRaisesRegex(ValueError, 'trailing packet bytes'):
+                    wire_stream.decode(name, payload + b'\xff')
+        self.assertEqual(wire_stream.decode('set_carried_item', b'\x00\x02'), {'slot': 2})
+        self.assertEqual(wire_stream.decode('chat_command', b'\x02hi'), {'command': 'hi'})
+
+    def test_malformed_packet_cannot_compare_equal_to_valid_capture(self):
+        good = c2s('set_carried_item', b'\x00\x02')
+        bad = c2s('set_carried_item', b'\x00\x02\x9a')
+        self.assertNotEqual(good['data'], bad['data'])
+        [run] = wire_stream.scenarios([LOGIN, mark(), good, TICK_END])
+        self.assertEqual(run[0]['packets'][0], ('set_carried_item', {'slot': 2}))
+        with self.assertRaisesRegex(ValueError, 'trailing packet bytes'):
+            wire_stream.scenarios([LOGIN, mark(), bad, TICK_END])
+
+    def test_string_length_cannot_be_negative(self):
+        self.assertEqual(wire_stream.decode('chat_command', b'\x00'), {'command': ''})
+        for value, tail in ((-1, b''), (-2, b'abc')):
+            with self.subTest(length=value):
+                with self.assertRaisesRegex(ValueError, 'negative packet length'):
+                    wire_stream.decode('chat_command', varint(value) + tail)
+
+    def test_partial_or_unknown_packet_payloads_still_compare_raw_bytes(self):
+        self.assertEqual(wire_stream.decode('interact', b'\x01\x00\xff'),
+                         {'entity': 1, 'hand': 0, 'raw': 'ff'})
+        self.assertEqual(wire_stream.decode('container_click', bytes(6) + b'\xff'),
+                         {'container': 0, 'state': 0, 'slot': 0, 'button': 0, 'input': 0, 'raw': 'ff'})
+        self.assertEqual(wire_stream.decode('unknown_test', b'\xff'), {'raw': 'ff'})
+        self.assertEqual(wire_stream.decode('client_tick_end', b''), {})
+        [v] = wire_stream.scenarios([LOGIN, mark(), c2s('unknown_test', b'\x01'), TICK_END])
+        [h] = wire_stream.scenarios([LOGIN, mark(), c2s('unknown_test', b'\x02'), TICK_END])
+        self.assertEqual([x[0] for x in wire_stream.compare(v, h, 0)], [0])
+
     def test_ticks_end_at_tick_end_and_start_at_the_mark(self):
         entries = [LOGIN, c2s('move_player_rot', struct.pack('>ffB', 1, 2, 1)), TICK_END, mark(),
                    c2s('player_input', b'\x41'), c2s('move_player_pos', struct.pack('>dddB', 0.5, -60, 1.5, 1)),

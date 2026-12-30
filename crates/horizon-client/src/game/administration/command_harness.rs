@@ -7,12 +7,16 @@
 //! the player's `CommandResultCallback`; `tick` advances the game; `settle`
 //! waits until the terrain and entities around the player are loaded;
 //! `use_item` dispatches the main-hand server packet; `map_state` reads saved map metadata;
-//! `use_block` uses the main hand at a block top;
+//! `use_block` uses the main hand at a block, on its top unless told;
 //! `break` destroys a block as the server player; `portal` sends the player
 //! through the nether portal it stands in; `random_tick` runs the sampled
 //! single-position block and fluid random-tick kernel (optionally with its own
 //! seed); `falling` counts physical falling blocks by dimension, block and
-//! gravity.
+//! gravity; `entity_interact` clicks any entity and `menu_click` a slot of
+//! the open menu, through the player's packets; `block_states` records the
+//! states in a box. `second_join` lets a second survival player in
+//! (`second_player.rs`), who the `player_*`, `players_*` and `second_*`
+//! operations act for.
 use super::Game;
 use horizon_client::{Result, text::Text};
 use serde_json::{Value, json};
@@ -20,6 +24,9 @@ use std::{
     path::Path,
     time::{Duration, Instant},
 };
+
+#[path = "command_harness/second_player.rs"]
+mod second_player;
 
 /// A message as `[text, style]` runs with adjacent equal styles merged; the
 /// style lists colour, bold, italic, underlined, strikethrough, obfuscated
@@ -105,6 +112,31 @@ impl Game<'_> {
         .ok_or("command harness: cannot enter the owner's turn")?
     }
 
+    /// The oracle's player has no connection, so a `/tp` never leaves it
+    /// waiting on a client. Let this guest's client accept the teleport
+    /// (handleAcceptTeleportPacket) on connection-only passes before it
+    /// clicks, since a click is refused while one is pending.
+    fn harness_accept_teleport(&mut self, deadline: Instant) -> Result<()> {
+        let owner = self
+            .serving
+            .as_ref()
+            .ok_or("command harness: no server")?
+            .owner;
+        while self.lan.as_ref().is_some_and(|h| {
+            h.hub
+                .guests
+                .iter()
+                .any(|g| g.uuid == owner && g.awaiting_teleport.is_some())
+        }) {
+            self.tick_server(true)?;
+            if Instant::now() > deadline {
+                return Err("command harness: owner never accepted its teleport".into());
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        Ok(())
+    }
+
     /// The connected owner's authoritative block/crafting menu, without
     /// client prediction. Only its own slots are counted (not the inventory).
     fn harness_owner_menu(&mut self) -> Result<(u32, usize, i32)> {
@@ -130,7 +162,9 @@ impl Game<'_> {
             if let Some(station) = host.menus.get(&guest.conn).and_then(|p| p.station.as_ref()) {
                 return Ok((guest.conn, station.menu.slot_count() - 36, station.window));
             }
-            Ok((guest.conn, 0, 0))
+            // A merchant's, a lectern's or a mount's window; else its own inventory.
+            let window = g.guest_open_windows(guest.conn).last().copied();
+            Ok((guest.conn, 0, window.unwrap_or(0)))
         })
     }
 
@@ -259,6 +293,7 @@ impl Game<'_> {
             std::fs::write(path, serde_json::to_vec(&rows)?)?;
         }
         let mut out = String::new();
+        let mut second = None;
         for line in std::fs::read_to_string(script)?.lines() {
             if line.trim().is_empty() {
                 continue;
@@ -1169,6 +1204,81 @@ impl Game<'_> {
                     out.push_str(&record.to_string());
                     out.push('\n');
                 }
+                "menu_click" => {
+                    // The owner's real click in whatever menu is open, its own
+                    // inventory (window 0) included.
+                    self.harness_accept_teleport(deadline)?;
+                    let number =
+                        |key: &str| op[key].as_i64().ok_or(format!("menu click: no {key}"));
+                    let click = horizon_protocol::packets::play::ContainerClick {
+                        container: self.harness_owner_menu()?.2,
+                        state: 0,
+                        slot: number("slot")? as i16,
+                        button: number("button")? as i8,
+                        input: number("input")? as i32,
+                        changed: Vec::new(),
+                        carried: None,
+                    };
+                    let conn = self.harness_owner_menu()?.0;
+                    self.in_owner_level(|g| -> Result<()> {
+                        g.lan_guest_packet(
+                            conn,
+                            horizon_protocol::packets::play::Serverbound::ContainerClick(click),
+                        );
+                        Ok(())
+                    })?;
+                }
+                "entity_interact" => {
+                    // The owner's real Interact packet on any live entity, by UUID.
+                    self.harness_accept_teleport(deadline)?;
+                    let uuid = op["uuid"].as_str().ok_or("entity click: missing UUID")?;
+                    let uuid = u128::from_str_radix(&uuid.replace('-', ""), 16)?;
+                    let location = std::array::from_fn(|i| op["at"][i].as_f64().unwrap_or(0.0));
+                    let conn = self.harness_owner_menu()?.0;
+                    self.in_owner_level(|g| -> Result<()> {
+                        // One that is gone takes no click, as in the oracle.
+                        let target = g.target_by_uuid(uuid);
+                        if let Some(id) = target.and_then(super::native_entities::target_id) {
+                            g.lan_guest_packet(
+                                conn,
+                                horizon_protocol::packets::play::Serverbound::Interact(
+                                    horizon_protocol::packets::play::Interact {
+                                        id: id as i32,
+                                        hand: 0,
+                                        location,
+                                        secondary: false,
+                                    },
+                                ),
+                            );
+                        }
+                        Ok(())
+                    })?;
+                }
+                "block_states" => {
+                    let corner = |key: &str| -> [i32; 3] {
+                        std::array::from_fn(|i| op[key][i].as_i64().unwrap_or(0) as i32)
+                    };
+                    let ([x0, y0, z0], [x1, y1, z1]) = (corner("from"), corner("to"));
+                    let state = self.in_owner_level(|g| -> Result<Value> {
+                        let mut blocks = serde_json::Map::new();
+                        for y in y0..=y1 {
+                            for z in z0..=z1 {
+                                for x in x0..=x1 {
+                                    let state = g.block_state_string(g.world.block(x, y, z));
+                                    let state = state.ok_or("block states: unknown state")?;
+                                    if state != "minecraft:air" {
+                                        let at = format!("{} {} {}", x - x0, y - y0, z - z0);
+                                        blocks.insert(at, json!(state));
+                                    }
+                                }
+                            }
+                        }
+                        Ok(Value::Object(blocks))
+                    })?;
+                    let record = json!({"cmd": "#block_states", "messages": [], "results": [], "state": state});
+                    out.push_str(&record.to_string());
+                    out.push('\n');
+                }
                 "close_menu" => {
                     let (conn, _, window) = self.harness_owner_menu()?;
                     self.in_owner_level(|g| -> Result<()> {
@@ -1188,27 +1298,15 @@ impl Game<'_> {
                     let pos = std::array::from_fn(|i| op["pos"][i].as_i64().unwrap_or(0) as i32);
                     let sequence = op["sequence"].as_i64().unwrap_or(0) as i32;
                     let face = op["face"].as_i64().unwrap_or(1) as i32;
+                    let cursor = std::array::from_fn(|i| {
+                        op["cursor"][i].as_f64().unwrap_or([0.5, 1.0, 0.5][i]) as f32
+                    });
                     let owner = self
                         .serving
                         .as_ref()
                         .ok_or("command harness: no server")?
                         .owner;
-                    // The oracle's player has no connection, so a `/tp` never leaves it
-                    // waiting on a client. Let this guest's client accept the teleport
-                    // (handleAcceptTeleportPacket) on connection-only passes before it
-                    // clicks, since a click is refused while one is pending.
-                    while self.lan.as_ref().is_some_and(|h| {
-                        h.hub
-                            .guests
-                            .iter()
-                            .any(|g| g.uuid == owner && g.awaiting_teleport.is_some())
-                    }) {
-                        self.tick_server(true)?;
-                        if Instant::now() > deadline {
-                            return Err("command harness: owner never accepted its teleport".into());
-                        }
-                        std::thread::sleep(Duration::from_millis(2));
-                    }
+                    self.harness_accept_teleport(deadline)?;
                     self.in_owner_level(|g| -> Result<()> {
                         let conn = g
                             .lan
@@ -1228,7 +1326,7 @@ impl Game<'_> {
                                     hand: 0,
                                     pos,
                                     face,
-                                    cursor: [0.5, 1.0, 0.5],
+                                    cursor,
                                     inside: false,
                                     world_border: false,
                                     sequence,
@@ -1281,6 +1379,12 @@ impl Game<'_> {
                             &mut g.world.random,
                             level_seed,
                         );
+                        // What the player throws draws from the player's own random.
+                        if let (Some(seed), Some(player)) =
+                            (op["player_seed"].as_i64(), g.player.as_mut())
+                        {
+                            horizon_core::random::RandomSource::set_seed(&mut player.random, seed);
+                        }
                         Ok(())
                     })?;
                 }
@@ -1327,6 +1431,30 @@ impl Game<'_> {
                         "messages": [],
                         "results": [[true, count]],
                     });
+                    out.push_str(&record.to_string());
+                    out.push('\n');
+                }
+                "second_join" => second = Some(self.second_join(deadline)?),
+                "second_leave" => {
+                    self.second_leave()?;
+                    second = None;
+                }
+                "second_respawn" => self.second_respawn(deadline)?,
+                "players_tick" => self.players_tick(op["n"].as_u64().unwrap_or(1), deadline)?,
+                "player_click" => self.player_click(&op, deadline)?,
+                "player_step" => self.player_step(&op, deadline)?,
+                "second_sounds" => {
+                    let second = second.as_ref().ok_or("second sounds: nobody joined")?;
+                    let record = self.second_sounds(second, &op)?;
+                    out.push_str(&record.to_string());
+                    out.push('\n');
+                }
+                "mob_target" | "warden_disturbance" => {
+                    let record = if op["op"] == "mob_target" {
+                        self.mob_target_name(&op)?
+                    } else {
+                        self.warden_disturbance(&op)?
+                    };
                     out.push_str(&record.to_string());
                     out.push('\n');
                 }

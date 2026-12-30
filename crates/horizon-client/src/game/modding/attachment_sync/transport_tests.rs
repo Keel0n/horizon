@@ -368,7 +368,24 @@ fn attachment_sync_follows_the_negotiated_route() {
         set_level(game, 7, true);
         wait_window(game, 7);
         set_level(game, 9, false);
-        set_level(game, 10, true);
+        // Reproduce a first view's retained bytes without sending 96 MiB over the pipe.
+        // Hold the ping until the level update is prepared so the writer cannot race it.
+        game.integrated
+            .as_ref()
+            .unwrap()
+            .call(|server| {
+                let _holding = crate::lan::Holding::start();
+                let sender = &server.lan.as_ref().unwrap().hub.guests[0].sender;
+                let mut ping = Vec::with_capacity(96 << 20);
+                ping.extend(play::Clientbound::Ping(cfg::Ping { id: 1 }).encode());
+                sender.send(ping);
+                assert!(sender.queued().1 > 96 << 20);
+                let seal = server.transaction_open();
+                VALUE.set(store(server), Holder::Level, 10).unwrap();
+                server.transaction_close(&seal, true);
+                server.flush_attachment_sync();
+            })
+            .unwrap();
         wait_window(game, 10);
 
         let port = game

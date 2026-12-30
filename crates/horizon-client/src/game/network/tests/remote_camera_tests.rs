@@ -37,30 +37,9 @@ fn frame(id: u32, pos: [i32; 3], facing: u8) -> ItemFrame {
 
 fn tnt(id: u32) -> PrimedTnt {
     let at = Vec3::new(4.5, 64.0, 7.5);
-    PrimedTnt {
-        ticks: 0,
-        rotation: [135.0, 0.0],
-        join: Default::default(),
-        attachment_lifetime: Default::default(),
-        id,
-        used_portal: false,
-        position: at,
-        previous: at,
-        velocity: Vec3::ZERO,
-        fuse: 80,
-        on_ground: false,
-        support: Default::default(),
-        fall_distance: 0.0,
-        stuck: Vec3::ZERO,
-        in_water: false,
-        owner: None,
-        guest: None,
-        primer: None,
-        no_gravity: false,
-        power: 4.0,
-        block_state: None,
-        size_answer: None,
-    }
+    let (mut tnt, _) = PrimedTnt::new_with_uuid(id, at);
+    tnt.rotation = [135.0, 0.0];
+    tnt
 }
 
 /// `ClientboundSetCameraPacket.getEntity` (`Level.getEntity`): the level holds
@@ -249,6 +228,7 @@ fn a_server_camera_takes_carts_falling_blocks_paintings_and_crystals() {
     cart.pitch = -10.0;
     cart.previous_pitch = -5.0;
     let falling = Box::new(crate::game::FallingBlock {
+        random: crate::game::FallingBlock::initial_random().0,
         size_answer: None,
         attachment_lifetime: Default::default(),
         rotation: [30.0, -20.0],
@@ -492,6 +472,13 @@ fn a_sleeping_mob_holds_the_camera_asleep() {
     assert_eq!(
         view.living.expect("a player is living").sleeping,
         Some(Some(90.0))
+    );
+    // A sleeping position with no bed at it: asleep, with no bed to turn to.
+    player.extra.ints[1] = horizon_client::mobs::villager::bed_facing_code(None);
+    let view = mob_camera_entity(&player);
+    assert_eq!(
+        view.living.expect("a player is living").sleeping,
+        Some(None)
     );
 
     let mut fox = mob(Species::Fox, "minecraft:fox");

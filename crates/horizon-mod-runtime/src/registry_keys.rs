@@ -2,9 +2,19 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{LazyLock, RwLock};
 
+// no wire: process-local registration metadata, never a mod payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GameRuleKind {
+    Bool,
+    Int,
+}
+
 #[derive(Clone, Default)]
 pub struct Requests {
     pub game_rules: Names,
+    /// Kind each game rule slot was declared with, indexed by slot. Lives in
+    /// Requests so a registration rollback restores it with the slots.
+    pub game_rule_kinds: Vec<GameRuleKind>,
     pub blocks: Names,
     pub fluids: Names,
     pub declared_fluids: HashMap<String, &'static str>,
@@ -27,6 +37,29 @@ pub struct Names {
     /// Slots in the completed registry's registration order, when a completion
     /// recorded one. Empty while the table holds only mod requests.
     pub order: Vec<u32>,
+}
+
+impl Requests {
+    /// Requests the slot for `id` and records the kind it was declared with.
+    /// An existing slot keeps its first kind; a duplicate declaration is
+    /// refused elsewhere.
+    pub fn request_game_rule(
+        &mut self,
+        mod_id: &'static str,
+        id: &str,
+        kind: GameRuleKind,
+    ) -> Result<u32, String> {
+        let slot = self.game_rules.request(mod_id, id)?;
+        if slot as usize == self.game_rule_kinds.len() {
+            self.game_rule_kinds.push(kind);
+        }
+        Ok(slot)
+    }
+
+    /// Whether `slot` names a rule of this kind.
+    pub fn is_game_rule(&self, slot: u32, kind: GameRuleKind) -> bool {
+        self.game_rule_kinds.get(slot as usize) == Some(&kind)
+    }
 }
 
 #[derive(Clone)]
@@ -389,6 +422,36 @@ mod item_tag_tests {
         assert_eq!(order, ["test:zebra", "minecraft:air", "test:apple"]);
         // Completion still numbers slots in its historical sorted order.
         assert_eq!(names.order, [2, 0, 1]);
+    }
+
+    #[test]
+    fn game_rule_slots_validate_only_as_their_declared_kind() {
+        let mut requests = Requests::default();
+        let bool_slot = requests
+            .request_game_rule("example", "example:active", GameRuleKind::Bool)
+            .unwrap();
+        let int_slot = requests
+            .request_game_rule("example", "example:cap", GameRuleKind::Int)
+            .unwrap();
+        assert!(requests.is_game_rule(bool_slot, GameRuleKind::Bool));
+        assert!(!requests.is_game_rule(bool_slot, GameRuleKind::Int));
+        assert!(requests.is_game_rule(int_slot, GameRuleKind::Int));
+        assert!(!requests.is_game_rule(int_slot, GameRuleKind::Bool));
+        assert!(!requests.is_game_rule(99, GameRuleKind::Bool));
+        // A rolled-back registration restores the kinds with the slots, so a
+        // reused slot validates only as its new kind.
+        let snapshot = Requests::default();
+        let mut refused = snapshot.clone();
+        let slot = refused
+            .request_game_rule("example", "example:active", GameRuleKind::Bool)
+            .unwrap();
+        let mut good = snapshot;
+        let reused = good
+            .request_game_rule("example", "example:cap", GameRuleKind::Int)
+            .unwrap();
+        assert_eq!(reused, slot);
+        assert!(good.is_game_rule(reused, GameRuleKind::Int));
+        assert!(!good.is_game_rule(reused, GameRuleKind::Bool));
     }
 
     #[test]

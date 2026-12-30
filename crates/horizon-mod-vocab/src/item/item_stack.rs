@@ -73,10 +73,7 @@ pub struct ItemStack {
 
 impl PartialEq for ItemStack {
     fn eq(&self, other: &Self) -> bool {
-        self.item == other.item
-            && self.count == other.count
-            && self.damage == other.damage
-            && self.components == other.components
+        self.same_item(other) && self.count == other.count && self.same_components(other)
     }
 }
 
@@ -525,7 +522,7 @@ impl ItemStack {
         if nested_component(id) && self.component_value(id) != Some(&value) {
             self.nested.clear();
         }
-        let patch = &mut Arc::make_mut(self.components.get_or_insert_with(Default::default)).patch;
+        let patch = &mut Arc::make_mut(self.components.get_or_insert_default()).patch;
         patch.remove(&JavaString::from(format!("!{id}").as_str()));
         patch.insert(JavaString::from(id), value);
         Ok(())
@@ -543,8 +540,7 @@ impl ItemStack {
         }
         let removed = JavaString::from(format!("!{id}").as_str());
         if removal {
-            let patch =
-                &mut Arc::make_mut(self.components.get_or_insert_with(Default::default)).patch;
+            let patch = &mut Arc::make_mut(self.components.get_or_insert_default()).patch;
             patch.remove(&JavaString::from(id));
             patch.insert(removed, Tag::Compound(Compound::new()));
             return;

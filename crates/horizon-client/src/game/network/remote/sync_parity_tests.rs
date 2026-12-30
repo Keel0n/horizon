@@ -311,6 +311,141 @@ fn restored_health_restarts_the_same_body_after_death_removal() {
     });
 }
 
+/// `MinecartItem.useOn` on a rail answers SUCCESS, or FAIL for an item whose entity data names
+/// no minecart. `Minecraft.startUseItem` ends the click for both, so the off hand's shield
+/// stays down and only the main hand's use is sent. A stick passes, and the shield goes up.
+#[test]
+#[ignore = "daily"]
+fn a_minecart_used_on_a_rail_ends_a_connected_players_click() {
+    with_client_game(|game| {
+        let (mut peer, _writer) = connect_menu_test(game);
+        spawn_menu_test(game);
+        ready(game);
+        game.set_mode_id(0);
+        let boat = Tag::compound([("id", Tag::String("minecraft:oak_boat".into()))]);
+        let removed = Tag::Compound(Default::default());
+        for (item, data, ends, swings) in [
+            ("minecraft:minecart", None, true, true),
+            (
+                "minecraft:minecart",
+                Some(("minecraft:entity_data", boat)),
+                true,
+                false,
+            ),
+            (
+                "minecraft:minecart",
+                Some(("!minecraft:entity_data", removed)),
+                true,
+                false,
+            ),
+            ("minecraft:stick", None, false, false),
+        ] {
+            let mut stack = ItemStack::new(item, 1);
+            let label = format!("{item} {data:?}");
+            if let Some((key, tag)) = data {
+                stack.data_mut().set_other(key, Some(tag));
+            }
+            game.inventory[game.selected] = Some(stack);
+            game.offhand = Some(ItemStack::new("minecraft:shield", 1));
+            game.using = None;
+            aim(game, 0, "minecraft:rail");
+            flush(game, &mut peer);
+            let swung = game.swings_started;
+            game.remote_use(mod_api::InteractionAttempt::Press);
+            let hands: Vec<i32> = flush(game, &mut peer)
+                .into_iter()
+                .filter_map(|p| match p {
+                    S::UseItemOn(u) => Some(u.hand),
+                    S::UseItem(u) => Some(u.hand),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(hands == [0], ends, "{label}: {hands:?}");
+            assert_eq!(game.using.is_none(), ends, "{label}");
+            assert_eq!(game.swings_started != swung, swings, "{label}");
+        }
+    });
+}
+
+/// `MinecartItem.useOn` on a block that is no rail is FAIL: `Minecraft.startUseItem` ends the
+/// click without a swing, so the off hand's shield stays down and only the main hand's use is
+/// sent. A stick passes, and the shield goes up.
+#[test]
+#[ignore = "daily"]
+fn a_minecart_used_off_a_rail_ends_a_connected_players_click() {
+    with_client_game(|game| {
+        let (mut peer, _writer) = connect_menu_test(game);
+        spawn_menu_test(game);
+        ready(game);
+        game.set_mode_id(0);
+        for (item, ends) in [("minecraft:minecart", true), ("minecraft:stick", false)] {
+            game.inventory[game.selected] = Some(ItemStack::new(item, 1));
+            game.offhand = Some(ItemStack::new("minecraft:shield", 1));
+            game.using = None;
+            aim(game, 0, "minecraft:stone");
+            flush(game, &mut peer);
+            let swung = game.swings_started;
+            game.remote_use(mod_api::InteractionAttempt::Press);
+            let hands: Vec<i32> = flush(game, &mut peer)
+                .into_iter()
+                .filter_map(|p| match p {
+                    S::UseItemOn(u) => Some(u.hand),
+                    S::UseItem(u) => Some(u.hand),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(hands == [0], ends, "{item}: {hands:?}");
+            assert_eq!(game.using.is_none(), ends, "{item}");
+            assert_eq!(game.swings_started, swung, "{item}");
+        }
+    });
+}
+
+/// `ArmorStandItem.useOn` and `CushionItem.useOn` answer SUCCESS where the item fits and FAIL
+/// with a block in the way. `Minecraft.startUseItem` ends the click for both, so the off hand's
+/// shield stays down and only the main hand's use is sent; only SUCCESS swings.
+#[test]
+#[ignore = "daily"]
+fn an_unplaceable_stand_or_cushion_ends_a_connected_players_click() {
+    with_client_game(|game| {
+        let (mut peer, _writer) = connect_menu_test(game);
+        spawn_menu_test(game);
+        ready(game);
+        game.set_mode_id(0);
+        let registry = &game.pack.assets.registry;
+        let stone = registry.default_state("minecraft:stone").unwrap();
+        let air = registry.default_state("minecraft:air").unwrap();
+        for (item, above, ends, swings) in [
+            ("minecraft:armor_stand", stone, true, false),
+            ("minecraft:white_cushion", stone, true, false),
+            ("minecraft:stick", stone, false, false),
+            ("minecraft:armor_stand", air, true, true),
+            ("minecraft:white_cushion", air, true, true),
+        ] {
+            let label = format!("{item} under {above:?}");
+            game.inventory[game.selected] = Some(ItemStack::new(item, 1));
+            game.offhand = Some(ItemStack::new("minecraft:shield", 1));
+            game.using = None;
+            aim(game, 4, "minecraft:stone");
+            game.world.set(4, 65, 1, above).unwrap();
+            flush(game, &mut peer);
+            let swung = game.swings_started;
+            game.remote_use(mod_api::InteractionAttempt::Press);
+            let hands: Vec<i32> = flush(game, &mut peer)
+                .into_iter()
+                .filter_map(|p| match p {
+                    S::UseItemOn(u) => Some(u.hand),
+                    S::UseItem(u) => Some(u.hand),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(hands == [0], ends, "{label}: {hands:?}");
+            assert_eq!(game.using.is_none(), ends, "{label}");
+            assert_eq!(game.swings_started != swung, swings, "{label}");
+        }
+    });
+}
+
 #[test]
 #[ignore = "parity harness: tools/test_remote_sync_parity.py runs it"]
 fn connected_player_sync() {

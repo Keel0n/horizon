@@ -1,4 +1,6 @@
 use super::*;
+use horizon_mod_runtime::attachments::{Holder, index::AttachmentIndex};
+use std::sync::{Arc, Mutex};
 fn guest(conn: u32) -> Guest {
     let (tx, _) = std::sync::mpsc::channel();
     Guest::new(
@@ -105,9 +107,6 @@ const VALUE: horizon_mod_runtime::attachments::AttachmentType<i32> =
 
 #[test]
 fn canonical_attachment_retirement_does_not_wait_for_removed_records_or_clones() {
-    use horizon_mod_runtime::attachments::{Holder, index::AttachmentIndex};
-    use std::sync::{Arc, Mutex};
-
     for action in ["remove", "replace", "retain", "clear", "drop", "update"] {
         let index = Arc::new(Mutex::new(AttachmentIndex::default()));
         let key = ("guest_test".into(), "value".into());
@@ -156,8 +155,6 @@ fn canonical_attachment_retirement_does_not_wait_for_removed_records_or_clones()
 
 #[test]
 fn identity_edits_retire_only_the_retained_old_attachment_registration() {
-    use horizon_mod_runtime::attachments::{Holder, index::AttachmentIndex};
-    use std::sync::{Arc, Mutex};
     for field in ["connection", "uuid", "entity"] {
         for replace_registration in [false, true] {
             let index = Arc::new(Mutex::new(AttachmentIndex::default()));
@@ -205,9 +202,6 @@ fn identity_edits_retire_only_the_retained_old_attachment_registration() {
 
 #[test]
 fn displaced_updates_retire_retained_owners() {
-    use horizon_mod_runtime::attachments::{Holder, index::AttachmentIndex};
-    use std::sync::{Arc, Mutex};
-
     for action in ["replace", "swap", "capture", "connection", "unwind"] {
         let index = Arc::new(Mutex::new(AttachmentIndex::default()));
         let key = ("guest_test".into(), "value".into());
@@ -248,9 +242,6 @@ fn displaced_updates_retire_retained_owners() {
 
 #[test]
 fn a_save_take_moves_canonical_binding_and_destruction_retires_it() {
-    use horizon_mod_runtime::attachments::{Holder, index::AttachmentIndex};
-    use std::sync::{Arc, Mutex};
-
     let index = Arc::new(Mutex::new(AttachmentIndex::default()));
     let key = ("guest_test".into(), "value".into());
     let mut player = guest(1);
@@ -877,6 +868,26 @@ fn update_where_edits_only_the_rows_it_picks() {
     list.update_where(|g| g.conn == 7, |g| g.conn = 700);
     assert_eq!(list.connection_index(700), Some(7));
     assert_eq!(list.connection_index(7), None);
+}
+
+#[test]
+fn snapshotted_connections_resolve_to_the_current_first_guest() {
+    let mut list = GuestList::default();
+    list.extend([guest(1), guest(2), guest(3), guest(4)]);
+    let conns: Vec<_> = list.iter().map(|g| g.conn).collect();
+
+    list.remove(1);
+    list.remove(1);
+    let mut replacement = guest(5);
+    replacement.conn = 3;
+    list.push(replacement);
+    list.update(0, |g| g.conn = 4);
+
+    let resolved: Vec<_> = conns
+        .into_iter()
+        .map(|conn| list.connection_index(conn).map(|i| list[i].entity_id))
+        .collect();
+    assert_eq!(resolved, [None, None, Some(15), Some(11)]);
 }
 
 #[test]

@@ -53,6 +53,101 @@ impl Game<'_> {
         }
     }
 
+    /// `LivingEntity.stopRiding` for an armor stand: off the vehicle's list,
+    /// then `dismountVehicle`. A stand on a removed vehicle, or on one in a
+    /// portal block, goes to the free position nearest to its own; one on a
+    /// live vehicle goes where the vehicle lets its passengers off. `cart` is
+    /// the vehicle when a minecart tick has lent it out, and `removed_y` the
+    /// height of one that is already gone.
+    pub(in crate::game) fn dismount_stand(
+        &mut self,
+        id: u32,
+        cart: Option<&super::minecarts::Minecart>,
+        removed_y: Option<f64>,
+    ) {
+        let vehicle_of = |game: &Self| {
+            let stand = game.armor_stands.iter().find(|stand| stand.id == id)?;
+            stand.vehicle
+        };
+        let Some(vehicle) = vehicle_of(self) else {
+            return;
+        };
+        // A mod can keep the stand on, or move it while it hears of this.
+        if !self.native_mob_may_ride(id, vehicle, false) || vehicle_of(self) != Some(vehicle) {
+            return;
+        }
+        let Some(stand) = self.armor_stands.iter().find(|stand| stand.id == id) else {
+            return;
+        };
+        let removed_y = removed_y.or_else(|| {
+            cart.is_none()
+                .then(|| self.removed_vehicle_y(vehicle))
+                .flatten()
+        });
+        let in_portal = || {
+            let at = match cart {
+                Some(cart) => cart.position,
+                None => {
+                    let target = self.level_entity(vehicle as i32)?;
+                    let [x, y, z] = self.target_position(target)?;
+                    Vec3::new(x, y, z)
+                }
+            };
+            let pos = [at.x, at.y, at.z].map(|v| v.floor() as i32);
+            self.named_block_in_tag("minecraft:portals", &self.block_name(pos))
+                .then_some(at.y)
+        };
+        let at = if let Some(y) = removed_y.or_else(in_portal) {
+            let [width, height, _] = stand.dims().map(f64::from);
+            self.removed_vehicle_dismount_point(stand.position, width, height, y)
+        } else {
+            self.stand_dismount_location(stand, vehicle, cart)
+                .unwrap_or(stand.position)
+        };
+        self.unlink_passenger(id);
+        // `HappyGhast.removePassenger` for the rider getting off.
+        self.happy_ghast_passenger_left(vehicle);
+        if let Some(stand) = self.armor_stands.iter_mut().find(|stand| stand.id == id) {
+            stand.position = at;
+            stand.previous = at;
+        }
+        // `Entity.teleportTo` takes the stand's own passengers along.
+        self.position_stand_riders(&[id]);
+    }
+
+    /// The height of a vehicle that is removed but still has passengers.
+    pub(in crate::game) fn removed_vehicle_y(&self, vehicle: u32) -> Option<f64> {
+        use super::commands::Target;
+        if let Some(mob) = self.mob_object(vehicle).filter(|mob| mob.removed) {
+            return Some(mob.position.y);
+        }
+        if let Some(removed) = self.persist.removed_vehicles.get(&vehicle) {
+            return Some(removed.position().y);
+        }
+        self.persist
+            .removals
+            .iter()
+            .chain(self.persist.destroying_vehicles.iter())
+            .find_map(|target| match *target {
+                Target::Boat(id) if id == vehicle => {
+                    self.boats.iter().find(|b| b.id == id).map(|b| b.position.y)
+                }
+                Target::Cart(id) if id == vehicle => {
+                    self.carts.iter().find(|c| c.id == id).map(|c| c.position.y)
+                }
+                _ => None,
+            })
+    }
+
+    /// The armor stands on `vehicle`, which the seat list leaves out.
+    pub(in crate::game) fn stands_riding(&self, vehicle: u32) -> Vec<u32> {
+        self.armor_stands
+            .iter()
+            .filter(|stand| stand.vehicle == Some(vehicle))
+            .map(|stand| stand.id)
+            .collect()
+    }
+
     /// Keep the actual removed object only while a passenger still refers to it.
     pub(super) fn retain_removed_vehicle(
         &mut self,
@@ -647,13 +742,17 @@ impl Game<'_> {
             .enumerate()
             .map(|(i, m)| (m.id, i))
             .collect();
-        // Riders of riders settle over a few passes.
-        for _ in 0..3 {
-            for i in 0..self.mobs.len() {
-                if blocked.contains(&self.mobs[i].id) || lazy.contains(&self.mobs[i].id) {
-                    continue;
+        // A declared passenger can sit anywhere in a client's mob chains.
+        // Its vehicle must already have this tick's position when it sits.
+        if !self.position_remote_general_riders(&index) {
+            // Riders of riders settle over a few passes.
+            for _ in 0..3 {
+                for i in 0..self.mobs.len() {
+                    if blocked.contains(&self.mobs[i].id) || lazy.contains(&self.mobs[i].id) {
+                        continue;
+                    }
+                    self.position_mob_rider(i, &index);
                 }
-                self.position_mob_rider(i, &index);
             }
         }
         // Displays and interaction boxes riding anything the client tracks,
@@ -734,10 +833,15 @@ impl Game<'_> {
                 })
                 .unwrap_or(self.armor_stands[i].previous);
             let at = Vec3::new(at.x, at.y, at.z);
+            // `Entity.rideTick` clears the motion before the stand's own tick,
+            // not after it: a server's stand keeps what its travel left.
+            let client = self.remote.is_some();
             let stand = &mut self.armor_stands[i];
             stand.position = at;
             stand.previous = before;
-            stand.velocity = Vec3::ZERO;
+            if client {
+                stand.velocity = Vec3::ZERO;
+            }
         }
     }
 
@@ -867,10 +971,13 @@ impl Game<'_> {
                     })
                     .unwrap_or(self.armor_stands[i].previous);
                 let at = seats[&v];
+                let client = self.remote.is_some();
                 let stand = &mut self.armor_stands[i];
                 stand.position = Vec3::new(at.x, at.y, at.z);
                 stand.previous = before;
-                stand.velocity = Vec3::ZERO;
+                if client {
+                    stand.velocity = Vec3::ZERO;
+                }
                 frontier.push(stand.id);
             }
             if frontier.is_empty() {
@@ -971,9 +1078,11 @@ impl Game<'_> {
             return Some(glam::DVec3::new(at.x, at.y, at.z));
         }
         if let Some(c) = self.carts.iter().find(|c| c.id == vehicle) {
-            let at = c
-                .position
-                .add_vector(Vec3::new(0.0, super::minecarts::SEAT, 0.0));
+            let at = c.position.add_vector(Vec3::new(
+                0.0,
+                horizon_gameplay::minecarts::PASSENGER_Y,
+                0.0,
+            ));
             return Some(glam::DVec3::new(at.x, at.y, at.z));
         }
         if let Some(a) = self.armor_stands.iter().find(|a| a.id == vehicle) {
@@ -1003,6 +1112,14 @@ impl Game<'_> {
         // 0.5 tall, and ModelEngine parks a model's pivot half a block below
         // its feet for exactly that.
         let remote = self.remote.as_ref()?;
+        // General rows have already followed their packet seat, including
+        // a second boat/camel seat and any declared vehicles below them.
+        if remote.general_entities.shown(vehicle as i32).is_some()
+            || self.general_row(vehicle).is_some()
+        {
+            let at = self.seat(vehicle)?.dismount();
+            return Some(glam::DVec3::new(at.x, at.y, at.z));
+        }
         let (kind, position) = remote.tracked(vehicle as i32)?;
         let position = if let Some(seat) = remote.passenger_vehicles.get(&vehicle) {
             let at =
@@ -1011,13 +1128,8 @@ impl Game<'_> {
         } else {
             position
         };
-        // A mod-declared general entity seats on top of its declared box.
         let lift = if kind == "minecraft:area_effect_cloud" {
             0.5
-        } else if let Some(row) = remote.general_entities.shown(vehicle as i32) {
-            super::general::general_type_catalog()
-                .dimensions(row.type_slot)
-                .1
         } else {
             0.0
         };
@@ -1172,7 +1284,6 @@ mod trap_scatter_tests;
 #[cfg(test)]
 mod lazy_passenger_tests {
     use super::*;
-    use horizon_client::mobs::Mob;
 
     fn ticking_neighborhood(game: &mut Game<'_>) {
         game.settings.simulation_distance = 4;
@@ -1298,7 +1409,9 @@ mod lazy_passenger_tests {
             game.position_saved_passengers();
             assert_eq!(game.armor_stands[0].position, ticking);
 
-            // Its rider tick already ran before it passed out of range.
+            // Its rider tick already ran, after its boat's, before it passed out of range.
+            let ticks = game.ticks;
+            game.boats.update(0, |b| b.last_tick = Some(ticks));
             game.creatures.ticked.insert(202);
             let seat = Vec3::new(136.5, 64.0 + f64::from(0.86875_f32), 8.5);
             game.position_riders();

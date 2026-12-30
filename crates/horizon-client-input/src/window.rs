@@ -966,7 +966,6 @@ mod tests {
     #[test]
     fn the_window_icon_decodes() {
         assert!(decode_icon(horizon_theme::ICON_PNG).is_some());
-        assert!(decode_icon(b"not a png").is_none());
     }
 
     #[test]

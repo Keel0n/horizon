@@ -54,10 +54,8 @@ fn mob_sleeping(m: &Mob) -> Option<Option<f32>> {
     if horizon_client::mobs::villager::sleeping(m) {
         return Some(bed_yaw(m.extra.ints[1]));
     }
-    if &*m.kind.id == "minecraft:player"
-        && let Some(yaw) = bed_yaw(m.extra.ints[1])
-    {
-        return Some(Some(yaw));
+    if &*m.kind.id == "minecraft:player" && m.extra.ints[1] != 0 {
+        return Some(bed_yaw(m.extra.ints[1]));
     }
     if m.species() == Species::Fox
         && horizon_client::mobs::fox::flag(m, horizon_client::mobs::fox::SLEEPING)

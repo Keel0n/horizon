@@ -1,14 +1,17 @@
 //! `LivingEntity.die`'s drops of the stacks a mob keeps: `Piglin`'s
 //! inventory, `AbstractHorse`'s chest, and the saddle and body equipment
 //! slots, which go out as the stacks they are (name and components kept).
-use super::{Death, Drop, die};
+use super::{
+    DEFAULT_DROP_CHANCE, Death, Drop, EquipmentChoice, PlainRolls, die, finish_death, roll_death,
+};
 use crate::items::ItemStack;
 use crate::mobs::world::level_random;
 use crate::mobs::{Mob, Species};
 use crate::random_sequences::RandomSequences;
 use horizon_core::geometry::Vec3;
 use horizon_core::nbt::Tag;
-use horizon_world::loot::{LootData, PackOverlay};
+use horizon_core::random::LegacyRandom;
+use horizon_world::loot::{LootDamage, LootData, LootEntity, PackOverlay};
 use std::sync::Arc;
 
 fn mob(id: &str, species: Species) -> Mob {
@@ -68,7 +71,77 @@ fn death(loot: &LootData) -> Death<'_> {
         world_seed: 0,
         raid_at: false,
         custom_data: None,
+        scores: Default::default(),
     }
+}
+
+/// `Mob.dropCustomDeathLoot` passes `processEquipmentDropChance` the attacker as its
+/// entity: the attacker's enchantments for a victim count too, and `this` and the
+/// origin are the attacker's. The husk dies at y 0, hit from y 64.
+#[test]
+fn equipment_drop_enchantments_read_the_attacker() {
+    let root = std::env::temp_dir().join(format!("horizon-drops-attacker-{}", std::process::id()));
+    std::fs::create_dir_all(root.join("data/minecraft/loot_table")).unwrap();
+    std::fs::create_dir_all(root.join("data/minecraft/enchantment")).unwrap();
+    std::fs::write(root.join("items.json"), "{}").unwrap();
+    std::fs::write(
+        root.join("data/minecraft/enchantment/drops.json"),
+        r#"{"supported_items":"minecraft:stick","max_level":1,"slots":["mainhand"],
+            "effects":{"minecraft:equipment_drops":[
+              {"effect":{"type":"minecraft:add","value":1.0},"enchanted":"victim"},
+              {"effect":{"type":"minecraft:add","value":2.0},"enchanted":"attacker",
+               "requirements":{"type":"minecraft:entity_properties","entity":"this",
+                 "predicate":{"minecraft:entity_type":"minecraft:player"}}},
+              {"effect":{"type":"minecraft:add","value":4.0},"enchanted":"attacker",
+               "requirements":{"type":"minecraft:location_check",
+                 "predicate":{"position":{"y":{"min":60.0}}}}},
+              {"effect":{"type":"minecraft:add","value":8.0},"enchanted":"attacker",
+               "requirements":{"type":"minecraft:entity_properties","entity":"this",
+                 "predicate":{"minecraft:entity_type":"minecraft:husk"}}},
+              {"effect":{"type":"minecraft:add","value":16.0},"enchanted":"attacker",
+               "requirements":{"type":"minecraft:location_check",
+                 "predicate":{"position":{"y":{"max":60.0}}}}}
+            ]}}"#,
+    )
+    .unwrap();
+    let defaults = horizon_world::item_defaults::read(&root).unwrap();
+    let loot = LootData::load(&root, &PackOverlay::default(), &defaults).unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
+
+    let stick = Tag::compound([("id", Tag::String("minecraft:stick".into()))]);
+    let mut stick = loot.stack_from_template(&stick).unwrap();
+    stick.enchantments = vec![("minecraft:drops".to_owned(), 1)];
+    let mut player = LootEntity::new("minecraft:player");
+    player.position = Some([0.5, 64.0, 0.5]);
+    player.equipment = vec![("mainhand".to_owned(), stick)];
+    let mut death = death(&loot);
+    death.player_killed = true;
+    death.damage = Some(LootDamage {
+        kind: "minecraft:player_attack".to_owned(),
+        source: Some(player.clone()),
+        direct: Some(player),
+        is_direct: Some(true),
+    });
+    let mut m = mob("minecraft:husk", Species::Husk);
+    m.extra.set_slot_id(
+        horizon_items::equipment::MAINHAND,
+        Some("minecraft:apple".into()),
+    );
+    let rolled = roll_death(
+        &mut m,
+        &death,
+        &mut PlainRolls {
+            sequences: &mut RandomSequences::default(),
+            level_random: &mut LegacyRandom::new(7),
+        },
+    );
+    let mut chances = Vec::new();
+    let mut ask = |choice: EquipmentChoice<'_>| {
+        chances.push(choice.chance);
+        choice.chance
+    };
+    finish_death(&mut m, &death, rolled, Some(&mut ask));
+    assert_eq!(chances, [DEFAULT_DROP_CHANCE + 1.0 + 2.0 + 4.0]);
 }
 
 /// `Piglin.dropCustomDeathLoot`: `inventory.removeAllItems()` drops every

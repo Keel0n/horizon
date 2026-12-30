@@ -413,11 +413,20 @@ fn only_the_highest_resource_and_replaced_tag_entries_are_admitted() {
     let mod_data = ModData {
         source: &ResourceSource::default(),
         root: &dir,
+        items: None,
     };
     let conditions = LoadConditions::default();
     let check = |packs: &[&DataPack]| {
         let none = BTreeMap::new();
-        check(packs, Registries::default(), &conditions, &mod_data, &none, &mut Default::default())
+        check(
+            packs,
+            None,
+            Registries::default(),
+            &conditions,
+            &mod_data,
+            &none,
+            &mut Default::default(),
+        )
     };
     assert!(check(&[&low, &high]).is_ok());
     assert!(check(&[&high, &low]).is_err());
@@ -475,11 +484,13 @@ fn a_mods_bad_files_are_skipped_and_a_world_packs_refuse_the_load() {
     let mod_data = ModData {
         source: &source,
         root: vanilla.path(),
+        items: None,
     };
     let check = |id: &str| {
         let pack = DataPack::from_source(id.into(), source.clone());
         check(
             &[&pack],
+            None,
             Registries::default(),
             &LoadConditions::default(),
             &mod_data,
@@ -558,11 +569,20 @@ fn a_mods_tag_entries_that_name_nothing_leave_the_others() {
     let mod_data = ModData {
         source: &source,
         root: std::path::Path::new(""),
+        items: None,
     };
     let conditions = LoadConditions::default();
     let check = |packs: &[&DataPack]| {
         let none = BTreeMap::new();
-        check(packs, Registries::default(), &conditions, &mod_data, &none, &mut Default::default())
+        check(
+            packs,
+            None,
+            Registries::default(),
+            &conditions,
+            &mod_data,
+            &none,
+            &mut Default::default(),
+        )
     };
     let user = || json!({"type":"minecraft:any_of","terms":"#minecraft:t"});
     let (tags, skipped) = check(&[&content]).unwrap();
@@ -608,6 +628,44 @@ fn a_mods_tag_entries_that_name_nothing_leave_the_others() {
     assert!(error.to_string().contains("minecraft:x"), "{error}");
 }
 
+/// `SequenceFunction.INLINE_CODEC` and `GroupSlotSource.INLINE_CODEC`: a tag stands where one
+/// modifier or slot source goes, but not in a list.
+#[test]
+fn a_modifier_or_slot_source_field_takes_a_tag() {
+    let graph = |registry: Registry, element: &str, entry: Value| {
+        let mut graph = Graph::default();
+        graph.values.insert(
+            Key::element(registry, "p:one".into()),
+            json!({"type": element}),
+        );
+        graph.values.insert(
+            Key::element(Registry::Table, "p:table".into()),
+            json!({"pools": [{"rolls": 1, "entries": [entry]}]}),
+        );
+        let tag = Key {
+            registry,
+            id: "p:all".into(),
+            tag: true,
+        };
+        graph.tags.insert(tag, vec![("p:one".into(), true)]);
+        graph.validate().is_ok()
+    };
+    let modifier = |modifier: Value| {
+        let entry =
+            json!({"type": "minecraft:item", "name": "minecraft:stick", "modifier": modifier});
+        graph(Registry::Modifier, "minecraft:discard", entry)
+    };
+    let slots = |source: Value| {
+        let entry = json!({"type": "minecraft:slots", "slot_source": source});
+        graph(Registry::Slots, "minecraft:empty", entry)
+    };
+    for accepts in [&modifier as &dyn Fn(Value) -> bool, &slots] {
+        assert!(accepts(json!("#p:all")));
+        assert!(!accepts(json!("#p:absent")));
+        assert!(!accepts(json!(["#p:all"])));
+    }
+}
+
 #[test]
 fn a_skipped_registered_override_respects_the_packs_filter() {
     use horizon_assets::resource_source::Resource;
@@ -632,9 +690,11 @@ fn a_skipped_registered_override_respects_the_packs_filter() {
     let data = ModData {
         source: &ResourceSource::default(),
         root: root.path(),
+        items: None,
     };
     let (_, skipped) = check(
         &[&vanilla, &upper],
+        None,
         Registries::default(),
         &LoadConditions::default(),
         &data,
@@ -645,4 +705,157 @@ fn a_skipped_registered_override_respects_the_packs_filter() {
     let mut predicates = BTreeMap::from([("minecraft:x".to_owned(), Value::Null)]);
     skipped.restore("predicate", &mut predicates);
     assert!(predicates.is_empty());
+}
+
+#[test]
+fn a_mod_predicate_leading_into_a_cycle_survives_the_override_being_skipped() {
+    use horizon_assets::resource_source::Resource;
+    let pack = |id: &str, files: [(&str, Value); 2]| {
+        let files = files.map(|(name, value)| {
+            (
+                format!("data/p/predicate/{name}.json"),
+                Resource::bytes(value.to_string().into_bytes()),
+            )
+        });
+        DataPack::from_source(id.into(), ResourceSource::indexed(files.into()))
+    };
+    let refers = |id: &str| json!({"type":"inverted","term":id});
+    let world = pack("world", [("b", truth()), ("c", refers("p:b"))]);
+    let upper = pack("mod/p:pack", [("a", refers("p:b")), ("b", refers("p:c"))]);
+    let (_, skipped) = check(
+        &[&world, &upper],
+        None,
+        Registries::default(),
+        &LoadConditions::default(),
+        &ModData {
+            source: &ResourceSource::indexed(Default::default()),
+            root: std::path::Path::new(""),
+            items: None,
+        },
+        &BTreeMap::new(),
+        &mut Default::default(),
+    )
+    .unwrap();
+    assert!(skipped.contains("predicate/p:b"));
+    assert!(!skipped.contains("predicate/p:a"));
+    let mut predicates = BTreeMap::from([("p:b".to_owned(), refers("p:c"))]);
+    skipped.restore("predicate", &mut predicates);
+    assert_eq!(predicates["p:b"], truth());
+}
+
+#[test]
+fn loot_pack_binds_model_color_providers_alongside_rgb_triples() {
+    use horizon_assets::resource_source::Resource;
+    let load = |colors: Value| {
+        let table = json!({"pools":[{"rolls":1,"entries":[{
+            "type":"minecraft:item","name":"minecraft:stick",
+            "modifier":{"type":"minecraft:set_custom_model_data",
+                "colors":{"mode":"append","values":colors}}
+        }]}]});
+        let file = Resource::bytes(table.to_string().into_bytes());
+        let source =
+            ResourceSource::indexed([("data/p/loot_table/color.json".into(), file)].into());
+        let world = DataPack::from_source("world".into(), source);
+        check(
+            &[&world],
+            None,
+            Registries::default(),
+            &LoadConditions::default(),
+            &ModData {
+                source: &ResourceSource::default(),
+                root: std::path::Path::new(""),
+                items: None,
+            },
+            &BTreeMap::new(),
+            &mut Default::default(),
+        )
+    };
+    load(json!([
+        [1, 0, 0],
+        [0, 1, 0],
+        [0.2, 0.4, 0.6],
+        [0.5, 0, 1],
+        65280
+    ]))
+    .unwrap();
+    for invalid in [
+        json!([1, 0]),
+        json!([1, 0, 0, 1]),
+        json!([0, "red", 0]),
+        json!("p:missing"),
+    ] {
+        assert!(load(json!([[1, 0, 0], invalid])).is_err(), "{invalid}");
+    }
+}
+
+/// An advancement whose load conditions ask about items is checked when they hold, as its own
+/// loader reads it then, and left alone when they don't.
+#[test]
+fn an_advancement_asking_about_items_is_checked_when_they_are_there() {
+    use horizon_assets::resource_source::Resource;
+    struct Cords {
+        empty: bool,
+    }
+    impl ItemFacts for Cords {
+        fn item_exists(&self, _: &str) -> Option<bool> {
+            None
+        }
+        fn item_tag_empty(&self, tag: &str) -> Option<bool> {
+            (tag == "p:cords").then_some(self.empty)
+        }
+    }
+    let no_criteria = json!({"criteria":{},"neoforge:conditions":[
+        {"type":"neoforge:not","value":{"type":"neoforge:tag_empty","tag":"p:cords"}}]});
+    let file = Resource::bytes(no_criteria.to_string().into_bytes()).owned_by("p".into());
+    let source = ResourceSource::indexed([("data/p/advancement/x.json".to_owned(), file)].into());
+    for empty in [false, true] {
+        let (_, skipped) = check(
+            &[&DataPack::from_source("vanilla".into(), source.clone())],
+            None,
+            Registries::default(),
+            &LoadConditions::default(),
+            &ModData {
+                source: &source,
+                root: std::path::Path::new(""),
+                items: Some(&Cords { empty }),
+            },
+            &BTreeMap::new(),
+            &mut Default::default(),
+        )
+        .unwrap();
+        assert_eq!(skipped.contains("advancement/p:x"), !empty);
+    }
+}
+
+/// The built-in pack's files read ahead stand for reading that pack, and for no other one.
+#[test]
+fn files_read_ahead_are_only_used_for_their_own_pack() {
+    use horizon_assets::resource_source::Resource;
+    let source = |json: Value| {
+        let file = Resource::bytes(json.to_string().into_bytes());
+        ResourceSource::indexed([("data/p/predicate/x.json".to_owned(), file)].into())
+    };
+    let good = source(json!({"type":"minecraft:random_chance","chance":0.5}));
+    let bad = source(json!({"type":"minecraft:inverted","term":"p:missing"}));
+    let valid = |pack: &ResourceSource, prepared: Option<&ResourceSource>| {
+        check(
+            &[&DataPack::from_source("vanilla".into(), pack.clone())],
+            prepared.map(PreparedFiles::read),
+            Registries::default(),
+            &LoadConditions::default(),
+            &ModData {
+                source: &ResourceSource::default(),
+                root: std::path::Path::new(""),
+                items: None,
+            },
+            &BTreeMap::new(),
+            &mut Default::default(),
+        )
+        .is_ok()
+    };
+    for (pack, expected) in [(&good, true), (&bad, false)] {
+        for (from, prepared) in [("none", None), ("good", Some(&good)), ("bad", Some(&bad))] {
+            assert_eq!(valid(pack, prepared), expected, "read ahead: {from}");
+        }
+    }
 }

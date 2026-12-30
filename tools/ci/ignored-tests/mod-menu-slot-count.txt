@@ -1,0 +1,3 @@
+horizon-client game::native_menu_places::tests::a_mod_menu_of_one_slot_ends_with_the_last_hotbar_slot lib daily resources
+horizon-client game::native_menu_places::tests::a_mod_menu_of_one_slot_asks_its_part_about_that_slot lib daily resources
+horizon-client game::native_menu_places::tests::a_blockless_crafting_menu_gives_up_its_result lib daily resources

@@ -14,9 +14,9 @@ use horizon_client::logging::{data_dir, game_home};
 use serde_json::{Value, json};
 
 #[cfg(windows)]
-const CLIENT: &str = "horizon-client.exe";
+pub(super) const CLIENT: &str = "horizon-client.exe";
 #[cfg(not(windows))]
-const CLIENT: &str = "horizon-client";
+pub(super) const CLIENT: &str = "horizon-client";
 
 pub fn launcher_home() -> PathBuf {
     match std::env::var_os("HORIZON_LAUNCHER_HOME").filter(|h| !h.is_empty()) {
@@ -24,15 +24,19 @@ pub fn launcher_home() -> PathBuf {
         None => data_dir().join("horizon-launcher"),
     }
 }
-/// `v2026.10.13.1` gives [2026, 10, 13, 1]; a pre-release suffix is ignored.
-pub fn version_parts(tag: &str) -> Vec<u64> {
-    tag.trim_start_matches('v')
-        .split('-')
-        .next()
-        .unwrap_or("")
-        .split('.')
-        .map(|p| p.parse().unwrap_or(0))
-        .collect()
+/// Orders tags as the launcher does (`release_order` in launcher/src/backend.rs): a Nightly
+/// (`nightly-<date>-<commit>`) by its date above every release, then the 0.2 line (`v0.2.80`), then
+/// the date tags before it (`v2026.10.13.1`); a pre-release suffix is ignored.
+pub fn version_order(tag: &str) -> (u8, Vec<u64>) {
+    let numbers = |text: &str, by: char| -> Vec<u64> {
+        text.split(by).map(|p| p.parse().unwrap_or(0)).collect()
+    };
+    if let Some(date) = tag.strip_prefix("nightly-") {
+        return (2, numbers(date, '-').into_iter().take(3).collect());
+    }
+    let version = tag.trim_start_matches('v').split('-').next();
+    let parts = numbers(version.unwrap_or(""), '.');
+    (u8::from(parts[0] < 1000), parts)
 }
 
 /// Installed launcher versions, newest first.
@@ -44,7 +48,7 @@ pub fn installed(versions: &Path) -> Vec<String> {
         .filter(|e| e.path().join(".installed").exists() && e.path().join(CLIENT).exists())
         .filter_map(|e| e.file_name().into_string().ok())
         .collect();
-    tags.sort_by_key(|t| std::cmp::Reverse(version_parts(t)));
+    tags.sort_by_key(|t| std::cmp::Reverse(version_order(t)));
     tags
 }
 
@@ -179,14 +183,28 @@ pub fn launch(socket: &Path, args: &[String]) -> Result<Value, Value> {
 }
 
 /// [`launch`] for a caller in `cwd`. A launcher install runs the game in the game home, so a relative
-/// socket would name one file here and another there: the game gets the path made absolute.
+/// socket, `--game` or `--resources` would name one file here and another there: all are made absolute.
 fn launch_from(cwd: &Path, socket: &Path, args: &[String]) -> Result<Value, Value> {
     // A Windows drive-relative `C:ctl.sock` stays relative after the join: `absolute` resolves it against the
     // ctl's directory on that drive, as the ctl's own opens would.
     let socket = &std::path::absolute(cwd.join(socket)).map_err(
         |e| json!({ "error": format!("--socket {}: {e}", socket.display()), "kind": "usage" }),
     )?;
-    let o = parse(args).map_err(|e| json!({ "error": e, "kind": "usage" }))?;
+    let mut o = parse(args).map_err(|e| json!({ "error": e, "kind": "usage" }))?;
+    let absolute = |flag: &str, path: &Path| {
+        std::path::absolute(cwd.join(path)).map_err(
+            |e| json!({ "error": format!("{flag} {}: {e}", path.display()), "kind": "usage" }),
+        )
+    };
+    if let Some(game) = &mut o.game {
+        *game = absolute("--game", game)?;
+    }
+    if let Some(at) = o.game_args.iter().position(|a| a == "--resources")
+        && let Some(resources) = o.game_args.get_mut(at + 1)
+    {
+        let path = absolute("--resources", Path::new(resources.as_str()))?;
+        *resources = path.to_string_lossy().into_owned();
+    }
     horizon_client::control::check_path(socket).map_err(
         |e| json!({ "error": format!("--socket {}: {e}", socket.display()), "kind": "usage" }),
     )?;
@@ -271,12 +289,12 @@ fn launch_from(cwd: &Path, socket: &Path, args: &[String]) -> Result<Value, Valu
             return Ok(reply);
         }
         if let Ok(Some(status)) = child.try_wait() {
-            let tail = std::fs::read_to_string(&log).unwrap_or_default();
-            let tail: Vec<&str> = tail.lines().rev().take(15).collect();
+            // Read lossily: a path or a driver's message in it needn't be UTF-8.
+            let tail = horizon_client::logging::tail(&log, 15).unwrap_or_default();
             return Err(json!({
                 "error": format!("the game exited ({status}) before opening the control socket"),
                 "kind": "launch",
-                "log_tail": tail.into_iter().rev().collect::<Vec<_>>(),
+                "log_tail": tail,
                 "log": log,
             }));
         }
@@ -302,6 +320,27 @@ mod tests {
         assert_eq!(reply["kind"], "usage", "{reply}");
         assert!(reply["error"].as_str().unwrap().contains("too long"));
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    }
+
+    /// What the game wrote before it ended is reported even where a line of it isn't UTF-8.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "daily"]
+    fn launch_reports_the_end_of_a_log_that_is_not_utf_8() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp("log-not-utf-8");
+        let game = dir.join(CLIENT);
+        let script =
+            "#!/bin/sh\nprintf 'no such folder: caf\\351\\nno graphics card\\n' >&2\nexit 1\n";
+        std::fs::write(&game, script).unwrap();
+        std::fs::set_permissions(&game, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let args = ["--game".to_owned(), game.display().to_string()];
+        let reply = launch(&dir.join("ctl.sock"), &args).unwrap_err();
+        assert_eq!(reply["kind"], "launch", "{reply}");
+        assert_eq!(
+            reply["log_tail"],
+            json!(["no such folder: caf\u{fffd}", "no graphics card"]),
+        );
     }
 
     /// The game starts in another directory than the caller's, yet gets the socket the ctl polls.
@@ -332,6 +371,38 @@ mod tests {
         assert!(caller.join("ctl.log").is_file(), "{reply}");
         let _ = std::fs::remove_dir_all(caller);
         let _ = std::fs::remove_dir_all(game.parent().unwrap());
+    }
+
+    /// A prepared install runs in the game home, so a relative `--game` has to be resolved from the
+    /// caller's directory first.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "daily"] // starts processes
+    fn launch_starts_a_prepared_game_given_by_a_relative_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let caller = temp("relative-game");
+        let build = fake_version(&caller, "build", true);
+        let seen = build.join("args");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexit 1\n",
+            seen.display()
+        );
+        std::fs::write(build.join(CLIENT), script).unwrap();
+        std::fs::set_permissions(build.join(CLIENT), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        // Relative to `caller`, which isn't this process's directory.
+        let mut args = vec!["--game".to_owned(), format!("build/{CLIENT}")];
+        for resources in [
+            build.join(".local/horizon-client/26.3"),
+            caller.join("custom"),
+        ] {
+            let reply = launch_from(&caller, Path::new("ctl.sock"), &args).unwrap_err();
+            let seen = std::fs::read_to_string(&seen).unwrap_or_else(|e| panic!("{e}: {reply}"));
+            let given = seen.lines().skip_while(|a| *a != "--resources").nth(1);
+            assert_eq!(given, resources.to_str(), "{seen}");
+            args.extend(["--resources".to_owned(), "custom".to_owned()]);
+        }
+        let _ = std::fs::remove_dir_all(caller);
     }
 
     fn temp(name: &str) -> PathBuf {
@@ -381,6 +452,33 @@ mod tests {
         let picked = find(None, Some("2026.10.2"), None, &home).unwrap();
         assert_eq!(picked.version.as_deref(), Some("v2026.10.2"));
         assert!(find(None, Some("v1.0"), None, &home).is_err());
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    /// The launcher's order (`release_order` in launcher/src/backend.rs).
+    #[test]
+    fn a_nightly_is_newer_than_every_release_and_an_older_nightly() {
+        let home = temp("nightly");
+        let versions = home.join("versions");
+        for tag in [
+            "nightly-2026-12-20-1a2b3c4d",
+            "v0.2.80",
+            "nightly-2026-12-28-5e6f7a8b",
+            "v2026.10.13",
+            "nightly-2026-11-30-9c0d1e2f",
+        ] {
+            fake_version(&versions, tag, true);
+        }
+        assert_eq!(
+            installed(&versions),
+            [
+                "nightly-2026-12-28-5e6f7a8b",
+                "nightly-2026-12-20-1a2b3c4d",
+                "nightly-2026-11-30-9c0d1e2f",
+                "v0.2.80",
+                "v2026.10.13",
+            ]
+        );
         let _ = std::fs::remove_dir_all(home);
     }
 

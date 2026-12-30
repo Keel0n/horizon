@@ -139,6 +139,10 @@ impl Cooldowns {
     pub fn remove(&mut self, group: &str) {
         self.entries.remove(group);
     }
+    /// How many groups are cooling down.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }

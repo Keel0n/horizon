@@ -16,7 +16,7 @@ use horizon_client::{
     block_entity_render::{TEXT_OVER_OUTLINE, diffuse, diffuse_lights, vertex_light},
     containers::{BlockEntity, ModRevision},
     fast_hash::FxHashMap,
-    gfx::Cull,
+    gfx::{self, Cull},
     hud::Rect,
     items::ItemStack,
     mesher::Vertex,
@@ -367,6 +367,8 @@ pub struct BlockEntityDraw {
     model_frame: Option<Mat4>,
     /// True inside a first-person hand draw (`render_hand`), where `textured_quad` is refused.
     hand: bool,
+    /// The pipeline slot `shade_hand` named for this hand's default geometry.
+    hand_shade: Option<u32>,
 }
 
 struct PreparedRecord {
@@ -461,7 +463,13 @@ pub(super) fn place_turning(
             v.pos = m.transform_point3(Vec3::from_array(v.pos)).to_array();
             // An unshaded face (`w` 0, `shade_from`) keeps its normal for a shader pack: it
             // turns too.
-            if v.normal[..3] != [0; 3] {
+            if gfx::is_native_terrain(v.layer) {
+                if let Some(n) = terrain_model_normal(&v) {
+                    let n = m.transform_vector3(n);
+                    v.glint_uv = [n.x, n.y];
+                    v.normal = n.z.to_ne_bytes().map(|b| b as i8);
+                }
+            } else if v.normal[..3] != [0; 3] {
                 let n = Vec3::new(
                     f32::from(v.normal[0]),
                     f32::from(v.normal[1]),
@@ -479,6 +487,18 @@ pub(super) fn place_turning(
         v.pos = (Vec3::from_array(v.pos) + origin).to_array();
         out.push(v);
     }
+}
+
+/// The normal a `terrain_model` vertex is lit by, which it keeps as floats in fields other
+/// vertices use otherwise (`draw_model`). `None` for an unshaded one, a fluid, and any other
+/// vertex.
+pub(super) fn terrain_model_normal(v: &Vertex) -> Option<Vec3> {
+    if !gfx::is_native_terrain(v.layer) || v.layer & 0xFFFF == gfx::FLUID_OVERLAY {
+        return None;
+    }
+    let z = f32::from_ne_bytes(v.normal.map(|b| b as u8));
+    let normal = Vec3::new(v.glint_uv[0], v.glint_uv[1], z);
+    (normal != Vec3::ZERO).then_some(normal)
 }
 
 /// `v` moved by `pose`: its position, and its normal turned by `normals`
@@ -559,7 +579,13 @@ impl BlockEntityDraw {
             unlit: false,
             model_frame: None,
             hand: false,
+            hand_shade: None,
         }
+    }
+
+    /// The pipeline slot `shade_hand` named for this hand's default geometry, if any.
+    pub(super) fn hand_shade(&self) -> Option<u32> {
+        self.hand_shade
     }
 
     /// Marks this draw as a first-person hand draw (`render_hand`).
@@ -857,12 +883,22 @@ impl BlockEntityDraw {
     /// (`native_draw_set_glint`): `ARMOR_GLINT` at their own texture coordinates, as
     /// `armorCutoutNoCullGlint` draws over a model on its atlas.
     pub(super) fn glint_from(&mut self, start: usize) {
-        if !self.glint {
-            return;
-        }
+        self.model_overlay_from(start, false);
+    }
+    /// Only the faces just submitted get this draw's overlay. Both effects share the low
+    /// 16 bits, so a glinting model needs the hurt variant of the armour glint.
+    pub(super) fn model_overlay_from(&mut self, start: usize, hurt: bool) {
+        let overlay = match (hurt, self.glint) {
+            (false, false) => return,
+            (true, false) => horizon_client::overlay::living(0.0, true),
+            (false, true) => horizon_client::mobs::render::ARMOR_GLINT,
+            (true, true) => horizon_client::overlay::HURT_ARMOR_GLINT,
+        };
         for v in self.vertices.iter_mut().skip(start) {
-            v.layer = (v.layer & !0xFFFF) | horizon_client::mobs::render::ARMOR_GLINT;
-            v.glint_uv = v.uv;
+            v.layer = (v.layer & !0xFFFF) | overlay;
+            if self.glint {
+                v.glint_uv = v.uv;
+            }
         }
     }
     /// The vertices from `start` on are lit as text is when shading is off
@@ -1263,6 +1299,7 @@ impl Game<'_> {
             unlit: false,
             model_frame: None,
             hand: false,
+            hand_shade: None,
         };
         let now = self.world.game_time;
         let mut kept = self.kept_block_entities.borrow_mut();
@@ -1511,6 +1548,18 @@ impl Game<'_> {
     /// no shading by the way it faces, until `native_draw_set_shade(true)`: quads, boxes, blocks,
     /// models and model parts. Text and fluid boxes are never shaded by direction, terrain models
     /// have their own option and items their own lighting.
+    pub(super) fn native_draw_shade_hand(
+        &self,
+        draw: &mut BlockEntityDraw,
+        pipeline: mod_api::RenderPipelineRef,
+    ) -> Result<(), mod_api::RenderPipelineError> {
+        if !draw.hand {
+            return Err(mod_api::RenderPipelineError::Invalid);
+        }
+        draw.hand_shade = Some(self.hand_pipeline_slot(pipeline)?);
+        Ok(())
+    }
+
     pub(super) fn native_draw_set_shade(&self, draw: &mut BlockEntityDraw, shade: bool) {
         draw.shade = shade;
     }
@@ -1971,13 +2020,14 @@ impl Game<'_> {
         part: &ModelPart,
         sprite: &str,
         tint: u32,
+        hurt: bool,
     ) -> bool {
         let Some(rect) = self.gui.atlas.sprites.get(sprite).copied() else {
             return false;
         };
         let start = draw.vertices.len();
         draw_model_part(draw, part, rect, tint);
-        draw.glint_from(start);
+        draw.model_overlay_from(start, hurt);
         draw.unlit_from(start);
         true
     }
@@ -2160,8 +2210,10 @@ fn part_transform(part: &ModelPart) -> Mat4 {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{host::draw::GameBlockEntityDrawContext, minecarts::PreparedModelFace};
     use super::*;
     use horizon_client::containers::{ModBlockEntity, ModBlockEntityFields};
+    use mod_api::BlockEntityDrawContext;
 
     fn draw() -> BlockEntityDraw {
         BlockEntityDraw {
@@ -2184,6 +2236,7 @@ mod tests {
             unlit: false,
             model_frame: None,
             hand: false,
+            hand_shade: None,
         }
     }
 
@@ -2413,7 +2466,7 @@ mod tests {
 
     #[test]
     fn prepared_faces_transform_and_preserve_tint_and_emission() {
-        use super::super::minecarts::{PreparedModelFace, emit_model_faces};
+        use super::super::minecarts::emit_model_faces;
         let mut quad = bake_flat_face(
             [0.0; 3],
             [16.0; 3],
@@ -2499,7 +2552,7 @@ mod tests {
 
     #[test]
     fn prepared_models_stay_ordered_and_cpu_inside_the_block_span() {
-        use super::super::minecarts::{PreparedModelFace, emit_model_faces};
+        use super::super::minecarts::emit_model_faces;
         let mut quad = bake_flat_face(
             [0.0; 3],
             [16.0; 3],
@@ -2648,7 +2701,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_full_instance_buffer_bakes_the_tail_after_the_cut() {
-        use super::super::minecarts::PreparedModelFace;
         use horizon_client::gfx::cap_prepared_instance_slots;
         struct Reset;
         impl Drop for Reset {
@@ -2758,7 +2810,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn prepared_instance_matches_cpu_pixels() {
-        use glam::DVec3;
         use horizon_client::gfx::fail_next_prepared_upload;
         use mod_api::__private::game::Fields;
         let _fixture =
@@ -2882,9 +2933,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn resolved_model_draws_and_resource_replacement_invalidates_it() {
-        use super::super::host::draw::GameBlockEntityDrawContext;
-        use mod_api::BlockEntityDrawContext;
-
         let _fixture =
             horizon_client::models::standalone_fixture(vec!["minecraft:block/grass_block".into()]);
         super::super::native_entity_refs::tests::with_client_game(|game| {
@@ -2964,14 +3012,8 @@ mod tests {
             let mut emitted = Vec::new();
             super::super::minecarts::emit_model_faces(
                 [
-                    (
-                        super::super::minecarts::PreparedModelFace::new(&tinted, sprite),
-                        0x2030,
-                    ),
-                    (
-                        super::super::minecarts::PreparedModelFace::new(&plain, sprite),
-                        0x2030,
-                    ),
+                    (PreparedModelFace::new(&tinted, sprite), 0x2030),
+                    (PreparedModelFace::new(&plain, sprite), 0x2030),
                 ],
                 Mat4::IDENTITY,
                 true,
@@ -3091,12 +3133,9 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn model_tint_alpha_agrees_on_keep_deferred_and_batch() {
-        use super::super::host::draw::{GameBlockEntityDrawContext, GameWorldDrawContext};
+        use super::super::host::draw::GameWorldDrawContext;
         use horizon_client::gfx::entity_pixel_test::{self, PreparedInstanceDraw};
-        use mod_api::{
-            BlockEntityDrawContext, Identifier, LightCoords, ModelInstance, Overlay,
-            WorldDrawContext,
-        };
+        use mod_api::{LightCoords, ModelInstance, Overlay, WorldDrawContext};
         struct Restore;
         impl Drop for Restore {
             fn drop(&mut self) {
@@ -3259,10 +3298,10 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_pack_shades_batch_and_per_copy_models_with_one_program() {
-        use super::super::host::draw::{GameBlockEntityDrawContext, GameWorldDrawContext};
+        use super::super::host::draw::GameWorldDrawContext;
         use horizon_client::gfx::entity_pixel_test::{self, PACK_COLOURS};
-        use mod_api::{BlockEntityDrawContext, LightCoords, ModelInstance, Overlay};
-        use mod_api::{Identifier, WorldDrawContext};
+        use mod_api::WorldDrawContext;
+        use mod_api::{LightCoords, ModelInstance, Overlay};
         let _fixture =
             horizon_client::models::standalone_fixture(vec!["minecraft:block/grass_block".into()]);
         super::super::native_entity_refs::tests::with_client_game(|game| {
@@ -3419,9 +3458,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn text_lays_glyphs_out_under_the_pose_in_the_frames_light() {
-        use super::super::host::draw::GameBlockEntityDrawContext;
-        use mod_api::BlockEntityDrawContext;
-
         super::super::native_entity_refs::tests::with_game(|game| {
             // The server fixture only measures fonts; this test needs drawable glyphs.
             game.gui.atlas = horizon_client::hud::HudAtlas::build(
@@ -3512,9 +3548,7 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn fractional_text_advance_rounds_up_for_drawing_and_measurement() {
-        use super::super::host::draw::GameBlockEntityDrawContext;
         use horizon_assets::resource_source::{Resource, ResourceSource};
-        use mod_api::BlockEntityDrawContext;
         super::super::native_entity_refs::tests::with_game(|game| {
             let source = ResourceSource::indexed(std::collections::BTreeMap::from([(
                 "assets/minecraft/font/default.json".into(),
@@ -3605,9 +3639,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_mod_built_cube_face_draws_in_its_sprite() {
-        use super::super::host::draw::GameBlockEntityDrawContext;
-        use mod_api::BlockEntityDrawContext;
-
         super::super::native_entity_refs::tests::with_game(|game| {
             // A server-side game holds only the font, so the sprite is given its place.
             game.gui
@@ -3764,7 +3795,8 @@ mod tests {
                 .bake_layer("golem_mod:golem#main")
                 .expect("the mod's layer bakes");
             let mut d = draw();
-            assert!(game.native_draw_model_part(&mut d, &part, "entity/zombie/zombie", 0xFF_FFFF));
+            let mut ctx = GameBlockEntityDrawContext::new(game, &mut d);
+            assert!(ctx.model_part(&part, "entity/zombie/zombie", 0xFF_FFFF));
             d.into_vertices().iter().map(|v| v.pos).collect::<Vec<_>>()
         };
         let face = [
@@ -3864,7 +3896,7 @@ mod tests {
             let quad = block_face(direction);
             let start = draw.vertices.len();
             if model {
-                let face = super::super::minecarts::PreparedModelFace::new(&quad, sprite());
+                let face = PreparedModelFace::new(&quad, sprite());
                 super::super::minecarts::emit_model_faces(
                     [(face, draw.light)],
                     draw.pose(),
@@ -3957,7 +3989,7 @@ mod tests {
                     let quad = block_face(direction);
                     d.vertices.clear();
                     if model {
-                        let face = super::super::minecarts::PreparedModelFace::new(&quad, full);
+                        let face = PreparedModelFace::new(&quad, full);
                         super::super::minecarts::emit_model_faces(
                             [(face, d.light)],
                             Mat4::IDENTITY,
@@ -4105,6 +4137,35 @@ mod tests {
         // One tick: a quarter turn about +y takes +x to -z.
         place_turning(&draw.vertices, &draw.spins, 1.0, Vec3::ZERO, &mut out);
         assert_eq!(out[0].normal, [0, 0, -127, 0]);
+    }
+
+    /// A `terrain_model` vertex keeps its normal as floats, and a fluid its sprite in the same
+    /// field: a spinning part turns the one and leaves the other.
+    #[test]
+    fn a_spinning_terrain_model_turns_its_float_normal() {
+        let mut draw = draw();
+        draw.spin([0.0, 1.0, 0.0], [0.5; 3], 90.0, 0.0);
+        let vertex = |layer, glint_uv| Vertex {
+            pos: [1.0, 0.5, 0.5],
+            layer,
+            glint_uv,
+            ..bytemuck::Zeroable::zeroed()
+        };
+        draw.vertices.push(vertex(
+            gfx::TERRAIN_MODEL_SOLID_OVERLAY | 7 << 16,
+            [0.6, 0.8],
+        ));
+        draw.vertices.push(vertex(gfx::FLUID_OVERLAY, [41.0, 0.0]));
+        let mut out = Vec::new();
+        // One tick: a quarter turn about +y takes +x to -z.
+        place_turning(&draw.vertices, &draw.spins, 1.0, Vec3::ZERO, &mut out);
+        let turned = terrain_model_normal(&out[0]).unwrap();
+        assert!(
+            turned.abs_diff_eq(Vec3::new(0.0, 0.8, -0.6), 1e-6),
+            "{turned}"
+        );
+        assert_eq!(out[1].glint_uv, [41.0, 0.0]);
+        assert_eq!(terrain_model_normal(&out[1]), None);
     }
 
     /// An unshaded spinning `quad` (likewise `cube`/`model_part`, which draw through it or
@@ -4470,9 +4531,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn draw_block_draws_special_renderer_blocks_with_default_data() {
-        use super::super::host::draw::GameBlockEntityDrawContext;
-        use mod_api::BlockEntityDrawContext;
-
         super::super::native_entity_refs::tests::with_client_game(|game| {
             game.gui.atlas = horizon_client::hud::HudAtlas::build(
                 &horizon_assets::resource_source::ResourceSource::directory(
@@ -4744,7 +4802,6 @@ mod tests {
 
     #[test]
     fn prepared_model_gpu_vertex_encodes_baked_face_color() {
-        use super::super::minecarts::PreparedModelFace;
         let mut quad = bake_flat_face(
             [0.0; 3],
             [16.0; 3],

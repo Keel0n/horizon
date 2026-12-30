@@ -315,7 +315,7 @@ impl Menu {
             }
             return self.on_take(env, index, stack);
         }
-        let left = if self.slots[index].role == super::Role::CraftResult {
+        let left = if matches!(role, super::Role::CraftResult | super::Role::ModResult) {
             stack.count
         } else {
             0

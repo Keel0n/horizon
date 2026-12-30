@@ -442,7 +442,7 @@ mod tests {
     /// A report lists each kind costliest first, keeps what the filter names (case-insensitive,
     /// on a mod's id or hook) and cuts every list to the top rows.
     #[test]
-    fn a_report_is_costliest_first_filtered_and_cut() {
+    fn a_report_filters_mods_systems_and_entities_but_keeps_chunks() {
         let mut sums = Sums::default();
         add(
             sums.mods
@@ -465,15 +465,11 @@ mod tests {
             1,
             10,
         );
-        for i in 0..100u64 {
-            add(
-                sums.entities
-                    .entry(format!("minecraft:mob_{i}"))
-                    .or_default(),
-                1,
-                i,
-            );
-        }
+        add(
+            sums.entities.entry("minecraft:pig".into()).or_default(),
+            1,
+            10,
+        );
         add(sums.systems.entry("tick_mobs").or_default(), 40, 7000);
         add(
             sums.chunks

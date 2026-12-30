@@ -379,10 +379,7 @@ impl Game<'_> {
         });
         let block = self.command_block(pos).cloned();
         let m = Measure(&self.gui.atlas.font);
-        let c = Commands {
-            dispatcher: super::chat::chat_tree(&self.remote),
-            registries: &self.ui.registries,
-        };
+        let c = super::chat::chat_commands(&self.remote, &self.ui.registries);
         let Some(screen) = self.command_block_screen.as_mut() else {
             return;
         };
@@ -729,10 +726,7 @@ impl Game<'_> {
     ) {
         let (w, h) = self.gui_size();
         let m = Measure(&self.gui.atlas.font);
-        let c = Commands {
-            dispatcher: super::chat::chat_tree(&self.remote),
-            registries: &self.ui.registries,
-        };
+        let c = super::chat::chat_commands(&self.remote, &self.ui.registries);
         let mut command = ChatScreen::command_block(&m, &c, &block.command, w as i32, h as i32);
         command.auto_suggestions = self.settings.auto_suggestions;
         command.input.message = super::screen_info::tr("advMode.command", &[]);
@@ -894,10 +888,7 @@ impl Game<'_> {
             return;
         };
         let m = Measure(&self.gui.atlas.font);
-        let c = Commands {
-            dispatcher: super::chat::chat_tree(&self.remote),
-            registries: &self.ui.registries,
-        };
+        let c = super::chat::chat_commands(&self.remote, &self.ui.registries);
         s.command.server_suggestions(&m, &c, id, range, list);
         self.command_block_screen = Some(s);
     }
@@ -908,10 +899,7 @@ impl Game<'_> {
         // CommandSuggestions.mouseClicked first, then the command box.
         {
             let m = Measure(&self.gui.atlas.font);
-            let c = Commands {
-                dispatcher: super::chat::chat_tree(&self.remote),
-                registries: &self.ui.registries,
-            };
+            let c = super::chat::chat_commands(&self.remote, &self.ui.registries);
             let (x, y) = (self.cursor.position.0, self.cursor.position.1);
             if s.command.click(&m, &c, x, y) {
                 self.command_block_screen = Some(s);
@@ -989,10 +977,7 @@ impl Game<'_> {
             return;
         };
         let m = Measure(&self.gui.atlas.font);
-        let c = Commands {
-            dispatcher: super::chat::chat_tree(&self.remote),
-            registries: &self.ui.registries,
-        };
+        let c = super::chat::chat_commands(&self.remote, &self.ui.registries);
         if s.command.suggestions_key(&m, &c, key, shift) {
             self.command_block_screen = Some(s);
             return;
@@ -1036,10 +1021,7 @@ impl Game<'_> {
             return;
         };
         let m = Measure(&self.gui.atlas.font);
-        let c = Commands {
-            dispatcher: super::chat::chat_tree(&self.remote),
-            registries: &self.ui.registries,
-        };
+        let c = super::chat::chat_commands(&self.remote, &self.ui.registries);
         s.command.type_text(&m, &c, &allowed);
         self.command_block_screen = Some(s);
     }

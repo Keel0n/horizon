@@ -876,7 +876,7 @@ impl Game<'_> {
             owner_uuid: None,
             dampening_state: self.state_dampens(state),
             spectator: false,
-            stepping_carefully: false,
+            stepping_carefully: mob.is_some_and(Mob::stepping_carefully),
             dampens: mob.is_some_and(|m| m.species() == Species::Warden),
             targetable: mob.is_some_and(warden::can_be_targeted),
             living: true,
@@ -1154,7 +1154,7 @@ impl Game<'_> {
         match who {
             Some(who @ Who::Mob(_)) => self.save_who_uuid(who),
             Some(Who::Player) => self
-                .lan_acting_uuid
+                .current_sculk_player_uuid()
                 .map(horizon_client::lan::playerdata::uuid_ints),
             None => None,
         }
@@ -1580,13 +1580,14 @@ impl Game<'_> {
         self.sculk.trackers_primed = false;
         let ticking = self.entity_ticking_area();
         for i in 0..self.mobs.len() {
-            let (id, at, on_ground, alive) = {
+            let (id, at, on_ground, alive, carefully) = {
                 let m = &self.mobs[i];
                 (
                     m.id,
                     [m.position.x, m.position.y, m.position.z],
                     m.on_ground,
                     m.alive(),
+                    m.stepping_carefully(),
                 )
             };
             if alive
@@ -1594,7 +1595,7 @@ impl Game<'_> {
                 && (ticking(at[0].floor() as i32, at[2].floor() as i32)
                     || self.creatures.ticked.contains(&id))
             {
-                self.step_on_redstone_ore(at, false, false);
+                self.step_on_redstone_ore(at, carefully, false);
             }
         }
         self.item_redstone_steps();
@@ -1786,9 +1787,24 @@ impl Game<'_> {
                 }
             }
             SculkKind::Sensor | SculkKind::Calibrated | SculkKind::Shrieker => {
-                let tick = entity
+                let mut tick = entity
                     .vibration
                     .tick(time, adjacent, true, |d| d.floor() as i32);
+                // Heard in the listener's stored frame; the particle, the click and the shriek
+                // are at its alias nearest the players.
+                let stored = key;
+                let key = self.in_view(&self.alias_viewers(), stored);
+                for info in [
+                    tick.started.as_mut().map(|(info, _)| info),
+                    tick.resumed.as_mut().map(|(info, _)| info),
+                    tick.received.as_mut(),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    info.pos[0] += f64::from(key.0 - stored.0);
+                    info.pos[2] += f64::from(key.2 - stored.2);
+                }
                 if let Some((info, travel)) = tick.started {
                     let source = PositionSource::Block([key.0, key.1, key.2]);
                     self.vibration_particle(source, info.pos, center(key), travel);
@@ -2110,6 +2126,13 @@ impl Game<'_> {
                     let distance = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt() as f32;
                     let time = self.world.game_time;
                     let source_uuid = self.vibration_uuid(who);
+                    // Kept in the sensor's stored frame, as `sculk_listen` keeps what it hears.
+                    let stored = self.world.block_entities.stored(key);
+                    let pos = [
+                        at[0] + f64::from(stored.0 - key.0),
+                        at[1],
+                        at[2] + f64::from(stored.2 - key.2),
+                    ];
                     if let Some(e) = self.sculk_entity(key) {
                         // forceScheduleVibration: no isValidVibration, so a
                         // wool item or a dampening entity is heard too.
@@ -2117,7 +2140,7 @@ impl Game<'_> {
                             Info {
                                 event: "minecraft:step",
                                 distance,
-                                pos: at,
+                                pos,
                                 source: Some(source),
                                 owner: None,
                                 source_uuid,
@@ -2450,8 +2473,12 @@ impl Game<'_> {
     fn tick_darkness_blend(&mut self) {
         self.sculk.darkness = darkness_blend_tick(&self.potions.effects, self.sculk.darkness);
     }
-    /// The darkness effect's blend factor at the partial tick.
+    /// `LivingEntity.getEffectBlendFactor` for darkness: its blend at the partial tick, and
+    /// nothing once the effect is gone, though the blend is only dropped at the next tick.
     pub(super) fn darkness_blend(&self, partial: f32) -> f32 {
+        if self.potions.effects.get("darkness").is_none() {
+            return 0.0;
+        }
         let (previous, current) = self.sculk.darkness;
         previous + (current - previous) * partial
     }
@@ -2465,12 +2492,31 @@ impl Game<'_> {
     /// `LightmapRenderStateExtractor`: (brightness taken off the gamma
     /// option, the pulsing light scale).
     pub(super) fn darkness_lighting(&self, partial: f32) -> (f32, f32) {
-        let scale = self.settings.file.double("darknessEffectScale") as f32;
+        let scale = self.darkness_scale(partial);
         let modifier = self.darkness_blend(partial) * scale;
         let pulse = ((self.visual_ticks() as f32 - partial) * std::f32::consts::PI * 0.025).cos()
             * 0.45
             * modifier;
         (modifier, pulse.max(0.0) * scale)
+    }
+
+    /// The Darkness Pulsing option, then `darkness_scale` listeners' answer while darkness is
+    /// drawn.
+    fn darkness_scale(&self, partial: f32) -> f32 {
+        let option = self.settings.file.double("darknessEffectScale") as f32;
+        if !mod_api::__private::listened(mod_api::HookId::DarknessScale)
+            || self.darkness_blend(partial) <= 0.0
+        {
+            return option;
+        }
+        let mut scale = option;
+        self.native_darkness_scale(partial, &mut scale);
+        // NaN is in no range, so it is refused too.
+        if (0.0..=1.0).contains(&scale) {
+            scale
+        } else {
+            option
+        }
     }
 
     /// `GameRenderer.nightVisionScale` for a night vision effect of `duration`
@@ -2944,6 +2990,29 @@ impl Game<'_> {
         self.projectile_landed_event(id, owner, at);
         self.sculk.thrower = outer;
     }
+    /// [`Self::projectile_landed_by`] on the block at `pos`: posted at its
+    /// centre with the state left there, which no sensor hears on wool
+    /// (`Context.of(this, state)`).
+    pub(in crate::game) fn projectile_landed_on(
+        &mut self,
+        id: u32,
+        owner: Option<Who>,
+        guest: Option<u32>,
+        pos: [i32; 3],
+    ) {
+        let thrower = guest
+            .and_then(|conn| self.lan.as_ref()?.hub.guest(conn))
+            .map(|g| horizon_client::lan::playerdata::uuid_ints(g.uuid));
+        let state = Some(self.world.block(pos[0], pos[1], pos[2]));
+        let player = owner == Some(Who::Player) || self.rides_player(owner);
+        let ctx = Context {
+            affected_state: state,
+            dampening_state: self.state_dampens(state),
+            ..sculk::projectile_land_context(id, owner, thrower, player)
+        };
+        let at = pos.map(|v| f64::from(v) + 0.5);
+        self.post_game_event("minecraft:projectile_land", at, ctx);
+    }
     /// A projectile's own event (`gameEvent(event)`, `Context.of(this, state)`):
     /// its owner as the projectile's owner, `state` the affected state. A
     /// guest's projectile posts as theirs, or with no owner once they have left
@@ -3226,7 +3295,9 @@ impl Game<'_> {
             item: held.item.to_string(),
             can_use_game_master_blocks: self.can_use_game_master_blocks(),
         };
-        self.with_level(|b, level, ticks| b.block_place_can_place(level, ticks, &ctx))
+        self.with_placed_stack(held, |b, level, ticks| {
+            b.block_place_can_place(level, ticks, &ctx)
+        })
     }
 
     /// `RedStoneOreBlock.useItemOn`: the ore's interact runs whatever the
@@ -3335,7 +3406,11 @@ impl Game<'_> {
             let ticked = self.creatures.ticked.contains(&id)
                 || ticking(at[0].floor() as i32, at[2].floor() as i32);
             if on_ground && ticked {
-                self.step_on_redstone_ore(at, false, false);
+                let carefully = matches!(species, Species::Cat | Species::Ocelot)
+                    && self
+                        .mob_slot(id)
+                        .is_some_and(|i| self.mobs[i].stepping_carefully());
+                self.step_on_redstone_ore(at, carefully, false);
             }
             // A mob first seen already riding raised its event when it spawned.
             let seen = self.sculk.steps.contains_key(&Who::Mob(id));
@@ -3843,6 +3918,9 @@ fn event_cause(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::game::native_entity_refs::tests::with_game;
+    use horizon_client::{chunk::Chunk, items::ItemStack, motion::PlayerMotion};
+    use std::sync::Arc;
 
     #[test]
     #[ignore = "daily"]
@@ -3890,6 +3968,67 @@ mod tests {
         assert_eq!(heard(&mut game), Some("minecraft:step"));
     }
 
+    /// The X of each particle packet the first of these guests was sent.
+    fn particles_from(
+        received: &[(u32, std::sync::mpsc::Receiver<horizon_client::lan::Out>)],
+    ) -> Vec<f64> {
+        use horizon_client::lan::Out;
+        use horizon_protocol::{buf::Reader, packets::play::Clientbound};
+        std::iter::from_fn(|| received[0].1.try_recv().ok())
+            .flat_map(|out| match out {
+                Out::Packet(body) => vec![body],
+                Out::Packets(bodies) => bodies,
+                _ => Vec::new(),
+            })
+            .filter_map(|body| {
+                let mut reader = Reader::new(&body);
+                let id = reader.varint().ok()?;
+                match Clientbound::decode(id, reader.rest()).ok()? {
+                    Clientbound::LevelParticles(p) => Some(p.pos[0]),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
+    /// With a chunk alias a sensor is stored once. Stood on at another alias it hears the step from
+    /// there: at full strength, and the particle starts at the feet of who stands on it.
+    #[test]
+    #[ignore = "daily"]
+    fn a_sensor_stood_on_at_another_alias_hears_the_step_where_it_is() {
+        use horizon_core::geometry::Vec3;
+
+        for x in [64.0 + 3.5, -64.0 + 3.5] {
+            let mut resources = None;
+            let (mut game, received) =
+                crate::game::lan_mobs::view_tests::game_of(&mut resources, &[(2, "Guest", x)]);
+            crate::game::block_entity_anims::repeat_every_4_chunks(&mut game.world);
+            let at = Vec3::new(x, 99.5, 8.5);
+            game.player.as_mut().unwrap().position = at;
+            game.sculk_prepare();
+            let sensor = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:sculk_sensor")
+                .unwrap();
+            game.world.set(3, 99, 8, sensor).unwrap();
+            game.sculk_sync_index();
+            for (_, packets) in &received {
+                while packets.try_recv().is_ok() {}
+            }
+            game.sculk_stand_on(&[Standing::of(EventSource::Player, at)]);
+            for _ in 0..4 {
+                game.world.game_time += 1;
+                game.tick_sculk_block((3, 99, 8), true).unwrap();
+            }
+            let state = game.world.block(3, 99, 8);
+            assert_eq!(game.state_property(state, "power"), Some("15"));
+            game.lan_broadcast_effects();
+            assert_eq!(particles_from(&received), [x]);
+        }
+    }
+
     #[test]
     fn game_event_cause_uses_acting_guest() {
         assert_eq!(
@@ -3926,10 +4065,7 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn redstone_ore_passes_only_when_the_held_block_can_be_placed() {
-        use crate::game::native_entity_refs::tests::with_game;
-        use horizon_client::{chunk::Chunk, items::ItemStack};
         use mod_api::InteractionResult;
-        use std::sync::Arc;
 
         with_game(|game| {
             game.options.dedicated = Some(Vec::new());
@@ -4006,12 +4142,11 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn world_tag_reload_changes_sensor_events_and_loot_membership() {
-        use horizon_client::chunk::Chunk;
         use horizon_world::loot::{LootData, LootTags};
         use serde_json::json;
-        use std::{fs, sync::Arc};
+        use std::fs;
 
-        crate::game::native_entity_refs::tests::with_game(|game| {
+        with_game(|game| {
             let temp = tempfile::tempdir().unwrap();
             game.options.dedicated = Some(Vec::new());
             game.world_root = temp.path().to_owned();
@@ -4139,10 +4274,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn dropped_wool_dampens_its_own_vibrations() {
-        use crate::game::native_entity_refs::tests::with_game;
-        use horizon_client::{chunk::Chunk, items::ItemStack};
-        use std::sync::Arc;
-
         with_game(|game| {
             game.options.dedicated = Some(Vec::new());
             game.sculk_prepare();
@@ -4208,9 +4339,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_warden_spares_its_allies_the_darkness() {
-        use crate::game::native_entity_refs::tests::with_game;
-        use horizon_client::motion::PlayerMotion;
-
         with_game(|game| {
             game.options.dedicated = Some(Vec::new());
             game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)).unwrap());
@@ -4253,10 +4381,7 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_players_wind_charge_blast_sets_off_a_shrieker_through_a_sensor() {
-        use crate::game::native_entity_refs::tests::with_game;
-        use horizon_client::chunk::Chunk;
         use horizon_client::projectiles::{Hit, Projectile, ProjectileKind};
-        use std::sync::Arc;
 
         with_game(|game| {
             game.options.dedicated = Some(Vec::new());
@@ -4341,10 +4466,7 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_minecart_rolling_on_rails_steps_for_a_sensor() {
-        use crate::game::native_entity_refs::tests::with_game;
-        use horizon_client::chunk::Chunk;
         use horizon_gameplay::minecarts::{CartKind, Minecart};
-        use std::sync::Arc;
 
         with_game(|game| {
             game.options.dedicated = Some(Vec::new());
@@ -4383,10 +4505,7 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_minecart_keeps_its_sculk_steps_across_level_swaps() {
-        use crate::game::native_entity_refs::tests::with_game;
-        use horizon_client::chunk::Chunk;
         use horizon_gameplay::minecarts::{CartKind, Minecart};
-        use std::sync::Arc;
 
         with_game(|game| {
             game.options.dedicated = Some(Vec::new());
@@ -4416,7 +4535,6 @@ mod tests {
             let mut cart = Minecart::new(71, CartKind::Rideable, Vec3::new(0.5, 64.0625, 1.5));
             cart.on_rails = true;
             game.carts.push(cart);
-            use horizon_client::items::ItemStack;
             game.spawn_item(
                 ItemStack::new("minecraft:stone", 1),
                 [0.5, 70.0, 0.5],
@@ -4466,10 +4584,7 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_boat_moving_on_water_swims_for_a_sensor() {
-        use crate::game::native_entity_refs::tests::with_game;
-        use horizon_client::chunk::Chunk;
         use horizon_gameplay::boats::{Boat, Status};
-        use std::sync::Arc;
 
         with_game(|game| {
             game.options.dedicated = Some(Vec::new());
@@ -4504,11 +4619,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn sculk_step_on_skips_empty_index_and_detects_sensor_steps() {
-        use crate::game::native_entity_refs::tests::with_game;
-        use horizon_client::{chunk::Chunk, mobs::Mob, motion::PlayerMotion};
-        use horizon_core::geometry::Vec3;
-        use std::sync::Arc;
-
         with_game(|game| {
             game.options.dedicated = Some(Vec::new());
             game.sculk_prepare();
@@ -4558,10 +4668,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn idle_sculk_tick_drops_trackers_and_a_placed_sensor_primes_steps() {
-        use crate::game::native_entity_refs::tests::with_game;
-        use horizon_client::mobs::Mob;
-        use horizon_core::geometry::Vec3;
-
         with_game(|game| {
             step_on_world(game);
             game.player.as_mut().unwrap().position = Vec3::new(1.5, 65.0, 1.5);
@@ -4686,10 +4792,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn idle_sculk_tick_still_lights_redstone_ore_under_a_mob() {
-        use crate::game::native_entity_refs::tests::with_game;
-        use horizon_client::mobs::Mob;
-        use horizon_core::geometry::Vec3;
-
         with_game(|game| {
             step_on_world(game);
             let registry = game.pack.assets.registry;
@@ -4717,11 +4819,48 @@ mod tests {
         });
     }
 
+    /// `Cat.isSteppingCarefully`: while it crouches a cat neither lights the
+    /// redstone ore under it, with or without a sculk listener near, nor is
+    /// its step heard.
+    #[test]
+    #[ignore = "daily"]
+    fn a_crouching_cat_steps_carefully() {
+        use horizon_client::mobs::sync::{CROUCHING, STANDING};
+
+        with_game(|game| {
+            step_on_world(game);
+            let registry = game.pack.assets.registry;
+            let ore = registry.default_state("minecraft:redstone_ore").unwrap();
+            let sensor = registry.default_state("minecraft:sculk_sensor").unwrap();
+            let kind = game.res.mob_types().get("minecraft:cat").unwrap().clone();
+            let mut cat = Mob::new(1, kind, Vec3::new(2.5, 65.0, 2.5), 0.0);
+            cat.on_ground = true;
+            game.mobs.push(cat);
+            for listener in [false, true] {
+                if listener {
+                    game.world.set(5, 64, 5, sensor).unwrap();
+                    game.sculk_sync_index();
+                }
+                for (pose, lit) in [(CROUCHING, "false"), (STANDING, "true")] {
+                    game.world.set(2, 64, 2, ore).unwrap();
+                    game.mobs.update(0, |m| m.extra.pose = pose);
+                    game.tick_sculk_entities();
+                    assert_eq!(
+                        game.state_property(game.world.block(2, 64, 2), "lit"),
+                        Some(lit),
+                        "pose {pose}, listener {listener}"
+                    );
+                    let step = game.vibration_event(sculk::Listener::Sensor, "minecraft:step");
+                    let context = game.mob_context(1, None);
+                    assert_eq!(step.valid(&context), pose == STANDING, "pose {pose}");
+                }
+            }
+        });
+    }
+
     /// A grounded test world around chunk (0, 0), with the player standing
     /// off to the side so the chunk is entity-ticking.
     fn step_on_world(game: &mut Game<'_>) {
-        use horizon_client::{chunk::Chunk, motion::PlayerMotion};
-        use std::sync::Arc;
         game.options.dedicated = Some(Vec::new());
         game.sculk_prepare();
         for x in -2..=2 {
@@ -4742,8 +4881,7 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn items_and_orbs_lying_on_a_sensor_step_on_it() {
-        use crate::game::native_entity_refs::tests::with_game;
-        use horizon_client::{entities::ExperienceOrb, items::ItemStack};
+        use horizon_client::entities::ExperienceOrb;
 
         with_game(|game| {
             step_on_world(game);
@@ -4789,8 +4927,7 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn an_item_its_thrower_dropped_on_a_shrieker_sets_it_off() {
-        use crate::game::native_entity_refs::tests::with_game;
-        use horizon_client::{entities::ExperienceOrb, items::ItemStack};
+        use horizon_client::entities::ExperienceOrb;
 
         with_game(|game| {
             step_on_world(game);
@@ -4836,8 +4973,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_warden_summon_stays_inside_the_world_border() {
-        use crate::game::native_entity_refs::tests::with_game;
-
         with_game(|game| {
             step_on_world(game);
             let stone = game
@@ -4875,10 +5010,9 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn vanilla_game_event_carries_the_affected_state() {
-        use crate::game::native_entity_refs::tests::with_game;
         use mod_api::{Hooks, ModEntry, VanillaGameEventEvent};
         use mod_platform::testing::with_mods;
-        use std::sync::{Arc, Mutex};
+        use std::sync::Mutex;
 
         struct Heard(Arc<Mutex<Vec<Option<BlockStateId>>>>);
         #[mod_api::__subscriptions]
@@ -4967,7 +5101,7 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn wardens_hear_events_however_the_list_changed_between_them() {
-        crate::game::native_entity_refs::tests::with_game(|game| {
+        with_game(|game| {
             game.sculk_prepare();
             let warden = game
                 .res
@@ -5364,9 +5498,7 @@ mod shriek_capture_tests {
     #[ignore = "daily"]
     fn a_ridden_mob_shrieks_only_for_a_rider_that_steers_it() {
         use crate::game::native_entity_refs::tests::with_game;
-        use horizon_client::{chunk::Chunk, mobs::equine::Rider};
-        use horizon_core::geometry::Vec3;
-        use std::sync::Arc;
+        use horizon_client::mobs::equine::Rider;
 
         with_game(|game| {
             game.options.dedicated = Some(Vec::new());

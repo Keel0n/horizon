@@ -2,6 +2,7 @@
 //! block state an enderman holds (`CarriedBlockLayer`). Also the block
 //! models mobs wear (`SnowGolemHeadLayer`, `MushroomCowMushroomLayer`).
 use super::Game;
+use horizon_client::mobs::renderer_facts::head_transforms;
 use horizon_client::{
     items::ItemStack,
     mesher::Vertex,
@@ -89,41 +90,23 @@ impl HeadTransforms {
 }
 
 /// The `CustomHeadLayer.Transforms` the mob's renderer adds its head layer with, or `None` for a
-/// renderer with no `CustomHeadLayer`: in 26.3 only `HumanoidMobRenderer` (zombies, skeletons,
-/// piglins and their kin), `IllagerRenderer`, `VillagerRenderer`, `WanderingTraderRenderer`,
-/// `CopperGolemRenderer`, `SulfurCubeRenderer` and `AvatarRenderer` add one (`ArmorStandRenderer`
-/// too, drawn in `armor_stands.rs`). A creeper, pig, enderman, witch or giant draws nothing in its
-/// head slot.
+/// renderer with no `CustomHeadLayer`: in 26.4.1 only `HumanoidMobRenderer` (zombies, the frostbite,
+/// skeletons, piglins and their kin), `IllagerRenderer`, `VillagerRenderer`, `WanderingTraderRenderer`,
+/// `CopperGolemRenderer` and `SulfurCubeRenderer` add one, `ArmorStandRenderer` and `AvatarRenderer`
+/// too (`renderer_facts::head_transforms` has the species' renderers; an avatar's head layer is
+/// `render::avatar`'s, and a stand's is drawn in `armor_stands.rs`). A creeper, pig, enderman, witch
+/// or giant draws nothing in its head slot.
 fn custom_head_transforms(mob: &Mob) -> Option<HeadTransforms> {
     if render::avatar(mob) {
         return Some(HeadTransforms::DEFAULT);
     }
-    Some(match mob.species() {
-        Species::Zombie
-        | Species::Husk
-        | Species::Drowned
-        | Species::Skeleton
-        | Species::Stray
-        | Species::Bogged
-        | Species::Parched
-        | Species::WitherSkeleton
-        | Species::Pillager
-        | Species::Vindicator
-        | Species::Evoker
-        | Species::Illusioner
-        | Species::WanderingTrader
-        | Species::CopperGolem => HeadTransforms::DEFAULT,
-        // `VillagerRenderer.CUSTOM_HEAD_TRANSFORMS`, which `ZombieVillagerRenderer` shares.
-        Species::Villager | Species::ZombieVillager => {
-            HeadTransforms::new(-0.117_187_5, -0.074_218_75, 1.0, 1.0)
-        }
-        // `PiglinRenderer.PIGLIN_CUSTOM_HEAD_TRANSFORMS`, which `ZombifiedPiglinRenderer` shares.
-        Species::Piglin | Species::PiglinBrute | Species::ZombifiedPiglin => {
-            HeadTransforms::new(0.0, 0.0, 1.001_953_1, 1.0)
-        }
-        // `SulfurCubeRenderer.CUSTOM_HEAD_TRANSFORMS`: a skull fills the cube.
-        Species::SulfurCube => HeadTransforms::new(0.0, 0.625, 0.842_105_27, 0.842_105_27),
-        _ => return None,
+    head_transforms(mob.species()).map(|t| {
+        HeadTransforms::new(
+            t.y_offset,
+            t.skull_y_offset,
+            t.horizontal_scale,
+            t.vertical_scale,
+        )
     })
 }
 
@@ -614,7 +597,8 @@ impl Game<'_> {
                 owner.using_this_item = true;
                 owner.use_duration = 72_000;
                 owner.use_item_remaining_ticks = 72_000 - mob.extra.using_item;
-                owner.crossbow_charge_duration = 25;
+                // CrossbowPull: CrossbowItem.getChargeDuration of this stack.
+                owner.crossbow_charge_duration = self.crossbow_charge_preview(&stack, &mob.random);
             }
             use horizon_assets::item_model::DisplayContext as Context;
             let (context, ordinal) = match spyglass_to_eye {
@@ -683,6 +667,20 @@ impl Game<'_> {
         )?;
         Some((transforms, head))
     }
+    /// Only a player head reads the profile. Keep its decoded component, but
+    /// let the item host resolve the skin each draw as downloads finish.
+    pub(in crate::game) fn worn_head_profile(
+        &self,
+        kind: &str,
+        stack: &ItemStack,
+    ) -> Option<std::sync::Arc<serde_json::Value>> {
+        if kind != "player" {
+            return None;
+        }
+        let profile = stack.data()?.other("minecraft:profile")?;
+        Some(self.skin_profiles.borrow_mut().head_profile_nbt(profile))
+    }
+
     /// `CustomHeadLayer.submit`: non-armour items worn in the head slot (carved
     /// pumpkins, mob skulls and player heads, or custom blocks) on players and
     /// the mobs whose renderer adds the layer ([`custom_head_transforms`]).
@@ -793,16 +791,11 @@ impl Game<'_> {
                 tier: 0,
                 core: self.gui.atlas.core_models(),
             };
-            let profile = stack
-                .extra
-                .as_deref()
-                .and_then(|d| d.other.iter().find(|(k, _)| k == "minecraft:profile"))
-                .map(|(_, t)| horizon_client::scoreboard::tag_to_json(t))
-                .unwrap_or(serde_json::Value::Null);
+            let profile = self.worn_head_profile(kind, &stack);
             let has_foil = !unglinted && stack.data().is_some_and(|d| !d.enchantments.is_empty());
             self.pack.item_renderer.submit_special(
                 &special,
-                &profile,
+                profile.as_deref().unwrap_or(&serde_json::Value::Null),
                 has_foil,
                 pose,
                 &self.gui.atlas.sprites,

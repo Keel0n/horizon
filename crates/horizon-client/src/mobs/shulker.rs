@@ -166,14 +166,13 @@ fn progress_aabb(direction: u8, from: f64, to: f64, pos: Vec3, size: f32) -> Aab
 /// `1 + currentPeekAmount` height of [`peek_height_scale`] is only the
 /// entity's dimensions (its eye height), not this box.
 pub fn bounds_at(m: &Mob, position: Vec3) -> Aabb {
-    let lift = f64::from(physical_peek(m.anim.v[PEEK]));
-    progress_aabb(
-        opposite(m.extra.variant3),
-        -1.0,
-        lift,
-        position,
-        m.model_scale(),
-    )
+    shell_bounds(position, m.extra.variant3, m.anim.v[PEEK], m.model_scale())
+}
+
+/// A viewed world's client has the synced face, peek and scale without a full mob.
+pub fn shell_bounds(position: Vec3, face: u8, peek: f32, scale: f32) -> Aabb {
+    let lift = f64::from(physical_peek(peek));
+    progress_aabb(opposite(face), -1.0, lift, position, scale)
 }
 /// Every box this shell or its sweeping lid can occupy: [`bounds_at`] grown
 /// to a fully open lid, which contains each opening step's swept box
@@ -204,6 +203,7 @@ struct BlockSpace<'w, 'r> {
     registry: &'r horizon_world::registry::BlockRegistry,
     facts: &'w crate::blocks::BlockFacts,
     binding: &'w horizon_world::block_collision::BlockCollisionRegistry<'r>,
+    loop_context: &'w horizon_world::native_load_context::LoopContext,
     powder_walkable: bool,
 }
 impl<'w, 'r> BlockSpace<'w, 'r> {
@@ -235,17 +235,24 @@ impl<'w, 'r> BlockSpace<'w, 'r> {
         crate::collisions::SceneCollisions {
             world: self.world,
             binding: self.binding,
-            subject: Some(crate::collisions::PowderSnowSubject {
-                fall_distance: m.fall_distance,
-                leather_boots: m
-                    .extra
-                    .slot_stack(horizon_items::equipment::FEET)
-                    .is_some_and(|stack| {
-                        stack.item.as_ref() == "minecraft:leather_boots" && stack.count > 0
-                    }),
-                walkable_type: self.powder_walkable,
-                ..Default::default()
-            }),
+            subject: Some(
+                crate::collisions::PowderSnowSubject {
+                    fall_distance: m.fall_distance,
+                    leather_boots: m
+                        .extra
+                        .slot_stack(horizon_items::equipment::FEET)
+                        .is_some_and(|stack| {
+                            stack.item.as_ref() == "minecraft:leather_boots" && stack.count > 0
+                        }),
+                    walkable_type: self.powder_walkable,
+                    ..Default::default()
+                }
+                .with_walkable(
+                    self.loop_context,
+                    m.id,
+                    crate::motion::powder_snow_walkable,
+                ),
+            ),
         }
     }
     fn no_collision(&self, m: &Mob, bounds: Aabb) -> bool {
@@ -313,6 +320,7 @@ fn block_space<'w, 'r>(m: &Mob, w: &'w MobWorld<'r>) -> BlockSpace<'w, 'r> {
         registry: w.registry,
         facts: w.facts,
         binding: w.collision,
+        loop_context: w.loop_context,
         powder_walkable: w.entity_type_is("minecraft:powder_snow_walkable_mobs", &m.kind.id),
     }
 }
@@ -540,17 +548,23 @@ fn set_peek(
 /// `Shulker.updatePeekAmount`/`updatePeekAmountO`: the eased peek.
 fn ease_peek(m: &mut Mob) -> (f32, f32) {
     let old = m.anim.v[PEEK];
-    let target = m.extra.counter as f32 * 0.01;
-    // `Mth.clamp(float, float, float)` tolerates `max < min` (a negative or
-    // oversized raw `Peek`), where `f32::clamp` would panic.
-    let mth_clamp = |v: f32, lo: f32, hi: f32| if v < lo { lo } else { v.min(hi) };
-    let new = if old > target {
-        mth_clamp(old - 0.05, target, 1.0)
-    } else {
-        mth_clamp(old + 0.05, 0.0, target)
-    };
+    let new = next_peek(old, m.extra.counter);
     m.anim.v[PEEK] = new;
     (old, new)
+}
+
+/// One client tick of the shell moving towards its synced peek byte.
+pub fn next_peek(old: f32, raw: i32) -> f32 {
+    let target = raw as f32 * 0.01;
+    // Shulker.updatePeekAmount uses Mth.approach, which clamps the
+    // step between the current value and the target, even for signed bytes.
+    if old < target {
+        (old + 0.05).min(target)
+    } else if old > target {
+        (old - 0.05).max(target)
+    } else {
+        old
+    }
 }
 /// `Entity.load` on a live shell (`/data merge`): `readAdditionalSaveData`
 /// reads only the raw `Peek`, the lid's target, so `currentPeekAmount` keeps

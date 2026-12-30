@@ -196,7 +196,7 @@ pub(super) struct MenuCursor {
     /// The on-screen keyboard, open over a text field.
     pub(super) osk: Option<Keyboard>,
     /// The screen it opened over (`Game::key_screen`): it closes once another one is up.
-    osk_screen: u64,
+    pub(super) osk_screen: u64,
     /// The recipe being crafted straight into the inventory (`pad_craft`).
     pub(super) craft: Option<super::pad_craft::DirectCraft>,
     /// LT held over the crafting book: it changes the category as it comes up, unless A was
@@ -1033,11 +1033,8 @@ impl Game<'_> {
         // Destroy Item is never reached by a held direction, nor by a drag.
         let destroy = self.pad_destroy_slot();
         if self.pad.menu.held[0] {
-            let slots: Vec<Target> = self
-                .pad_targets()
-                .into_iter()
-                .filter(|t| matches!(t.kind, Kind::Slot))
-                .collect();
+            let mut slots = self.pad_targets();
+            slots.retain(|t| matches!(t.kind, Kind::Slot));
             let on_slot = slots.iter().map(Target::center).collect::<Vec<_>>();
             if snap::nearest(self.cursor.input(), &on_slot, 0.5).is_some() {
                 let spread = slots.iter().filter(|t| Some(**t) != destroy);
@@ -2150,6 +2147,13 @@ impl Game<'_> {
         }
     }
 
+    pub(super) fn os_pointer_visible(&self) -> bool {
+        self.window.is_some()
+            && (!self.options.offscreen || self.split_window)
+            && !self.captured
+            && !self.pad.menu.os_hidden
+    }
+
     fn pad_show_os_pointer(&mut self, show: bool) {
         // While the game's grab is internal the system pointer stays as it is; the first poll
         // after shows or hides it.
@@ -2162,6 +2166,7 @@ impl Game<'_> {
             return;
         }
         if let Some(window) = &self.window {
+            self.apply_native_cursor(window);
             window.set_cursor_visible(show && !self.captured);
         }
     }
@@ -2691,6 +2696,43 @@ mod tests {
         fn set_control_flow(&self, _: winit::event_loop::ControlFlow) {
             unreachable!("a press in a menu does not change the event loop");
         }
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn inventory_handoff_survives_the_creative_keyboard_closing() {
+        use horizon_protocol::packets::play::{self, Clientbound};
+
+        crate::game::native_entity_refs::tests::with_client_game(|game| {
+            game.title = None;
+            game.screen = Screen::Creative;
+            game.focused = true;
+            let search = game.creative_screen.search_tab().unwrap();
+            game.creative_screen.select(search);
+            game.pad_open_horizon_keyboard();
+            let tilt = |game: &mut Game<'_>, left| {
+                game.pad.feed = Some(gamepad::PadState {
+                    left,
+                    ..Default::default()
+                });
+                game.poll_pads(&NoEventLoop);
+                game.pad.state.left
+            };
+            let forward = [0.0, 1.0];
+            assert_eq!(tilt(game, forward), forward);
+            assert!(game.pad_keyboard_captures());
+
+            game.handle_packet(Clientbound::ContainerClose(play::ContainerClose {
+                container: 0,
+            }))
+            .unwrap();
+            assert_eq!(game.screen, Screen::Playing);
+            assert_eq!(tilt(game, forward), [0.0; 2]);
+            assert!(!game.pad_keyboard_captures());
+            // The next poll sees the keyboard gone. The old tilt still must not walk.
+            assert_eq!(tilt(game, forward), [0.0; 2]);
+            assert_eq!(tilt(game, [1.0, 0.0]), [1.0, 0.0]);
+        });
     }
 
     fn name_dialog() -> horizon_core::nbt::Tag {

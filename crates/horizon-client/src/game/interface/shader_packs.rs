@@ -156,12 +156,13 @@ fn shape_on_disk(settings: &horizon_client::settings::Settings, picked: &str) ->
         && path
             .file_name()
             .is_none_or(|f| !active_pack(&f.to_string_lossy(), &settings.mods).is_empty());
-    let active = owned && path.exists() && outcome(&path) != Some(false);
+    let off = horizon_client::shader_pack_list::switched_off(&path);
+    let active = owned && path.exists() && !off && outcome(&path) != Some(false);
     // One whose manifest doesn't read is about to be refused: it asks as no pack does.
     let own = horizon_shader_api::package::is_pack(&path);
     // Read once, for the frame and ray tracing alike; a pack refused before is neither.
     let manifest = (owned && own && outcome(&path) != Some(false))
-        .then(|| horizon_shader_api::Pack::read_manifest(&path).ok())
+        .then(|| horizon_shader_api::Pack::cached_manifest(&path).ok())
         .flatten();
     let linear = (manifest.as_ref()).filter(|_| active).map(|m| m.blend);
     PickedPack {
@@ -178,7 +179,7 @@ fn shape_on_disk(settings: &horizon_client::settings::Settings, picked: &str) ->
 /// draw terrain, or one of Horizon's own with a `[shadow]` pass.
 fn pack_draws_flat(path: &std::path::Path) -> bool {
     !horizon_shader_api::package::is_pack(path)
-        || horizon_shader_api::Pack::read_manifest(path).is_ok_and(|m| m.shadow.is_some())
+        || horizon_shader_api::Pack::cached_manifest(path).is_ok_and(|m| m.shadow.is_some())
 }
 
 /// Whether the pack at `path` reads the solid quads as vertices, not their compact records: a
@@ -230,7 +231,7 @@ pub(super) fn picks_material_pack(settings: &horizon_client::settings::Settings)
 /// reload it requests. A fresh process starts without it; native demand comes from its API.
 fn pack_material_maps(path: &std::path::Path, native_identity: bool, classic_demand: bool) -> bool {
     if native_identity || horizon_shader_api::package::is_pack(path) {
-        horizon_shader_api::Pack::read_manifest(path)
+        horizon_shader_api::Pack::cached_manifest(path)
             .is_ok_and(|m| super::native_shaders::needs_material_maps(&m))
     } else {
         classic_demand
@@ -549,6 +550,10 @@ mod tag_source_tests {
         assert_eq!(ids.entities.id("minecraft:cow"), Some(4));
     }
 }
+#[cfg(test)]
+#[path = "tests/joined_bodies_tests.rs"]
+mod joined_bodies_tests;
+
 #[test]
 #[ignore = "daily"]
 fn entity_bodies_reach_the_pack_in_level_insertion_order() {
@@ -789,6 +794,35 @@ impl Game<'_> {
         let _ = self.tick_shader_pack();
     }
 
+    /// The picked pack's name and path, and the path again where it may run, else nothing. A pick
+    /// that changed drops the pack that ran, and with it its video memory.
+    pub(in crate::game) fn follow_pick(&mut self) -> (String, std::path::PathBuf, String) {
+        let selected = picked_pack(&self.settings).to_owned();
+        let path = self.native_shaders.resolve_path(
+            Self::shader_packs_dir,
+            &selected,
+            dev_pack().is_some(),
+        );
+        let file = path.file_name().unwrap_or_default().to_string_lossy();
+        let picked = if selected.is_empty()
+            || active_pack(&file, &self.settings.mods).is_empty()
+            || self.native_shaders.switched_off()
+        {
+            String::new()
+        } else {
+            path.to_string_lossy().into_owned()
+        };
+        if self.native_shaders.picked != picked {
+            self.native_shaders.select(&picked);
+            self.set_translucent_layers(Vec::new());
+            self.pack_ids = None;
+            if let Some(renderer) = &mut self.renderer {
+                renderer.drop_shader_packs();
+            }
+        }
+        (selected, path, picked)
+    }
+
     /// Loads or polls the pack for the current dimension when it changed, returning whether a
     /// pack is picked and its inputs should be collected this frame.
     fn tick_shader_pack(&mut self) -> bool {
@@ -807,26 +841,7 @@ impl Game<'_> {
             self.streaming.free(self.pending_uploads.take_all());
             self.streaming.reload_sections(&mut self.world);
         }
-        let selected = picked_pack(&self.settings).to_owned();
-        let path = self.native_shaders.resolve_path(
-            Self::shader_packs_dir,
-            &selected,
-            dev_pack().is_some(),
-        );
-        let file = path.file_name().unwrap_or_default().to_string_lossy();
-        let picked = if selected.is_empty() || active_pack(&file, &self.settings.mods).is_empty() {
-            String::new()
-        } else {
-            path.to_string_lossy().into_owned()
-        };
-        if self.native_shaders.picked != picked {
-            self.native_shaders.select(&picked);
-            self.set_translucent_layers(Vec::new());
-            self.pack_ids = None;
-            if let Some(renderer) = &mut self.renderer {
-                renderer.drop_shader_packs();
-            }
-        }
+        let (selected, path, picked) = self.follow_pick();
         self.drop_retagged_ids();
         // A pack whose pipelines were building runs once they are built, or is turned off.
         if let Some((dimension, name, started, report)) =
@@ -1106,7 +1121,7 @@ impl Game<'_> {
         partial: f32,
         sky: &horizon_client::environment::Sky,
     ) -> PackInputs {
-        if !self.tick_shader_pack() {
+        if !self.shader_toggle_pending && !self.tick_shader_pack() {
             return PackInputs::default();
         }
         let lerp = |(old, new): (f32, f32)| old + (new - old) * partial;
@@ -1119,6 +1134,19 @@ impl Game<'_> {
             .map(|c| c.biome(at.x, at.y, at.z));
         let (held_items, held_light) = self.held_for_pack();
         let held_item = self.held_material_for_pack();
+        let native_held_light = if self
+            .renderer
+            .as_ref()
+            .is_some_and(|r| r.native_pack_name().is_some())
+        {
+            let lum = self.luminance();
+            [self.selected, super::shield::OFFHAND_SLOT].map(|slot| {
+                self.stack_in(slot)
+                    .map_or(0, |s| u32::from(lum.of(&s.item)))
+            })
+        } else {
+            [0; 2]
+        };
         let bolts = self.bolt_instances(camera);
         let status = self.pack_player_status();
         let (end_flash, end_flash_direction) = self.end_flash_for_pack(partial);
@@ -1192,6 +1220,7 @@ impl Game<'_> {
             mood: self.ambience.moodiness,
             boss_battle: self.boss_overlay.boss_battle(),
             held_item,
+            native_held_light,
             lightning_bolt_position: horizon_client::gfx::pack_uniforms::lightning_bolt_position(
                 camera, &bolts,
             ),
@@ -1908,7 +1937,9 @@ mod rendered_item_tests {
 #[cfg(test)]
 mod native_pack_tests {
     use super::{active_pack, pack_draws_flat, pack_reads_vertices, picked_pack_shape};
+    use crate::game::native_shaders::fingerprint;
     use horizon_client::mod_list::{Installed, ModList, NativePage};
+    use horizon_client::settings::Settings;
 
     /// With no pick neither the frame's key nor the shape looks at the disk (`follow_frame`
     /// asks every frame), so neither depends on whether `shaderpacks/` is there.
@@ -1923,8 +1954,7 @@ mod native_pack_tests {
 
     #[test]
     fn unknown_pack_is_optimistic_but_refusal_owner_and_presence_override_it() {
-        use crate::game::native_shaders::{fingerprint, remember};
-        use horizon_client::settings::Settings;
+        use crate::game::native_shaders::remember;
         use horizon_shader_api::Blend;
         let mut settings = Settings::default();
         settings.horizon.hdr = horizon_client_render::graphics::HdrMode::On;
@@ -1999,8 +2029,7 @@ mod native_pack_tests {
     /// refused one, nor while the mod that owns it is off.
     #[test]
     fn a_picked_pack_with_ray_tracing_asks_the_device_for_ray_queries() {
-        use crate::game::native_shaders::{fingerprint, remember};
-        use horizon_client::settings::Settings;
+        use crate::game::native_shaders::remember;
         let root = std::env::temp_dir().join(format!("horizon-rt-pick-{}", std::process::id()));
         let manifest = |name: &str, extra: &str| {
             let dir = root.join(name);
@@ -2056,8 +2085,7 @@ mod native_pack_tests {
     /// made again. A pack that never ran, or one whose manifest is refused, asks as no pack.
     #[test]
     fn a_stage_that_fails_keeps_the_running_packs_frame() {
-        use crate::game::native_shaders::{fingerprint, remember_look};
-        use horizon_client::settings::Settings;
+        use crate::game::native_shaders::remember_look;
         use horizon_client_render::graphics::HdrMode;
         let root = std::env::temp_dir().join(format!("horizon-kept-frame-{}", std::process::id()));
         let path = root.join("kept");

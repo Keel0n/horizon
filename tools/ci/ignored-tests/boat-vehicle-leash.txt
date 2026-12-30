@@ -1,0 +1,2 @@
+horizon-client game::persist::completion_tests::off_level_boat_keeps_pending_leash_in_saves_and_transfers lib daily resources
+horizon-client game::persist::completion_tests::ridden_boat_leash_survives_player_save_and_return lib daily resources

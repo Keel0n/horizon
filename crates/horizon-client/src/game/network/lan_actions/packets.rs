@@ -173,6 +173,7 @@ impl Game<'_> {
             S::UseItem(p) => Some(p.sequence),
             _ => None,
         };
+        let blocks_placed = self.blocks_placed;
         self.handle_guest_packet(conn, packet);
         // However it was handled, dropped or refused, the prediction waits for it no longer.
         if let Some(sequence) = used
@@ -183,6 +184,13 @@ impl Game<'_> {
                     record.dismiss(sequence);
                 }
             });
+            // BlockItem.place can run in either packet. A lever or a door
+            // also changes a block, but only a placement counts.
+            if self.blocks_placed != blocks_placed {
+                for event in host.hub.anticheat_block_place(conn) {
+                    self.lan_log_event(event);
+                }
+            }
         }
     }
 
@@ -350,6 +358,11 @@ impl Game<'_> {
                         });
                         StartDig::Accepted
                     });
+                    if matches!(start, Some(StartDig::Creative))
+                        && let Some(host) = self.lan.as_mut()
+                    {
+                        host.hub.anticheat_dig_broke_at_once(conn, pos);
+                    }
                     if matches!(start, Some(StartDig::Accepted | StartDig::Air)) {
                         let Some(host) = self.lan.as_mut() else {
                             return;
@@ -368,6 +381,9 @@ impl Game<'_> {
                     // only for a dig that takes more than one hit: a creative START
                     // and an instant one leave no block behind for a later STOP.
                     if matches!(start, Some(StartDig::Accepted)) {
+                        if let Some(host) = self.lan.as_mut() {
+                            host.hub.anticheat_dig_start(conn, pos);
+                        }
                         let one_hit = self
                             .as_guest(conn, |g| {
                                 let per_tick = g.destroy_progress(pos);
@@ -385,6 +401,8 @@ impl Game<'_> {
                         }
                         if !one_hit {
                             self.guest_dig_feedback(conn);
+                        } else if let Some(host) = self.lan.as_mut() {
+                            host.hub.anticheat_dig_broke_at_once(conn, pos);
                         }
                     }
                 }
@@ -717,7 +735,7 @@ impl Game<'_> {
                     (g.uuid, g.name.clone())
                 };
                 self.as_guest(conn, |g| {
-                    g.swing_hand(Hand::Main, SwingAnimation::DEFAULT);
+                    g.swing_hand(Hand::Main, g.attack_animation());
                     g.reset_attack_strength();
                 });
                 self.native_player_attack_cooldown_reset(player, &name);
@@ -789,8 +807,11 @@ impl Game<'_> {
                 // What the use slows, for the prediction's replay of the tick it came in.
                 self.guest_use_judged(conn, p.sequence);
             }
+            // ServerGamePacketListenerImpl.handleAttack swings no arm: the client's Punch follows.
             S::Attack(p) => {
+                let prior = self.click_animations.take();
                 let _ = self.guest_attack(conn, gi, p.id);
+                self.click_animations = prior;
             }
             S::Interact(p) => {
                 let hand = if p.hand == 1 { Hand::Off } else { Hand::Main };
@@ -803,7 +824,7 @@ impl Game<'_> {
             S::SetCreativeModeSlot(p) if p.slot < 0 => {
                 // The codec's count range is read before the handler's own checks, so the stack is
                 // validated before the creative and slot filters below.
-                let Some(stack) = self.item_from_network(&p.item) else {
+                let Ok(Some(stack)) = self.item_from_network(gi, &p.item) else {
                     return;
                 };
                 if !self.creative_stack_valid(gi, &stack) {
@@ -836,7 +857,9 @@ impl Game<'_> {
             }
             S::SetCreativeModeSlot(p) => {
                 // Slot 0 is the crafting result: not a slot to set.
-                let item = self.item_from_network(&p.item);
+                let Ok(item) = self.item_from_network(gi, &p.item) else {
+                    return;
+                };
                 // As above: the codec's count range comes before the creative and slot filters.
                 if item
                     .as_ref()
@@ -1003,6 +1026,12 @@ impl Game<'_> {
                 }
                 if self.quarantine_click(conn, gi, &p) {
                     return;
+                }
+                if let Some(host) = self.lan.as_mut() {
+                    let ac_events = host.hub.anticheat_container_click(conn, &p);
+                    for ev in ac_events {
+                        self.lan_log_event(ev);
+                    }
                 }
                 if self.lan_mod_quick_move(conn, &p)
                     || self.lan_merchant_click(conn, &p)
@@ -1573,13 +1602,15 @@ impl Game<'_> {
         self.item_enabled(&s.item) && s.count <= item_max
     }
 
-    pub(super) fn item_from_network(
-        &self,
+    fn item_from_network(
+        &mut self,
+        gi: usize,
         stack: &Option<horizon_protocol::item::Stack>,
-    ) -> Option<ItemStack> {
-        let s = stack.as_ref()?;
-        let out = self.lan.as_ref()?.hub.stack_from_network(s);
-        (out.count > 0 && &*out.item != "minecraft:air").then_some(out)
+    ) -> Result<Option<ItemStack>, ()> {
+        let Some(s) = stack else { return Ok(None) };
+        let hub = &mut self.lan.as_mut().ok_or(())?.hub;
+        let out = hub.stack_from_network(gi, s).ok_or(())?;
+        Ok((out.count > 0 && &*out.item != "minecraft:air").then_some(out))
     }
 
     /// `LivingEntity.tickDeath`: 20 ticks after dying the player is removed,

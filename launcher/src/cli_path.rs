@@ -4,7 +4,8 @@
 //! launcher links itself into `~/.local/bin` (where `packaging/server/install.sh` puts Horizon's
 //! programs on Linux) and, when that folder is not on the PATH, adds one marked line to the
 //! startup file of the shell in `$SHELL`: `.zshrc` (macOS's shell), `.bash_profile`, fish's
-//! `conf.d/horizon.fish`, else `.profile`. Both steps are idempotent; the Settings switch
+//! `$XDG_CONFIG_HOME/fish/conf.d/horizon.fish` (default: `~/.config/fish/conf.d/horizon.fish`),
+//! else `.profile`. Both steps are idempotent; the Settings switch
 //! (`cli_path`) and `horizon-launcher cli-path --remove` take them away again.
 use crate::i18n::{tr, trf};
 use std::ffi::OsStr;
@@ -40,7 +41,7 @@ fn shell_name(shell: &str) -> &str {
 }
 
 /// The startup file an interactive `shell` (`$SHELL`, such as `/bin/zsh`) reads.
-pub fn startup_file(shell: &str, home: &Path) -> PathBuf {
+pub fn startup_file(shell: &str, home: &Path, xdg_config_home: Option<&Path>) -> PathBuf {
     match shell_name(shell) {
         "zsh" => home.join(".zshrc"),
         // Bash reads the first of these that exists: a new .bash_profile would hide the
@@ -50,20 +51,25 @@ pub fn startup_file(shell: &str, home: &Path) -> PathBuf {
             .map(|name| home.join(name))
             .find(|file| file.exists())
             .unwrap_or_else(|| home.join(".bash_profile")),
-        "fish" => home.join(".config/fish/conf.d/horizon.fish"),
+        "fish" => xdg_config_home
+            .filter(|dir| dir.is_absolute())
+            .map(|dir| dir.join("fish/conf.d/horizon.fish"))
+            .unwrap_or_else(|| home.join(".config/fish/conf.d/horizon.fish")),
         _ => home.join(".profile"),
     }
 }
 
 /// Every startup file `remove` cleans, whichever shell wrote the line: all of Bash's
-/// candidates, since Bash reads whichever of them exists first.
-pub fn startup_files(home: &Path) -> Vec<PathBuf> {
+/// candidates, since Bash reads whichever of them exists first, and both the default
+/// and current fish configuration files.
+pub fn startup_files(home: &Path, xdg_config_home: Option<&Path>) -> Vec<PathBuf> {
     let mut files = vec![
         home.join(".zshrc"),
         home.join(".bash_profile"),
         home.join(".bash_login"),
         home.join(".profile"),
-        startup_file("fish", home),
+        startup_file("fish", home, None),
+        startup_file("fish", home, xdg_config_home),
     ];
     files.sort();
     files.dedup();
@@ -161,26 +167,153 @@ fn strip_shell_comment(line: &str) -> &str {
                 prev_ws = false;
             }
             '#' if !in_single && !in_double && prev_ws => return &line[..i],
-            c => prev_ws = c.is_whitespace(),
+            c => prev_ws = c.is_whitespace() || matches!(c, ';' | '&' | '|'),
         }
     }
     line
 }
 
-/// Whether a shell code line modifies PATH (POSIX/bash/zsh/fish).
-fn modifies_path(code: &str) -> bool {
-    if code.contains("PATH=")
-        || code.contains("PATH+=")
-        || code.contains("path=(")
-        || code.contains("path+=(")
-        || code.contains("fish_add_path")
-        || code.contains("fish_user_paths")
-    {
-        return true;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PathValue {
+    Assignment,
+    Words,
+    FishPath,
+}
+
+/// Check the entries in one assignment value or argument list, keeping quoted spaces.
+fn value_mentions_dir(value: &str, dir: &str, kind: PathValue, mut quote: Option<char>) -> bool {
+    let matches_entry = |entry: &str, home_alias| {
+        let entry = entry.trim_end_matches('/');
+        entry == dir
+            || (home_alias
+                && matches!(
+                    entry,
+                    "$HOME/.local/bin" | "${HOME}/.local/bin" | "~/.local/bin"
+                ))
+    };
+    let mut entry = String::new();
+    let mut home_alias = false;
+    let mut chars = value.chars().peekable();
+    while let Some(mut ch) = chars.next() {
+        if quote == Some(ch) {
+            quote = None;
+            continue;
+        }
+        if quote.is_none() && matches!(ch, '\'' | '"') {
+            quote = Some(ch);
+            continue;
+        }
+        let escaped = ch == '\\'
+            && chars.peek().is_some_and(|&next| {
+                quote.is_none() || (quote == Some('"') && matches!(next, '$' | '"' | '\\' | '`'))
+            });
+        if escaped {
+            ch = chars.next().unwrap();
+        }
+
+        let unquoted = quote.is_none() && !escaped;
+        let end = unquoted && matches!(ch, ';' | ')' | '&' | '|');
+        let blank = unquoted && ch.is_ascii_whitespace();
+        if end || blank || (ch == ':' && kind != PathValue::Words) {
+            if matches_entry(&entry, home_alias) {
+                return true;
+            }
+            if end || (blank && kind == PathValue::Assignment) {
+                return false;
+            }
+            entry.clear();
+            home_alias = false;
+        } else {
+            if entry.is_empty() {
+                home_alias =
+                    (ch == '$' && !escaped && quote != Some('\'')) || (ch == '~' && unquoted);
+            }
+            entry.push(ch);
+        }
     }
-    // Fish `set [-gx ...] PATH ...`
-    let mut words = code.split_whitespace();
-    words.next() == Some("set") && words.any(|w| w == "PATH")
+    matches_entry(&entry, home_alias)
+}
+
+/// Split complete shell words or simple statements without splitting quoted values or arrays.
+fn shell_parts(code: &str, separator: impl Fn(char) -> bool) -> impl Iterator<Item = &str> {
+    let mut chars = code.char_indices();
+    let mut start = 0;
+    std::iter::from_fn(move || {
+        let rest = code.get(start..)?;
+        let mut quote = None;
+        let mut depth = 0usize;
+        while let Some((at, ch)) = chars.next() {
+            match (quote, ch) {
+                (Some(q), _) if q == ch => quote = None,
+                (None, '\'' | '"') => quote = Some(ch),
+                (None | Some('"'), '\\') => {
+                    chars.next();
+                }
+                (None, '(') => depth += 1,
+                (None, ')') => depth = depth.saturating_sub(1),
+                (None, _) if depth == 0 && separator(ch) => {
+                    let part = &code[start..at];
+                    start = at + ch.len_utf8();
+                    return Some(part);
+                }
+                _ => {}
+            }
+        }
+        start = code.len() + 1;
+        Some(rest)
+    })
+}
+
+fn command_mentions_dir(code: &str, dir: &str) -> bool {
+    let mut words = shell_parts(code, char::is_whitespace)
+        .filter(|word| !word.is_empty())
+        .peekable();
+    words.next_if(|word| matches!(*word, "then" | "else"));
+    if words.next_if_eq(&"fish_add_path").is_some() {
+        return words.any(|word| value_mentions_dir(word, dir, PathValue::Words, None));
+    }
+    if words.next_if_eq(&"set").is_some() {
+        // Fish `set [-gx ...] PATH ...` or `set [-U ...] fish_user_paths ...`.
+        let kind = match words.find(|word| !word.starts_with('-')) {
+            Some("PATH") => PathValue::FishPath,
+            Some("fish_user_paths") => PathValue::Words,
+            _ => return false,
+        };
+        return words.any(|word| value_mentions_dir(word, dir, kind, None));
+    }
+
+    let exported = words
+        .next_if(|word| matches!(*word, "export" | "typeset" | "declare"))
+        .is_some();
+    for word in words {
+        if !exported && !word.contains('=') {
+            break;
+        }
+        let quote = word
+            .chars()
+            .next()
+            .filter(|ch| exported && matches!(ch, '\'' | '"'));
+        let word = if quote.is_some() { &word[1..] } else { word };
+        for (marker, kind) in [
+            ("PATH=", PathValue::Assignment),
+            ("PATH+=", PathValue::Assignment),
+            ("path=(", PathValue::Words),
+            ("path+=(", PathValue::Words),
+        ] {
+            if word
+                .strip_prefix(marker)
+                .is_some_and(|value| value_mentions_dir(value, dir, kind, quote))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn path_mentions_dir(code: &str, dir: &str) -> bool {
+    shell_parts(code, |ch| matches!(ch, ';' | '&' | '|'))
+        .any(|command| command_mentions_dir(command, dir))
 }
 
 /// Whether `bytes` already puts `dir` (or the usual `$HOME/.local/bin`) on the PATH.
@@ -190,11 +323,7 @@ fn mentions_dir_bytes(bytes: &[u8], dir: &Path) -> bool {
     bytes.split(|&b| b == b'\n').any(|raw| {
         let line = String::from_utf8_lossy(raw);
         let code = strip_shell_comment(&line);
-        modifies_path(code)
-            && (code.contains(dir.as_ref())
-                || code.contains("$HOME/.local/bin")
-                || code.contains("${HOME}/.local/bin")
-                || code.contains("~/.local/bin"))
+        path_mentions_dir(code, dir.as_ref())
     })
 }
 
@@ -225,7 +354,15 @@ pub fn install(exe: &Path) -> Result<Installed, String> {
         return Err(tr("Horizon runs from a disk image: move it to Applications first.").into());
     }
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
-    install_in(exe, &home, &shell, std::env::var_os("PATH").as_deref())
+    install_in(
+        exe,
+        &home,
+        &shell,
+        std::env::var_os("PATH").as_deref(),
+        std::env::var_os("XDG_CONFIG_HOME")
+            .as_deref()
+            .map(Path::new),
+    )
 }
 
 fn install_in(
@@ -233,6 +370,7 @@ fn install_in(
     home: &Path,
     shell: &str,
     path: Option<&OsStr>,
+    xdg_config_home: Option<&Path>,
 ) -> Result<Installed, String> {
     let dir = bin_dir(home);
     let link = link_path(home);
@@ -248,7 +386,7 @@ fn install_in(
     put_link(exe, &link)?;
     let mut startup = None;
     if !on_path(&dir, path) {
-        let file = startup_file(shell, home);
+        let file = startup_file(shell, home, xdg_config_home);
         let bytes = match fs::read(&file) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
@@ -416,10 +554,15 @@ pub struct Removed {
 /// Takes the link and the PATH line away, leaving everything else.
 pub fn remove() -> Result<Removed, String> {
     let home = dirs::home_dir().ok_or_else(|| tr("No home folder.").to_string())?;
-    remove_in(&home)
+    remove_in(
+        &home,
+        std::env::var_os("XDG_CONFIG_HOME")
+            .as_deref()
+            .map(Path::new),
+    )
 }
 
-fn remove_in(home: &Path) -> Result<Removed, String> {
+fn remove_in(home: &Path, xdg_config_home: Option<&Path>) -> Result<Removed, String> {
     let link = link_path(home);
     let mut removed = Removed::default();
     let ours = fs::symlink_metadata(&link).is_ok_and(|meta| meta.file_type().is_symlink())
@@ -436,7 +579,7 @@ fn remove_in(home: &Path) -> Result<Removed, String> {
         })?;
         removed.link = true;
     }
-    for file in startup_files(home) {
+    for file in startup_files(home, xdg_config_home) {
         let bytes = match fs::read(&file) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
@@ -483,16 +626,16 @@ mod tests {
     #[test]
     fn each_shell_reads_its_own_startup_file() {
         let home = Path::new("/home/me");
-        assert_eq!(startup_file("/bin/zsh", home), home.join(".zshrc"));
+        assert_eq!(startup_file("/bin/zsh", home, None), home.join(".zshrc"));
         assert_eq!(
-            startup_file("/usr/local/bin/bash", home),
+            startup_file("/usr/local/bin/bash", home, None),
             home.join(".bash_profile")
         );
         assert_eq!(
-            startup_file("fish", home),
+            startup_file("fish", home, None),
             home.join(".config/fish/conf.d/horizon.fish")
         );
-        assert_eq!(startup_file("/bin/dash", home), home.join(".profile"));
+        assert_eq!(startup_file("/bin/dash", home, None), home.join(".profile"));
     }
 
     #[test]
@@ -547,19 +690,56 @@ mod tests {
     }
 
     #[test]
+    fn profile_path_entries_require_complete_directories() {
+        let dir = Path::new("/home/me here/.local/bin");
+        for line in [
+            r#"export PATH="$PATH:${HOME}/.local/bin/""#,
+            r#"export "PATH=$HOME/.local/bin:$PATH""#,
+            "set -gx EDITOR vim; fish_add_path --path ~/.local/bin",
+            "true; set -U fish_user_paths ~/.local/bin",
+            r#"PATH+=":/home/me here/.local/bin/""#,
+            "PATH=/home/me\\ here/.local/bin:$PATH",
+            r#"path+=("$HOME"/.local/bin/ $path)"#,
+            "fish_add_path --path ~/.local/bin/",
+            r#"set -gx PATH "/home/me here/.local/bin/" $PATH"#,
+            "set -U fish_user_paths $fish_user_paths $HOME/.local/bin/",
+        ] {
+            assert!(mentions_dir(line, dir), "{line}");
+        }
+        for line in [
+            r#"export PATH="$HOME/.local/bin-old:$PATH""#,
+            r#"export PATH="/home/me here/.local/bin"/tools:$PATH"#,
+            r#"export PATH="/other/home/me here/.local/bin:$PATH""#,
+            r#"export PATH="/home/me here/.local/bin :$PATH""#,
+            r#"export PATH="$PATH" OTHER="$HOME/.local/bin""#,
+            "export NOTE='example PATH=$HOME/.local/bin goes here'",
+            "echo ' PATH=$HOME/.local/bin'",
+            "set -gx EDITOR 'one; fish_add_path --path ~/.local/bin'",
+            "set -gx EDITOR vim;# fish_add_path --path ~/.local/bin",
+            "export PATH='$HOME/.local/bin':$PATH",
+            "path=(~/.local/bin-old $path) # ~/.local/bin",
+            "fish_add_path --path $HOME/.local/bin/tools",
+            "set -gx PATH ~/.local/bin-old $PATH",
+            "set -U fish_user_paths '~/.local/bin'",
+        ] {
+            assert!(!mentions_dir(line, dir), "{line}");
+        }
+    }
+
+    #[test]
     fn bash_writes_the_startup_file_it_already_reads() {
         let home = tempfile::tempdir().unwrap();
         let profile = home.path().join(".profile");
         fs::write(&profile, "export FOO=1\n").unwrap();
-        assert_eq!(startup_file("/bin/bash", home.path()), profile);
+        assert_eq!(startup_file("/bin/bash", home.path(), None), profile);
         let login = home.path().join(".bash_login");
         fs::write(&login, "").unwrap();
-        assert_eq!(startup_file("/bin/bash", home.path()), login);
+        assert_eq!(startup_file("/bin/bash", home.path(), None), login);
         let bash_profile = home.path().join(".bash_profile");
         fs::write(&bash_profile, "").unwrap();
-        assert_eq!(startup_file("/bin/bash", home.path()), bash_profile);
+        assert_eq!(startup_file("/bin/bash", home.path(), None), bash_profile);
         // Removal cleans every file Bash may read, whichever one has the line.
-        let files = startup_files(home.path());
+        let files = startup_files(home.path(), None);
         for file in [&profile, &login, &bash_profile] {
             assert!(files.contains(file), "{file:?} not in {files:?}");
         }
@@ -594,7 +774,7 @@ mod tests {
         fs::write(&exe, "").unwrap();
         let path = std::env::join_paths(["/usr/bin", "/bin"]).unwrap();
 
-        let first = install_in(&exe, home.path(), "/bin/zsh", Some(&path)).unwrap();
+        let first = install_in(&exe, home.path(), "/bin/zsh", Some(&path), None).unwrap();
         assert_eq!(first.link, home.path().join(".local/bin/horizon-launcher"));
         assert_eq!(fs::read_link(&first.link).unwrap(), exe);
         assert_eq!(first.startup, Some(home.path().join(".zshrc")));
@@ -602,7 +782,7 @@ mod tests {
         assert_eq!(profile.matches(MARK).count(), 1);
 
         // Again: one link, one line.
-        let second = install_in(&exe, home.path(), "/bin/zsh", Some(&path)).unwrap();
+        let second = install_in(&exe, home.path(), "/bin/zsh", Some(&path), None).unwrap();
         assert_eq!(second.startup, None);
         assert_eq!(
             fs::read_to_string(home.path().join(".zshrc")).unwrap(),
@@ -615,7 +795,7 @@ mod tests {
             .join("Applications/Horizon.app/Contents/MacOS/horizon-launcher");
         fs::create_dir_all(moved.parent().unwrap()).unwrap();
         fs::write(&moved, "").unwrap();
-        install_in(&moved, home.path(), "/bin/zsh", Some(&path)).unwrap();
+        install_in(&moved, home.path(), "/bin/zsh", Some(&path), None).unwrap();
         assert_eq!(fs::read_link(&first.link).unwrap(), moved);
 
         // Removing takes the link and the line, not the rest of the profile.
@@ -624,7 +804,7 @@ mod tests {
             format!("{profile}export FOO=1\n"),
         )
         .unwrap();
-        let removed = remove_in(home.path()).unwrap();
+        let removed = remove_in(home.path(), None).unwrap();
         assert!(removed.link);
         assert_eq!(removed.startup, vec![home.path().join(".zshrc")]);
         assert!(fs::symlink_metadata(&first.link).is_err());
@@ -632,6 +812,59 @@ mod tests {
             fs::read_to_string(home.path().join(".zshrc")).unwrap(),
             "export FOO=1\n"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn installing_adds_the_path_entry_when_the_profile_only_has_neighbors() {
+        let scratch = tempfile::tempdir().unwrap();
+        let home = scratch.path().join("player's home");
+        fs::create_dir(&home).unwrap();
+        let exe = home.join("horizon-launcher");
+        fs::write(&exe, "").unwrap();
+        let profile = home.join(".zshrc");
+
+        let neighbors = format!(
+            "export PATH=\"$HOME/.local/bin-old:$PATH\"\r\nexport PATH={}:\"$PATH\" # keep this\r\n",
+            shell_quote(&bin_dir(&home).join("tools"))
+        );
+        let mut original = b"# caf\xe9\r\n".to_vec();
+        original.extend_from_slice(neighbors.as_bytes());
+        fs::write(&profile, &original).unwrap();
+
+        let installed = install_in(&exe, &home, "zsh", None, None).unwrap();
+        assert_eq!(installed.startup.as_deref(), Some(profile.as_path()));
+        let after_install = fs::read(&profile).unwrap();
+        let added = after_install.strip_prefix(original.as_slice()).unwrap();
+        assert_eq!(
+            added,
+            format!("{}\n", path_line(&bin_dir(&home), "zsh")).as_bytes()
+        );
+        assert_eq!(
+            install_in(&exe, &home, "zsh", None, None).unwrap().startup,
+            None
+        );
+        assert_eq!(fs::read(&profile).unwrap(), after_install);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn installing_preserves_profiles_that_already_add_the_path() {
+        let home = tempfile::tempdir().unwrap();
+        let exe = home.path().join("horizon-launcher");
+        fs::write(&exe, "").unwrap();
+        for (shell, text) in [
+            ("/bin/zsh", "export \"PATH=$HOME/.local/bin:$PATH\"\n"),
+            ("/bin/fish", "true; fish_add_path --path ~/.local/bin\n"),
+        ] {
+            let profile = startup_file(shell, home.path(), None);
+            fs::create_dir_all(profile.parent().unwrap()).unwrap();
+            fs::write(&profile, text).unwrap();
+
+            let installed = install_in(&exe, home.path(), shell, None, None).unwrap();
+            assert_eq!(installed.startup, None);
+            assert_eq!(fs::read(&profile).unwrap(), text.as_bytes());
+        }
     }
 
     #[cfg(unix)]
@@ -650,11 +883,11 @@ mod tests {
         fs::create_dir_all(at.parent().unwrap()).unwrap();
         symlink(&wrapper, &at).unwrap();
 
-        let error = install_in(&exe, home.path(), "/bin/zsh", None).unwrap_err();
+        let error = install_in(&exe, home.path(), "/bin/zsh", None, None).unwrap_err();
         assert!(error.contains("not a link Horizon made"), "{error}");
         assert_eq!(fs::read_link(&at).unwrap(), wrapper);
         // Removing leaves it too: it is not Horizon's to take away.
-        let removed = remove_in(home.path()).unwrap();
+        let removed = remove_in(home.path(), None).unwrap();
         assert!(!removed.link);
         assert_eq!(fs::read_link(&at).unwrap(), wrapper);
     }
@@ -668,7 +901,7 @@ mod tests {
         let at = link_path(home.path());
         fs::create_dir_all(at.parent().unwrap()).unwrap();
         fs::write(&at, "a real program").unwrap();
-        let error = install_in(&exe, home.path(), "/bin/zsh", None).unwrap_err();
+        let error = install_in(&exe, home.path(), "/bin/zsh", None, None).unwrap_err();
         assert!(error.contains("not a link Horizon made"), "{error}");
         assert_eq!(fs::read_to_string(&at).unwrap(), "a real program");
     }
@@ -695,7 +928,7 @@ mod tests {
         symlink(&target, &zshrc).unwrap();
 
         let path = std::env::join_paths(["/usr/bin"]).unwrap();
-        let installed = install_in(&exe, home.path(), "/bin/zsh", Some(&path)).unwrap();
+        let installed = install_in(&exe, home.path(), "/bin/zsh", Some(&path), None).unwrap();
         assert_eq!(installed.startup, Some(zshrc.clone()));
         assert!(fs::symlink_metadata(&zshrc)
             .unwrap()
@@ -708,7 +941,7 @@ mod tests {
         );
         assert!(has_line(&fs::read_to_string(&target).unwrap()));
 
-        let removed = remove_in(home.path()).unwrap();
+        let removed = remove_in(home.path(), None).unwrap();
         assert_eq!(removed.startup, vec![zshrc.clone()]);
         assert!(fs::symlink_metadata(&zshrc)
             .unwrap()
@@ -737,13 +970,13 @@ mod tests {
         fs::write(&zshrc, original).unwrap();
 
         let path = std::env::join_paths(["/usr/bin"]).unwrap();
-        let installed = install_in(&exe, home.path(), "/bin/zsh", Some(&path)).unwrap();
+        let installed = install_in(&exe, home.path(), "/bin/zsh", Some(&path), None).unwrap();
         assert_eq!(installed.startup, Some(zshrc.clone()));
         let after_install = fs::read(&zshrc).unwrap();
         assert!(after_install.starts_with(original));
         assert!(has_line_bytes(&after_install));
 
-        let removed = remove_in(home.path()).unwrap();
+        let removed = remove_in(home.path(), None).unwrap();
         assert_eq!(removed.startup, vec![zshrc.clone()]);
         assert_eq!(fs::read(&zshrc).unwrap(), original);
     }

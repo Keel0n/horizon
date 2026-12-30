@@ -263,6 +263,9 @@ keeps drawing. What a pack works with:
   zeroed. A disabled compute or `[[before_world]]` pass creates no pipeline, and a disabled resource has no GPU
   allocation. Passes that read, write or use a gated resource as their output must use the same option. Changing
   the option rebuilds the pack.
+- **`[frame] antialiasing`**: `"engine"`, or no key (the default), only beside `[[post]]`: the player's TAA and
+  upscaling resolve the picture the last post pass draws, before the `[tonemap]`
+  ([reference](shaders-reference-0.2.md#frame-antialiasing)).
 - **`[frame] fog`**: `"engine"` (the default) or `"pack"`, which fogs what its stages draw itself. Under `"pack"`
   Horizon skips its fog on what `material` and `entity` return, and every stage gets `vanilla_fog(position)`,
   vanilla's fog at a point, with the frame's two fog distances it reads (`fog_environment`, `fog_render`), so a pack
@@ -513,6 +516,10 @@ An overlay showing what each pass draws (F3 already shows what each costs).
   first array read the defaults, which hit packs with connected-texture variants (#21385).
 - 2026-12-07: API 0.2 (game, experimental): the game draws `[motion]`'s guide for a native pack's post passes
   instead of refusing the pack; its entities are then posed on the CPU.
+- 2026-12-24: API 0.2 (addition, experimental): `[frame] antialiasing = "engine"` (only beside `[[post]]`):
+  the player's TAA, and its upscaling, resolve the picture the pack's last post pass draws, before its `[tonemap]`
+  (#16126 steps 6 and 7, after NikitaMGrimm's plan). A pack without the key is unchanged. Older 0.2 builds refuse
+  unknown `[frame]` keys.
 - 2026-11-24: API 0.2 (addition, experimental): `[frame] jitter` (off by default), `true` or an option's id: under
   the pack's own `[[post]]` chain the world moves by TAA's sub-pixel offset every frame, read in `frame.jitter` and
   `frame.previous_jitter`, so a temporal pass has sub-pixel detail to gather (#20296). A pack without the key is

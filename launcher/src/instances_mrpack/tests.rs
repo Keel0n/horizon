@@ -64,9 +64,14 @@ fn a_modded_pack_fills_the_instance_it_is_imported_into() {
     });
     let file = root.join("pack.mrpack");
     let mut zip = zip::ZipWriter::new(fs::File::create(&file).unwrap());
+    for folder in ["client-overrides/", "overrides/", "overrides/mods/"] {
+        zip.add_directory(folder, zip::write::SimpleFileOptions::default())
+            .unwrap();
+    }
     for (name, body) in [
         ("modrinth.index.json", index.to_string().into_bytes()),
-        ("overrides/options.txt", b"fov:0.5".to_vec()),
+        ("client-overrides/options.txt", b"fov:0.5".to_vec()),
+        ("overrides/options.txt", b"fov:0.8".to_vec()),
         ("client-overrides/config/a.toml", b"x = 1".to_vec()),
         ("overrides/mods/bundled.jar", b"jar".to_vec()),
         ("overrides/kubejs/startup.js", b"//".to_vec()),
@@ -90,7 +95,6 @@ fn a_modded_pack_fills_the_instance_it_is_imported_into() {
             icon: None,
             group: None,
             version: None,
-            channel: Default::default(),
             held: Default::default(),
             native_profile: crate::native_mods::Profile::Optimized,
             played: std::time::Duration::ZERO,

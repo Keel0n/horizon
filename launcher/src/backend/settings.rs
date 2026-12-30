@@ -58,9 +58,9 @@ impl WhilePlaying {
     }
 }
 
-#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Settings {
-    /// Compatibility selection for older launchers and for channels' fallback rules.
+    /// Compatibility selection for older launchers and Latest's installed fallback.
     pub selected: Option<String>,
     /// Compatibility record of the last version followed by the launcher.
     #[serde(default)]
@@ -177,15 +177,12 @@ pub struct Settings {
     /// First-use native code permission for this launcher install, Unix seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_mods_allowed_at: Option<u64>,
-    /// Per-mod native code consent: mod id to the digests of the mod's files the player
-    /// allowed ([`crate::native_status::enabled`]'s digest). Several digests per id, because
-    /// two profiles can enable different versions of the same mod, and the migration
-    /// grandfathers each as it stands. A native mod whose id is absent here, or whose digest
-    /// is not recorded for it, was never consented to as it now stands.
+    /// Mod ids track individual packages for install toggles. Reserved
+    /// !native-v1: keys track one exact approved group per operation and
+    /// instance. Legacy ids alone cannot authorize a build.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub native_mod_consents: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
-    /// Whether the one-time migration from the global `native_mods_allowed_at` ran: it
-    /// grandfathered the mods then turned on (see `native_status::migrate_native_consents`).
+    /// Mark the legacy migration complete without turning any installed file into a grant.
     #[serde(default)]
     pub native_consents_migrated: bool,
     /// Managed cache limit in GiB (unset: 25; zero: no automatic cleanup). Player data isn't cache.
@@ -240,13 +237,28 @@ impl Settings {
 
     /// Remember an explicit approval; merely finding an installed toolchain never grants it.
     pub fn allow_native_mods(&mut self) -> Result<(), String> {
-        self.native_mods_allowed_at = Some(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_err(|error| error.to_string())?
-                .as_secs(),
-        );
-        self.save()
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|error| error.to_string())?
+            .as_secs();
+        self.edit_consents(|saved| saved.native_mods_allowed_at = Some(now))
+    }
+
+    /// Edits the saved native-mod permission and takes the result: a stale copy of the other
+    /// settings, or of a consent revoked elsewhere, is never written back.
+    pub(crate) fn edit_consents(&mut self, change: impl FnOnce(&mut Self)) -> Result<(), String> {
+        let saved = Self::edit(|saved| {
+            change(saved);
+            Ok(true)
+        })?;
+        self.take_consents(saved);
+        Ok(())
+    }
+
+    fn take_consents(&mut self, from: Self) {
+        self.native_mods_allowed_at = from.native_mods_allowed_at;
+        self.native_mod_consents = from.native_mod_consents;
+        self.native_consents_migrated = from.native_consents_migrated;
     }
 
     /// Whether the player consented to native mod `id` as it now stands: the recorded digest
@@ -257,56 +269,65 @@ impl Settings {
             .is_some_and(|d| d.contains(digest))
     }
 
-    /// The ids among `mods` (`id`, file digest) the player never consented to as they now
-    /// stand: a new id, or an id whose recorded digest is another mod's.
-    pub fn unconsented_native_mods(&self, mods: &[(String, String)]) -> Vec<String> {
-        mods.iter()
-            .filter(|(id, digest)| !self.native_mod_consented(id, digest))
-            .map(|(id, _)| id.clone())
-            .collect()
-    }
-
     /// Record consent to each of `mods` (`id`, file digest) as it now stands, and the global
     /// first-use permission with it; saved before returning.
     pub fn record_native_mod_consents(&mut self, mods: &[(String, String)]) -> Result<(), String> {
-        if self.native_mods_allowed_at.is_none() {
-            self.native_mods_allowed_at = Some(
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_err(|error| error.to_string())?
-                    .as_secs(),
-            );
-        }
-        self.record_consents(mods);
-        self.native_consents_migrated = true;
-        self.save()
+        self.record_reviewed_consents(mods, self.native_mods_allowed_at)
     }
 
-    /// Grandfather `mods` (`id`, file digest) on the migration from the global permission:
-    /// each is recorded as consented as it now stands, but only when that permission was
-    /// already granted. Marks the migration done either way; the caller saves.
-    pub fn grandfather_native_mods(&mut self, mods: &[(String, String)]) {
-        if self.native_mods_allowed_at.is_some() {
-            self.record_consents(mods);
-        }
-        self.native_consents_migrated = true;
+    /// Read the permission when a build question opens, even in a stale window.
+    pub fn native_permission() -> Result<Option<u64>, String> {
+        Ok(Self::load_checked()?.native_mods_allowed_at)
     }
 
-    /// Records consent to each of `mods` (`id`, file digest) as it now stands, in memory
-    /// only. An id already recorded -- a second digest for one mod, or a re-run over the
-    /// same mods -- keeps its key: only a new id's string is copied.
-    fn record_consents(&mut self, mods: &[(String, String)]) {
+    /// Compare under the same lock as the write. Only a first-use question can
+    /// enable native code when the permission is absent.
+    pub fn record_reviewed_consents(
+        &mut self,
+        mods: &[(String, String)],
+        observed: Option<u64>,
+    ) -> Result<(), String> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|error| error.to_string())?
+            .as_secs();
+        let mut changed = false;
+        let saved = Self::edit(|saved| {
+            if saved.native_mods_allowed_at != observed {
+                changed = true;
+                return Ok(false);
+            }
+            saved.native_mods_allowed_at.get_or_insert(now);
+            saved.record_consents(mods);
+            saved.native_consents_migrated = true;
+            Ok(true)
+        })?;
+        self.take_consents(saved);
+        if changed {
+            return Err(crate::i18n::tr(
+                "Native mod permission changed. Review the mods again before allowing them.",
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    /// Install toggles may cover more than one package digest. Build approval
+    /// covers only the latest group for that operation and instance. Replacing
+    /// its sources also retires the previous dependency approval.
+    pub(crate) fn record_consents(&mut self, mods: &[(String, String)]) {
         for (id, digest) in mods {
-            match self.native_mod_consents.get_mut(id.as_str()) {
-                Some(digests) => {
-                    digests.insert(digest.clone());
+            if id.starts_with("!native-v1:") {
+                if !self.native_mod_consented(id, digest) {
+                    self.native_mod_consents.remove(&format!("{id}:registry"));
                 }
-                None => {
-                    self.native_mod_consents.insert(
-                        id.clone(),
-                        std::collections::BTreeSet::from([digest.clone()]),
-                    );
-                }
+                self.native_mod_consents
+                    .insert(id.clone(), [digest.clone()].into());
+            } else {
+                self.native_mod_consents
+                    .entry(id.clone())
+                    .or_default()
+                    .insert(digest.clone());
             }
         }
     }
@@ -325,18 +346,21 @@ impl Settings {
 
     /// Reads settings for operations that must preserve existing data on any read failure.
     pub(crate) fn load_checked() -> Result<Self, String> {
-        let path = data_dir().join("settings.json");
-        let text = match fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !path.is_symlink() => {
-                return Ok(Self {
-                    instance_versions_migrated: true,
-                    ..Self::default()
-                });
-            }
-            Err(e) => return Err(format!("{}: {e}", path.display())),
-        };
-        Self::parse_checked(&text).map_err(|e| format!("{}: {e}", path.display()))
+        Self::read_checked(&data_dir().join("settings.json"), Self::parse_checked)
+    }
+
+    fn read_checked(
+        path: &Path,
+        parse: impl FnOnce(&str) -> serde_json::Result<Self>,
+    ) -> Result<Self, String> {
+        match fs::read_to_string(path) {
+            Ok(text) => parse(&text).map_err(|e| format!("{}: {e}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !path.is_symlink() => Ok(Self {
+                instance_versions_migrated: true,
+                ..Self::default()
+            }),
+            Err(e) => Err(format!("{}: {e}", path.display())),
+        }
     }
 
     /// The saved settings when an install of a version just ended, `before` being what was
@@ -361,6 +385,15 @@ impl Settings {
             // A fresh launcher has no global pick to absorb.
             settings.instance_versions_migrated = true;
         }
+        let legacy = settings.follow_legacy_selection(text, installed);
+        (settings, legacy)
+    }
+
+    fn follow_legacy_selection(
+        &mut self,
+        text: &str,
+        installed: impl FnOnce() -> Vec<String>,
+    ) -> bool {
         // Only whether `following` is there matters (`"following": null` was written, so it
         // counts as present), so a presence-only probe reads the file skipping every other
         // value instead of retaining a second, whole `Value` tree -- a map node and a string
@@ -417,14 +450,14 @@ impl Settings {
             Ok(Following::Missing)
         );
         if legacy
-            && settings
+            && self
                 .selected
                 .as_deref()
                 .is_some_and(|s| crate::nightly::date_of(s).is_some())
         {
-            settings.adopt_legacy_selection(&installed());
+            self.adopt_legacy_selection(&installed());
         }
-        (settings, legacy)
+        legacy
     }
 
     /// Settles the selection after `tag` was installed for `cause`, `installed` being every
@@ -475,8 +508,7 @@ impl Settings {
             .as_ref()
             .is_none_or(|s| !installed.contains(s))
         {
-            self.selected =
-                crate::nightly::latest_for(crate::instances::Channel::Nightly, installed, None);
+            self.selected = crate::nightly::latest_for(installed, None);
             self.following = self.selected.clone();
         }
     }
@@ -592,8 +624,7 @@ impl Settings {
             drop_bad::<Option<String>>(fields, "background");
             drop_bad::<Option<bool>>(fields, "mods_auto_update");
             drop_bad::<Option<u64>>(fields, "native_mods_allowed_at");
-            // A malformed migration flag counts as migrated: dropping it would re-run the
-            // migration and grant consent to enabled mods the player never approved.
+            // Never ask an older launcher to repeat its global-permission migration.
             if fields
                 .get("native_consents_migrated")
                 .is_some_and(|v| !v.is_boolean())
@@ -672,19 +703,239 @@ impl Settings {
         self.keep_versions.unwrap_or(KEEP_NEWEST).max(1)
     }
     pub fn save(&self) -> Result<(), String> {
-        // The window and background jobs share the process's temporary file.
-        static SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        self.save_in(&data_dir())
+    }
+
+    fn save_in(&self, dir: &Path) -> Result<(), String> {
+        let _guard = Self::lock(dir)?;
+        Self::write_locked(dir, self)
+    }
+
+    fn fields(&self) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+        match serde_json::to_value(self).map_err(|e| e.to_string())? {
+            serde_json::Value::Object(fields) => Ok(fields),
+            _ => unreachable!("Settings serializes as an object"),
+        }
+    }
+
+    /// Edit only the requested keys under the writer lock. Keep fields from newer
+    /// launchers and initialize a missing file with the usual first-run settings.
+    fn edit_fields(
+        change: impl FnOnce(Self, &mut serde_json::Map<String, serde_json::Value>) -> bool,
+    ) -> Result<(), String> {
+        let dir = data_dir();
+        let _guard = Self::lock(&dir)?;
+        let mut existing = None;
+        let saved = Self::read_checked(&dir.join("settings.json"), |text| {
+            let saved = Self::parse_checked(text)?;
+            existing = Some(serde_json::from_str(text)?);
+            Ok(saved)
+        })?;
+        let mut fields = match existing {
+            Some(fields) => fields,
+            None => saved.fields()?,
+        };
+        if change(saved, &mut fields) {
+            Self::write_locked(&dir, &fields)?;
+        }
+        Ok(())
+    }
+
+    /// Refresh the selection older launchers read. An update uses the pre-download
+    /// list to recognize a legacy follower.
+    pub(super) fn edit_selection(
+        before: Option<&[String]>,
+        change: impl FnOnce(&mut Self) -> bool,
+    ) -> Result<(), String> {
+        Self::edit_fields(|mut saved, fields| {
+            if let Some(before) = before.filter(|_| !fields.contains_key("following")) {
+                saved.adopt_legacy_selection(before);
+            }
+            if !change(&mut saved) {
+                return false;
+            }
+            fields.insert("selected".into(), saved.selected.into());
+            fields.insert("following".into(), saved.following.into());
+            true
+        })
+    }
+
+    pub fn set_desktop_entry(enabled: bool) -> Result<(), String> {
+        Self::edit_fields(|_, fields| {
+            fields.insert("desktop_entry".into(), enabled.into());
+            true
+        })
+    }
+
+    pub fn set_cli_path(enabled: bool) -> Result<(), String> {
+        Self::edit_fields(|_, fields| {
+            fields.insert("cli_path".into(), enabled.into());
+            true
+        })
+    }
+
+    /// Reads and edits the current settings under the same lock used to replace them.
+    /// Return true from the edit to save its result.
+    pub fn edit(change: impl FnOnce(&mut Self) -> Result<bool, String>) -> Result<Self, String> {
+        Self::edit_in(&data_dir(), change)
+    }
+
+    fn edit_in(
+        dir: &Path,
+        change: impl FnOnce(&mut Self) -> Result<bool, String>,
+    ) -> Result<Self, String> {
+        let _guard = Self::lock(dir)?;
+        let mut settings = Self::read_checked(&dir.join("settings.json"), |text| {
+            let mut settings = Self::parse_checked(text)?;
+            settings.follow_legacy_selection(text, || installed_in(&dir.join("versions")));
+            Ok(settings)
+        })?;
+        if change(&mut settings)? {
+            Self::write_locked(dir, &settings)?;
+        }
+        Ok(settings)
+    }
+
+    /// Saves the window's edits since its last successful save. Other fields come from disk.
+    pub fn save_changes(&mut self, baseline: &mut Self) -> Result<(), String> {
+        self.save_changes_in(&data_dir(), baseline)
+    }
+
+    fn save_changes_in(&mut self, dir: &Path, baseline: &mut Self) -> Result<(), String> {
+        use serde_json::Value;
+
+        let before = baseline.fields()?;
+        let after = self.fields()?;
+        let saved = Self::edit_in(dir, |saved| {
+            let mut merged = saved.fields()?;
+            let selection_changed =
+                self.selected != baseline.selected || self.following != baseline.following;
+            for key in before
+                .keys()
+                .chain(after.keys().filter(|key| !before.contains_key(*key)))
+            {
+                // Native permission has its own explicit writes. The selection fields, on
+                // the other hand, must be written together when the window changes either.
+                if matches!(
+                    key.as_str(),
+                    "native_mods_allowed_at"
+                        | "native_mod_consents"
+                        | "native_consents_migrated"
+                        | "effects"
+                        | "theme"
+                        | "accent"
+                        | "theme_accents"
+                ) {
+                    continue;
+                }
+                if before.get(key) == after.get(key)
+                    && !(selection_changed && matches!(key.as_str(), "selected" | "following"))
+                {
+                    continue;
+                }
+                match after.get(key) {
+                    Some(value) => {
+                        merged.insert(key.clone(), value.clone());
+                    }
+                    None => {
+                        merged.remove(key);
+                    }
+                }
+            }
+            let mut merged: Self =
+                serde_json::from_value(Value::Object(merged)).map_err(|e| e.to_string())?;
+            // Each effect switch can be edited independently.
+            for (flag, _, _) in crate::effects::Effects::LIST {
+                let value = self.effects.get(flag);
+                if value != baseline.effects.get(flag) {
+                    merged.effects.set(flag, value);
+                }
+            }
+            merged.merge_theme_edits(baseline, self);
+            // A migration refused by the disk at startup must not restore stale grants.
+            merged.native_consents_migrated |= self.native_consents_migrated;
+            *saved = merged;
+            Ok(true)
+        })?;
+        if self.theme != baseline.theme {
+            self.accent = saved.accent;
+            self.theme_accents = saved.theme_accents;
+        }
+        *baseline = self.clone();
+        Ok(())
+    }
+
+    fn merge_theme_edits(&mut self, baseline: &Self, window: &Self) {
+        use crate::themes::{accent_key, starting_accent};
+
+        let saved_theme = accent_key(self.theme.as_deref());
+        let old_window_theme = accent_key(baseline.theme.as_deref());
+        let window_theme = accent_key(window.theme.as_deref());
+        let switched = window.theme != baseline.theme;
+        // A theme switch remembers the departing color. Resetting the look clears it.
+        if switched
+            && saved_theme != window_theme
+            && (saved_theme != old_window_theme || window.theme_accents.contains_key(saved_theme))
+        {
+            self.theme_accents
+                .insert(saved_theme.to_owned(), self.accent);
+        }
+
+        self.theme_accents.retain(|theme, _| {
+            !baseline.theme_accents.contains_key(theme) || window.theme_accents.contains_key(theme)
+        });
+        for (theme, &accent) in &window.theme_accents {
+            // Switching stores the departing theme's displayed color. A stale copy of
+            // that color is not a new edit.
+            let before = if switched && theme == old_window_theme {
+                Some(baseline.accent)
+            } else {
+                baseline.theme_accents.get(theme).copied()
+            };
+            if before != Some(accent) {
+                if theme == saved_theme {
+                    self.accent = accent;
+                }
+                self.theme_accents.insert(theme.clone(), accent);
+            }
+        }
+        if switched {
+            if saved_theme != window_theme {
+                self.accent = starting_accent(window.theme.as_deref(), &self.theme_accents);
+            }
+            self.theme.clone_from(&window.theme);
+        }
+
+        // Selecting another theme loads its color. Only a separate color change should
+        // replace the latest choice for that theme.
+        let before = if window_theme == old_window_theme {
+            baseline.accent
+        } else {
+            starting_accent(window.theme.as_deref(), &baseline.theme_accents)
+        };
+        if window.accent != before {
+            if window_theme == accent_key(self.theme.as_deref()) {
+                self.accent = window.accent;
+            } else {
+                self.theme_accents
+                    .insert(window_theme.to_owned(), window.accent);
+            }
+        }
+    }
+
+    fn lock(dir: &Path) -> Result<fs::File, String> {
+        fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        lock_update(&dir.join("settings.lock"))
+    }
+
+    fn write_locked(dir: &Path, settings: &impl serde::Serialize) -> Result<(), String> {
         // A write that stops halfway leaves settings.json unreadable, and `load` answers
         // defaults for it: the file is replaced only once it is whole.
-        let dir = data_dir();
         let path = dir.join("settings.json");
         let tmp = dir.join(format!("settings.{}.tmp", std::process::id()));
         let json =
-            serde_json::to_vec_pretty(self).map_err(|e| format!("{}: {e}", path.display()))?;
-        let written = fs::create_dir_all(&dir)
-            .and_then(|()| write_owner_only(&tmp, &json))
-            .and_then(|()| fs::rename(&tmp, &path));
+            serde_json::to_vec_pretty(settings).map_err(|e| format!("{}: {e}", path.display()))?;
+        let written = write_owner_only(&tmp, &json).and_then(|()| fs::rename(&tmp, &path));
         if let Err(e) = written {
             let _ = fs::remove_file(&tmp);
             return Err(format!("{}: {e}", path.display()));
@@ -696,6 +947,193 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_window_saves_only_its_edits() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path();
+        let file = dir.join("settings.json");
+        fs::write(
+            &file,
+            r#"{"keep_versions":3,"show_outdated_versions":true,"effects":{"glow":false,"sheen":true}}"#,
+        )
+        .unwrap();
+        let mut window = Settings::load_from(&file);
+        let mut baseline = window.clone();
+        Settings::edit_in(dir, |saved| {
+            saved.keep_versions = Some(6);
+            saved.effects.sheen = false;
+            Ok(true)
+        })
+        .unwrap();
+
+        window.show_outdated_versions = false;
+        window.effects.glow = true;
+        window.save_changes_in(dir, &mut baseline).unwrap();
+
+        let saved = Settings::load_from(&file);
+        assert_eq!(saved.keep_versions, Some(6));
+        assert!(!saved.show_outdated_versions);
+        assert!(saved.effects.glow);
+        assert!(!saved.effects.sheen);
+    }
+
+    #[test]
+    fn stale_window_remembers_its_accent_under_its_own_theme() {
+        use crate::themes::{starting_accent, Accent};
+
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path();
+        let mut window = Settings {
+            theme: Some("first_light".into()),
+            accent: Accent::RED,
+            theme_accents: [("nord".into(), Accent::BLUE)].into(),
+            ..Settings::default()
+        };
+        window.save_in(dir).unwrap();
+        let mut baseline = window.clone();
+        Settings::edit_in(dir, |saved| {
+            saved
+                .theme_accents
+                .insert("first_light".into(), Accent::RED);
+            saved.theme = Some("nord".into());
+            saved.accent = Accent::BLUE;
+            Ok(true)
+        })
+        .unwrap();
+
+        window.accent = Accent::GREEN;
+        window.save_changes_in(dir, &mut baseline).unwrap();
+
+        let saved = Settings::load_from(&dir.join("settings.json"));
+        assert_eq!(saved.theme.as_deref(), Some("nord"));
+        assert_eq!(saved.accent, Accent::BLUE);
+        assert_eq!(
+            starting_accent(Some("first_light"), &saved.theme_accents),
+            Accent::GREEN
+        );
+    }
+
+    #[test]
+    fn stale_window_switches_themes_using_the_latest_accents() {
+        use crate::themes::{starting_accent, Accent};
+
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path();
+        let mut window = Settings {
+            theme: Some("first_light".into()),
+            accent: Accent::RED,
+            theme_accents: [("nord".into(), Accent::BLUE)].into(),
+            ..Settings::default()
+        };
+        window.save_in(dir).unwrap();
+        let mut baseline = window.clone();
+        Settings::edit_in(dir, |saved| {
+            saved.accent = Accent::GREEN;
+            saved.theme_accents.insert("nord".into(), Accent::TEAL);
+            Ok(true)
+        })
+        .unwrap();
+
+        window
+            .theme_accents
+            .insert("first_light".into(), Accent::RED);
+        window.theme = Some("nord".into());
+        window.accent = Accent::BLUE;
+        window.save_changes_in(dir, &mut baseline).unwrap();
+
+        let saved = Settings::load_from(&dir.join("settings.json"));
+        assert_eq!(saved.theme.as_deref(), Some("nord"));
+        assert_eq!(saved.accent, Accent::TEAL);
+        assert_eq!(window.accent, Accent::TEAL);
+        assert_eq!(
+            starting_accent(Some("first_light"), &saved.theme_accents),
+            Accent::GREEN
+        );
+    }
+
+    #[test]
+    fn an_unrelated_save_keeps_the_accent_picked_after_returning_to_a_theme() {
+        use crate::themes::Accent;
+
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path();
+        // Back on nord, which still remembers the color it had when it was last left.
+        let mut window = Settings {
+            theme: Some("nord".into()),
+            accent: Accent::BLUE,
+            theme_accents: [("nord".into(), Accent::BLUE)].into(),
+            ..Settings::default()
+        };
+        window.save_in(dir).unwrap();
+        let mut baseline = window.clone();
+        window.accent = Accent::GREEN;
+        window.save_changes_in(dir, &mut baseline).unwrap();
+        window.keep_versions = Some(6);
+        window.save_changes_in(dir, &mut baseline).unwrap();
+
+        let saved = Settings::load_from(&dir.join("settings.json"));
+        assert_eq!(saved.accent, Accent::GREEN);
+        assert_eq!(saved.keep_versions, Some(6));
+    }
+
+    #[test]
+    fn a_window_save_keeps_a_revoked_consent_revoked_and_finishes_a_failed_migration() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path();
+        let digest = ("helper".to_string(), "0".repeat(64));
+        let mut window = Settings::default();
+        window.save_in(dir).unwrap();
+        let mut baseline = window.clone();
+        // The disk refused the migration at startup, so it stands in memory only.
+        window.native_mods_allowed_at = Some(1);
+        window.record_consents(std::slice::from_ref(&digest));
+        crate::native_status::migrate_native_consents(&mut window);
+        window.save_changes_in(dir, &mut baseline).unwrap();
+        let file = dir.join("settings.json");
+        let saved = Settings::load_from(&file);
+        assert!(saved.native_consents_migrated && saved.native_mod_consents.is_empty());
+
+        Settings::edit_in(dir, |saved| {
+            saved.native_mods_allowed_at = None;
+            saved.native_mod_consents.clear();
+            Ok(true)
+        })
+        .unwrap();
+        window.keep_versions = Some(6);
+        window.save_changes_in(dir, &mut baseline).unwrap();
+        let saved = Settings::load_from(&file);
+        assert_eq!(saved.native_mods_allowed_at, None);
+        assert!(saved.native_mod_consents.is_empty());
+    }
+
+    #[test]
+    fn retry_applies_the_unsaved_edit_to_the_newest_settings() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path();
+        let file = dir.join("settings.json");
+        let initial = r#"{"keep_versions":3,"while_playing":"stay"}"#;
+        fs::write(&file, initial).unwrap();
+        let mut window = Settings::load_from(&file);
+        let mut baseline = window.clone();
+        window.keep_versions = None;
+        let blocked = dir.join(format!("settings.{}.tmp", std::process::id()));
+        fs::create_dir(&blocked).unwrap();
+        assert!(window.save_changes_in(dir, &mut baseline).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), initial);
+        fs::remove_dir(blocked).unwrap();
+        Settings::edit_in(dir, |saved| {
+            saved.while_playing = WhilePlaying::Minimize;
+            Ok(true)
+        })
+        .unwrap();
+
+        window.save_changes_in(dir, &mut baseline).unwrap();
+
+        let saved = Settings::load_from(&file);
+        assert_eq!(saved.keep_versions, None);
+        assert_eq!(saved.while_playing, WhilePlaying::Minimize);
+    }
 
     #[test]
     fn the_router_port_switch_is_off_until_turned_on_and_kept_when_saved() {
@@ -761,25 +1199,14 @@ mod tests {
     }
 
     #[test]
-    fn consent_binds_to_the_mod_as_it_now_stands() {
-        let settings = with_consents(true, &[("maps", "aaa"), ("hud", "bbb")]);
-        // Consented mods build silently: neither is named.
-        assert!(settings
-            .unconsented_native_mods(&[("maps".into(), "aaa".into()), ("hud".into(), "bbb".into())])
-            .is_empty());
-        // A new mod id was never consented to, however the global permission stands.
-        assert_eq!(
-            settings.unconsented_native_mods(&[("sneaky".into(), "ccc".into())]),
-            ["sneaky"]
-        );
-        // A changed mod (same id, another digest) is consented to no longer.
-        assert_eq!(
-            settings.unconsented_native_mods(&[("maps".into(), "changed".into())]),
-            ["maps"]
-        );
-        // And with no global permission at all, even a recorded digest alone is not
-        // consent to build: recording is what grants, and these checks read it directly.
-        assert!(!with_consents(false, &[]).native_mod_consented("maps", "aaa"));
+    fn package_toggles_keep_each_explicitly_allowed_digest() {
+        let mut settings = with_consents(true, &[("maps", "aaa"), ("hud", "bbb")]);
+        settings.record_consents(&[("maps".into(), "ccc".into())]);
+        assert!(settings.native_mod_consented("maps", "aaa"));
+        assert!(settings.native_mod_consented("maps", "ccc"));
+        assert!(settings.native_mod_consented("hud", "bbb"));
+        assert!(!settings.native_mod_consented("sneaky", "ccc"));
+        assert!(!settings.native_mod_consented("maps", "changed"));
     }
 
     /// Legacy detection is by presence, not by value: a `following` written as `null`
@@ -815,31 +1242,17 @@ mod tests {
     }
 
     #[test]
-    fn grandfathering_on_migration_covers_only_mods_turned_on_under_global_permission() {
-        // Granted long ago, nothing recorded yet: the mods turned on at migration are
-        // recorded as they stand, silently.
-        let mut migrated = with_consents(true, &[]);
-        migrated.grandfather_native_mods(&[("maps".into(), "aaa".into())]);
-        assert!(migrated.native_consents_migrated);
-        assert!(migrated.native_mod_consented("maps", "aaa"));
-        assert!(migrated
-            .unconsented_native_mods(&[("maps".into(), "aaa".into())])
-            .is_empty());
-        // Two profiles enabling different versions of one mod: both digests are kept.
-        let mut both = with_consents(true, &[]);
-        both.grandfather_native_mods(&[
-            ("maps".into(), "aaa".into()),
-            ("maps".into(), "bbb".into()),
-        ]);
-        assert!(both.native_mod_consented("maps", "aaa"));
-        assert!(both.native_mod_consented("maps", "bbb"));
-        assert!(!both.native_mod_consented("maps", "ccc"));
-        // Never granted globally: nothing is grandfathered, but the migration still ran,
-        // so a mod turned on later is not grandfathered either.
-        let mut never = with_consents(false, &[]);
-        never.grandfather_native_mods(&[("maps".into(), "aaa".into())]);
-        assert!(never.native_consents_migrated);
-        assert!(!never.native_mod_consented("maps", "aaa"));
+    fn old_global_permission_never_approves_an_installed_group() {
+        let mut settings = with_consents(true, &[]);
+        assert!(crate::native_status::migrate_native_consents(&mut settings));
+        assert!(settings.native_mod_consents.is_empty());
+        assert!(!crate::native_status::migrate_native_consents(
+            &mut settings
+        ));
+        let key = "!native-v1:installed:test".to_owned();
+        settings.record_consents(&[(key.clone(), "aaa".into()), (key.clone(), "bbb".into())]);
+        assert!(!settings.native_mod_consented(&key, "aaa"));
+        assert!(settings.native_mod_consented(&key, "bbb"));
     }
 
     /// A file this launcher wrote reads straight in and settles as the tolerant path

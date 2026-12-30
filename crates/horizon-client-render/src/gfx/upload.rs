@@ -64,7 +64,7 @@ pub struct Uploads {
     chunk: u64,
     active_chunks: Vec<Chunk>,
     free_chunks: Vec<Chunk>,
-    sender: Mutex<mpsc::Sender<Chunk>>,
+    sender: mpsc::Sender<Chunk>,
     receiver: Mutex<mpsc::Receiver<Chunk>>,
     epoch: u64,
     last_finish_at: Instant,
@@ -87,7 +87,7 @@ impl Uploads {
             chunk,
             active_chunks: Vec::new(),
             free_chunks: Vec::new(),
-            sender: Mutex::new(sender),
+            sender,
             receiver: Mutex::new(receiver),
             epoch: 0,
             last_finish_at: Instant::now(),
@@ -316,19 +316,17 @@ impl Uploads {
     pub fn finish(&mut self, encoder: &wgpu::CommandEncoder) {
         let now = Instant::now();
         self.last_finish_at = now;
-        let sender = self
-            .sender
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for mut chunk in self.active_chunks.drain(..) {
             chunk.last_used_epoch = self.epoch;
             chunk.last_used_at = now;
             chunk.buffer.unmap();
             let buffer = chunk.buffer.clone();
-            let sender = sender.clone();
+            let sender = self.sender.clone();
             encoder.map_buffer_on_submit(&buffer, wgpu::MapMode::Write, .., move |result| {
-                if result.is_ok() {
-                    let _ = sender.send(chunk);
+                if result.is_err() {
+                    crate::background_free::defer(chunk);
+                } else if let Err(retired) = sender.send(chunk) {
+                    crate::background_free::defer(retired.0);
                 }
             });
         }
@@ -343,20 +341,19 @@ impl Uploads {
     /// the title never writes again, so nothing would ever release it. A chunk a
     /// submission still copies from is freed when that submission finishes.
     pub fn release_world(&mut self) {
-        self.receive_chunks();
-        // A chunk `finish` has not closed yet is still mapped: it is undone first, as it
-        // would be there.
-        let mut freed = Vec::with_capacity(self.active_chunks.len() + self.free_chunks.len());
-        for chunk in self.active_chunks.drain(..) {
+        // Retire the receiver too: a callback racing this swap either queues its chunk
+        // for the background drop or finds its channel closed. Neither needs a title upload.
+        let (sender, receiver) = mpsc::channel();
+        self.sender = sender;
+        let retired = std::mem::replace(&mut self.receiver, Mutex::new(receiver));
+        for chunk in &self.active_chunks {
             chunk.buffer.unmap();
-            freed.push(chunk.buffer);
         }
-        freed.extend(self.free_chunks.drain(..).map(|chunk| chunk.buffer));
-        if !freed.is_empty() {
-            super::arena::free_later(freed);
-        }
-        // A made-anew pool's counters, so chunks still on their way back are not taken
-        // for long-idle ones; `chunk` stays what this pool was made with.
+        crate::background_free::defer((
+            retired,
+            std::mem::take(&mut self.active_chunks),
+            std::mem::take(&mut self.free_chunks),
+        ));
         self.epoch = 0;
         self.last_finish_at = Instant::now();
     }
@@ -633,6 +630,36 @@ mod tests {
         uploads.active_chunks.len() + uploads.free_chunks.len()
     }
 
+    #[test]
+    fn late_world_uploads_retire_without_repopulating_the_next_pool() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some((device, queue)) = device() else {
+            return;
+        };
+        let target = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 64,
+            usage: wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut uploads = Uploads::with_chunk(&device, 16);
+        let record = |uploads: &mut Uploads, bytes: &[u8]| {
+            let mut encoder = device.create_command_encoder(&Default::default());
+            uploads.buffer(&mut encoder, &target, 0, bytes);
+            uploads.finish(&encoder);
+            encoder.finish()
+        };
+        // Delay submission itself so even a synchronous backend returns the old chunk late.
+        let old = record(&mut uploads, &[1; 64]);
+        uploads.release_world();
+        queue.submit([old, record(&mut uploads, &[2; 16])]);
+        assert_eq!(kept_buffers(&device, &mut uploads), 1);
+        assert_eq!(uploads.free_chunks[0].buffer.size(), 16);
+        // Without a world release (e.g. a dimension change), the pool stays warm.
+        queue.submit([record(&mut uploads, &[3; 16])]);
+        assert_eq!(kept_buffers(&device, &mut uploads), 1);
+    }
+
     /// #2826: a write larger than the chunk that grows a little every frame
     /// (the entity batch while mobs appear) got a new exact-size buffer each
     /// frame, all of them kept, until the game ran out of memory.
@@ -691,6 +718,57 @@ mod tests {
             kept <= 4,
             "the belt kept {kept} buffers over {frames} frames"
         );
+    }
+
+    /// Reusing the same upload allocation for a different subrange must
+    /// preserve the bytes outside that range across GPU submissions.
+    #[test]
+    fn remapped_upload_writes_only_the_requested_range() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some((device, queue)) = device() else {
+            return;
+        };
+        let upload = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 32,
+            usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: true,
+        });
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 32,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        upload
+            .slice(..)
+            .get_mapped_range_mut()
+            .unwrap()
+            .slice(..)
+            .fill(7);
+        upload.unmap();
+        let mut expected = [7u8; 32];
+        for (start, value) in [(16, 11), (8, 23), (16, 42)] {
+            let range = upload.slice(start..start + 8);
+            range.map_async(wgpu::MapMode::Write, |r| r.unwrap());
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            range.get_mapped_range_mut().unwrap().slice(..).fill(value);
+            upload.unmap();
+            expected[start as usize..][..8].fill(value);
+
+            let mut encoder = device.create_command_encoder(&Default::default());
+            encoder.copy_buffer_to_buffer(&upload, 0, &readback, 0, 32);
+            queue.submit([encoder.finish()]);
+            readback
+                .slice(..)
+                .map_async(wgpu::MapMode::Read, |r| r.unwrap());
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            assert_eq!(
+                *readback.slice(..).get_mapped_range().unwrap(),
+                expected[..]
+            );
+            readback.unmap();
+        }
     }
 
     #[test]

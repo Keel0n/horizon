@@ -3,6 +3,7 @@
 //! - `new <dir> [--template post|sky|material] [--name "Name"]`: a pack from a template.
 //! - `check <pack>... [--json]`: the check the game, the launcher and the registry run.
 //! - `pack <dir> [--out <file.hshader>]`: check, then write the reproducible `.hshader`.
+use horizon_shader_api::check::check_with_warnings;
 use horizon_shader_api::{EXTENSION, MANIFEST, Pack, Problem, check, package::sha256_hex};
 use serde::Serialize;
 use std::{path::Path, process::ExitCode};
@@ -110,11 +111,11 @@ fn new(args: &[String]) -> Result<(), String> {
         .collect();
     id.truncate(64);
     let name = flag(args, "--name").map_or_else(|| base.replace(['-', '_'], " "), str::to_owned);
+    // Quoted and escaped as TOML: a `\` or a `"` in the name must not break the manifest.
+    let name = toml::Value::String(name).to_string();
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     for (file, text) in files {
-        let text = text
-            .replace("{{id}}", &id)
-            .replace("{{name}}", &name.replace('"', "'"));
+        let text = text.replace("{{id}}", &id).replace("\"{{name}}\"", &name);
         let path = dir.join(file);
         std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
     }
@@ -136,14 +137,6 @@ struct StageJson {
 }
 
 #[derive(Serialize)]
-struct ProblemJson {
-    file: String,
-    line: usize,
-    column: usize,
-    message: String,
-}
-
-#[derive(Serialize)]
 struct CheckJson {
     path: String,
     ok: bool,
@@ -153,7 +146,13 @@ struct CheckJson {
     /// The file's own SHA-256 (a `.hshader`), else the reproducible package's.
     sha256: Option<String>,
     stages: Vec<StageJson>,
-    problems: Vec<ProblemJson>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    buffer_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fixed_texture_bytes: Option<u64>,
+    problems: Vec<Problem>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<Problem>,
 }
 
 /// Reads and checks the pack at `path`.
@@ -165,10 +164,13 @@ fn check_one(path: &Path) -> CheckJson {
         version: None,
         api: None,
         sha256: None,
+        buffer_bytes: None,
+        fixed_texture_bytes: None,
         stages: Vec::new(),
         problems: Vec::new(),
+        warnings: Vec::new(),
     };
-    let problem = |message: String| ProblemJson {
+    let problem = |message: String| Problem {
         file: path.display().to_string(),
         line: 0,
         column: 0,
@@ -189,8 +191,19 @@ fn check_one(path: &Path) -> CheckJson {
     } else {
         std::fs::read(path).ok().map(|b| sha256_hex(&b))
     };
-    match check(&pack) {
-        Ok(report) => {
+    match check_with_warnings(&pack) {
+        Ok((report, warnings)) => {
+            let (buffers, fixed) =
+                match horizon_shader_api::kept::declared_bytes(&pack.manifest.kept.resources) {
+                    Ok(costs) => costs,
+                    Err(e) => {
+                        out.problems.push(problem(e));
+                        return out;
+                    }
+                };
+            out.buffer_bytes = Some(buffers);
+            out.fixed_texture_bytes = Some(fixed);
+            out.warnings = warnings;
             out.ok = true;
             out.stages = report
                 .stages
@@ -204,24 +217,7 @@ fn check_one(path: &Path) -> CheckJson {
                 })
                 .collect();
         }
-        Err(problems) => {
-            out.problems = problems
-                .into_iter()
-                .map(
-                    |Problem {
-                         file,
-                         line,
-                         column,
-                         message,
-                     }| ProblemJson {
-                        file,
-                        line,
-                        column,
-                        message,
-                    },
-                )
-                .collect();
-        }
+        Err(problems) => out.problems = problems,
     }
     out
 }
@@ -255,20 +251,24 @@ fn print_result(r: &CheckJson) {
     if !r.ok {
         println!("{what}: FAILED");
         for p in &r.problems {
-            if p.line == 0 {
-                println!("  {}: {}", p.file, p.message);
-            } else {
-                println!("  {}:{}:{}: {}", p.file, p.line, p.column, p.message);
-            }
+            println!("  {p}");
         }
         return;
     }
     println!("{what}: ok");
+    if let (Some(buffers), Some(fixed)) = (r.buffer_bytes, r.fixed_texture_bytes)
+        && (buffers != 0 || fixed != 0)
+    {
+        println!("  declared: {buffers} buffer bytes, {fixed} fixed texture bytes (both versions)");
+    }
     for s in &r.stages {
         println!(
             "  {:<9} {:<28} {:>6} expressions, {} texture reads",
             s.stage, s.label, s.expressions, s.texture_reads
         );
+    }
+    for warning in &r.warnings {
+        println!("  warning: {warning}");
     }
     if let Some(sha) = &r.sha256 {
         println!("  sha256 {sha}");

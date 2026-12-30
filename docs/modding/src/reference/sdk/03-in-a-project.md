@@ -59,7 +59,10 @@ fetched since. Any other is fetched again once you are online.
 reads the path. An editor needs that first command too: until it runs, `horizon-mod-api`'s path does not exist.
 
 `sdk diff`, `fits` and `update` read other builds' small files (`sdk.json` and `surface.json`) into
-`.horizon/cache/<build id>/`, with the same checks.
+`.horizon/cache/<build id>/`, with the same checks. For skipped builds, `sdk diff` and `update` reuse those
+files when available and keep any new downloads in `.horizon/cache/history/<build id>/` separately from build data.
+To repeat a comparison offline after those files have been cached, use the full commit shas so no Nightly name
+or short sha needs resolving. No compiled slices are needed for the report.
 
 `.horizon/` is in the template's `.gitignore`, and the package walker skips it: it is never packed, copied by the
 launcher or sent to a registry.
@@ -90,7 +93,7 @@ Every SDK base is checked the same way, against Horizon's signature. An override
 already stored, so a new download through it needs one: on a fresh machine, run one command without
 `HORIZON_SDK_BASE` first, and the tool says so when that is what is missing. With the override set, that base is
 the only host: when it answers that an old build's release or build data isn't there (a 404, or a folder without
-it), `update` moves past that build's catalog without comparing, even when the base is a mistyped URL whose server
+it), `update` moves past that build without comparing, even when the base is a mistyped URL whose server
 answers 404 for everything. The reason it prints names the base's answer. The launcher's own copies are
 described in [Cache and disk](../../how-to/native-mods/10-cache-and-disk.md).
 

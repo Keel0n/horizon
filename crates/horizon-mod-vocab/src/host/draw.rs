@@ -99,6 +99,18 @@ pub trait DrawContext {
     fn triangles(&mut self, triangles: &[[GuiVertex; 3]]) {
         unimplemented!("DrawContext::triangles")
     }
+    /// Textured triangles using sprite `name` (a GUI sprite id such as `container/slot`,
+    /// `minecraft:container/slot`, or `mymod:panel`, as well as dynamic textures and registered
+    /// atlas sprites). Each corner carries a GUI-pixel position, a UV in the sprite's own pixels,
+    /// and a straight-alpha ARGB tint (`0xAARRGGBB`). Either winding draws, under the current
+    /// translation and clip ([`push_clip`](Self::push_clip)). Returns `false` and draws nothing
+    /// if `triangles` is empty, the sprite is unknown, any corner or UV is non-finite before or
+    /// after translation, or (for GUI atlas sprites) any UV falls outside the sprite's pixel
+    /// bounds (`0..=width`, `0..=height`). Standalone dynamic textures keep their configured
+    /// sampler addressing mode.
+    fn sprite_triangles(&mut self, name: &str, triangles: &[[GuiTexturedVertex; 3]]) -> bool {
+        unimplemented!("DrawContext::sprite_triangles")
+    }
     /// Part `src` (`[x, y, w, h]` in the sprite's own pixels) of sprite
     /// `name` (a GUI sprite id such as `container/slot`, `minecraft:container/slot`,
     /// or `mymod:panel`, as well as dynamic textures and registered atlas sprites),
@@ -621,6 +633,21 @@ pub trait BlockEntityDrawContext {
     fn model_frame(&mut self) -> bool {
         unimplemented!("BlockEntityDrawContext::draw_model_frame")
     }
+    /// Shades the default geometry of the hand `render_hand` is asked about (the arm, the item
+    /// or the map, not what mods draw with this context) with the registered render pipeline
+    /// `pipeline`: its `pipeline_fragment` is given, for each fragment vanilla would draw,
+    /// `color` (vanilla's colour, tint, light and glint included), `texel` and `light`, and its
+    /// result takes vanilla's colour's place. Returning `input.color` changes nothing. The
+    /// hand keeps its own depth and blending, whatever the pipeline registered, and has no
+    /// `position` (zero) or `frame.eye`. The pipeline must be a WGSL one with no texture, scene
+    /// depth, buffers or depth writes: `Invalid` otherwise, and outside `render_hand`. The last
+    /// call in a hook wins. Under a shader pack it is accepted and not applied. Client-side.
+    fn shade_hand(
+        &mut self,
+        pipeline: crate::RenderPipelineRef,
+    ) -> Result<(), crate::RenderPipelineError> {
+        unimplemented!("BlockEntityDrawContext::draw_shade_hand")
+    }
     /// Draws a quad with `corners` in blocks under `draw`'s pose, in a model
     /// face's order (top left, bottom left, bottom right, top right as seen
     /// from its front), textured with the `uv` rectangle (u0, v0, u1, v1 in
@@ -848,6 +875,32 @@ pub trait BlockEntityDrawContext {
         tint: u32,
     ) -> bool {
         unimplemented!("BlockEntityDrawContext::draw_kept_model")
+    }
+    /// Like [`model_part`](Self::model_part), with vanilla's red hurt overlay on this draw
+    /// only. Pass [`LivingRenderState::has_red_overlay`](crate::LivingRenderState::has_red_overlay)
+    /// each frame to flash while hurt or dying. The overlay mixes over the tinted, shaded
+    /// texture before the lightmap and glint, leaving cutouts clear. `false` draws normally.
+    fn model_part_with_hurt_overlay(
+        &mut self,
+        part: &ModelPart,
+        sprite: &str,
+        tint: u32,
+        hurt: bool,
+    ) -> bool {
+        unimplemented!("BlockEntityDrawContext::draw_model_part_with_hurt_overlay")
+    }
+    /// Like [`kept_model`](Self::kept_model), with the same per-draw red overlay as
+    /// [`model_part_with_hurt_overlay`](Self::model_part_with_hurt_overlay). The kept tree
+    /// and subsequent draws are unchanged.
+    fn kept_model_with_hurt_overlay(
+        &mut self,
+        model: KeptModel,
+        parts: &[PartOverride],
+        sprite: &str,
+        tint: u32,
+        hurt: bool,
+    ) -> bool {
+        unimplemented!("BlockEntityDrawContext::draw_kept_model_with_hurt_overlay")
     }
     /// Draws `stack` as a still fluid filling `bounds` (`[x0, y0, z0, x1, y1, z1]` in blocks
     /// under `draw`'s pose), as a tank's contents: `minecraft:water`, `minecraft:lava`, or any

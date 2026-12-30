@@ -70,12 +70,8 @@ fn load_text(
     glue: &Glue,
     modifiers: &mut Modifiers,
 ) -> Option<Arc<CoreProgram>> {
-    let oit = defines.contains(&"OIT");
     let used = std::cell::RefCell::new(Vec::new());
     let mut program = load_core_with(root, defaults, "text", defines, glue, &|name| {
-        if oit && oit_input(name).is_some() {
-            return true;
-        }
         if !modifiers.provides(name) {
             return false;
         }
@@ -83,26 +79,6 @@ fn load_text(
         true
     })?;
     let core = Arc::get_mut(&mut program).unwrap();
-    if oit {
-        // Vanilla's OIT reads the stage targets with texelFetch, not a filtering sampler.
-        for (_, global) in core.fragment.global_variables.iter_mut() {
-            if let Some(binding) = global.binding.as_mut()
-                && let Some(index) = binding
-                    .binding
-                    .checked_sub(crate::core_shader::other_binding(0))
-                && index % 2 == 0
-                && let Some(slot) = core
-                    .other
-                    .get((index / 2) as usize)
-                    .and_then(|n| oit_input(n))
-            {
-                *binding = naga::ResourceBinding {
-                    group: 2,
-                    binding: slot,
-                };
-            }
-        }
-    }
     if let Err(error) = modifiers.register(core, &used.into_inner()) {
         log::warn!("the resource pack's text shader is not used: {error}");
         return None;
@@ -110,16 +86,14 @@ fn load_text(
     Some(program)
 }
 
-fn oit_input(name: &str) -> Option<u32> {
-    match name {
-        "DepthBoundsSampler" => Some(1),
-        "Coeff0" => Some(2),
-        "Coeff1" => Some(3),
-        _ => None,
-    }
-}
+/// What `RenderPipelines.text` defines for text the world lights and fogs. The programs for the
+/// GUI and for see-through text get `IS_GUI` and `IS_SEE_THROUGH` instead, 26.3's names for them:
+/// 26.4 has none, and packs made for either version read what they expect.
+const IN_WORLD: &str = "AFFECTED_BY_FOG_AND_LIGHT";
 
-/// `RenderPipelines.OIT_SNIPPET`: the three programs share one set of eight coefficients.
+/// The improved transparency's three programs. Its targets are Horizon's own (`oit.wgsl`), so the
+/// pack's ordinary shader runs in every stage and `core_text/oit.glsl` ends it: a pack needs no
+/// transparency code, and vanilla's in its includes stays out behind `#ifdef OIT`.
 /// A partial set cannot work: never mix a pack's fragment coverage with native accumulation.
 fn load_oit(
     root: &ResourceSource,
@@ -127,17 +101,11 @@ fn load_oit(
     grayscale: bool,
     modifiers: &mut Modifiers,
 ) -> Option<[Arc<CoreProgram>; 3]> {
-    let mut stage = |extra: &[&str]| {
-        let mut defines = vec![
-            "OIT",
-            "OIT_WAVELET_RANK 2",
-            "OIT_COEFF_COUNT 8",
-            "OIT_COEFF_ATTACHMENT_COUNT 2",
-        ];
+    let mut stage = |stage| {
+        let mut defines = vec![IN_WORLD, stage];
         if grayscale {
             defines.push("IS_GRAYSCALE");
         }
-        defines.extend_from_slice(extra);
         load_text(
             root,
             defaults,
@@ -146,11 +114,8 @@ fn load_oit(
             modifiers,
         )
     };
-    Some([
-        stage(&["OIT_ALPHA_ONLY", "OIT_DEPTH_BOUNDS"])?,
-        stage(&["OIT_ALPHA_ONLY", "OIT_TRANSMITTANCE"])?,
-        stage(&["OIT_ACCUMULATE"])?,
-    ])
+    let [bounds, transmittance, accumulate] = crate::gfx::core_text::STAGE_DEFINES;
+    Some([stage(bounds)?, stage(transmittance)?, stage(accumulate)?])
 }
 
 /// The packs' core shader `name` (`shaders/core/<name>.vsh` and `.fsh`) over `defaults` (the
@@ -204,8 +169,17 @@ pub(super) fn load_core_with(
                     .then(|| horizon_polytone::shaders::GLOBALS.to_owned())
             })
     };
-    let world_color =
-        name == "text" && !defines.contains(&"IS_GUI") && !defines.contains(&"OIT_ALPHA_ONLY");
+    // Vanilla removes every selected pack for a shader it can't compile. Horizon keeps them and
+    // draws the boxes natively. Other shaders for older versions still run, repaired: servers'
+    // HUDs are drawn with them (#29971).
+    if name == "gui"
+        && let Some(reason) =
+            crate::core_shader::vanilla_refusal(&vertex, &fragment, defines, &include)
+    {
+        log::warn!("the resource pack's gui shader is not used: {reason}");
+        return None;
+    }
+    let world_color = name == "text" && !defines.contains(&"IS_GUI");
     match crate::core_shader::translate_core_mapped(
         &vertex,
         &fragment,
@@ -265,14 +239,16 @@ pub(super) fn load_shaders(
         Some(&crate::gfx::core_water::OUTPUT),
     )
     .map(Arc::new);
-    atlas.text_shaders.world = text(&[], &crate::gfx::core_text::WORLD_GLUE);
+    atlas.text_shaders.world = text(&[IN_WORLD], &crate::gfx::core_text::WORLD_GLUE);
     atlas.text_shaders.see_through = text(
         &["IS_SEE_THROUGH"],
         &crate::gfx::core_text::SEE_THROUGH_GLUE,
     );
     atlas.text_shaders.gui_grayscale = text(&["IS_GUI", "IS_GRAYSCALE"], &TEXT_GLUE);
-    atlas.text_shaders.world_grayscale =
-        text(&["IS_GRAYSCALE"], &crate::gfx::core_text::WORLD_GLUE);
+    atlas.text_shaders.world_grayscale = text(
+        &[IN_WORLD, "IS_GRAYSCALE"],
+        &crate::gfx::core_text::WORLD_GLUE,
+    );
     atlas.text_shaders.see_through_grayscale = text(
         &["IS_SEE_THROUGH", "IS_GRAYSCALE"],
         &crate::gfx::core_text::SEE_THROUGH_GLUE,
@@ -307,6 +283,9 @@ impl super::HudRenderer {
         self.set_text_shaders(device, &atlas.text_shaders);
         self.set_gui_shader(device, atlas.gui_shader.as_deref());
         self.set_blit_shader(device, atlas.blit_shader.as_deref());
+        if self.pack_blit.is_some() {
+            self.pack_sprite_animation = atlas.pack_sprite_atlas.as_ref().map(|a| a.animation());
+        }
     }
 }
 
@@ -368,6 +347,7 @@ const BLOCK_SIZES: [u64; 4] = [48, 64, 160, 48];
 /// The pipeline and its resources.
 pub(super) struct PackText {
     pipeline: Pipeline,
+    premultiplied: Option<Pipeline>,
     /// Uniforms, and the default texture for GUI text.
     group: wgpu::BindGroup,
     fills: Option<[Pipeline; 2]>,
@@ -424,7 +404,11 @@ impl PackText {
         };
         let label = format!("Resource pack {name}");
         let vertex = module(&format!("{label} (vertex)"), &program.vertex);
-        let fragment = module(&format!("{label} (fragment)"), &program.fragment);
+        // The GUI pass has no depth buffer. GL ignores a write to `gl_FragDepth` there; wgpu
+        // refuses the pipeline.
+        let stripped = crate::gfx::core_models::strip_frag_depth(&program.fragment, "main");
+        let fragment_source = stripped.as_ref().unwrap_or(&program.fragment);
+        let fragment = module(&format!("{label} (fragment)"), fragment_source);
         let visibility = wgpu::ShaderStages::VERTEX_FRAGMENT;
         let mut entries: Vec<wgpu::BindGroupLayoutEntry> = (0..4)
             .map(|binding| wgpu::BindGroupLayoutEntry {
@@ -523,11 +507,13 @@ impl PackText {
                 multiview_mask: None,
                 cache: None,
             };
-            let source =
-                wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(program.fragment.clone()));
+            let source = wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(fragment_source.clone()));
             Pipeline::new(device, &desc, source, coverage)
         };
         let pipeline = create(wgpu::BlendState::ALPHA_BLENDING);
+        let premultiplied = (kind == Kind::Blit)
+            .then(|| create(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING))
+            .flatten();
         let fills = gui
             .then(|| Some([create(super::GUI_INVERT)?, create(super::GUI_ADDITIVE)?]))
             .flatten();
@@ -544,6 +530,7 @@ impl PackText {
         }
         Some(Self {
             pipeline,
+            premultiplied,
             group,
             fills,
             layout,
@@ -620,6 +607,22 @@ impl PackText {
         if let Some(modifiers) = &self.modifiers {
             pass.set_bind_group(1, &modifiers.group, &[]);
         }
+        pass.draw(range.clone(), range.start..range.start + 1);
+    }
+
+    pub(super) fn draw_item_picture(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        group: &wgpu::BindGroup,
+        range: std::ops::Range<u32>,
+        coverage: bool,
+    ) {
+        let pipeline = self
+            .premultiplied
+            .as_ref()
+            .expect("GUI_TEXTURED picture pipeline");
+        pass.set_pipeline(pipeline.get(coverage));
+        pass.set_bind_group(0, group, &[]);
         pass.draw(range.clone(), range.start..range.start + 1);
     }
 }
@@ -776,6 +779,48 @@ mod tests {
             load(&resolved, &explicit).is_none(),
             "a caller's own defaults stay the baseline"
         );
+    }
+
+    /// One `core/text` draws in the world, where it may write depth, and in the GUI (#29238).
+    #[test]
+    fn a_packs_text_shader_may_write_depth() {
+        use crate::resource_source::Resource;
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some((_, device, _)) = crate::gfx::test_gpu::optional_device() else {
+            return;
+        };
+        let fsh = FSH.replace("void main() {", "void main() {\n    gl_FragDepth = 0.5;");
+        let root = ResourceSource::indexed(
+            [("vsh", VSH.to_owned()), ("fsh", fsh)]
+                .map(|(ext, text)| {
+                    let name = format!("assets/minecraft/shaders/core/text.{ext}");
+                    (name, Resource::bytes(text.into()))
+                })
+                .into(),
+        );
+        let none = ResourceSource::indexed(Default::default());
+        let mut modifiers = Modifiers::default();
+        let program = load_text(&root, &none, &["IS_GUI"], &TEXT_GLUE, &mut modifiers).unwrap();
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let atlas = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d::default(),
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            })
+            .create_view(&Default::default());
+        for coverage in [false, true] {
+            let kind = Kind::Text;
+            assert!(
+                PackText::new(&device, format, &atlas, &program, coverage, kind, None).is_some()
+            );
+        }
     }
 
     #[test]

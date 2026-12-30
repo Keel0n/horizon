@@ -65,6 +65,43 @@ pub(super) fn read_attribute_modifiers(m: &mut Mob, tag: &Tag) {
         }
     }
 }
+/// On a mob's tag: an earlier build saved it, with its effects and without their modifiers.
+pub const EFFECTS_WITHOUT_MODIFIERS: &str = "horizon:effects_without_modifiers";
+/// Marks the mobs with effects in `tag` and riding it, read from an entity record
+/// of an earlier build. Armor stands and mannequins keep their effects in another store.
+pub fn mark_effects_without_modifiers(tag: &mut Tag) {
+    let other = matches!(
+        text(tag.get("id")).as_deref(),
+        Some("minecraft:armor_stand" | "minecraft:mannequin")
+    );
+    let Tag::Compound(map) = tag else {
+        return;
+    };
+    if !other && map.get(&"active_effects".into()).is_some() {
+        map.insert(EFFECTS_WITHOUT_MODIFIERS.into(), Tag::Byte(1));
+    }
+    super::for_each_rider(tag, mark_effects_without_modifiers);
+}
+/// Gives a marked mob the modifiers of its saved effects that have none.
+pub(super) fn restore_effect_modifiers(m: &mut Mob, tag: &Tag) {
+    use crate::mobs::finalize::{add_effect_modifiers, has_effect_modifier};
+    let (Some(_), Some(Tag::List(effects))) = (
+        tag.get(EFFECTS_WITHOUT_MODIFIERS),
+        tag.get("active_effects"),
+    ) else {
+        return;
+    };
+    // The last entry of an effect wins, as in the load of the effects.
+    for e in effects.iter().rev() {
+        let Some(def) = text(e.get("id")).and_then(|id| crate::brewing::effect(&id)) else {
+            continue;
+        };
+        let effect = crate::brewing::namespaced(def.id);
+        if !has_effect_modifier(m, effect) {
+            add_effect_modifiers(m, effect, super::saved_amplifier(e));
+        }
+    }
+}
 
 /// `LivingEntity.readAdditionalSaveData` applies the saved permanent attribute
 /// modifiers (`AttributeInstance.apply`), then Zombie/Piglin `setBaby(IsBaby)`
@@ -82,6 +119,7 @@ mod saved_attribute_modifier_tests {
         let mut zombie = (*kind()).clone();
         zombie.id = "minecraft:zombie".into();
         zombie.species = Species::Zombie;
+        zombie.speed = 0.23;
         // The zombie's registered defaults.
         zombie.attributes = Arc::new(
             [
@@ -106,6 +144,86 @@ mod saved_attribute_modifier_tests {
         );
         let tag = horizon_core::nbt::parse_snbt(&snbt).unwrap().0;
         mob_from_nbt(&tag, &types(), 1, None).unwrap()
+    }
+    /// #13783: `LivingEntity.onEffectAdded` stores an effect's modifier, a loaded
+    /// `active_effects` adds none, and the instance stays after the effect. The numbers
+    /// are vanilla 26.4.1's answers to `/attribute` and `/data get entity`.
+    #[test]
+    fn a_given_effect_stores_its_modifier_and_a_loaded_one_does_not() {
+        let speed = |m: &Mob| finalize::value(m, Attr::MovementSpeed);
+        let saved = |m: &Mob| {
+            let tag = mob_to_nbt(m, [1, 2, 3, 4], None, None, |_| None);
+            let Some(Tag::List(list)) = tag.get("attributes") else {
+                panic!("no attributes");
+            };
+            list.iter()
+                .find(|t| text(t.get("id")).as_deref() == Some("minecraft:movement_speed"))
+                .and_then(|t| t.get("modifiers"))
+                .cloned()
+        };
+        let loaded = load(
+            "[]",
+            r#"active_effects:[{id:"minecraft:speed",amplifier:1b,duration:-1}],"#,
+        );
+        assert_eq!((speed(&loaded), loaded.movement_speed()), (0.23, 0.23));
+        assert_eq!(saved(&loaded), None);
+
+        let mut given = load("[]", "");
+        given.add_effect("minecraft:speed", -1, 1);
+        assert_eq!(
+            finalize::modifier_amount(&given, Attr::MovementSpeed, "minecraft:effect.speed"),
+            Some(0.4000000059604645)
+        );
+        assert_eq!(speed(&given), 0.23 * 1.4000000059604645);
+        assert_eq!(given.movement_speed(), speed(&given));
+        let modifiers = horizon_core::nbt::parse_snbt(
+            r#"[{amount:0.4000000059604645d,id:"minecraft:effect.speed",operation:"add_multiplied_total"}]"#,
+        )
+        .unwrap()
+        .0;
+        assert_eq!(saved(&given), Some(modifiers));
+
+        // The saved modifier and the saved effect count once after a load.
+        let tag = mob_to_nbt(&given, [1, 2, 3, 4], None, None, |_| None);
+        let mut back = mob_from_nbt(&tag, &types(), 1, None).unwrap();
+        assert_eq!(back.movement_speed(), 0.23 * 1.4000000059604645);
+        back.retain_effects(|_| false);
+        assert_eq!((speed(&back), back.movement_speed()), (0.23, 0.23));
+        // `AttributeMap.getInstance` made the instance: it stays, with its base alone.
+        let tag = mob_to_nbt(&back, [1, 2, 3, 4], None, None, |_| None);
+        let entry =
+            horizon_core::nbt::parse_snbt(r#"[{id:"minecraft:movement_speed",base:0.23d}]"#);
+        assert_eq!(tag.get("attributes"), Some(&entry.unwrap().0));
+    }
+    /// Earlier builds saved an effect without its modifier. The numbers are vanilla
+    /// 26.4.1's for the same effects given by `/effect`.
+    #[test]
+    fn effects_an_earlier_build_saved_get_their_modifiers_once() {
+        let tag = |attributes: &str| {
+            let snbt = format!(
+                r#"{{id:"minecraft:zombie",Pos:[0.5d,64d,0.5d],Health:35f,active_effects:[
+                {{id:"minecraft:speed",amplifier:1b,duration:-1}},
+                {{id:"minecraft:health_boost",amplifier:4b,duration:-1}}],attributes:{attributes}}}"#
+            );
+            horizon_core::nbt::parse_snbt(&snbt).unwrap().0
+        };
+        let read = |tag: &Tag| mob_from_nbt(tag, &types(), 1, None).unwrap();
+        let mut old = tag("[]");
+        mark_effects_without_modifiers(&mut old);
+        let mut m = read(&old);
+        assert_eq!(m.movement_speed(), 0.23 * 1.4000000059604645);
+        assert_eq!(
+            (finalize::value(&m, Attr::MaxHealth), m.health),
+            (40.0, 35.0)
+        );
+        m.retain_effects(|_| false);
+        assert_eq!((m.movement_speed(), m.attrs.max_health), (0.23, 20.0));
+
+        // A modifier the save has stays as it is.
+        let mut stored = tag(r#"[{id:"minecraft:movement_speed",base:0.23d,modifiers:[
+            {id:"minecraft:effect.speed",amount:0.5d,operation:"add_multiplied_total"}]}]"#);
+        mark_effects_without_modifiers(&mut stored);
+        assert_eq!(read(&stored).movement_speed(), 0.23 * 1.5);
     }
     #[test]
     fn saved_modifiers_apply_by_operation_and_raise_the_loaded_health() {

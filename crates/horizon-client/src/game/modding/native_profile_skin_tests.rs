@@ -30,11 +30,6 @@ fn a_new_skin_is_set_and_the_player_sent_again() {
             properties(game),
             [("textures".into(), "new".into(), Some("signed".into()))]
         );
-        // and the stored properties stayed whole after the refusals above
-        assert_eq!(
-            properties(game),
-            [("textures".into(), "new".into(), Some("signed".into()))]
-        );
         // The login properties stay as they were (an offline-mode player has none), `player_profile` with
         // them; the lookups and the player list give what the mod set.
         let set = ProfileProperty::new("textures".into(), "new".into(), Some("signed".into()));

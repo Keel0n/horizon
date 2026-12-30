@@ -123,10 +123,10 @@ DamageEntity.apply	port	crates/horizon-client/src/game/items/enchant_effects.rs:
 ExplodeEffect.apply	port	crates/horizon-client/src/game/items/enchant_effects.rs::Game::post_attack_bursts	wind burst at the player's feet
 ExplodeEffect.getDamageSource	inline	crates/horizon-client/src/game/items/enchant_effects.rs::Game::post_attack_bursts	gap: minor: the burst builds no damage source; it knocks back and triggers blocks only
 PlaySoundEffect.apply	port	crates/horizon-client/src/game/items/enchant_effects.rs::Game::apply_piercing_effect	sound by level, heard by all
-RemoveBinomial.process	port	crates/horizon-items/src/enchant.rs::apply_value_effect	the binomial drop count for unbreaking
+RemoveBinomial.process	port	crates/horizon-world/src/loot.rs::apply_value_effect	the binomial drop count for unbreaking
 ReplaceBlock.apply	missing		minor: no enchantment in the pinned data uses replace_block
 RunFunction.apply	missing		minor: no enchantment in the pinned data uses run_function
-ScaleExponentially.process	missing		minor: no enchantment in the pinned data uses the exponential value effect
+ScaleExponentially.process	inline	crates/horizon-world/src/loot.rs::apply_value_effect	exponential arm
 SetBlockProperties.apply	missing		minor: no enchantment in the pinned data uses set_block_properties
 SpawnParticlesEffect.apply	port	crates/horizon-client/src/game/items/enchant_effects.rs::Game::tick_soul_speed	gap: minor: soul speed's particles are hardcoded, not read from the effect data
 SpawnParticlesEffect.PositionSource.getCoordinate	inline	crates/horizon-client/src/game/items/enchant_effects.rs::Game::tick_soul_speed	gap: minor: the particle position is hardcoded

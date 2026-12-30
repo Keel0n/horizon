@@ -122,15 +122,63 @@ pub(super) fn charge(retained: usize) -> usize {
     retained.saturating_add(std::mem::size_of::<Queued>() * 2)
 }
 
+pub(super) fn reserve(counter: &AtomicUsize, cost: usize) -> bool {
+    counter
+        .try_update(Ordering::AcqRel, Ordering::Relaxed, |n| {
+            n.checked_add(cost).filter(|n| *n <= MAX_PENDING)
+        })
+        .is_ok()
+}
+
+#[derive(Default)]
+pub(super) struct Pending {
+    /// All unframed bytes, including prepared payloads, for the hub's chunk throttling.
+    total: Arc<AtomicUsize>,
+    /// A local player's first view can exceed MAX_PENDING. Bound prepared mod traffic
+    /// separately there so that burst cannot starve attachment sync (#28432).
+    memory_payloads: Option<AtomicUsize>,
+}
+
+impl Pending {
+    fn over_limit(&self) -> bool {
+        self.memory_payloads.is_none() && self.total.load(Ordering::Relaxed) > MAX_PENDING
+    }
+
+    pub(super) fn payload_counter(&self) -> &AtomicUsize {
+        self.memory_payloads.as_ref().unwrap_or(&self.total)
+    }
+
+    pub(super) fn reserve_payload(&self, cost: usize) -> bool {
+        if !reserve(self.payload_counter(), cost) {
+            return false;
+        }
+        if self.memory_payloads.is_some() {
+            self.total.fetch_add(cost, Ordering::AcqRel);
+        }
+        true
+    }
+
+    pub(super) fn refund_payload(&self, cost: usize) {
+        self.total.fetch_sub(cost, Ordering::Relaxed);
+        if let Some(payloads) = &self.memory_payloads {
+            payloads.fetch_sub(cost, Ordering::Relaxed);
+        }
+    }
+}
+
 pub(super) struct Queued {
     body: Body,
     prepared: bool,
-    pending: Arc<AtomicUsize>,
+    pending: Arc<Pending>,
     cost: usize,
 }
 impl Drop for Queued {
     fn drop(&mut self) {
-        self.pending.fetch_sub(self.cost, Ordering::Relaxed);
+        if self.prepared {
+            self.pending.refund_payload(self.cost);
+        } else {
+            self.pending.total.fetch_sub(self.cost, Ordering::Relaxed);
+        }
     }
 }
 
@@ -143,12 +191,7 @@ pub(super) struct Outbox {
     // Body-framing calls are frames for raw payloads, not necessarily adapters.
     probe: [AtomicUsize; 8],
     queue: Mutex<Queue>,
-    /// The bytes queued and not framed yet (`PlayerSender::pending`).
-    pending: Arc<AtomicUsize>,
-    /// Whether [`MAX_PENDING`] applies. A client in this process (a memory connection) reads
-    /// what it is sent as it comes, and a join's first view can pass the limit in one burst.
-    /// The reader is this process: if it stopped reading, that would be a bug of its own.
-    capped: bool,
+    pub(super) pending: Arc<Pending>,
     worker: Arc<Worker>,
 }
 /// An outbox no thread ever took is gone with its disconnect unsent.
@@ -191,8 +234,10 @@ impl Outbox {
             #[cfg(any(test, feature = "test-payload-probe"))]
             probe: std::array::from_fn(|_| AtomicUsize::new(0)),
             queue: Mutex::default(),
-            pending,
-            capped,
+            pending: Arc::new(Pending {
+                total: pending,
+                memory_payloads: (!capped).then(AtomicUsize::default),
+            }),
             worker: worker.clone(),
         }))
     }
@@ -239,7 +284,7 @@ impl Outbox {
                         pending: self.pending.clone(),
                     });
                 }
-                q.end = if self.capped && self.pending.load(Ordering::Relaxed) > MAX_PENDING {
+                q.end = if self.pending.over_limit() {
                     Some(End::Close)
                 } else {
                     end
@@ -346,7 +391,7 @@ impl Outbox {
     /// What waits, for the thread: the bodies and the end after them with
     /// `room` for them, else only a close. An end stays, so that nothing is
     /// queued after it.
-    fn take(&self, room: bool) -> (Vec<Queued>, Option<End>) {
+    pub(super) fn take(&self, room: bool) -> (Vec<Queued>, Option<End>) {
         let mut bodies = Vec::new();
         let end = self.take_into(room, &mut bodies);
         (bodies, end)

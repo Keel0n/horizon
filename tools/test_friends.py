@@ -40,8 +40,6 @@ except ImportError:
     import lab
     from integration_env import game_environment, require_server_reports
 
-ROOT = Path(__file__).resolve().parents[1]
-
 
 def command(endpoint, line, check=True):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:

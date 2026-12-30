@@ -104,6 +104,11 @@ So a mod can aim a ray or collide a box through a portal. They never write and n
 column the client doesn't hold is `None`, for a collision box as soon as its walk reaches one. `clip`
 keeps its traversal limit and `collision_boxes` its cell cap.
 
+`level.no_collision(host, None, aabb)` checks the viewed level's blocks and collidable
+entities, including boats and living shulkers. It ignores the border. A source entity must
+belong to the queried level, so passing the local player's handle to a viewed level returns
+`None` even when the two worlds use the same entity IDs.
+
 The handle is `None` while the server has the level closed. If the server closes the level and opens it
 again within the same client level, the old handle reads again. A login, a reconfiguration or a respawn
 into another level replaces the client level: the old handle stays stale for good, and the mod calls
@@ -230,6 +235,14 @@ These read the local player as the client sees it. None of them sends packets.
   it on `minecraft:brand` (`ClientPacketListener.serverBrand`): "vanilla", "Paper", "horizon" and so
   on, the integrated server's in single player. `None` outside a world or before the server sends
   one.
+- `host.client_scoreboard()` gives a read-only `ClientScoreboard` snapshot, or `None` outside a
+  logged-in client world. This includes only the objectives and scores received by this connection,
+  even in single player. `board.objective("points")` and `board.display_objective(DisplaySlot::Sidebar)`
+  return a `ClientObjective` with its title, render type, slots and rows. `objective.score("Alex")`
+  gives a `ScoreRow` with its holder key, raw `value` and optional display name. A missing row
+  is `None`, distinct from zero. Hidden `#` names and rows beyond the HUD limit are included.
+  Temporary personal sidebars and per-viewer slot objectives don't replace the received world
+  assignments here. Ask again for updates. Editing the snapshot changes neither the HUD nor the server.
 - `ClientHost::client_session().client_sidebar()` is the scoreboard sidebar as the HUD draws it:
   `ClientSidebar { title, lines }`, each `ClientSidebarLine` with the drawn `name` (display name or
   holder, with its team's prefix, suffix and colour), the `score` text after its number format

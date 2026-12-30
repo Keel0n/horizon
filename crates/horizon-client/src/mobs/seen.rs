@@ -91,6 +91,8 @@ pub struct Seen {
     pub sleeping: bool,
     /// A cold strider (`Strider.isSuffocating`).
     pub cold_strider: bool,
+    /// `Ravager.hasLineOfSight`: a stunned or roaring ravager sees nobody.
+    pub blind: bool,
     /// `MobCategory` (`monster`, `creature`, ...).
     pub category: &'static str,
     /// A villager's `POTENTIAL_JOB_SITE` and `MEETING_POINT`.
@@ -106,7 +108,7 @@ pub struct Seen {
     /// What other villagers read of a villager's state and brain.
     pub villager: Option<Arc<villager::Seen>>,
     /// A horse's breeding stock: the `MAX_HEALTH` value (`canParent` reads it
-    /// too), and the `JUMP_STRENGTH` and `MOVEMENT_SPEED` base values.
+    /// too), and the `JUMP_STRENGTH` and `MOVEMENT_SPEED` base values (0 for any other mob).
     pub stats: [f64; 3],
     /// `Wolf.isInSittingPose`.
     pub sitting: bool,

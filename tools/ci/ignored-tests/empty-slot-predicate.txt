@@ -1,0 +1,2 @@
+# An equipment predicate asks for an empty slot, using prepared resources.
+horizon-client game::advancements::criterion_view_tests::an_empty_slot_matches_a_predicate_for_no_item lib daily resources

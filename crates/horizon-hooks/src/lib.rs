@@ -16,7 +16,8 @@
 //! [`settings`] for the settings each crate keeps in its own lines, [`pages`] for its settings
 //! pages, [`hud`] for what it draws on the HUD, [`screens`] for its overlay screens, [`lang`] for
 //! the lang files with its text, [`input`] for the factory of the game's input source, [`glyphs`]
-//! for the provider of its controller glyphs.
+//! for the provider of its controller glyphs, [`pack_browser`] for the in-game resource pack
+//! browser.
 #![forbid(unsafe_code)]
 
 pub mod actions;
@@ -26,6 +27,7 @@ pub mod input;
 pub mod lang;
 pub mod look;
 pub mod mod_links;
+pub mod pack_browser;
 pub mod pages;
 pub mod perf;
 pub mod players;

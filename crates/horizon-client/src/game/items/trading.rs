@@ -1032,6 +1032,7 @@ impl Game<'_> {
                 };
             }
         }
+        let offer_tooltip = tooltip.is_some();
         // Slots, hover highlight, carried stack, tooltip.
         let slots: Vec<usize> = (0..36)
             .chain([INPUT, INPUT + 1, RESULT])
@@ -1078,7 +1079,11 @@ impl Game<'_> {
                 text.split('\n').map(|l| (l.to_owned(), u32::MAX)).collect();
             self.draw_tooltip_lines(batch, &lines, cursor.0, cursor.1);
         } else if let Some(stack) = tooltip {
-            self.draw_stack_tooltip(batch, &stack, cursor.0, cursor.1);
+            if offer_tooltip {
+                self.draw_unsplit_stack_tooltip(batch, &stack, cursor.0, cursor.1);
+            } else {
+                self.draw_stack_tooltip(batch, &stack, cursor.0, cursor.1);
+            }
         }
         if let Some(tooltip) = browser_tip {
             self.draw_mod_browser_tooltip(batch, tooltip);

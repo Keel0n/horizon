@@ -1,0 +1,8 @@
+horizon-client game::commands::items::ender_mint_tests::a_hopper_command_mint_records_the_capped_count lib daily resources
+horizon-client game::commands::terrain_cmds::loot_slot_tests::block_command_full_matching_hopper_tracks_loot_and_signals lib daily resources
+horizon-client game::commands::terrain_cmds::loot_slot_tests::block_command_furnace_output_wakes_the_hopper_below lib daily resources
+horizon-client game::commands::terrain_cmds::loot_slot_tests::block_command_hopper_replacement_leaves_comparator_asleep lib daily resources
+horizon-client game::commands::terrain_cmds::loot_slot_tests::block_command_loads_only_the_name_and_lock_the_entity_supports lib daily resources
+horizon-client game::commands::terrain_cmds::loot_slot_tests::block_command_loot_insert_wakes_furnace_comparator lib daily resources
+horizon-client game::commands::terrain_cmds::loot_slot_tests::block_command_only_signals_the_addressed_chest_half lib daily resources
+horizon-client game::commands::terrain_cmds::loot_slot_tests::block_command_same_furnace_input_leaves_comparator_asleep lib daily resources

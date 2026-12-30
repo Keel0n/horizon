@@ -4,6 +4,7 @@
 //! comparator signals (`AbstractContainerMenu.getRedstoneSignalFromContainer`).
 mod loot_access;
 use super::{Game, composter::is_composter, spill};
+use crate::game::block_entity_ticks::write_in_place;
 use horizon_core::nbt::Tag;
 use mod_api::__private::game::*;
 
@@ -141,10 +142,32 @@ enum Kind {
     Composter(i32),
 }
 
+#[derive(Clone, Debug)]
+enum Parts {
+    One((Pos, usize)),
+    Two([(Pos, usize); 2]),
+}
+impl std::ops::Deref for Parts {
+    type Target = [(Pos, usize)];
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::One(part) => std::slice::from_ref(part),
+            Self::Two(parts) => parts,
+        }
+    }
+}
+impl<'a> IntoIterator for &'a Parts {
+    type Item = &'a (Pos, usize);
+    type IntoIter = std::slice::Iter<'a, (Pos, usize)>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
 /// A container: one block entity, or a double chest (`CompoundContainer`).
 #[derive(Clone, Debug)]
 struct View {
-    parts: Vec<(Pos, usize)>,
+    parts: Parts,
     kind: Kind,
     /// A mod block's container rules (`Kind::Mod`).
     container: Option<Arc<ModContainer>>,
@@ -357,7 +380,7 @@ impl Containers<'_> {
         if is_composter(name) {
             let level = self.prop(state, "level").and_then(|l| l.parse().ok())?;
             return Some(View {
-                parts: vec![(pos, usize::from(level != 7))],
+                parts: Parts::One((pos, usize::from(level != 7))),
                 kind: Kind::Composter(level),
                 container: None,
             });
@@ -372,7 +395,7 @@ impl Containers<'_> {
             }
             let container = Arc::clone(self.world.block_entities.mod_container(state.0)?);
             return Some(View {
-                parts: vec![(pos, container.slots)],
+                parts: Parts::One((pos, container.slots)),
                 kind: Kind::Mod,
                 container: Some(container),
             });
@@ -429,9 +452,9 @@ impl Containers<'_> {
                         return None;
                     }
                     let parts = if own.kind == "right" {
-                        vec![(pos, size), (other, 27)]
+                        Parts::Two([(pos, size), (other, 27)])
                     } else {
-                        vec![(other, 27), (pos, size)]
+                        Parts::Two([(other, 27), (pos, size)])
                     };
                     return Some(View {
                         parts,
@@ -442,7 +465,7 @@ impl Containers<'_> {
             }
         }
         Some(View {
-            parts: vec![(pos, size)],
+            parts: Parts::One((pos, size)),
             kind,
             container: None,
         })
@@ -460,7 +483,7 @@ impl Containers<'_> {
             return None;
         }
         Some(View {
-            parts: vec![(pos, 1)],
+            parts: Parts::One((pos, 1)),
             kind: Kind::Pot,
             container: None,
         })
@@ -541,10 +564,7 @@ impl Containers<'_> {
             Kind::Composter(level) => {
                 level < 7
                     && slot == 0
-                    && self
-                        .items
-                        .get(&stack.item)
-                        .is_some_and(|i| i.compostable.is_some())
+                    && horizon_client::providers::compostable_layers(self.items, stack).is_some()
             }
             // ShulkerBoxBlockEntity.canPlaceItemThroughFace.
             Kind::Shulker => horizon_client::menu::fits_inside_container_items(
@@ -734,9 +754,10 @@ fn room(limit: u32, current: Option<&ItemStack>, stack: &ItemStack) -> u32 {
 
 /// The block columns any item entity's box reaches, so that a hopper with
 /// no item over it skips the scan of every item. Kept for one block-entity
-/// pass, in which items do not move: removing one leaves a superset, still
-/// right, and adding one (always pushed at the end, under a new id) or
-/// removing the last rebuilds the columns.
+/// pass, and dropped in it when something may have moved one
+/// (`tick_block_entities_with`), so none has moved: removing one leaves a
+/// superset, still right, and adding one (always pushed at the end, under a
+/// new id) or removing the last rebuilds the columns.
 #[derive(Default)]
 pub(super) struct ItemColumns {
     /// The item count and last item id when last asked, if built.
@@ -962,33 +983,44 @@ impl Game<'_> {
         }
         for &(pos, _) in &view.parts {
             self.container_changed(pos);
-            // `ShelfBlockEntity.setChanged()` (the no-argument override posts
-            // `BLOCK_ACTIVATE`): a container writing a shelf's slot is heard.
-            if matches!(
-                self.world.block_entities.get(&pos),
-                Some(BlockEntity::Shelf(_))
-            ) {
-                let state = self.world.block(pos.0, pos.1, pos.2);
-                self.post_block_game_event(
-                    "minecraft:block_activate",
-                    [pos.0, pos.1, pos.2],
-                    None,
-                    Some(state),
-                );
-            }
+            self.post_shelf_activation(pos);
         }
     }
-    /// `BlockEntity.setChanged` at `pos`: comparators re-read the container.
-    pub(super) fn container_changed(&mut self, pos: Pos) {
-        if pos.1 == super::minecarts::CART_KEY_Y {
-            return;
+    /// `ShelfBlockEntity.setChanged` posts BLOCK_ACTIVATE for the no-argument call.
+    pub(super) fn post_shelf_activation(&mut self, pos: Pos) {
+        if matches!(
+            self.world.block_entities.get(&pos),
+            Some(BlockEntity::Shelf(_))
+        ) {
+            let state = self.world.block(pos.0, pos.1, pos.2);
+            self.post_block_game_event(
+                "minecraft:block_activate",
+                [pos.0, pos.1, pos.2],
+                None,
+                Some(state),
+            );
         }
+    }
+    pub(super) fn notify_contents_changed(&mut self, pos: Pos) {
         if mod_api::__private::has_scoped_hook(mod_api::HookId::ContentsChanged)
             && let Some(level) = self.native_level_here()
         {
             let at = BlockPos::new(pos.0, pos.1, pos.2);
             self.native_contents_changed(level, at, self.world.block(pos.0, pos.1, pos.2));
         }
+    }
+    /// Hopper and furnace writes that skip `BlockEntity.setChanged` still
+    /// reach hooks, sleeping hoppers and chunk saves.
+    pub(super) fn container_written_without_signal(&mut self, pos: Pos) {
+        self.notify_contents_changed(pos);
+        self.mark_container_dirty(pos);
+    }
+    /// `BlockEntity.setChanged` at `pos`: comparators re-read the container.
+    pub(super) fn container_changed(&mut self, pos: Pos) {
+        if pos.1 == super::minecarts::CART_KEY_Y {
+            return;
+        }
+        self.notify_contents_changed(pos);
         let entity = self.world.block_entities.get(&pos);
         // A double chest's halves are 27-slot chest block entities. A hopper (5), dropper (9)
         // or another container cannot pair; a missing entity is left to `chest_partner` as
@@ -1007,12 +1039,15 @@ impl Game<'_> {
             self.container_changed_at(other);
         }
     }
-    /// [`Self::container_changed`] at one position: the chunk is modified and the
-    /// container's comparators re-read it.
-    fn container_changed_at(&mut self, pos: Pos) {
+    fn mark_container_dirty(&mut self, pos: Pos) {
         // A hopper asleep below reads this container.
         self.world.block_entities.wake_below(&pos);
         self.world.mark_dirty((pos.0 >> 4, pos.2 >> 4));
+    }
+    /// [`Self::container_changed`] at one position: the chunk is modified and the
+    /// container's comparators re-read it.
+    pub(super) fn container_changed_at(&mut self, pos: Pos) {
+        self.mark_container_dirty(pos);
         self.with_level(|b, level, ticks| {
             b.container_changed(level, ticks, BlockPos::new(pos.0, pos.1, pos.2))
         });
@@ -1333,18 +1368,13 @@ impl Game<'_> {
         state.cooldown = 0;
         // Most ticks only advance the cooldown: the block is checked when the
         // hopper is about to move, not on every tick it waits.
-        let hopper = horizon_client::block_entity_types::factory_block(
-            &self
-                .res
-                .facts()
-                .get(self.world.block(pos.0, pos.1, pos.2))
-                .name,
-        ) == "minecraft:hopper";
-        if !hopper {
+        let state = self.world.block(pos.0, pos.1, pos.2);
+        if horizon_client::block_entity_types::factory_block(&self.res.facts().get(state).name)
+            != "minecraft:hopper"
+        {
             self.hoppers.remove(&self.world.block_entities.stored(pos));
             return;
         }
-        let state = self.world.block(pos.0, pos.1, pos.2);
         self.hopper_try_move_items_with_state(pos, state);
         self.sleep_idle_hopper(pos, state);
     }
@@ -1389,10 +1419,15 @@ impl Game<'_> {
                 None => true,
                 Some(view) => {
                     !c.is_empty(&view)
-                        || !self.carts.is_empty()
-                        || !self.boats.is_empty()
                         || mod_api::has_entity_providers(&ENTITY_AUTOMATION)
                         || c.hopper_insertion_view(above).is_some()
+                        || !self
+                            .container_entities_at([
+                                f64::from(above.0) + 0.5,
+                                f64::from(above.1) + 0.5,
+                                f64::from(above.2) + 0.5,
+                            ])
+                            .is_empty()
                 }
             };
         if hopper_beside || busy {
@@ -1404,7 +1439,8 @@ impl Game<'_> {
         self.world.block_entities.sleep(pos);
     }
     /// Wakes the sleeping hoppers whose suck area (`Hopper.SUCK_AABB`) a dropped
-    /// item's box reaches, before the pickups and again before the hoppers tick.
+    /// item's box reaches, before the pickups, again before the hoppers tick, and
+    /// after a block entity's tick that added or moved an item.
     pub(super) fn wake_hoppers_near_items(&mut self) {
         let entities = &mut self.world.block_entities;
         if entities.any_asleep() {
@@ -1415,7 +1451,8 @@ impl Game<'_> {
     }
     /// Wakes the sleeping hoppers a minecart or boat could be taken from: those
     /// whose container cell above, or suck area, the vehicle's box reaches.
-    /// Runs before the block entities tick.
+    /// Runs before the block entities tick, and again after one that added or
+    /// moved a vehicle (a spawner, a mod's).
     pub(super) fn wake_hoppers_near_vehicles(&mut self) {
         let entities = &mut self.world.block_entities;
         if entities.any_asleep() {
@@ -2025,6 +2062,9 @@ impl Game<'_> {
     /// The alive container entities (`EntitySelector.CONTAINER_ENTITY_SELECTOR`: chest and
     /// hopper minecarts, chest boats) whose box meets the 1x1x1 box around `at`.
     fn container_entities_at(&self, at: [f64; 3]) -> Vec<u32> {
+        if self.carts.is_empty() && self.boats.is_empty() {
+            return Vec::new();
+        }
         let meets = |b: horizon_core::geometry::Aabb| {
             let (lo, hi) = (b.min_position(), b.max_position());
             lo.x < at[0] + 0.5
@@ -2129,20 +2169,32 @@ impl Game<'_> {
     ) -> Option<R> {
         let mut items = if let Some(i) = self.carts.iter().position(|c| c.id == id) {
             self.unpack_loot(super::container_loot::LootTarget::Cart(id), None);
-            self.carts.update(i, |c| std::mem::take(&mut c.items))
+            let known = self.pass_stamps.as_mut().map(|s| &mut s.carts);
+            write_in_place(&mut self.carts, known, |carts| {
+                carts.update(i, |c| std::mem::take(&mut c.items))
+            })
         } else {
             let i = self.boats.iter().position(|b| b.id == id)?;
             self.unpack_boat_loot(i, false);
-            self.boats.update(i, |b| std::mem::take(&mut b.items))
+            let known = self.pass_stamps.as_mut().map(|s| &mut s.boats);
+            write_in_place(&mut self.boats, known, |boats| {
+                boats.update(i, |b| std::mem::take(&mut b.items))
+            })
         };
         let key = (i32::MAX - 15, super::minecarts::CART_KEY_Y, id as i32);
         let (view, open) = self.lend_items(key, &mut items);
         let result = f(self, &view);
         self.reclaim_items(key, open, &mut items);
         if let Some(i) = self.carts.iter().position(|c| c.id == id) {
-            self.carts.update(i, |c| c.items = items);
+            let known = self.pass_stamps.as_mut().map(|s| &mut s.carts);
+            write_in_place(&mut self.carts, known, |carts| {
+                carts.update(i, |c| c.items = items);
+            });
         } else if let Some(i) = self.boats.iter().position(|b| b.id == id) {
-            self.boats.update(i, |b| b.items = items);
+            let known = self.pass_stamps.as_mut().map(|s| &mut s.boats);
+            write_in_place(&mut self.boats, known, |boats| {
+                boats.update(i, |b| b.items = items);
+            });
         }
         Some(result)
     }
@@ -2161,7 +2213,7 @@ impl Game<'_> {
             .get(&key)
             .map_or(0, |e| e.slots().len());
         let view = View {
-            parts: vec![(key, size)],
+            parts: Parts::One((key, size)),
             kind: Kind::Generic,
             container: None,
         };
@@ -2337,7 +2389,10 @@ impl Game<'_> {
                     self.remove_dropped(i);
                     return true;
                 }
-                Some(rest) => self.dropped[i].stack = rest,
+                Some(rest) => {
+                    let known = self.pass_stamps.as_mut().map(|s| &mut s.dropped);
+                    write_in_place(&mut self.dropped, known, |items| items[i].stack = rest);
+                }
             }
         }
         false
@@ -3503,7 +3558,7 @@ mod item_column_tests {
 
 #[cfg(test)]
 mod mod_container_tests {
-    use super::{Kind, ModContainer, View, room};
+    use super::{Kind, ModContainer, Parts, View, room};
     use horizon_client::items::ItemStack;
     use horizon_core::geometry::Direction;
     use std::sync::Arc;
@@ -3554,7 +3609,7 @@ mod mod_container_tests {
         faces[Direction::Down as usize] = vec![2];
         faces[Direction::North as usize] = vec![1];
         let view = View {
-            parts: vec![((0, 0, 0), 3)],
+            parts: Parts::One(((0, 0, 0), 3)),
             kind: Kind::Mod,
             container: Some(Arc::new(ModContainer {
                 slots: 3,
@@ -3597,7 +3652,7 @@ mod mod_container_tests {
         let books = |count| ItemStack::new("minecraft:book", count);
         let limit = |kind| {
             let view = View {
-                parts: vec![((0, 0, 0), 6)],
+                parts: Parts::One(((0, 0, 0), 6)),
                 kind,
                 container: None,
             };
@@ -3612,7 +3667,7 @@ mod mod_container_tests {
 
 #[cfg(test)]
 mod capacity_tests {
-    use super::{Containers, Kind, View};
+    use super::{Containers, Kind, Parts, View};
     use horizon_client::{brewing::Brewing, containers::BlockEntity, items::ItemStack};
     use std::collections::HashSet;
 
@@ -3682,7 +3737,7 @@ mod capacity_tests {
         };
         for (x, &(block, kind, len, _, offered)) in (0..).zip(&cases) {
             let view = View {
-                parts: vec![((x, 64, 0), len)],
+                parts: Parts::One(((x, 64, 0), len)),
                 kind,
                 container: None,
             };
@@ -3948,6 +4003,27 @@ mod hopper_cart_transfer_tests {
 
     #[test]
     #[ignore = "daily"]
+    fn moving_hopper_cart_only_pulls_while_under_a_chest_boat() {
+        let mut resources = None;
+        let mut game = super::super::game_tests::tests::server_game(&mut resources);
+        let mut cart = Minecart::new(1, CartKind::Hopper, Vec3::new(8.5, 64.0, 8.5));
+        game.hopper_cart_suck(&mut cart);
+        assert!(cart.items.iter().all(Option::is_none));
+
+        let mut boat = Boat::new(2, "oak".into(), Vec3::new(10.5, 65.0, 8.5), 0.0).with_chest();
+        boat.items[0] = Some(ItemStack::new("minecraft:stone", 2));
+        game.boats.push(boat);
+        cart.position.x = 10.5;
+        game.hopper_cart_suck(&mut cart);
+        assert_eq!(cart.items[0].as_ref().unwrap().count, 1);
+
+        cart.position.x = 12.5;
+        game.hopper_cart_suck(&mut cart);
+        assert_eq!(game.boats[0].items[0].as_ref().unwrap().count, 1);
+    }
+
+    #[test]
+    #[ignore = "daily"]
     fn chest_boat_automation_does_not_award_player_loot() {
         use horizon_client::advancements::Tree;
         use horizon_world::loot::PackOverlay;
@@ -4158,8 +4234,6 @@ mod hopper_cart_transfer_tests {
 mod pot_hopper_insertion_tests {
     use super::*;
     use crate::game::{game_tests::tests::server_game, spill};
-    use horizon_client::save;
-    use horizon_core::nbt::Tag;
 
     fn count(game: &Game<'_>, pos: Pos, slot: usize) -> u32 {
         let Some(BlockEntity::Chest(slots)) = game.world.block_entities.get(&pos) else {
@@ -4871,7 +4945,7 @@ mod can_take_tests {
         let game = server_game(&mut resources);
         let tag = "minecraft:furnace_fuel_bottom_takeable";
         let furnace = View {
-            parts: vec![((0, 64, 0), 3)],
+            parts: Parts::One(((0, 64, 0), 3)),
             kind: Kind::Furnace,
             container: None,
         };
@@ -5041,12 +5115,11 @@ mod stack_size_tests {
             return;
         }
         use crate::game::api_values::install_parts;
-        use horizon_client::containers::{ModBlockEntity, ModContainer};
+        use horizon_client::containers::ModBlockEntity;
         use mod_api::{
             BlockEntityPart, BlockPart, CanPlaceItemEvent, Hooks, ItemKey, ModEntry, Mods,
             Registrar, RegistrationContext,
         };
-        use std::sync::Arc;
 
         struct SmelterFilter(ItemKey);
         #[mod_api::horizon_part]
@@ -5152,14 +5225,13 @@ mod stack_size_tests {
             return;
         }
         use crate::game::api_values::{TryIntoEngine, install_parts};
-        use horizon_client::containers::{ModBlockEntity, ModContainer};
-        use horizon_world::registry::BlockStateId;
+        use horizon_client::containers::ModBlockEntity;
         use mod_api::BlockState as ApiBlockState;
         use mod_api::{
             BlockEntityPart, BlockKey, BlockPart, BlockPos as ApiBlockPos, CanPlaceItemEvent,
             Hooks, ItemKey, ModEntry, Mods, Registrar, RegistrationContext,
         };
-        use std::sync::{Arc, Mutex};
+        use std::sync::Mutex;
 
         struct StateAwareFilter {
             stone_block: BlockKey,

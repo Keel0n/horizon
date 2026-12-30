@@ -27,12 +27,14 @@ use horizon_protocol::packets::play::{self, Clientbound as C};
 /// and experience bottles, which splash where they hit a player
 /// (`AbstractThrownPotion.onHitEntity`): thrown straight up on a served
 /// world they break on their thrower falling back, where before they flew
-/// past every player to the ground (#20451). Pearls and wind charges fly
-/// past players as before.
+/// past every player to the ground (#20451). Wind charges burst on contact
+/// and pearls take their owner to the impact.
 pub(super) fn meets_players(kind: &ProjectileKind) -> bool {
     matches!(
         kind,
         ProjectileKind::Arrow { .. }
+            | ProjectileKind::WindCharge
+            | ProjectileKind::EnderPearl
             | ProjectileKind::Snowball
             | ProjectileKind::IceBall
             | ProjectileKind::Egg
@@ -152,6 +154,10 @@ pub(super) struct Strike {
 #[cfg(test)]
 #[path = "tests/pvp_damage_dealt_tests.rs"]
 mod damage_dealt_tests;
+
+#[cfg(test)]
+#[path = "tests/player_projectile_tests.rs"]
+mod player_projectile_tests;
 
 /// What a player's blow did to the player it hurt, for the attacker's
 /// `Player.setLastHurtMob` and `damageStatsAndHearts`.
@@ -398,7 +404,10 @@ impl Game<'_> {
 
     /// The player a player's projectile hit, when it hit one.
     pub(super) fn projectile_pvp_victim(&self, p: &Projectile, hit: Hit) -> Option<Victim> {
-        if p.owner != Some(Who::Player) || !meets_players(&p.kind) {
+        if p.owner != Some(Who::Player)
+            || !meets_players(&p.kind)
+            || p.kind == ProjectileKind::EnderPearl
+        {
             return None;
         }
         let Hit::Entity { who, .. } = hit else {
@@ -495,9 +504,12 @@ impl Game<'_> {
             at,
         };
         // A guest shooter's record remains available during the victim's
-        // turn. The host's is swapped out, so record their arrow here.
+        // turn. The host's is swapped out, so record their arrow or wind charge here.
         if p.guest.is_none()
-            && matches!(p.kind, ProjectileKind::Arrow { .. })
+            && matches!(
+                p.kind,
+                ProjectileKind::Arrow { .. } | ProjectileKind::WindCharge
+            )
             && let Hit::Entity {
                 who: Who::Mob(id), ..
             } = hit
@@ -505,17 +517,17 @@ impl Game<'_> {
             self.remember_projectile_target(p, Some(id));
         }
         let shooter = self.player_attacker(p.guest);
-        let effect_attacker = shooter
-            .as_ref()
-            .map_or(self.own_entity_id() as u32, |s| s.0);
+        let effect_attacker = self
+            .player_entity_id_by_connection(p.guest)
+            .map(|id| id as u32);
         let result = match victim {
             Victim::Guest(conn) => self.guest_hit_by(conn, |g| {
                 g.combat.refuse_player_hit = refused;
                 g.combat.projectile_attacker = shooter;
-                let saved_effect_attacker = g
-                    .combat
-                    .enchantment_projectile_attacker
-                    .replace(effect_attacker);
+                let saved_effect_attacker = std::mem::replace(
+                    &mut g.combat.enchantment_projectile_attacker,
+                    effect_attacker,
+                );
                 g.combat.arrow_hurt_player = false;
                 let r = g.projectile_hit(p, on_player);
                 g.combat.refuse_player_hit = false;

@@ -2,25 +2,29 @@
 //! `create_dynamic_texture_with`, `update_dynamic_texture`, `update_dynamic_texture_region`,
 //! `free_dynamic_texture` and `dynamic_texture_budget`, vanilla's `DynamicTexture` registered in
 //! the `TextureManager`): each dynamic texture owns a standalone GPU texture keyed by id,
-//! supports full and sub-region updates with no atlas slot budget, and survives resource reloads
-//! until released.
+//! supports full and sub-region updates, and survives resource reloads until released. One mod
+//! holds at most [`DYNAMIC_TEXTURE_MOD_IMAGES`] live images and [`DYNAMIC_TEXTURE_MOD_BYTES`] live
+//! pixel bytes, the same byte budget bounding the pixel copies queued for the next frame;
+//! `dynamic_texture_budget` reports the remaining room.
 
 /// Former atlas-page side limit. Standalone textures use the live device's maximum side.
 pub const DYNAMIC_TEXTURE_MAX_SIDE: u32 = 1024;
-/// Former atlas-page image budget, no longer enforced for standalone textures.
-pub const DYNAMIC_TEXTURE_MOD_IMAGES: u32 = 1024;
-/// Former atlas-page pixel budget, no longer enforced for standalone textures.
-pub const DYNAMIC_TEXTURE_MOD_BYTES: u64 = 4 << 20;
+/// The most live dynamic textures one mod holds at once ([`DynamicTextureError::OverBudget`]).
+pub const DYNAMIC_TEXTURE_MOD_IMAGES: u32 = 4096;
+/// The most bytes of live dynamic texture pixels one mod holds at once, four bytes a pixel
+/// ([`DynamicTextureError::OverBudget`]). The same byte budget bounds the pixel copies queued
+/// for the next frame.
+pub const DYNAMIC_TEXTURE_MOD_BYTES: u64 = 512 << 20;
 
-/// Remaining texture capacity. Standalone textures report the maximum integer values
-/// because there is no fixed per-mod atlas budget.
+/// Remaining room under the calling mod's dynamic-texture budget.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 #[derive(horizon_mod_api_macros::Wire)]
 pub struct DynamicTextureBudget {
-    /// Images the mod may still create.
+    /// Images the mod may still create, out of [`DYNAMIC_TEXTURE_MOD_IMAGES`].
     pub images: u32,
-    /// Bytes of pixels its images may still add, four a pixel.
+    /// Bytes of live pixels its images may still add, four a pixel, out of
+    /// [`DYNAMIC_TEXTURE_MOD_BYTES`].
     pub bytes: u64,
 }
 
@@ -86,7 +90,9 @@ pub enum DynamicTextureError {
     TooLarge,
     /// Kept for wire compatibility; standalone GPU textures have no atlas slot budget.
     NoSlot,
-    /// Kept for wire compatibility; standalone GPU textures have no per-mod byte/image budget.
+    /// The call would take the mod past its live image/byte budget
+    /// ([`DYNAMIC_TEXTURE_MOD_IMAGES`], [`DYNAMIC_TEXTURE_MOD_BYTES`]) or its queued-copy byte
+    /// budget; nothing changed. Free or shrink textures, or wait for the queued copies to apply.
     OverBudget,
     /// `create_dynamic_texture` of an id that already names a live dynamic texture or a sprite of
     /// the GUI atlas, in either of its forms (`mymod:emoji/smile` and

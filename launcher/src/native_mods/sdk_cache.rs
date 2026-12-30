@@ -332,13 +332,13 @@ impl Source {
     /// and `name` are plain names: a tag this module makes, and a name `sdk.json` lists
     /// (`Asset::parts_of` accepts only plain ones).
     fn open(&self, tag: &str, name: &str) -> Result<Option<Box<dyn Read>>, Unread> {
-        let unread = |why: String| match why.starts_with("No connection") {
-            true => Unread::Offline,
-            false => Unread::Failed(why),
-        };
-        let opened = |got: Result<Option<ureq::Response>, String>| {
+        use crate::download_retry::Failure;
+        let opened = |got: Result<Option<ureq::Response>, Failure>| {
             got.map(|r| r.map(|r| Box::new(r.into_reader()) as Box<dyn Read>))
-                .map_err(unread)
+                .map_err(|why| match why {
+                    Failure::Offline(_) => Unread::Offline,
+                    other => Unread::Failed(other.into()),
+                })
         };
         match self {
             Self::Listed(bases) => {
@@ -899,6 +899,7 @@ pub(super) fn surface(sdk: &Sdk, base: &Base) -> Result<mod_surface::Surface, Re
 pub(super) fn game_fingerprints(
     sdk: &Sdk,
     base: &Base,
+    stop: &dyn Fn() -> Result<(), String>,
 ) -> Result<BTreeMap<String, String>, Refusal> {
     let name = horizon_platform::mod_package::build_data::ARCHIVE;
     match sdk.index.asset(name) {
@@ -908,16 +909,7 @@ pub(super) fn game_fingerprints(
     }
     let into = sdk.dir.join("build-data");
     let mut fetched = Fetched::default();
-    fetch_into(
-        sdk,
-        base,
-        name,
-        &into,
-        false,
-        &mut fetched,
-        &|_| {},
-        &|| Ok(()),
-    )?;
+    fetch_into(sdk, base, name, &into, false, &mut fetched, &|_| {}, stop)?;
     horizon_platform::mod_package::build_data::game_fingerprints(&into).map_err(|why| {
         Refusal::Refused {
             build: sdk.shown(),
@@ -1574,7 +1566,9 @@ fn kept_proof(
 }
 
 mod local_fit;
+mod patches;
 pub(crate) use local_fit::LocalFit;
+pub(super) use patches::{PatchError, Patches};
 
 /// The signature a game build's sums carry: a channel's binds the exact version.
 fn signature_of(channel: Option<horizon_release_sign::Channel>) -> &'static str {

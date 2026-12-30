@@ -34,8 +34,15 @@ game lays out each `RecipeView` with its own slots, arrow, flame, fluid wells an
 pages the recipes to the panel's height. Build a view with `RecipeView::new(layout, slots, results)`,
 then set `width` and `height` for a `Grid`, a `note` (a cooking time) or an `action` (a viewer's
 "+": `Some(true)` enabled, `Some(false)` greyed). Each slot and result cycles through its stacks, one
-a second. At most 256 recipes and 16 tabs are shown; an empty list of views shows the items again.
+a second. At most 4096 recipes and 64 tabs are shown; an empty list of views shows the items again.
+Titles are cut to 256 bytes and notes to 1024 bytes, well units to 32 bytes and well tooltips to 32
+lines and 8 KiB; sprite names over 256 bytes fall back to the plain tint, a stack with over 64 KiB
+of components is left out of its cycle, and the whole page is bounded to 1,048,576 stacks and 64 MiB
+of components plus tooltip payload.
 
 The player's clicks come back as `panel_event`: `SlotClicked` (the recipe, the slot, results after
-the slots, and the stack shown), `Action`, `Back`, `Tab` and `Page`. Sending the same title and tab
-again keeps the page the player turned to.
+the slots, extra wells after the results, fluid inputs and outputs after the extra wells, and the
+stack shown, `None` for a fluid well), `Action`, `Back`, `Tab` and `Page`. A key pressed while the
+pointer is on a fluid well, plain or an extra well with a fluid icon, comes back as `KeyOverFluid`
+with the key, recipe, slot, and fluid shown. Sending the same title and tab again keeps the page the
+player turned to.

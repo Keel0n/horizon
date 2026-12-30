@@ -4,7 +4,7 @@
 //! entries that read the server's level ask the integrated server for their
 //! lines (`ServerDebug`); on another server they show what vanilla shows
 //! there, nothing or `??`.
-use super::Game;
+use super::{Dim, Game};
 use crate::game::dragon::CRYSTAL_IDS;
 use horizon_client::{
     debug_entries::{self, ENTRIES},
@@ -43,6 +43,8 @@ const SERVER_HEIGHTMAPS: [HeightmapType; 4] = [
 /// (`DebugScreenOverlay.getServerChunk` and its `ServerLevel`).
 #[derive(Clone, Debug, Default)]
 pub(super) struct ServerDebug {
+    /// The request this response answers (its dimension and feet).
+    pub at: Option<(Dim, [i32; 3])>,
     /// The server chunk's heightmaps at the feet (`keepAfterWorldgen`).
     pub heights: Option<[i32; 4]>,
     /// `DifficultyInstance.getEffectiveDifficulty` at the feet.
@@ -110,7 +112,7 @@ impl Game<'_> {
                     "Minecraft {v} ({v}/horizon)",
                     v = horizon_client::save::VERSION_NAME
                 )),
-                "gpu_utilization" => overlay::gpu_utilization(d, self.gpu_utilization),
+                "gpu_utilization" => overlay::gpu_utilization(d, self.gpu_utilization.percent()),
                 "heightmap" => self.debug_heightmap_lines(d, server.as_ref()),
                 "light_levels" => {
                     if let Some(feet) = self.debug_feet() {
@@ -597,7 +599,7 @@ impl Game<'_> {
     /// `FluidState`'s registered name and properties at `pos`: vanilla water
     /// and lava share one holder with `source` and `level`; modded fluids keep
     /// their kind name and `falling`.
-    fn fluid_state(&self, pos: [i32; 3]) -> (String, Vec<(&'static str, String)>) {
+    pub(super) fn fluid_state(&self, pos: [i32; 3]) -> (String, Vec<(&'static str, String)>) {
         use horizon_client::blocks::Fluid;
         let f = self
             .res
@@ -736,6 +738,7 @@ impl Game<'_> {
             .map(|(x, z)| self.streaming.latest_status(&self.world, x, z))
             .collect();
         ServerDebug {
+            at: Some((self.dim, feet)),
             load_map,
             heights,
             difficulty,

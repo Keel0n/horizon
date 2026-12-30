@@ -80,7 +80,6 @@ PLAIN = {'lastServer', 'lang', 'hideServerAddress', 'advancedItemTooltips', 'pau
          'overrideHeight', 'useNativeTransport', 'glDebugVerbosity', 'skipMultiplayerWarning', 'joinedFirstServer',
          'syncChunkWrites', 'onboardAccessibility', 'startedCleanly'}
 PLAIN_STRINGS = {'lastServer', 'lang'}
-MAPPINGS = None
 SOUNDS = ['master', 'music', 'record', 'weather', 'block', 'hostile', 'neutral', 'player', 'ambient', 'voice', 'ui']
 PARTS = ['cape', 'jacket', 'left_sleeve', 'right_sleeve', 'left_pants_leg', 'right_pants_leg', 'hat']
 

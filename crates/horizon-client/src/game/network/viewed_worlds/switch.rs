@@ -94,6 +94,8 @@ impl Game<'_> {
         for (x, z) in columns {
             self.client_chunk_unload(x, z, false);
         }
+        // The mods' ghost blocks are not part of the level kept.
+        self.world.end_all_ghosts();
         let air = self.res.facts().air;
         let world = std::mem::replace(&mut self.world, Self::world_for_mods(air, seed));
         let Some(r) = self.remote.as_mut() else {
@@ -395,6 +397,25 @@ mod tests {
         assert_eq!(viewed(&game, 1).unwrap().block(3, 70, 5), AIR);
         assert_eq!(game.world.block(84, 70, 85), AIR);
         assert_eq!(viewed(&game, 1).unwrap().block(3, 71, 5), STONE);
+    }
+
+    /// A client mod's ghost block does not wait in the viewed world the travel keeps.
+    #[test]
+    #[ignore = "daily"]
+    fn a_travel_ends_the_ghost_blocks_of_the_level_left() {
+        let mut resources = None;
+        let mut game = client(&mut resources);
+        game.handle_packet(column(0, 0)).unwrap();
+        game.handle_packet(open(1, NETHER)).unwrap();
+        game.handle_packet(run(1, &[column(5, 5)])).unwrap();
+        assert!(game.client_set_block([3, 70, 5], AIR));
+        assert_eq!(game.world.drawn_block(3, 70, 5), AIR);
+        game.handle_packet(respawn(NETHER, 3)).unwrap();
+        game.handle_packet(swap(1)).unwrap();
+        assert_eq!(viewed(&game, 1).unwrap().drawn_block(3, 70, 5), STONE);
+        game.handle_packet(respawn(OVERWORLD, 3)).unwrap();
+        game.handle_packet(swap(1)).unwrap();
+        assert_eq!(game.world.drawn_block(3, 70, 5), STONE);
     }
 
     /// Block entities go with their level both ways: a Nether chest its chunk packet listed is the

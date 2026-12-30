@@ -754,3 +754,102 @@ fn a_disc_pops_out_over_the_playlist_chest() {
         assert_eq!(game.dropped[0].position, over, "other container");
     });
 }
+
+/// `JukeboxBlockEntity.findNextPlaylistPosition`: from the slot after the
+/// position, around the container to the position itself.
+#[test]
+fn the_disc_after_the_playlist_position_plays_next() {
+    let items = playlist_items();
+    let next = |chest: &[Option<ItemStack>], at| super::next_playlist_position(chest, at, &items);
+    let chest = [Some(disc("13")), None, Some(disc("missing")), None];
+    assert_eq!(next(&chest, -1), Some(0), "nothing played yet");
+    assert_eq!(next(&chest, 0), Some(2), "any music disc counts");
+    assert_eq!(next(&chest, 2), Some(0));
+    assert_eq!(next(&chest, 99), Some(2), "clamped to the size, 4");
+    let last = [
+        None,
+        Some(ItemStack::new("minecraft:stick", 1)),
+        Some(disc("13")),
+    ];
+    assert_eq!(next(&last, 2), Some(2), "the only disc is next again");
+    assert_eq!(next(&last[..2], 0), None);
+}
+
+/// `ChestBlockEntity.createMenu`: over a jukebox a chest opens the jukebox's
+/// menu, whose data slot is the playlist position; the jukebox's break keeps
+/// the last one.
+#[test]
+#[ignore = "daily"]
+fn a_chest_on_a_jukebox_opens_the_jukebox_menu() {
+    crate::game::native_guest_turn_tests::with_guests(|game| {
+        game.options.dedicated = Some(Vec::new());
+        game.world
+            .chunks
+            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+        place_playlist(game, true, &[(3, "minecraft:music_disc_13")]);
+        let sent = |game: &mut Game<'_>| {
+            let hub = &mut game.lan.as_mut().unwrap().hub;
+            hub.sync_containers(&game.world);
+            let menu = hub.guest(12).unwrap().menu.as_ref().unwrap();
+            (menu.registry_id.to_string(), menu.sent_data.clone())
+        };
+        let position = |game: &mut Game<'_>, at| {
+            let Some(BlockEntity::Jukebox(j)) = game.world.block_entities.get_mut(&(0, 64, 0))
+            else {
+                panic!("the jukebox");
+            };
+            j.playlist_slot = at;
+        };
+        let jukebox = |at| ("minecraft:jukebox".to_owned(), vec![Some(at)]);
+        assert!(game.lan_open_container(12, (0, 65, 0)));
+        assert_eq!(sent(game), jukebox(-1));
+        position(game, Some(3));
+        assert_eq!(sent(game), jukebox(3));
+        game.world.block_entities.remove(&(0, 64, 0));
+        assert_eq!(sent(game), jukebox(3));
+        assert!(game.lan_open_container(12, (0, 65, 0)));
+        assert_eq!(sent(game).0, "minecraft:generic_9x3");
+    });
+}
+
+/// `MenuScreens`' `JUKEBOX`: a server's jukebox menu opens as a chest, and its
+/// data slot says which disc plays next (`JukeboxMenu.getPlayingNextPos`).
+#[test]
+#[ignore = "daily"]
+fn a_servers_jukebox_menu_opens_and_knows_the_next_disc() {
+    use crate::game::remote::tests::{connect_menu_test, spawn_menu_test};
+    use horizon_protocol::packets::play::{self, Clientbound as C};
+    with_game(|game| {
+        let _server = connect_menu_test(game);
+        spawn_menu_test(game);
+        let menus = game.remote.as_ref().unwrap().builtin.get("minecraft:menu");
+        let menu = menus.unwrap().id("minecraft:jukebox").unwrap();
+        game.handle_packet(C::OpenScreen(play::OpenScreen {
+            container: 5,
+            menu,
+            title: horizon_core::nbt::Tag::String("Chest".into()),
+        }))
+        .unwrap();
+        assert_eq!(game.chest_rows(), Some(3));
+        assert_eq!(game.playing_next_slot(), None, "an empty chest");
+        for slot in [0, 4] {
+            let item = game.to_network(&Some(ItemStack::new("minecraft:music_disc_cat", 1)));
+            game.handle_packet(C::ContainerSetSlot(play::ContainerSetSlot {
+                container: 5,
+                state: 0,
+                slot,
+                item,
+            }))
+            .unwrap();
+        }
+        for (value, next) in [(-1, 0), (0, 4), (4, 0)] {
+            game.handle_packet(C::ContainerSetData(play::ContainerSetData {
+                container: 5,
+                id: 0,
+                value,
+            }))
+            .unwrap();
+            assert_eq!(game.playing_next_slot(), Some(next), "after {value}");
+        }
+    });
+}

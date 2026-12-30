@@ -373,6 +373,32 @@ fn a_mod_of_a_compatible_sdk_answers_calls_without_their_codecs() {
     });
 }
 
+/// The core of the SDKs published 23 to 25 December 2026 (0342a42b the latest) changed only
+/// because a shared codec changed: its mods hash their calls with codecs, as this build's do, and
+/// without them they are refused.
+#[test]
+fn a_mod_of_a_previous_sdk_answers_calls_with_their_codecs() {
+    crate::test_stack::on_guest_stack(|| {
+        let name = import(("Host", "item_key"));
+        let now = entry(crate::calls::key(name));
+        let before = mod_api::call_layouts_before_codecs()
+            .into_iter()
+            .find(|(key, ..)| *key == now.0)
+            .map(|(key, hash, export)| (key.to_owned(), hash, export))
+            .unwrap();
+        assert_ne!(now, before, "`Identifier` crosses by a codec");
+        let previous = 0xcf60_854d_a4c8_4b29;
+        for (call, loads) in [(&now, true), (&before, false)] {
+            let module = member_of(previous, &[name], std::slice::from_ref(call), "unreachable");
+            assert_eq!(
+                load(&[("test", &module)]).is_ok(),
+                loads,
+                "{previous:x} {call:x?}"
+            );
+        }
+    });
+}
+
 /// `COMPATIBLE_CORES` holds only while the transport is what those SDKs were built with, and the
 /// core hash covers all of it: its values, its payloads, the file roots and the codecs every call
 /// shares. When this fails, the transport changed: clear the list, then put the new value here.
@@ -380,7 +406,7 @@ fn a_mod_of_a_compatible_sdk_answers_calls_without_their_codecs() {
 fn compatible_cores_end_with_the_transport() {
     use crate::calls::of_core;
     let core = *mod_api::wire::LAYOUT;
-    assert_eq!(core, 0xcf60_854d_a4c8_4b29, "{core:#x}");
+    assert_eq!(core, 0x1ec9_ef69_2f04_e811, "{core:#x}");
     assert!(of_core(core).is_some());
     assert!(of_core(core ^ 1).is_none());
 }
@@ -487,6 +513,229 @@ fn a_mod_built_before_a_type_grew_loads_and_is_spoken_to_as_then() {
         assert_eq!(revision(now), mod_api::wire::REVISION);
         let (key, hash, export) = first;
         assert!(load((key, hash ^ 1, export)).is_err());
+    })
+}
+
+/// An SDK before polygon offset still registers its own pipeline after a newer mod's decal.
+#[test]
+fn depth_bias_survives_registration_by_a_wasm_guest_of_either_revision() {
+    use mod_api::__private::game::RegistrationContextNew;
+    use mod_api::{
+        Hooks, Identifier, PipelineBlend, PipelineDepthBias, RegisterRenderPipelinesEvent,
+        RegistrationContext, RenderPipeline, WorldDepth,
+    };
+
+    crate::test_stack::on_guest_stack(|| {
+        let pipeline = |name| {
+            let id = Identifier::parse(name).unwrap();
+            RenderPipeline::new(
+                id.clone(),
+                id,
+                PipelineBlend::Translucent,
+                WorldDepth::Tested,
+            )
+        };
+        let decal = pipeline("first:decal").depth_bias(PipelineDepthBias::new(-1., -10).unwrap());
+        let key = "Hooks::register_render_pipelines";
+        // The published a397caea SDK's wire_layouts entry, before mixing in codec hashes.
+        let published = mod_api::wire::layouts_of(7, mod_api::call_layouts_before_codecs);
+        assert!(published.contains(&(key, 0x7e0b_0915_da4e_ab51, true)));
+        let old = mod_api::wire::layouts_of(7, || entry(key));
+        for (revision, tamper) in [(7, false), (7, true), (mod_api::wire::REVISION, false)] {
+            let mut second = pipeline("test:stripe");
+            let hook = if revision == 7 {
+                old.clone()
+            } else {
+                second = second.depth_bias(PipelineDepthBias::default());
+                entry(key)
+            };
+            let mut returned = [decal.clone(), second];
+            if tamper {
+                returned[0].depth = WorldDepth::ThroughWalls;
+            }
+            let mut reply = Writer::for_revision(revision);
+            reply.put(returned.as_slice());
+            let stores: String = reply
+                .bytes()
+                .iter()
+                .enumerate()
+                .map(|(i, byte)| format!("i32.const {} i32.const {byte} i32.store8 ", 2048 + i))
+                .collect();
+            let body = format!(
+                "{stores} i64.const {}",
+                (2048u64 << 32) | reply.bytes().len() as u64
+            );
+            let bytes = member(&[], &[hook], &body);
+            let module = load(&[("test", &bytes)]).unwrap().remove(0);
+            let mut pipelines = vec![decal.clone()];
+            module.register_render_pipelines(
+                &RegistrationContext::new(),
+                &mut RegisterRenderPipelinesEvent {
+                    pipelines: &mut pipelines,
+                },
+            );
+            if tamper {
+                assert_eq!(pipelines, std::slice::from_ref(&decal));
+            } else {
+                assert_eq!(pipelines, returned, "revision {revision}");
+            }
+        }
+    })
+}
+
+/// A guest with no use list has to link *all* these imports and answer all
+/// these exports at the same revision. The entries come from `wire_layouts`
+/// at f1bb66f3, 11cd4438 and 7ec3f5b4, including the four hooks fixed first in
+/// #27667 and the subscription queries each affected part has to answer.
+#[test]
+fn the_published_sdks_load_without_a_list_of_used_calls() {
+    crate::test_stack::on_guest_stack(|| {
+        for revision in [0, 1, 2] {
+            let mut rows = vec![
+                (
+                    "Backend::level_mod_forced_chunks",
+                    0x7501_09a6_a8e2_80fd,
+                    false,
+                ),
+                (
+                    "BackendMut::chunk_set_mod_forced",
+                    0x080e_397e_f501_1c6b,
+                    false,
+                ),
+                (
+                    "BackendMut::chunk_set_transient_forced",
+                    0xd50a_67a1_7d03_0d86,
+                    false,
+                ),
+                (
+                    "BlockEntityPart::block_entity_on_load",
+                    0x5b82_5b30_429e_2520,
+                    true,
+                ),
+                (
+                    "BlockEntityPart::block_entity_subscribed",
+                    0xf205_136e_963e_6ba7,
+                    true,
+                ),
+                (
+                    "BlockEntityPart::block_entity_update_tag",
+                    0x7eef_53ec_9d28_a51d,
+                    true,
+                ),
+                ("BlockPart::block_subscribed", 0x65cf_0724_6e3e_cd14, true),
+                ("BlockPart::neighbor_changed", 0x4070_bddc_10bc_195a, true),
+                (
+                    "BlockPart::state_for_placement",
+                    0xa6a2_1d50_669b_f682,
+                    true,
+                ),
+                (
+                    "ClientHost::instance_group_destroy",
+                    0xd755_928b_e995_955d,
+                    false,
+                ),
+                (
+                    "ClientHost::instance_group_set_len",
+                    0x6576_9984_dc93_34e7,
+                    false,
+                ),
+                (
+                    "ClientHost::instance_group_set_transform",
+                    0x8144_1f2c_514c_7c83,
+                    false,
+                ),
+                (
+                    "ClientHost::instance_group_write",
+                    0xbe80_3207_b816_801a,
+                    false,
+                ),
+                ("Hooks::apply_effect_tick", 0x1283_84e8_2e6c_69f5, true),
+                ("Hooks::arm_pose_transform", 0xdb3d_fc68_d2b7_bcf2, true),
+                ("Hooks::explosion_detonate", 0xdb33_390b_34f5_0b0a, true),
+                ("Hooks::get_arm_pose", 0x96b4_65e3_a82a_7839, true),
+                ("Hooks::panel_event", 0x7903_ceec_6f66_e153, true),
+                ("Hooks::subscribed", 0x6e6a_0f5e_2ee5_0088, true),
+                ("Hooks::validate_tickets", 0x845b_f800_03ad_b7c8, true),
+                ("InstanceGroups::create_group", 0x74d2_a001_38b8_13fc, false),
+                ("ItemPart::item_subscribed", 0xc0b0_e730_4c6e_94e3, true),
+                ("ItemPart::use_animation", 0x311c_d627_6f41_0acc, true),
+                (
+                    "Registrar::register_ticket_controller",
+                    0x1b91_1eaf_fbf5_70e1,
+                    false,
+                ),
+                (
+                    "WorldDrawContext::draw_instance_group",
+                    0x8ba1_313b_1325_c6f2,
+                    false,
+                ),
+                (
+                    "WorldDrawContext::draw_model_instances",
+                    0xed10_89d9_f12f_5d59,
+                    false,
+                ),
+            ];
+            if revision == 0 {
+                rows.push((
+                    "Hooks::item_attribute_modifier",
+                    0x4d9c_e0ac_5496_8489,
+                    true,
+                ));
+            } else {
+                rows.extend([
+                    (
+                        "BlockEntityPart::can_place_item",
+                        0x6e6a_5d6d_2f6e_f3ca,
+                        true,
+                    ),
+                    (
+                        "Hooks::item_attribute_modifier",
+                        0x94dd_2c13_779a_5167,
+                        true,
+                    ),
+                ]);
+            }
+            if revision < 2 {
+                rows.extend([
+                    ("Hooks::living_breathe", 0x460c_70fc_7802_b14a, true),
+                    ("Hooks::server_list_ping", 0x5752_c350_e75e_fdb4, true),
+                    ("SpecialModelRenderer::extract", 0xb15a_2f40_3769_7417, true),
+                    (
+                        "held-SpecialModelRenderer::extract",
+                        0x38e7_abca_6df9_7728,
+                        false,
+                    ),
+                ]);
+            } else {
+                rows.extend([
+                    (
+                        "BackendMut::level_request_chunk",
+                        0xa3fa_fa41_c1df_fd78,
+                        false,
+                    ),
+                    ("Hooks::living_breathe", 0x5f92_c954_2c06_f4e9, true),
+                    ("Hooks::server_list_ping", 0xe916_0229_daa1_3009, true),
+                    ("SpecialModelRenderer::extract", 0x78f5_8c3c_5e3f_f344, true),
+                    (
+                        "held-SpecialModelRenderer::extract",
+                        0x4934_b11f_ad89_4daf,
+                        false,
+                    ),
+                ]);
+            }
+            let imports: Vec<_> = rows
+                .iter()
+                .filter(|(_, _, export)| !export)
+                .map(|(key, ..)| import(key.split_once("::").unwrap()))
+                .collect();
+            let table: Vec<_> = rows
+                .into_iter()
+                .map(|(key, hash, export)| (key.to_owned(), hash, export))
+                .collect();
+            let guest = member_of(0xffd4_4b2f_4c3e_f9db, &imports, &table, "unreachable");
+            let mods = load(&[("published", &guest)]).unwrap();
+            assert_eq!(mods[0].wire_revision(), revision);
+        }
     })
 }
 
@@ -812,4 +1061,37 @@ fn the_published_sdks_hooks_and_placement_keep_their_wire_identity() {
             Some(hook as usize)
         );
     }
+}
+
+/// Craftorio Idols 0.4.0 was built between the revision 2 hook changes and #21367.
+#[test]
+fn the_misc_only_declaration_loads_with_the_newer_hooks() {
+    crate::test_stack::on_guest_stack(|| {
+        let name = import(("Registrar", "declare_general_entity"));
+        let guest = |hash| {
+            member_of(
+                0xffd4_4b2f_4c3e_f9db,
+                &[name],
+                &[
+                    ("Registrar::declare_general_entity".into(), hash, false),
+                    ("Hooks::living_breathe".into(), 0x5f92_c954_2c06_f4e9, true),
+                    (
+                        "Hooks::server_list_ping".into(),
+                        0xe916_0229_daa1_3009,
+                        true,
+                    ),
+                    ("Hooks::subscribed".into(), 0x6e6a_0f5e_2ee5_0088, true),
+                    ("Hooks::panel_event".into(), 0x7903_ceec_6f66_e153, true),
+                ],
+                "unreachable",
+            )
+        };
+        let misc = 0x2b1a_4675_fb32_b762;
+        let mods = load(&[("test", &guest(misc))]).unwrap();
+        assert_eq!(mods[0].wire_revision(), 2);
+        assert!(matches!(
+            load(&[("test", &guest(misc ^ 1))]),
+            Err(Refusal::Call { changed: true, .. })
+        ));
+    })
 }

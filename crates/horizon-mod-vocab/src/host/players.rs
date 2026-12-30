@@ -1,5 +1,4 @@
 //! Host method declarations; access defaults and game forwarders are generated.
-#![allow(unused_variables)]
 use crate::*;
 /// The host's methods both sides share of the `players` area, implemented by the game and reached through [`Host`].
 #[horizon_mod_api_macros::host_area]
@@ -570,6 +569,25 @@ pub trait PlayersClientHost {
     #[access(ClientSetup)]
     fn local_advancement_progress(&self, id: &Identifier) -> Option<AdvancementProgress>;
     /// Side: client.
+    /// The ids of the advancements this client holds, in tree order. `None`
+    /// outside a logged-in client world. The result is exactly the set of ids
+    /// `local_advancement_progress` answers `Some` for at that moment: held,
+    /// untouched, partially done, and done advancements are all listed, and
+    /// the caller filters by reading progress for each id it cares about.
+    /// Order is tree order, the order of the client's advancement tree as the
+    /// screen holds it, stable across calls while the tree does not change.
+    /// It is not sorted, and it is not grouped by tab. A logged-in client
+    /// that holds nothing yet, including before the tree arrives, returns
+    /// `Some` of an empty list, because the set of readable ids is empty
+    /// rather than unknown to the caller. The list is owned: later packets,
+    /// removals, and resets do not change a list already read, and the next
+    /// call reflects the new tree. It reads only what the server already
+    /// sent this client, sends no packet, grants or revokes nothing, and
+    /// needs no wire change, so a withheld advancement stays withheld
+    /// exactly as it does today.
+    #[access(ClientSetup)]
+    fn local_advancement_ids(&self) -> Option<Vec<Identifier>>;
+    /// Side: client.
     /// Whether the local player glides with an elytra (`Player.isFallFlying`): the shared
     /// fall-flying flag, which the server owns and syncs back. False outside a logged-in client
     /// world; it reads this window's player and sends nothing.
@@ -708,6 +726,14 @@ pub trait PlayersBackend {
     /// (a fake player, the single-player owner) and a client that typed nothing.
     #[access(WorldOnly)]
     fn player_connect_address(&self, player: PlayerRef) -> Option<ConnectAddress>;
+    /// Side: server.
+    /// The network protocol number of the release the player's client is on: 769 for a 1.21.4
+    /// client on a server that accepts older ones, `game_protocol_version` for a client on this
+    /// build's own release and for the player running the server. Behind a Horizon proxy that
+    /// translates, it is still the client's own number, where `player_handshake` hears the
+    /// proxy's. None for a stale or unavailable player and one with no client (a fake player).
+    #[access(WorldOnly)]
+    fn player_protocol_version(&self, player: PlayerRef) -> Option<i32>;
     /// Side: server.
     /// The stable name of a connected or acting player. None for a stale or
     /// unavailable player; displaced online players retain their identity.
@@ -911,6 +937,12 @@ pub trait PlayersBackend {
     /// for a stale or unavailable player.
     #[access(WorldOnly)]
     fn player_text_filtering(&self, player: PlayerRef) -> Option<bool>;
+    /// Side: server.
+    /// The connected player's latest language code from `ClientInformation.language`,
+    /// such as `en_us`. The client supplies this string. None for a stale or unavailable
+    /// player or one without a client, including a fake player.
+    #[access(WorldOnly)]
+    fn player_locale(&self, player: PlayerRef) -> Option<String>;
     /// Side: server.
     /// Whether `player_set_sleep_ignored` left the player out of the night's sleep count. False
     /// for a player never ignored. None for a stale handle or a player who isn't online.
@@ -1343,8 +1375,7 @@ pub trait PlayersBackendMut {
     /// Their recovery and lodestone compasses are not changed. The world's spawn replaces it
     /// again whenever the game sends it to them (a respawn, a change of level, `/setworldspawn`),
     /// so a mod that wants it to stay sends it again then; to point back at the spawn, send the spawn.
-    /// False for a stale or offline player, a player outside the Overworld (Horizon's client keeps
-    /// a spawn position only there) and on a client.
+    /// False for a stale or offline player and on a client.
     #[access(WorldOnly)]
     fn player_set_compass_target(&mut self, player: PlayerRef, pos: [i32; 3]) -> bool;
     /// Side: server.
@@ -1638,7 +1669,9 @@ pub trait PlayersBackendMut {
     /// `StackCopySlot` and `ResourceHandlerSlot`): `places[n]` is what slot `n` shows. From then
     /// on a click or shift-click on those slots, and an `ItemPlace::MenuSlot` write, go through
     /// that storage's own handler, journalled; the client sees ordinary synced slots, mirrored
-    /// after each click and each write through an `ItemPlace` of that storage, never each tick.
+    /// after each click and each write through an `ItemPlace` of that storage, never each tick;
+    /// an entity's items also after each committed transaction, so what a hopper or another
+    /// player moves through its handler shows too.
     /// A slot past `places` stays the mods' own (`native_menu_clicked`). [`MenuSlotPlace::Result`]
     /// marks a take-only result slot; input changes fire `MenuPart::menu_slot_changed`. The menu
     /// closes once a place stops resolving or a held/mod place's bound stack changes, checked
@@ -1834,6 +1867,58 @@ pub trait PlayersBackendMut {
         &mut self,
         player: PlayerRef,
         stack: &ItemStack,
+    ) -> Result<(), TriggerCriterionError>;
+    /// Side: server. Fires only `minecraft:placed_block` after a mod places a block.
+    /// Pass the placed position and the tool before it shrinks. The game tests the
+    /// current block and block entity at that position, with the supplied tool.
+    /// Returns `UnloadedChunk` for an unloaded position or `Stack` for an invalid tool.
+    /// As with the other typed triggers, the game tests the player's criteria and
+    /// grants rewards in their own level. `Ok(())` includes no matches. A remote
+    /// client returns `NotServer`, an unavailable player `PlayerUnavailable`.
+    #[access(WorldOnly)]
+    fn player_trigger_placed_block(
+        &mut self,
+        player: PlayerRef,
+        pos: [i32; 3],
+        tool: &ItemStack,
+    ) -> Result<(), TriggerCriterionError>;
+    /// Side: server. Fires `minecraft:filled_bucket` with the resulting filled stack.
+    /// Tests the supplied item and the player without reading or changing the hand.
+    /// Returns `Stack` for an invalid stack and `Ok(())` even if nothing matched.
+    #[access(WorldOnly)]
+    fn player_trigger_filled_bucket(
+        &mut self,
+        player: PlayerRef,
+        filled: &ItemStack,
+    ) -> Result<(), TriggerCriterionError>;
+    /// Side: server. Fires `minecraft:used_totem` with the item that protected the
+    /// player, as it was before consumption. Does not consume it or prevent death.
+    /// Returns `Stack` for an invalid stack and `Ok(())` even if nothing matched.
+    #[access(WorldOnly)]
+    fn player_trigger_used_totem(
+        &mut self,
+        player: PlayerRef,
+        protector: &ItemStack,
+    ) -> Result<(), TriggerCriterionError>;
+    /// Side: server. Fires `minecraft:summoned_entity` for this player alone.
+    /// Tests the live entity from the player's position. A stale entity or one
+    /// outside the player's level returns `EntityUnavailable`. Does not spawn
+    /// anything. `Ok(())` includes no matches.
+    #[access(WorldOnly)]
+    fn player_trigger_summoned_entity(
+        &mut self,
+        player: PlayerRef,
+        entity: EntityRef,
+    ) -> Result<(), TriggerCriterionError>;
+    /// Side: server. Fires `minecraft:tame_animal` after a mod tames an animal.
+    /// Tests the live animal from the player's position without changing its owner.
+    /// A stale mob or one outside the player's level returns `EntityUnavailable`,
+    /// a mob outside vanilla's `Animal` class `NotAnimal`. `Ok(())` includes no matches.
+    #[access(WorldOnly)]
+    fn player_trigger_tame_animal(
+        &mut self,
+        player: PlayerRef,
+        animal: MobRef,
     ) -> Result<(), TriggerCriterionError>;
     /// Side: server.
     /// `Player.setLastDeathLocation`: stores where the player died, or
@@ -2584,6 +2669,22 @@ pub trait PlayersBackendMut {
     /// client, or a player the server does not hold in place.
     #[access(WorldOnly)]
     fn player_set_sneaking(&mut self, player: PlayerRef, sneaking: bool) -> bool;
+    /// Side: server.
+    /// Says that the calling mod holds the player up on something the server doesn't know as a
+    /// block or an entity (a turning platform, a train). It counts for the rest of this server
+    /// tick and through the next, so call it every tick the player stands there. Meanwhile the
+    /// player isn't kicked for flying, the anticheat's `ground` check takes their claim of the
+    /// ground, and they don't fall: the fall distance so far is forgotten, and no move adds to it
+    /// or lands. Read `entity_fall_distance` first where the landing itself should hurt.
+    ///
+    /// It moves nobody and doesn't change `entity_on_ground`, which stays what the player's
+    /// client says (`set_local_player_on_ground` in the `local_player_moved` hook). The
+    /// anticheat's `prediction` check still compares the player's moves with their keys, and a
+    /// vehicle they drive is judged on its own. Takes fake players too. For a player the server
+    /// moves itself, without a client's reports, each call only forgets the fall so far. False
+    /// for a stale handle, a client, or a player the server does not hold in place.
+    #[access(WorldOnly)]
+    fn player_hold_up(&mut self, player: PlayerRef) -> bool;
     /// Side: server.
     /// Runs every mod's `anvil_update` listeners for `player` at `pos` with `update`'s inputs,
     /// vanilla result and starting edits, in that player's turn (`CommonHooks.onAnvilUpdate`).

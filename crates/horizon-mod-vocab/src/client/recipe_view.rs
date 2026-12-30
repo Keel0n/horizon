@@ -53,7 +53,8 @@ pub enum WellIcon {
     /// A GUI-atlas sprite tinted with `0xAARRGGBB`, falling back to a flat
     /// `tint` square when the sprite is absent.
     Sprite {
-        /// GUI-atlas sprite name (same space as `DrawContext::sprite`).
+        /// GUI-atlas sprite name (same space as `DrawContext::sprite`); a name
+        /// over 256 bytes falls back to the plain `tint` square.
         name: String,
         /// `0xAARRGGBB` tint colour.
         tint: u32,
@@ -71,13 +72,14 @@ pub struct RecipeWell {
     pub icon: WellIcon,
     /// Amount in the resource's own unit (`0` omits the text under the well).
     pub amount: i64,
-    /// Optional unit suffix drawn under the well (e.g. `"mB"` or `"FE"`); empty
-    /// defaults to `"mB"` for `WellIcon::Fluid` and bare digits otherwise
-    /// (omitted when `amount == 0`).
+    /// Optional unit suffix drawn under the well (e.g. `"mB"` or `"FE"`), cut
+    /// to 32 bytes; empty defaults to `"mB"` for `WellIcon::Fluid` and bare
+    /// digits otherwise (omitted when `amount == 0`).
     pub unit: String,
     /// Optional translation-ready tooltip lines shown on hover; empty falls back
     /// to the item tooltip for `WellIcon::Item`, the fluid tooltip for
     /// `WellIcon::Fluid`, and the exact formatted amount text for `WellIcon::Sprite`.
+    /// Keeps at most 32 whole lines and 8 KiB encoded per well.
     pub tooltip: Vec<Text>,
 }
 
@@ -107,7 +109,11 @@ impl RecipeWell {
 
 /// A recipe the panel shows (`panel_recipes`), laid out by the game with its
 /// own slots, arrow and buttons. Each slot, and each result, cycles through
-/// its stacks, one a second; an empty slot shows nothing.
+/// its stacks, one a second; an empty slot shows nothing. A slot or result
+/// stack whose components exceed 64 KiB is left out of its cycle. The whole
+/// page is bounded to 1,048,576 stacks and 64 MiB of components plus tooltip
+/// payload, spent on the first stack of every slot first, then tab and well
+/// icons, then alternatives in recipe order, then tooltip lines.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 #[derive(horizon_mod_api_macros::Wire)]
@@ -139,7 +145,7 @@ pub struct RecipeView {
     /// Generic extra output wells, at most `RecipeView::MAX_WELLS` (8).
     #[wire(since = 3, absent = Vec::new())]
     pub extra_outputs: Vec<RecipeWell>,
-    /// A short line under the recipe (a cooking time), or "".
+    /// A short line under the recipe (a cooking time), cut to 1024 bytes, or "".
     pub note: String,
     /// The action button beside it (a viewer's "+"), heard as
     /// `PanelEvent::Action`: none, enabled (`Some(true)`) or shown greyed.

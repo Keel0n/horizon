@@ -106,8 +106,7 @@ class DeriveTest(unittest.TestCase):
         self.assertNotIn('level', header['sources'])
 
     def write(self, rows):
-        folder = tempfile.mkdtemp()
-        path = Path(folder) / 'dump.jsonl'
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'dump.jsonl'
         path.write_text(''.join(json.dumps(r) + '\n' for r in rows))
         return path
 
@@ -135,7 +134,7 @@ class DivergenceTest(unittest.TestCase):
 
 class CheckTest(unittest.TestCase):
     def tape_and_dump(self, horizon_rows):
-        folder = Path(tempfile.mkdtemp())
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         tape_path = folder / 'tape.jsonl'
         rng_tape.write_tape(rng_tape.derive(self.write(vanilla_rows()), 10, 100), tape_path)
         return tape_path, self.write(horizon_rows)
@@ -171,7 +170,7 @@ class CheckTest(unittest.TestCase):
         ]
         horizon = copy.deepcopy(vanilla)
         horizon[2]['level_random'] = None
-        folder = Path(tempfile.mkdtemp())
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         tape_path = folder / 'tape.jsonl'
         rng_tape.write_tape(rng_tape.derive(self.write(vanilla), 10, 100), tape_path)
         clean, first, counts = rng_tape.check_tape(tape_path, self.write(horizon), 10)
@@ -189,7 +188,7 @@ class CheckTest(unittest.TestCase):
         ]
         horizon = copy.deepcopy(vanilla)
         horizon[1] = row(11, advance(scrambled(42), 3), scrambled(9))
-        folder = Path(tempfile.mkdtemp())
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         tape_path = folder / 'tape.jsonl'
         rng_tape.write_tape(rng_tape.derive(self.write(vanilla), 10, 100), tape_path)
         clean, first, counts = rng_tape.check_tape(tape_path, self.write(horizon), 10)
@@ -208,7 +207,7 @@ class CheckTest(unittest.TestCase):
         self.assertEqual(counts, (0, 2))
 
     def write(self, rows):
-        folder = Path(tempfile.mkdtemp())
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         path = folder / 'dump.jsonl'
         path.write_text(''.join(json.dumps(r) + '\n' for r in rows))
         return path

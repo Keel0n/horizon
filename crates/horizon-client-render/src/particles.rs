@@ -1599,6 +1599,15 @@ impl ParticleEngine {
     }
     /// `ParticleEngine.clearParticles`, for the groups this engine holds: the live
     /// particles, firework starters, elder guardians, queued particles and tracking emitters.
+    /// Gives back the room a burst of particles left ([`horizon_core::room`]).
+    pub fn trim(&mut self) {
+        let live = self.particles.len();
+        horizon_core::room::vec(&mut self.particles, live);
+        for group in &mut self.groups {
+            let live = group.particles.len();
+            horizon_core::room::vec(&mut group.particles, live);
+        }
+    }
     pub fn clear(&mut self) {
         self.emitters.clear();
         self.particles.clear();

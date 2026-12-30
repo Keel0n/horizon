@@ -66,11 +66,9 @@ impl Renderer {
         }
     }
 
-    /// Writes the marker of this window's graphics device loss at `marker`
-    /// (`gfx::safe_start::MARKER`); offscreen, nothing. True when it was written.
-    pub fn mark_device_lost(&self, marker: &std::path::Path) -> bool {
-        super::safe_start::loss_text(self.hdr_driver.as_deref(), self.hdr.is_some())
-            .is_some_and(|text| std::fs::write(marker, text).is_ok())
+    /// Record the loss of this window's device, including its current HDR state.
+    pub fn mark_device_lost(&self, marker: &std::path::Path, proof: &mut super::safe_start::Proof) {
+        proof.record(marker, self.hdr_driver.as_deref(), self.hdr.is_some());
     }
 
     /// The graphics driver this window's HDR output starts on (`output::window_driver`);

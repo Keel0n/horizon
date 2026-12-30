@@ -1,5 +1,9 @@
 use super::*;
 
+fn edited(chunks: &[StoredEdit]) -> Vec<(Vec<Tag>, Vec<Tag>)> {
+    edited_with(chunks, &added_uuids(chunks))
+}
+
 fn item(id: &str, count: i32, more: Vec<(&str, Tag)>) -> Tag {
     let mut fields = vec![("id", Tag::String(id.into())), ("count", Tag::Int(count))];
     fields.extend(more);
@@ -101,6 +105,10 @@ fn sorted(mut entities: Vec<Tag>) -> Vec<Tag> {
 
 fn queue_job(save: &SaveDir, entities: HashMap<Key, EntityEdit>, apart: bool) {
     let edits = save.register_edits(&entities);
+    submit_job(save, entities, apart, edits);
+}
+
+fn submit_job(save: &SaveDir, entities: HashMap<Key, EntityEdit>, apart: bool, edits: Registered) {
     let mut write = save.nothing_to_write(None).unwrap();
     let job = Together {
         entities,
@@ -112,11 +120,210 @@ fn queue_job(save: &SaveDir, entities: HashMap<Key, EntityEdit>, apart: bool) {
     save.submit(write).unwrap();
 }
 
+#[test]
+fn a_released_anonymous_passenger_keeps_its_order_on_pending_and_disk_reads() {
+    use horizon_core::nbt::WriteOrder;
+
+    let (source, _) = nbt::parse_saved_snbt(
+        "{Entities:[{id:'minecraft:minecart',UUID:[I;0,0,0,1],Passengers:[{id:'minecraft:pig',data:{q:1,a:2}}]},{id:'minecraft:armor_stand',data:{a:2,q:1}}]}",
+    ).unwrap();
+    let data = EntityData::capture(source.value(), source.order());
+    let stored = record_entities(source.value()).unwrap();
+    let edit = EntityEdit {
+        remove: HashSet::from([uuid(1)]),
+        ..Default::default()
+    };
+    let check = |trees: &[Tag], data: EntityData| {
+        assert_eq!(trees.len(), 2);
+        let mut cursor = 0;
+        for (tree, (kind, first)) in trees
+            .iter()
+            .zip([("minecraft:armor_stand", "a"), ("minecraft:pig", "q")])
+        {
+            assert_eq!(crate::entity_nbt::kind(tree).as_deref(), Some(kind));
+            let payload = data
+                .for_pending(tree, &mut cursor)
+                .take_anonymous(tree)
+                .unwrap();
+            let Tag::Compound(fields) = payload.value() else {
+                unreachable!()
+            };
+            assert_eq!(
+                payload.order().entries(fields)[0].0.to_string_lossy(),
+                first
+            );
+        }
+    };
+    // Removing the cart frees the pig after the stand, reversing the
+    // custom-data traversal despite both payloads having equal values.
+    let (trees, pending) = with_edits(
+        stored.clone(),
+        data.clone(),
+        vec![(Arc::new(edit.clone()), EntityData::default())],
+    );
+    check(&trees, pending);
+
+    let dir = tempfile::tempdir().unwrap();
+    let open = || SaveDir::new(dir.path().into(), LevelShape::OVERWORLD);
+    let save = open();
+    let mut snapshot = EntitySnapshot::default();
+    snapshot.keep((0, 0), data);
+    save.save_entity_snapshot(
+        vec![((0, 0), stored)],
+        HashMap::new(),
+        true,
+        None,
+        None,
+        &snapshot,
+    )
+    .unwrap();
+    queue_job(&save, HashMap::from([((0, 0), edit)]), false);
+    save.flush().unwrap();
+    let mut chunk = Chunk::empty(0, 0);
+    open().read_chunk_entities(&mut chunk);
+    let orders = chunk.take_entity_data();
+    check(&chunk.entities, orders);
+}
+
+/// Hold the result until the writer has finished. Neither the pending record nor
+/// the edit is visible at either end of the read.
+fn overtaken_read(fail: bool, edit: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let level = dir.path().join("level");
+    let save = SaveDir::new(level.clone(), crate::save::LevelShape::OVERWORLD);
+    let key = (31, 0);
+    let mut write = Some(if edit {
+        let entities = HashMap::from([(
+            key,
+            EntityEdit {
+                add: vec![cart(1, 4)],
+                ..Default::default()
+            },
+        )]);
+        Some((save.register_edits(&entities), entities))
+    } else {
+        None
+    });
+    let loaded = save.load_entities_from(key.0, key.1, None, |_| {
+        let read = save
+            .try_read_record("entities", key.0, key.1)
+            .map_err(|_| ());
+        let Some(job) = write.take() else { return read };
+        if let Some((registered, entities)) = job {
+            submit_job(&save, entities, false, registered);
+        } else {
+            save.save_entities(vec![(key, vec![cart(1, 4)])]).unwrap();
+        }
+        save.flush().unwrap();
+        if fail { Err(()) } else { read }
+    });
+    let reopen = || SaveDir::new(level.clone(), crate::save::LevelShape::OVERWORLD);
+    assert_eq!(reopen().load_entities(31, 0), [cart(1, 4)]);
+    save.save_entities(vec![(key, vec![])]).unwrap();
+    assert!(reopen().try_load_entities(31, 0).unwrap().is_empty());
+    assert_eq!(loaded.unwrap().0, [cart(1, 4)]);
+}
+
+#[test]
+fn empty_read_overtaken_by_a_whole_record() {
+    overtaken_read(false, false);
+}
+
+#[test]
+fn failed_read_overtaken_by_a_whole_record() {
+    overtaken_read(true, false);
+}
+
+#[test]
+fn failed_read_overtaken_by_an_edit_accepted_after_registration() {
+    overtaken_read(true, true);
+}
+
+#[test]
+fn older_delete_cannot_hide_a_newer_whole_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let level = dir.path().join("level");
+    let save = SaveDir::new(level.clone(), crate::save::LevelShape::OVERWORLD);
+    let key = (31, 0);
+    save.save_entities(vec![(key, vec![cart(1, 5)])]).unwrap();
+    let (tell, started) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    let wait = Mutex::new(wait);
+    faults::set(
+        &level,
+        Some(Arc::new(move |_, kind, _| {
+            if kind == "entities" {
+                tell.send(()).unwrap();
+                wait.lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap();
+            }
+            false
+        })),
+    );
+    let remove = EntityEdit {
+        remove: HashSet::from([uuid(1)]),
+        add: Vec::new(),
+    };
+    queue_job(&save, HashMap::from([(key, remove)]), false);
+    started.recv_timeout(Duration::from_secs(10)).unwrap();
+    faults::set(&level, None);
+    save.save_entities_later(vec![(key, vec![cart(1, 4)])])
+        .unwrap();
+    release.send(()).unwrap();
+    save.flush().unwrap();
+    let reopen = || SaveDir::new(level.clone(), crate::save::LevelShape::OVERWORLD);
+    assert_eq!(reopen().load_entities(31, 0), [cart(1, 4)]);
+    save.save_entities(vec![(key, vec![])]).unwrap();
+    assert!(reopen().try_load_entities(31, 0).unwrap().is_empty());
+}
+
 fn random(state: &mut u64, below: u64) -> u64 {
     *state = state
         .wrapping_mul(6364136223846793005)
         .wrapping_add(1442695040888963407);
     (*state >> 33) % below
+}
+
+/// A cart that moved is in its new record already when an edit writes it there again, unchanged. Its old record, still
+/// waiting to lose it, doesn't get it back for good.
+#[test]
+fn a_moved_entity_that_is_on_the_disk_already_leaves_its_old_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let level = dir.path().join("level");
+    let save = SaveDir::new(level.clone(), crate::save::LevelShape::OVERWORLD);
+    let on_disk = |key: Key| {
+        SaveDir::new(level.clone(), crate::save::LevelShape::OVERWORLD).load_entities(key.0, key.1)
+    };
+    let (from, to) = ((31, 0), (32, 0));
+    save.save_entities(vec![(from, vec![cart(1, 5)])]).unwrap();
+    let refuse: faults::Fault = Arc::new(|_, kind, file| kind == "entities" && file == (1, 0));
+    faults::set(&level, Some(refuse));
+    let leaves = EntityEdit {
+        remove: HashSet::from([uuid(1)]),
+        add: vec![],
+    };
+    let comes = EntityEdit {
+        remove: HashSet::new(),
+        add: vec![cart(1, 5)],
+    };
+    let moves = HashMap::from([(from, leaves), (to, comes.clone())]);
+    queue_job(&save, moves, true);
+    save.flush().unwrap();
+    assert_eq!(
+        on_disk(from),
+        [cart(1, 5)],
+        "kept while its new record is refused"
+    );
+    faults::set(&level, None);
+    save.save_entities(vec![(to, vec![cart(1, 5)])]).unwrap();
+    assert!(save.owes_records(), "the old record still waits");
+    queue_job(&save, HashMap::from([(to, comes)]), true);
+    save.flush().unwrap();
+    assert!(!save.owes_records());
+    assert!(on_disk(from).is_empty());
+    assert_eq!(on_disk(to), [cart(1, 5)]);
 }
 
 /// Edits and whole records of the same chunks in any order, on a disk that is slow and refuses writes: a record that is
@@ -519,4 +726,146 @@ fn a_close_does_not_write_what_was_refused_past_an_edit_on_its_way() {
     faults::set(&level, None);
     let disk = SaveDir::new(level, crate::save::LevelShape::OVERWORLD);
     assert!(disk.load_entities(0, 0).is_empty());
+}
+
+/// The record that an edit writes says that its mobs saved their effects' modifiers, so
+/// those that an earlier build wrote into it are marked one by one.
+#[test]
+fn an_edit_marks_the_effects_that_an_earlier_build_left_in_the_record() {
+    let tmp = tempfile::tempdir().unwrap();
+    let save = SaveDir::new(tmp.path().to_path_buf(), LevelShape::OVERWORLD);
+    let pig = |marked: bool| {
+        let mut fields = vec![
+            ("id", Tag::String("minecraft:pig".into())),
+            ("UUID", Tag::IntArray(vec![0, 0, 0, 1])),
+            ("active_effects", Tag::List(vec![])),
+        ];
+        if marked {
+            let mark = crate::entity_nbt::EFFECTS_WITHOUT_MODIFIERS;
+            fields.push((mark, Tag::Byte(1)));
+        }
+        Tag::compound(fields)
+    };
+    let mut old = entity_record((0, 0), vec![pig(false)]);
+    let Tag::Compound(root) = &mut old.tag else {
+        unreachable!();
+    };
+    root.remove(&EFFECT_MODIFIERS_SAVED.into()).unwrap();
+    save.write_records_fenced(
+        "entities",
+        vec![((0, 0), Some(old))],
+        writes::Wait::All,
+        None,
+    )
+    .unwrap();
+    let edit = EntityEdit {
+        remove: HashSet::new(),
+        add: vec![cart(2, 5)],
+    };
+    queue_job(&save, HashMap::from([((0, 0), edit)]), false);
+    save.flush().unwrap();
+    let record = save.read_record("entities", 0, 0).unwrap();
+    assert_eq!(record.tag.get(EFFECT_MODIFIERS_SAVED), Some(&Tag::Byte(1)));
+    assert_eq!(
+        sorted(save.load_entities(0, 0)),
+        vec![pig(true), cart(2, 5)]
+    );
+}
+
+#[test]
+fn a_whole_record_cannot_pass_an_edit_waiting_for_submission() {
+    let dir = tempfile::tempdir().unwrap();
+    let level = dir.path().join("level");
+    let save = SaveDir::new(level.clone(), crate::save::LevelShape::OVERWORLD);
+    let (a, b) = ((31, 0), (32, 0));
+    save.save_entities(vec![(a, vec![cart(1, 5)])]).unwrap();
+    let entities = HashMap::from([
+        (
+            a,
+            EntityEdit {
+                remove: HashSet::from([uuid(1)]),
+                ..Default::default()
+            },
+        ),
+        (
+            b,
+            EntityEdit {
+                add: vec![cart(1, 5)],
+                ..Default::default()
+            },
+        ),
+    ]);
+    // Pause the move between registration and submission. A later snapshot
+    // of the destination must replace it, even if the cart has moved again.
+    let turn = save.together.lock().unwrap();
+    let registered = save.register_edits(&entities);
+    let (tell, ready) = mpsc::channel();
+    let waiting = tell.clone();
+    faults::set(
+        &level,
+        Some(Arc::new(move |_, kind, _| {
+            if kind == "waiting for entity submission" {
+                waiting.send(()).unwrap();
+            }
+            false
+        })),
+    );
+    std::thread::scope(|scope| {
+        let save = &save;
+        scope.spawn(move || {
+            save.save_entities(vec![(b, vec![cart(2, 4)])]).unwrap();
+            let _ = tell.send(());
+        });
+        ready.recv_timeout(Duration::from_secs(10)).unwrap();
+        faults::set(&level, None);
+        submit_job(save, entities, false, registered);
+        drop(turn);
+    });
+    save.flush().unwrap();
+    let disk = SaveDir::new(level, crate::save::LevelShape::OVERWORLD);
+    assert!(disk.try_load_entities(a.0, a.1).unwrap().is_empty());
+    assert_eq!(disk.load_entities(b.0, b.1), [cart(2, 4)]);
+}
+
+/// A mod's entity, whose mob riders have a list of their own.
+fn robot(id: i32, riders: Vec<Tag>, mobs: Vec<Tag>) -> Tag {
+    let mut robot = entity(id, "robot", vec![], riders);
+    if let Tag::Compound(fields) = &mut robot {
+        fields.insert("id".into(), Tag::String("mymod:robot".into()));
+        if !mobs.is_empty() {
+            fields.insert("HorizonMobPassengers".into(), Tag::List(mobs));
+        }
+    }
+    robot
+}
+
+#[test]
+fn riders_of_a_mods_entity_stay_in_the_list_they_were_in() {
+    let mob = |id, riders| entity(id, "mob", vec![], riders);
+    let inner = |mobs| robot(2, vec![mob(7, vec![])], mobs);
+    let tree = robot(
+        1,
+        vec![inner(vec![mob(3, vec![]), mob(4, vec![])])],
+        vec![mob(5, vec![mob(6, vec![])]), mob(8, vec![])],
+    );
+    // Only a mod's entity has that list: elsewhere the key is data nobody reads.
+    let mut cart = mob(9, vec![]);
+    if let Tag::Compound(fields) = &mut cart {
+        let other = Tag::List(vec![mob(3, vec![])]);
+        fields.insert("HorizonMobPassengers".into(), other);
+    }
+    let mut ids = HashSet::new();
+    tree_uuids(&tree, &mut ids);
+    assert_eq!(ids, (1..=8).map(uuid).collect());
+    let mut ids = HashSet::new();
+    tree_uuids(&cart, &mut ids);
+    assert_eq!(ids, HashSet::from([uuid(9)]));
+    let edit = EntityEdit {
+        remove: HashSet::from([uuid(3), uuid(5)]),
+        add: vec![],
+    };
+    let stored = vec![tree, cart.clone()];
+    let (_, full) = edited(&[StoredEdit { stored, edit }]).remove(0);
+    let left = robot(1, vec![inner(vec![mob(4, vec![])])], vec![mob(8, vec![])]);
+    assert_eq!(full, [left, cart, mob(6, vec![])]);
 }

@@ -1,5 +1,9 @@
 use crate::support::common::f64_bits;
-use horizon_world::damage_source::{Catalog, EntityKind, SourceWorld};
+use horizon_core::random::LegacyRandom;
+use horizon_world::{
+    damage_source::{Catalog, EntityKind, SourceWorld},
+    loot::{EntityLootParams, LootDamage, LootData, LootEntity, PackOverlay},
+};
 use serde_json::Value;
 use std::{
     fs,
@@ -79,6 +83,58 @@ impl SourceWorld for World<'_> {
         Ok(self.state()["creative"][id].as_bool().unwrap())
     }
 }
+fn loot_predicates(dir: &Path, out: &mut dyn Write) -> Result<(), Box<dyn std::error::Error>> {
+    let root = dir.join("loot-fixture");
+    fs::create_dir_all(&root)?;
+    fs::write(root.join("items.json"), r#"{"minecraft:apple": {}}"#)?;
+    for (file, kind) in [
+        ("types.json", "damage_type"),
+        ("tags.json", "tags/damage_type"),
+    ] {
+        let entries: Value = serde_json::from_str(&fs::read_to_string(dir.join(file))?)?;
+        for (id, value) in entries.as_object().unwrap() {
+            let (namespace, name) = id.split_once(':').unwrap();
+            let path = root
+                .join("data")
+                .join(namespace)
+                .join(kind)
+                .join(format!("{name}.json"));
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(path, value.as_str().unwrap())?;
+        }
+    }
+    let fixtures: Vec<Value> =
+        serde_json::from_str(&fs::read_to_string(dir.join("loot_predicates.json"))?)?;
+    let tables = root.join("data/test/loot_table");
+    fs::create_dir_all(&tables)?;
+    for (i, f) in fixtures.iter().enumerate() {
+        let table = serde_json::json!({
+            "pools": [{"rolls": 1, "condition": [{
+                "type": "minecraft:damage_source_properties", "predicate": f["predicate"]
+            }], "entries": [{"type": "minecraft:item", "name": "minecraft:apple"}]}]
+        });
+        fs::write(tables.join(format!("damage_{i}.json")), table.to_string())?;
+    }
+    let defaults = horizon_world::item_defaults::read(&root)?;
+    let data = LootData::load(&root, &PackOverlay::NONE, &defaults)?;
+    for (i, f) in fixtures.iter().enumerate() {
+        let params = EntityLootParams {
+            this: LootEntity::new("minecraft:pig"),
+            damage: Some(LootDamage {
+                kind: f["damage"].as_str().unwrap().into(),
+                source: None,
+                direct: None,
+                is_direct: Some(true),
+            }),
+            ..Default::default()
+        };
+        let mut random = LegacyRandom::new(7);
+        let dropped = data.roll_entity(&format!("test:damage_{i}"), &mut random, &params);
+        writeln!(out, "loot {i} {}", !dropped.is_empty())?;
+    }
+    Ok(())
+}
+
 pub fn main() -> Result<(), Box<dyn std::error::Error>> {
     let arg = crate::args().nth(1).unwrap();
     let dir = Path::new(&arg);
@@ -160,5 +216,6 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
         )?;
         writeln!(w.out, "queries {} {}", w.calls, w.changed)?;
     }
+    loot_predicates(dir, &mut out)?;
     Ok(())
 }

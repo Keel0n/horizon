@@ -408,9 +408,19 @@ pub(super) fn run_loading(
         &progress,
     )?;
     let menu = startup_menu::StartupMenu::new(&options, pack_error.as_deref())?;
+    if let (Some(address), Some(auth)) = (&options.server, horizon_client::auth::current()) {
+        let (root, code) = (options.resources.clone(), settings.language.clone());
+        horizon_client::net::early_login::start(address, auth, move || {
+            let source = horizon_assets::resource_source::ResourceSource::directory(root);
+            horizon_client::lang::Language::load(&[&source], &code)
+                .map()
+                .clone()
+        });
+    }
     let loading = Loading {
         window: None,
         renderer: None,
+        world_renderer_time: None,
         boot: horizon_client::hud::HudAtlas::boot(),
         gui: None,
         settings,
@@ -432,6 +442,8 @@ pub(super) fn run_loading(
         menu,
         device_recoveries: 0,
         error: None,
+        #[cfg(target_os = "ios")]
+        error_logged: false,
     };
     // As in `run_event_loop`, which only automated runs go through: before AppKit's loop runs.
     #[cfg(target_os = "macos")]

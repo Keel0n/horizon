@@ -285,13 +285,14 @@ impl Game<'_> {
         }
     }
     /// The server's open menu is the inventory or a chest-like container
-    /// (chests, barrels, ender chests: `generic_9xN`; shulker boxes).
+    /// (chests, barrels, ender chests: `generic_9xN`; a chest on a jukebox;
+    /// shulker boxes).
     pub(super) fn remote_storage_open_body(&self) -> bool {
         match self.remote.as_ref().and_then(|r| r.menu.as_ref()) {
             None => true,
             Some((_, name)) => {
                 name == "inventory"
-                    || name.starts_with("minecraft:generic_9x")
+                    || horizon_client::containers::chest_menu_rows(name).is_some()
                     || name == "minecraft:shulker_box"
             }
         }
@@ -749,7 +750,9 @@ impl Game<'_> {
             return;
         }
         let mod_type = horizon_client::containers::mod_menu_type(&menu);
+        let chest_rows = horizon_client::containers::chest_menu_rows(&menu);
         let entity = match menu.as_str() {
+            _ if let Some(rows) = chest_rows => Some(BlockEntity::Chest(vec![None; rows * 9])),
             "minecraft:crafting" => None,
             "minecraft:furnace" | "minecraft:blast_furnace" | "minecraft:smoker" => {
                 let kind = match menu.as_str() {
@@ -778,13 +781,7 @@ impl Game<'_> {
             "minecraft:generic_3x3" => Some(BlockEntity::Chest(vec![None; 9])),
             // CrafterMenu: the disabled slots and triggered come in ContainerSetData.
             "minecraft:crafter_3x3" => Some(BlockEntity::Crafter(Default::default())),
-            m if m.starts_with("minecraft:generic_9x") || m == "minecraft:shulker_box" => {
-                let rows = m
-                    .strip_prefix("minecraft:generic_9x")
-                    .and_then(|r| r.parse::<usize>().ok())
-                    .unwrap_or(3);
-                Some(BlockEntity::Chest(vec![None; rows * 9]))
-            }
+            "minecraft:shulker_box" => Some(BlockEntity::Chest(vec![None; 27])),
             // A content mod's menu type: its container's slots, which its
             // mod's screen places.
             _ if mod_type.is_some() => Some(BlockEntity::Mod(Box::new(

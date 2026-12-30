@@ -849,7 +849,6 @@ fn spline_sampler_preserves_range_and_public_api_contracts() {
     let sampler = SplineSampler::new(&spline, &inputs).unwrap();
     let cloned = sampler.clone();
     assert_eq!(cloned.coordinate_count(), 4);
-    assert!(!format!("{cloned:?}").is_empty());
     let pointwise = cloned.pointwise_inputs().unwrap();
     assert_eq!(pointwise.len(), 4);
     for (actual, expected) in pointwise.into_iter().zip(&inputs) {

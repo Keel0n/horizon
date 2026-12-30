@@ -25,6 +25,13 @@ that finds the port takes the session.
 
 ## How it works
 
+**Before sharing**, the screen has two of the world options screen's settings: the default game mode, which
+friends play in, and whether they may use commands (where the world allows commands). The world takes them before
+anyone can join; while it doesn't answer, it isn't shared. The code is copied as soon as it is ready, the relay's
+answer included. While sharing, **Kick** sends a player away and **New Code** replaces the code: the old one, and the
+relay's short code, open nothing any more, not even for someone halfway through joining, and friends already in play
+on.
+
 **Hosting.** The pause menu's Friends button (vanilla's icon, beside Player Reporting) opens **Play
 with Friends** (`game/network/friends/screen.rs`); its **Start Sharing** opens the world to LAN if it isn't (Open to
 LAN's defaults), then the host's game, on its own:
@@ -78,10 +85,11 @@ reach the host, its **Troubleshooting...** button (beside Done) opens this secti
 
 | What the game found | What the host reads |
 | --- | --- |
-| The router opened the port | "Friends anywhere can join: your router opened the port with UPnP (203.0.113.5:25580)." |
-| This computer has a public address | "Friends anywhere can join … (TCP port 25580 must not be blocked by a firewall)." |
-| No router answered | "Friends on your network or VPN can join. For friends on the internet: turn on UPnP on your router, or forward TCP port 25580 to 192.168.1.20, or use a relay, or a VPN such as Tailscale or ZeroTier (the code already holds your VPN address)." |
-| The router is behind another NAT (the router's public side is a private or `100.64/10` address, or STUN sees another address) | "… your router is itself behind another NAT (your provider's carrier-grade NAT, CGNAT, or a second router), so opening its port isn't enough. Use a relay or a VPN such as Tailscale or ZeroTier." |
+| The router opened the port, this computer has a public address, or a relay gave a short code | Green: "Friends anywhere can join". For a public address, also to let TCP port 25580 through the computer's firewall |
+| No router answered | Orange: "Only friends on your network or VPN can join", and to turn on UPnP on the router or forward TCP port 25580 to this computer, with its address when it has a single private one. A relay or a VPN such as Tailscale or ZeroTier works too (the code already holds the VPN address) |
+| The router is behind another NAT (the router's public side is a private or `100.64/10` address, or STUN sees another address) | Orange: the same, and that opening a port isn't enough (the provider's carrier-grade NAT, CGNAT, or a second router): Tailscale, ZeroTier or a relay |
+
+`horizon-ctl friends status` gives the same in one English sentence, with the address and how the port was opened.
 
 The code always holds the public address on the direct port when STUN found it, so **forwarding the
 port by hand** works without a new code. A guest that can't reach any endpoint is told: "Couldn't reach
@@ -97,6 +105,11 @@ key confirmation first. A wrong code, a changed byte, a replayed or reordered fr
 The same exchange runs over relayed sessions, where it matters most: the relay gets nothing to test
 guesses against offline. Online guesses on the direct port face the 80-bit secret; at most 8 openings
 run at once there, and each must finish within 10 seconds however slowly its bytes come.
+
+A code is another player's text, so it can't aim a guest's game at the guest's own computer: loopback,
+link-local, unspecified and multicast addresses are never dialled, from a code's endpoints, from the relay
+it names or from the candidates the other end sends. LAN and VPN addresses are. The relay in the player's own
+settings may still be on their computer.
 
 ## Privacy: who sees what
 

@@ -1,6 +1,7 @@
 /// `OminousItemSpawner.spawnItem`: `TridentItem` is a `ProjectileItem`, so a
 /// trident is shot straight down as a `ThrownTrident` (one item, pickup
-/// allowed, the spawner its owner), not dropped as an item.
+/// disallowed by `AbstractArrow.setOwner`, the spawner its owner), not
+/// dropped as an item.
 #[test]
 #[ignore = "daily"]
 fn a_spawners_trident_is_thrown_down_not_dropped() {
@@ -28,7 +29,7 @@ fn a_spawners_trident_is_thrown_down_not_dropped() {
         let t = &game.tridents[0];
         assert_eq!(&*t.stack.item, "minecraft:trident");
         assert_eq!(t.stack.count, 1);
-        assert_eq!(t.pickup, horizon_client::arrows::Pickup::Allowed);
+        assert_eq!(t.pickup, horizon_client::arrows::Pickup::Disallowed);
         assert_eq!(t.owner_uuid, Some(spawner));
         assert_eq!([t.position.x, t.position.y, t.position.z], [0.5, 80.0, 0.5]);
         // Power 1.1 down, spread by uncertainty 6 (each axis at most

@@ -21,6 +21,10 @@ The opening, then Play ([clip](docs/opening.webm)):
   game. Nothing signed that program, so the launcher asks first and imports it only if you trust it
   (so does dropping one on the window). Imported builds are listed apart as unsigned, and no update
   replaces them.
+
+  **Joining a 26.3 server?** The **Outdated · Unsupported** label in **Installation** refers to the
+  old client build. Launch 26.4.1 and join from **Multiplayer**. Horizon has
+  [built-in support for older servers](../docs/native-client.md#older-servers).
 - **Move data to another drive**: Settings → About → Data folder → Move… copies the launcher's
   installations, downloads and account files, the game's worlds and instances, and managed native
   build data to an empty folder. Close games and servers and wait for active jobs first. The launcher
@@ -58,12 +62,10 @@ The opening, then Play ([clip](docs/opening.webm)):
   starts the game. With no install on the computer the Play page offers the download alone and the
   Minecraft folder row says none is needed. Without an owner,
   the Play page asks to sign in first. `horizon-launcher prepare --download`.
-- **Mods**: tabs for Mods, Modpacks, Resource packs, Shader packs and Data packs. Mods, Modpacks,
-  Resource packs and Data packs (into the world picked there) search Horizon's own registry, with
-  its categories as filters, or Modrinth (CurseForge support is coming soon); Shader packs search
-  the registry. A Java
-  instance's files come from Modrinth for its version and loader; on a Horizon instance, Modrinth's
-  Java mods are listed too, each marked Works, Partly or Doesn't run in Horizon. Install puts a file in
+- **Mods**: tabs for Mods, Modpacks, Resource packs, Shader packs and Data packs search Horizon's
+  registry and Modrinth, depending on the tab and selected instance
+  ([source matrix](../docs/mod-browser.md#the-mods-page)). Java instances search Modrinth for mods
+  and resource packs for their version and loader. Install puts a file in
   the game folder only after its SHA-512 matches, and a
   modpack goes to the Modpacks page; installed packs show their source and checksum, with Update,
   **Update all** and Remove ([docs/mod-browser.md](../docs/mod-browser.md)).
@@ -74,7 +76,7 @@ The opening, then Play ([clip](docs/opening.webm)):
   gets the jars of what this computer can port today (content mods with data and assets only)
   the player's own way: copied from a folder they have, or downloaded from the pack's own links
   or the same file on Modrinth's CDN, hash checked; files only CurseForge has come from your
-  installed instance (CurseForge downloads are coming soon). It carries them over for the selected version, and
+  installed instance; downloads from CurseForge are unavailable. It carries them over for the selected version, and
   **Play** starts the game as the pack's own profile (`ports/<pack>/home/` in the game's home:
   its own saves and options) with those mods. Nothing is uploaded or shared: mod jars and ports
   stay on this computer.
@@ -102,7 +104,8 @@ The opening, then Play ([clip](docs/opening.webm)):
   installed and signed in (with Install, Sign in and Check again; signing in is always yours, in
   Tailscale's own app or page), shows this computer's Tailscale name and address with **Copy**,
   and invites a friend to this one computer: in the admin console, or here with an access token
-  you make there (kept in the system keychain), which also lists invitations with Withdraw /
+  you make there. Horizon saves the token in its encrypted secrets file on macOS and uses the
+  system keychain elsewhere. The panel also lists invitations with Withdraw /
   Stop sharing and offers **Limit them to Minecraft**: when your tailnet has Tailscale's default
   access controls, one click changes them so friends you share with reach only the server's
   port (Remove the limit undoes it); custom access controls are never rewritten, the page gives
@@ -134,10 +137,10 @@ The opening, then Play ([clip](docs/opening.webm)):
   Open folder. The Instance row shows its play time and when it was last played: every run started
   from the window or `horizon-launcher play` adds to it (`instance list` shows it too). Once
   others were played too, Home and `instance list` add the time across all instances, which keeps
-  that of deleted ones. Each
-  instance plays the launcher's version, which follows updates, unless the Play page's version
-  picker keeps it on another installed one (to keep an old world on the version it was made
-  with); picking the version marked "auto-update" lets it follow again.
+  that of deleted ones. A Horizon instance on **Latest** follows the newest installed Nightly.
+  Pick a specific build in **Installation** to keep an instance and its worlds on that version.
+  Choose **Latest** again to resume updates. `horizon-launcher instance list` shows which build
+  each instance follows or keeps.
 - **Export**: Home's Instance row has **Export…**: the selected instance (or a port) as a `.mrpack`
   (Modrinth's modpack format: resource packs the browser installed from Modrinth are listed by
   their download, the rest is in `overrides/`) or a `.zip` of the game folder's layout, with the
@@ -184,20 +187,32 @@ The opening, then Play ([clip](docs/opening.webm)):
   (`horizon_launcher::shortcut`). **Remove shortcut** moves it to the trash; it is found by the
   instance id inside it, so a rename doesn't lose it. `horizon-launcher instance shortcut
   [instance] [--remove]`; `HORIZON_LAUNCHER_DESKTOP` points it at another folder.
+- **Steam shortcuts on Linux**. Edit an instance and choose **Add to Steam** for that
+  instance or for Horizon Launcher. In the blocky look, use the Instance row on Home.
+  The shortcut uses the selected [Microsoft account](../docs/microsoft-account.md).
+  On SteamOS with one Steam account, Horizon asks the running client to import new
+  shortcuts through the same desktop action as Dolphin. Check the library to confirm.
+  For other native Linux installations, multiple profiles, or any change to an existing
+  shortcut, exit Steam in Desktop Mode first. Pick the Steam account number if asked.
+  Open Steam again after editing. Leave compatibility tools off.
+  **Add to Steam** again updates a renamed instance. **Remove from Steam** removes its
+  entry. Remove shortcuts before deleting an instance. You can also remove them in Steam.
+  A shortcut uses the exact instance folder ID. A new instance reusing that ID can take
+  its place. Keep the launcher at the same path through updates.
+  Offline edits preserve the Steam app ID, artwork references and other fields. They save
+  a private `shortcuts.horizon-*.bak` beside each existing `shortcuts.vdf` before replacing
+  it. Don't start Steam or run another shortcut editor during the change. To restore,
+  exit Steam and copy the matching backup over `shortcuts.vdf`.
 - **Accounts and quick switch**: the top bar's account chip opens a menu of the signed-in
   Microsoft accounts. Picking one plays as it from the next Play; that account must own the game
   ([Microsoft accounts](#microsoft-accounts)). There are no offline names: the project decided
   that Horizon plays only with a Microsoft account that owns Minecraft: Java Edition. The
   Console's Share log takes the account names out of the log. `horizon-launcher account select
   <name>`.
-- **Accent and Home background**: on top of Dark, Light or System, Settings > Launcher picks an
-  accent (Horizon's violet, blue, teal, green, amber, red or pink, any hue, or any colour typed as
-  hex in the dark look) and a picture of the player's own behind Home (PNG, JPEG or WebP, cropped
-  to fill; **Landscape** brings Horizon's back). The dark look wears the colour as is, as the
-  mockup does; in the light look an accent turns the violet tokens to its hue, then darkens or
-  lightens them just enough to keep white on the Play button at 4.5:1 and the accent at 3:1 on
-  every background (a test holds every accent in both looks to it). The picture is copied into the
-  data folder. `horizon-launcher settings accent NAME|#rrggbb|DEGREES`,
+- **Appearance** in Settings lets you choose a theme and accent, adjust glass and blur, change
+  motion and effects, and set a picture behind Home. Each theme has its own look. The launcher
+  copies a custom background (PNG, JPEG or WebP) into its data folder. From the command line use
+  `horizon-launcher settings accent NAME|#rrggbb|DEGREES` or
   `settings background PATH|default`.
 - **Language**: 87 languages (English plus 86 translation tables in `launcher/lang/<code>.json`).
   The window follows the system's language unless the player picks one in Settings → Launcher
@@ -268,17 +283,13 @@ page `servers.json` (the list), `servers/<name>/` (the servers created there) an
   A changed choice reinstalls the selected version when automatic updates are on, and the game
   won't launch an installed build that conflicts with a manual choice. `horizon-launcher settings
   game-architecture auto|x64|arm64`.
-- **Updates**: Horizon ships only the Nightly (since 2026-10-28, [docs/release-flow.md](../docs/release-flow.md)). The
-  launcher installs the current one (the `nightly` pre-release, checksums signed for the Nightly
-  channel) as `nightly-<date>-<commit>` and selects it when the player was on a Nightly, on the
-  newest release or on nothing; a version picked by hand or pinned by an instance stays, and so
-  does an imported build. Older
-  Nightlies are removed once nothing plays them. Worlds are never touched: they live in the game's
-  folder, not in a version's. The last week's Nightlies (`nightly-<date>`), the `vX.Y.Z`
-  releases and the old Alpha pre-releases stay on the Versions page to install by hand, never as
-  an update. The "Nightly builds" setting and its `nightly` key are gone (an old key is ignored);
-  its "Nightly" instance stays and keeps following the Nightly. The `update_channel` and
-  `beta_builds` keys older launchers wrote are ignored and dropped on the next save.
+- **Updates**: Horizon ships only [Nightlies](../docs/release-flow.md#nightly-only). The launcher
+  checks the signed release list and installs the current Nightly as `nightly-<date>-<commit>`.
+  Existing pins and mod holds are kept. When upgrading from older instance settings or a single
+  global selection, the launcher pins the build an instance played if **Latest** would change it.
+  Cleanup protects pinned builds and leaves manually installed Nightlies alone. Worlds stay in
+  the game's folder. The Versions page still offers older Nightlies, `vX.Y.Z` releases and Alpha
+  pre-releases for manual installation.
 - **Game arguments**: extra arguments added to the game's command line (for example
   `--render-distance 16`), one line where quotes group a word with spaces. They are appended after the
   launcher's own arguments, kept as `game_args` in `settings.json`, and apply the next time the
@@ -337,8 +348,8 @@ macOS keeps its native traffic-light controls.
 
 ## Updates
 
-The launcher looks for a newer Nightly when it starts and every 30 minutes while it is open, and
-shows a small "available, Install" line on Play.
+The launcher checks for a newer Nightly at startup and every 30 minutes while open. Home offers
+the update for Horizon instances on **Latest**.
 
 Releases come from Horizon's signed releases list ([docs/security.md](../docs/security.md)). The launcher keeps
 the verified roles and lists in `dist/` in the data folder and asks for newer ones at most every 5 minutes, from
@@ -549,19 +560,31 @@ The window, the command line and the MCP server all call the same core, `src/bac
 The launcher starts the game only while a Microsoft account that owns Minecraft: Java Edition is
 signed in, as other launchers do: without one, Play (Home, instances, `horizon-launcher play`, the
 MCP's `play`) says "Sign in with a Microsoft account that owns Minecraft: Java Edition to play"
-and starts nothing. Settings → Accounts signs in: the launcher shows a code, you enter it at
-microsoft.com/link, and the launcher checks that the account owns the game. It asks again at every
+and starts nothing. In Settings → Accounts, enter the code at the link shown. **Open link** uses
+your usual browser. For a different account, choose **Open in private window**. If that's unavailable
+or doesn't work, copy or type the link in a private window, another browser or on another device
+and enter the same code. You don't need to sign out of your browser.
+The launcher checks that the account owns the game. It asks again at every
 Play, with the token renewal; with no network the last answer stands, and a "doesn't own" blocks
 at once. The account that plays must own the game itself, and it plays online-mode servers under
 your own name and skin, LAN and offline-mode servers too. The game binary started directly (`horizon-client`,
-`horizon-ctl launch`), the harnesses and the servers don't go through this check. Tokens live in the system keychain (Keychain,
-Credential Manager, or the Secret Service on Linux), never in a log or the command line;
-`accounts.json` in the data folder keeps only names and UUIDs. On Linux without a keychain they go
-to `account-secrets.json` in the data folder, encrypted and readable by you only, and back to the keychain once it
-answers; on macOS and Windows without one you stay signed in until the launcher closes. The
-Tailscale access token never goes to that file: without a keychain it lasts until the launcher
-closes. When the game starts, it gets the session in a private file it
-deletes as soon as it has read it. Sign out removes the tokens.
+`horizon-ctl launch`), the harnesses and the servers don't go through this check. The launcher keeps tokens
+out of logs, command lines and `accounts.json`. The game gets its session in a private file it
+deletes as soon as it has read it.
+
+- **Mac** — If your account used Keychain, choose **Sign in again** in Settings → Accounts once
+  for each account. Enter your Tailscale token again if you use it. Later updates keep both in
+  the encrypted `account-secrets.json` in the launcher data folder. It and `account-secrets.key`
+  have mode 0600. Programs running as you and anyone with a backup of both files can read the
+  credentials. Sign out removes the saved sign-in from the file. Horizon leaves old Keychain
+  entries untouched, so older versions may still have access.
+- **Windows** uses Credential Manager. **Linux and FreeBSD** use Secret Service. If it is
+  unavailable, Microsoft sign-ins stay in the encrypted file until the wallet answers again.
+  Without a keychain, Windows sign-ins and the Tailscale token on these systems last only
+  until the launcher closes.
+- **Linux** users can choose **Settings → Accounts → Save for Game Mode** to keep the selected
+  sign-in in the encrypted file until sign-out or **Use keyring**. Other apps running as you can
+  read it. See [Steam Deck Game Mode](../docs/microsoft-account.md#steam-deck-game-mode).
 
 Sign-in needs Horizon's own Azure app registration: its client ID is built in from
 `HORIZON_MSA_CLIENT_ID` (and `HORIZON_MSA_CLIENT_ID` at run time overrides it; empty = not

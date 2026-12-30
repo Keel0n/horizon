@@ -204,15 +204,13 @@ impl SpriteAnimation {
         if width == 0 || height == 0 || fw == 0 || fh == 0 {
             return &[];
         }
-        if fw == fh {
-            if width == fw && height == fh {
-                return source;
-            }
-            if width == height {
-                scratch.reserve(width as usize * height as usize * 4);
-                resample_into(source, fw, width, scratch);
-                return scratch;
-            }
+        if width == fw && height == fh {
+            return source;
+        }
+        if fw == fh && width == height {
+            scratch.reserve(width as usize * height as usize * 4);
+            resample_into(source, fw, width, scratch);
+            return scratch;
         }
         let side = u64::from(fw.max(fh));
         let pick = |i: u32, extent: u32, along: u32| {
@@ -230,6 +228,10 @@ impl SpriteAnimation {
             }
         }
         scratch
+    }
+    /// The frames' width and height when they are not square.
+    pub(crate) fn frame_shape(&self) -> Option<[u32; 2]> {
+        self.shape
     }
     pub fn pixels(&self, frame: usize) -> &[u8] {
         self.frames.pixels(frame)
@@ -919,26 +921,32 @@ impl Sprites {
     /// Load a sprite id or resource file only when its PNG fits the byte limit,
     /// including cached layers. The checked bytes are reused when decoding.
     pub fn try_insert_limited(&mut self, name: &str, max: u64) -> Result<u32> {
-        let bytes = self.limited_png(name, max)?;
+        let source = self.source.clone();
+        let bytes = Self::limited_png(&source, name, max)?;
         match self.layers.get(name) {
             Some(layer) => Ok(*layer),
             None => self.load(name, Some(&bytes)),
         }
     }
-    fn limited_png(&self, name: &str, max: u64) -> Result<Vec<u8>> {
+    fn limited_png<'a>(
+        source: &'a ResourceSource,
+        name: &str,
+        max: u64,
+    ) -> Result<std::borrow::Cow<'a, [u8]>> {
         let path = if name.contains(':') {
             crate::atlas_sources::texture_resource(name, "textures")
         } else {
             name.to_owned()
         };
-        Ok(self.source.read_limited(&path, max)?)
+        Ok(source.read_limited_cow(&path, max)?)
     }
     /// Like `insert`, but refuses unreadable or oversized PNG data before decoding.
     pub fn insert_limited(&mut self, name: &str, max: u64) -> Result<u32> {
         if self.dropped.contains(name) {
             return Ok(self.overflow_layer());
         }
-        let bytes = self.limited_png(name, max)?;
+        let source = self.source.clone();
+        let bytes = Self::limited_png(&source, name, max)?;
         if let Some(layer) = self.layers.get(name) {
             return Ok(*layer);
         }
@@ -1640,6 +1648,7 @@ impl Sprites {
         if self.full() {
             let layer = self.overflow_layer();
             self.layers.insert(name.to_owned(), layer);
+            self.dropped.insert(name.to_owned());
             return Ok(layer);
         }
         let clip = animation
@@ -2918,6 +2927,7 @@ mod tests {
 #[cfg(test)]
 mod png_size_tests {
     use crate::hud::{claimed_size_png, grey_png};
+    use horizon_assets::resource_source::Resource;
 
     /// A block texture whose header claims more pixels than a full atlas is refused from its
     /// header, as an undecodable one is, before memory for its pixels is reserved.
@@ -2945,7 +2955,7 @@ mod png_size_tests {
         let files = mcmeta.map(|text| {
             (
                 format!("{path}.mcmeta"),
-                horizon_assets::resource_source::Resource::bytes(text.as_bytes().to_vec()),
+                Resource::bytes(text.as_bytes().to_vec()),
             )
         });
         let source = super::ResourceSource::indexed(files.into_iter().collect());
@@ -3025,8 +3035,6 @@ mod png_size_tests {
 
     #[test]
     fn prefetch_accounts_for_split_scratch_before_decoding_an_animation() {
-        use horizon_assets::resource_source::Resource;
-
         let path = "assets/demo/textures/block/strip.png";
         let image = pattern(16, 32);
         let mut sprites = super::Sprites::new(super::ResourceSource::indexed(
@@ -3054,8 +3062,6 @@ mod png_size_tests {
 
     #[test]
     fn saturated_prefetch_keeps_insert_order_and_cannot_bypass_native_budget() {
-        use horizon_assets::resource_source::Resource;
-
         let mut files = std::collections::BTreeMap::new();
         let ids = [
             "demo:block/a",
@@ -3175,7 +3181,7 @@ mod png_size_tests {
             if let Some(text) = mcmeta {
                 files.push((
                     format!("{path}.mcmeta"),
-                    horizon_assets::resource_source::Resource::bytes(text.as_bytes().to_vec()),
+                    Resource::bytes(text.as_bytes().to_vec()),
                 ));
             }
             let source = super::ResourceSource::indexed(files.into_iter().collect());
@@ -3286,7 +3292,7 @@ mod png_size_tests {
         let sheet = pattern(32, 32);
         let path = "assets/minecraft/textures/block/test.png";
         let large = "assets/minecraft/textures/block/large.png";
-        let bytes = |b: Vec<u8>| horizon_assets::resource_source::Resource::bytes(b);
+        let bytes = |b: Vec<u8>| Resource::bytes(b);
         let mcmeta = r#"{"animation":{"width":16,"height":16}}"#;
         let source = super::ResourceSource::indexed(
             [
@@ -3386,7 +3392,7 @@ mod png_size_tests {
         let source = super::ResourceSource::indexed(
             [(
                 path.to_owned(),
-                horizon_assets::resource_source::Resource::bytes(claimed_size_png(16_385, 16_384)),
+                Resource::bytes(claimed_size_png(16_385, 16_384)),
             )]
             .into_iter()
             .collect(),
@@ -3419,6 +3425,34 @@ mod png_size_tests {
         assert!(sprites.native[0].1[0].iter().all(|&b| b == 255));
     }
 
+    #[test]
+    fn limited_layers_check_the_winning_png_on_every_request() -> crate::Result<()> {
+        let name = "demo:block/snow";
+        let path = "assets/demo/textures/block/snow.png";
+        let png = png_of(1, 1, &[7, 0, 0, 255]);
+        let limit = png.len() as u64;
+        let source = super::ResourceSource::layered(
+            [(path.into(), Resource::bytes(png))].into(),
+            super::ResourceSource::indexed([(path.into(), Resource::bytes(vec![0]))].into()),
+        );
+        let mut sprites = super::Sprites::new(source);
+        let layer = sprites.try_insert_limited(name, limit)?;
+        assert_eq!(sprites.native[layer as usize].1[0][0], 7);
+        assert!(sprites.insert_limited(name, limit - 1).is_err());
+        assert!(sprites.try_insert_limited(name, limit - 1).is_err());
+        assert_eq!(sprites.insert_limited(name, limit)?, layer);
+        assert_eq!(sprites.try_insert_limited(name, limit)?, layer);
+
+        let mut reloaded = super::Sprites::new(super::ResourceSource::indexed(
+            [(path.into(), Resource::bytes(vec![0]))].into(),
+        ));
+        assert!(reloaded.try_insert_limited(name, limit).is_err());
+        assert!(!reloaded.layers.contains_key(name));
+        reloaded.insert_limited(name, limit)?;
+        assert!(reloaded.missing_sprites().contains(name));
+        Ok(())
+    }
+
     /// `insert` stands in the missing texture for a name that does not load, and that layer
     /// must not pass as a loaded sprite afterwards: `try_insert` refuses it and the name is
     /// among the missing sprites.
@@ -3435,7 +3469,6 @@ mod png_size_tests {
     /// registers its synthetic white layer instead of reusing those pixels.
     #[test]
     fn insert_flat_never_reuses_a_resource_texture_under_its_name() {
-        use horizon_assets::resource_source::Resource;
         let name = crate::fluid_render::FLAT_SPRITE;
         let path = crate::atlas_sources::texture_resource(name, "textures");
         let mut sprites = super::Sprites::new(super::ResourceSource::indexed(

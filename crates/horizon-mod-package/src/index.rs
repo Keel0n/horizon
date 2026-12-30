@@ -14,7 +14,11 @@ use crate::{
 use mod_vocab::Side;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{io::Read, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    io::Read,
+    path::Path,
+};
 
 /// The index format this build reads and writes. A reader refuses a newer
 /// one rather than misread it.
@@ -441,10 +445,21 @@ pub struct MissingDependency {
     pub version: String,
 }
 
+/// Read a test registry from disk or HTTPS without accepting a truncated prefix.
+pub fn read_index_text(reader: impl Read) -> Result<String, String> {
+    let mut text = String::new();
+    reader
+        .take(record::MAX_INDEX + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| e.to_string())?;
+    validation::size(text.len())?;
+    Ok(text)
+}
+
 impl Index {
     /// Parses an index and keeps what passes [`Index::check`]'s rules: an entry that breaks one
-    /// is left out with its reason ([`Index::left_out`]). Only text that is not an index, or one
-    /// of a newer schema, fails.
+    /// is left out with its reason ([`Index::left_out`]). Invalid documents, newer schemas
+    /// and indexes over the resource limits fail as a whole.
     pub fn parse(text: &str) -> Result<Index, String> {
         Self::parse_with(text, false)
     }
@@ -456,19 +471,30 @@ impl Index {
     }
 
     fn parse_with(text: &str, local_files: bool) -> Result<Index, String> {
-        #[derive(Deserialize)]
-        struct Head {
-            schema: u32,
-        }
-        let head: Head = serde_json::from_str(text).map_err(|e| format!("not a mod index: {e}"))?;
-        if head.schema > SCHEMA {
+        validation::document(text)?;
+        let decoded = serde_json::from_str::<Index>(text);
+        let schema = match &decoded {
+            Ok(index) => index.schema,
+            // A newer schema may have changed the shape of any field. Recover its update
+            // hint without parsing supported indexes twice.
+            Err(_) => {
+                #[derive(Deserialize)]
+                struct Head {
+                    schema: u32,
+                }
+                serde_json::from_str::<Head>(text)
+                    .map_err(|e| format!("not a mod index: {e}"))?
+                    .schema
+            }
+        };
+        if schema > SCHEMA {
             return Err(format!(
-                "the mod index is schema {}; this build reads {SCHEMA}: update Horizon",
-                head.schema
+                "the mod index is schema {schema}; this build reads {SCHEMA}: update Horizon"
             ));
         }
-        let mut index: Index = serde_json::from_str(text).map_err(|e| format!("mod index: {e}"))?;
-        index.keep_valid(local_files);
+        let mut index = decoded.map_err(|e| format!("mod index: {e}"))?;
+        validation::limits(&index)?;
+        index.keep_valid(local_files)?;
         Ok(index)
     }
 
@@ -483,24 +509,29 @@ impl Index {
     }
 
     fn check_with(&self, local_files: bool) -> Result<(), String> {
-        for (i, p) in self.projects.iter().enumerate() {
-            if self.projects[..i].iter().any(|q| q.id == p.id) {
+        validation::limits(self)?;
+        let mut projects = HashMap::with_capacity(self.projects.len());
+        for p in &self.projects {
+            if projects.insert(p.id.as_str(), p).is_some() {
                 return Err(format!("{}: listed twice", p.id));
             }
             check_project(p)?;
             if p.versions.is_empty() {
                 return Err(format!("{}: has no version", p.id));
             }
-            for (j, v) in p.versions.iter().enumerate() {
-                if p.versions[..j].iter().any(|w| w.version == v.version) {
+            let mut seen = HashSet::with_capacity(p.versions.len());
+            for v in &p.versions {
+                if !seen.insert(v.version.as_str()) {
                     return Err(format!("{} {}: empty or repeated version", p.id, v.version));
                 }
                 check_version(p, v, local_files)?;
-                self.check_requires(p, v)?;
             }
         }
+        if let Some((_, reason)) = validation::dependency_errors(&self.projects)?.pop_first() {
+            return Err(reason);
+        }
         for p in &self.projects {
-            if let Some(e) = companion_problem(self, p) {
+            if let Some(e) = companion_problem(&projects, p) {
                 return Err(format!("{}: {e}", p.id));
             }
         }
@@ -517,9 +548,9 @@ impl Index {
     /// companion link to a project that is gone, is itself a companion, or another
     /// publisher's is dropped instead: grouping is presentation, so the package
     /// stays installable on its own.
-    fn keep_valid(&mut self, local_files: bool) {
+    fn keep_valid(&mut self, local_files: bool) -> Result<(), String> {
         let mut left_out = Vec::new();
-        let mut listed: std::collections::HashMap<String, usize> = Default::default();
+        let mut listed = HashMap::<String, usize>::with_capacity(self.projects.len());
         for p in &self.projects {
             *listed.entry(p.id.clone()).or_default() += 1;
         }
@@ -534,40 +565,32 @@ impl Index {
             reason.is_none()
         });
         for p in &mut self.projects {
-            let mut seen: Vec<String> = Vec::new();
+            let mut seen = HashSet::with_capacity(p.versions.len());
             for v in std::mem::take(&mut p.versions) {
-                let checked = match seen.contains(&v.version) {
-                    true => Err(format!("{} {}: empty or repeated version", p.id, v.version)),
-                    false => check_version(p, &v, local_files),
+                let checked = if seen.insert(v.version.clone()) {
+                    check_version(p, &v, local_files)
+                } else {
+                    Err(format!("{} {}: empty or repeated version", p.id, v.version))
                 };
-                seen.push(v.version.clone());
                 match checked {
                     Ok(()) => p.versions.push(v),
                     Err(reason) => left_out.push(LeftOut::version(&p.id, &v, reason)),
                 }
             }
         }
-        // A modpack names its mods by version: leaving one out leaves out the pack's version,
-        // which another pack may name in turn. Repeat until nothing more goes.
-        loop {
-            let this: &Index = self;
-            let gone: Vec<(usize, usize, String)> = this
-                .projects
-                .iter()
-                .enumerate()
-                .flat_map(|(i, p)| {
-                    p.versions.iter().enumerate().filter_map(move |(j, v)| {
-                        this.check_requires(p, v).err().map(|e| (i, j, e))
-                    })
-                })
-                .collect();
-            if gone.is_empty() {
-                break;
-            }
-            for (i, j, reason) in gone.into_iter().rev() {
-                let v = self.projects[i].versions.remove(j);
-                left_out.push(LeftOut::version(&self.projects[i].id, &v, reason));
-            }
+        // Remove affected versions together, preserving the order of all survivors.
+        let mut gone = validation::dependency_errors(&self.projects)?;
+        for (i, p) in self.projects.iter_mut().enumerate() {
+            let mut j = 0;
+            p.versions.retain(|v| {
+                let reason = gone.remove(&(i, j));
+                j += 1;
+                if let Some(reason) = reason {
+                    left_out.push(LeftOut::version(&p.id, v, reason));
+                    return false;
+                }
+                true
+            });
         }
         self.projects.retain(|p| {
             if p.versions.is_empty() {
@@ -579,10 +602,11 @@ impl Index {
         // Grouping is presentation only (see above): drop a link that no
         // longer names a primary project of the same publisher, judged
         // against the projects as they now stand, all at once.
-        let ungrouped: Vec<String> = self
+        let projects: HashMap<_, _> = self.projects.iter().map(|p| (p.id.as_str(), p)).collect();
+        let ungrouped: HashSet<String> = self
             .projects
             .iter()
-            .filter(|p| companion_problem(self, p).is_some())
+            .filter(|p| companion_problem(&projects, p).is_some())
             .map(|p| p.id.clone())
             .collect();
         for p in &mut self.projects {
@@ -602,52 +626,6 @@ impl Index {
             }
         });
         self.left_out = left_out;
-    }
-
-    /// Each mod a modpack or mod version names is in the index, with the same file when pinned.
-    fn check_requires(&self, p: &Project, v: &Version) -> Result<(), String> {
-        let at = |e: String| format!("{} {}: {e}", p.id, v.version);
-        for r in &v.requires {
-            let found = self
-                .project(&r.id)
-                .and_then(|q| q.versions.iter().find(|w| w.version == r.version));
-            match found {
-                Some(w) if w.file.sha256 == r.sha256 => {}
-                Some(_) => {
-                    return Err(at(format!(
-                        "{} {}: another file than the index's",
-                        r.id, r.version
-                    )));
-                }
-                None => {
-                    return Err(at(format!(
-                        "needs {} {}, which is not in the index",
-                        r.id, r.version
-                    )));
-                }
-            }
-        }
-        for r in &v.dependencies {
-            let Some(q) = self.project(&r.id).filter(|q| !q.versions.is_empty()) else {
-                return Err(at(format!("{}: not in the index", r.id)));
-            };
-            if !r.version.is_empty() {
-                let req = semver::VersionReq::parse(&r.version).map_err(|_| {
-                    at(format!("{}: bad version requirement {:?}", r.id, r.version))
-                })?;
-                if req != semver::VersionReq::STAR
-                    && !q.versions.iter().any(|w| {
-                        crate::dependencies::parse_version(&w.version)
-                            .is_ok_and(|ver| req.matches(&ver))
-                    })
-                {
-                    return Err(at(format!(
-                        "needs {} {}, which no version in the index satisfies",
-                        r.id, r.version
-                    )));
-                }
-            }
-        }
         Ok(())
     }
 
@@ -885,7 +863,7 @@ fn same_publisher(a: &Project, b: &Project) -> bool {
 /// Why `p`'s companion link is no good in `index`, if it is: the primary
 /// must be another project in the index, must itself be a primary (no
 /// chains, so no cycles), and the two must share a publisher.
-fn companion_problem(index: &Index, p: &Project) -> Option<String> {
+fn companion_problem(projects: &HashMap<&str, &Project>, p: &Project) -> Option<String> {
     let primary_id = p.companion_of.as_ref()?;
     if !valid_id(primary_id) {
         return Some(format!("companion_of {primary_id:?} is not a project id"));
@@ -893,7 +871,7 @@ fn companion_problem(index: &Index, p: &Project) -> Option<String> {
     if primary_id == &p.id {
         return Some("companion_of is its own id".to_string());
     }
-    let Some(primary) = index.project(primary_id) else {
+    let Some(primary) = projects.get(primary_id.as_str()) else {
         return Some(format!("companion_of {primary_id} is not in the index"));
     };
     if primary.companion_of.is_some() {
@@ -915,6 +893,9 @@ fn check_project(p: &Project) -> Result<(), String> {
     let at = |e: String| format!("{}: {e}", p.id);
     if !valid_id(&p.id) {
         return Err(format!("project id {:?} is not [a-z0-9_]{{1,64}}", p.id));
+    }
+    if p.versions.len() > 2048 || p.authors.len() > 64 || p.owners.len() > 64 {
+        return Err(at("too many versions, authors or owners".into()));
     }
     if p.name.trim().is_empty() || p.license.trim().is_empty() {
         return Err(at("needs a name and a licence".into()));
@@ -946,6 +927,17 @@ fn check_version(p: &Project, v: &Version, local_files: bool) -> Result<(), Stri
     let at = |e: String| format!("{} {}: {e}", p.id, v.version);
     if v.version.trim().is_empty() {
         return Err(at("empty or repeated version".into()));
+    }
+    if v.requires.len() + v.dependencies.len() > 1024 {
+        return Err(at("too many requirements".into()));
+    }
+    if v.version.len() > 256
+        || v.requires
+            .iter()
+            .chain(&v.dependencies)
+            .any(|r| r.id.len() > 256 || r.version.len() > 256 || r.sha256.len() > 256)
+    {
+        return Err(at("version or requirement field exceeds 256 bytes".into()));
     }
     let mut pairs = std::collections::HashSet::new();
     for b in &v.native_binaries {
@@ -1614,12 +1606,10 @@ pub fn zip_kind(path: &Path) -> Kind {
 /// `pack.mcmeta`'s pack format (`pack_format`, or `min_format` in newer packs), empty when it
 /// names none; refused when it has no `pack` object.
 fn pack_format(zip: &mut zip::ZipArchive<std::fs::File>) -> Result<String, String> {
-    let mut meta = String::new();
-    zip.by_name("pack.mcmeta")
-        .map_err(|_| "pack.mcmeta: missing".to_string())?
-        .take(1 << 20)
-        .read_to_string(&mut meta)
-        .map_err(|e| format!("pack.mcmeta: {e}"))?;
+    let entry = zip
+        .by_name("pack.mcmeta")
+        .map_err(|_| "pack.mcmeta: missing".to_string())?;
+    let meta = crate::manifest::read_bounded_text(entry, "pack.mcmeta", 1 << 20)?;
     let json: serde_json::Value =
         serde_json::from_str(&meta).map_err(|e| format!("pack.mcmeta: {e}"))?;
     let pack = &json["pack"];
@@ -1665,6 +1655,7 @@ pub mod native;
 pub mod page;
 pub mod record;
 pub mod registry;
+mod validation;
 mod wasm;
 pub use wasm::{Wasm, WasmIncompatible};
 #[cfg(test)]

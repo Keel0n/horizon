@@ -3,7 +3,7 @@
 //! Update it with: `HORIZON_WRITE_DOCS=1 cargo test -p horizon-client --lib launch_api`.
 
 /// The Launch API's version (docs/api/stability.md): an addition makes the next patch.
-pub const VERSION: &str = "0.1.1";
+pub const VERSION: &str = "0.1.3";
 
 /// One option of the contract: its name, its value's placeholder (none for a flag), what it does.
 pub struct LaunchOption {
@@ -59,6 +59,21 @@ pub const OPTIONS: &[LaunchOption] = &[
         "--height",
         Some("N"),
         "The window's starting height (default 720).",
+    ),
+    option(
+        "--agent-session",
+        Some("MODE"),
+        "Supervisor only. Start rendered or logic mode through horizon-ctl session or horizon-ctl mcp --isolated. The supervisor must supply the private directories, control socket, environment and owner pipe.",
+    ),
+    option(
+        "--control-socket",
+        Some("PATH"),
+        "Private local control endpoint for the game.",
+    ),
+    option(
+        "--agent-fps",
+        Some("N"),
+        "Frame rate cap for rendered agent sessions (1..240, default 30).",
     ),
     option(
         "--fullscreen",
@@ -191,6 +206,7 @@ fn reply_value(horizon: &str) -> serde_json::Value {
         .collect();
     serde_json::json!({
         "launch_api": VERSION,
+        "server_mod_http": 1,
         "horizon": horizon,
         "minecraft": horizon_core::VANILLA_VERSION,
         "options": options,
@@ -248,8 +264,9 @@ pub fn markdown() -> String {
         w,
         "`content` is what this build loads ([content.md](content.md)), so a launcher offers only \
          what works on it: content \
-         mods of the manifest `api` lines in `mod.api`; native mods built for this exact game build \
-         (`native_mod.exact_build`), which need the game rebuilt (`rebuild`); shader packs of \
+         mods of the manifest `api` lines in `mod.api`; native mods built against this exact game \
+         build's SDK (`native_mod.exact_build`), which need a local mod build (`rebuild`), not a \
+         game rebuild; shader packs of \
          `shader.schema` and the lines in `shader.api` (a pack for another is refused); resource \
          and data packs of `format` (`[major, minor]`; others still load, marked too old or too \
          new as vanilla marks them); modpacks of `modpack.format`; the mod index of \
@@ -280,10 +297,52 @@ mod tests {
     #[test]
     fn launch_api_options_are_accepted() {
         for o in OPTIONS {
+            if o.name == "--agent-session" {
+                for mode in ["logic", "rendered"] {
+                    let client = parse(&[o.name, mode, "--control-socket", "test.sock"])
+                        .unwrap()
+                        .unwrap();
+                    assert!(client.windowless() && client.offscreen && client.no_pause);
+                    assert_eq!(client.headless, mode == "logic");
+                }
+                continue;
+            }
             let args: Vec<&str> = std::iter::once(o.name)
                 .chain(o.value.map(|v| if v == "N" { "100" } else { "x" }))
                 .collect();
             assert!(parse(&args).is_ok(), "{} is refused", o.name);
+        }
+    }
+
+    #[test]
+    fn windowless_sessions_reject_ambiguous_or_unsafe_launches() {
+        for args in [
+            &["--agent-session", "rendered"][..],
+            &["--agent-session", "other", "--control-socket", "ctl"],
+            &[
+                "--agent-session",
+                "rendered",
+                "--control-socket",
+                "ctl",
+                "--headless",
+            ],
+            &[
+                "--agent-session",
+                "logic",
+                "--control-socket",
+                "ctl",
+                "--world",
+                "../live",
+            ],
+            &[
+                "--agent-session",
+                "logic",
+                "--control-socket",
+                "ctl",
+                "--session-stdin",
+            ],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
         }
     }
 

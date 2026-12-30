@@ -15,6 +15,14 @@ use horizon_world::attributes::{
 use std::convert::Infallible;
 use std::sync::Arc;
 
+/// What a stand's own move reads of its attributes (`ArmorStand::tick_move_looking`).
+const MOVE_ATTRIBUTES: [&str; 4] = [
+    "minecraft:gravity",
+    "minecraft:bounciness",
+    "minecraft:air_drag_modifier",
+    "minecraft:movement_efficiency",
+];
+
 /// One mob's `collectEquipmentChanges`: each slot whose stack is not the one
 /// the map holds swaps the old stack's attribute modifiers for the new one's,
 /// full stacks with their components compared, as the tick's pass and a write
@@ -189,24 +197,15 @@ pub(in crate::game) fn write_unspawned_attribute(
 }
 
 impl Game<'_> {
-    /// `LivingEntity.tick`'s `collectEquipmentChanges` for what the server
-    /// simulates besides players: each slot whose item is not the one the map
-    /// holds swaps the old item's attribute modifiers for the new one's. An
-    /// entity that changed nothing costs a compare of its eight slots, and
-    /// one that wears nothing and never wore anything is skipped outright.
-    pub(super) fn tick_equipment_attributes(&mut self) {
+    /// `LivingEntity.tick`'s `detectEquipmentUpdates` for the armor stands: before their move,
+    /// which reads the attributes, and again with the other entities' pass.
+    pub(in crate::game) fn collect_stand_equipment(&mut self) {
         if self.remote.is_some() || self.options.execution_role.is_client() {
             return;
         }
         let catalog = self.motion.attributes.clone();
         let items = world_items!(self);
         let enchantments = &*world_stations!(self).enchantments;
-        for m in self.mobs.iter_mut().filter(|m| !m.removed) {
-            if m.extra.equipment.is_empty() && !m.extra.live.has_worn() {
-                continue;
-            }
-            collect_equipment(&catalog, items, enchantments, m);
-        }
         for i in 0..self.armor_stands.len() {
             // Looked at without a `&mut`, which the list counts as a touch: most stands wear
             // nothing and never did.
@@ -225,6 +224,27 @@ impl Game<'_> {
             );
             warn_failed(a.id, "minecraft:armor_stand", changed);
         }
+    }
+
+    /// `LivingEntity.tick`'s `collectEquipmentChanges` for what the server
+    /// simulates besides players: each slot whose item is not the one the map
+    /// holds swaps the old item's attribute modifiers for the new one's. An
+    /// entity that changed nothing costs a compare of its eight slots, and
+    /// one that wears nothing and never wore anything is skipped outright.
+    pub(super) fn tick_equipment_attributes(&mut self) {
+        if self.remote.is_some() || self.options.execution_role.is_client() {
+            return;
+        }
+        self.collect_stand_equipment();
+        let catalog = self.motion.attributes.clone();
+        let items = world_items!(self);
+        let enchantments = &*world_stations!(self).enchantments;
+        for m in self.mobs.iter_mut().filter(|m| !m.removed) {
+            if m.extra.equipment.is_empty() && !m.extra.live.has_worn() {
+                continue;
+            }
+            collect_equipment(&catalog, items, enchantments, m);
+        }
         for d in self.dragon.iter_mut() {
             if d.equipment.is_empty() && !d.live.has_worn() {
                 continue;
@@ -241,12 +261,13 @@ impl Game<'_> {
         }
     }
 
-    /// Builds the live map of every stand whose saved or written gravity no
-    /// map holds yet, before the stands tick: a stand's fall reads
-    /// `LivingEntity.getDefaultGravity` (the `minecraft:gravity` attribute)
-    /// from its first tick, not the 0.08 a mapless stand answers. The stands
-    /// tick before the equipment pass, which then reuses the built maps. A
-    /// built map is kept, so a stand that names no gravity costs one check,
+    /// Builds the live map of every stand with a saved or written attribute of
+    /// [`MOVE_ATTRIBUTES`] that no map holds yet, before the stands tick: a
+    /// stand's fall reads `LivingEntity.getDefaultGravity` (the
+    /// `minecraft:gravity` attribute) from its first tick, not the 0.08 a
+    /// mapless stand answers, and its bounce and block speed read the others.
+    /// The stands tick before the equipment pass, which then reuses the built
+    /// maps. A built map is kept, so a stand that names none costs one check,
     /// looked at without a `&mut` (which the list counts as a touch).
     pub(in crate::game) fn build_stand_gravity_maps(&self) {
         if self.remote.is_some() || self.options.execution_role.is_client() {
@@ -254,7 +275,11 @@ impl Game<'_> {
         }
         let catalog = self.motion.attributes.clone();
         for a in &self.armor_stands {
-            if a.live.built().is_none() && a.live.unbuilt_names("minecraft:gravity") {
+            if a.live.built().is_none()
+                && MOVE_ATTRIBUTES
+                    .iter()
+                    .any(|name| a.live.unbuilt_names(name))
+            {
                 let _ = a.live.read(
                     &catalog,
                     "minecraft:armor_stand",
@@ -380,7 +405,7 @@ impl AttributeWrite {
             if id == "minecraft:baby" && finalize::transient(m, a).is_some() {
                 m.extra
                     .attributes
-                    .get_or_insert_with(Box::default)
+                    .get_or_insert_default()
                     .baby_speed_removed = true;
             }
             finalize::remove_modifier(m, a, id);
@@ -463,10 +488,11 @@ impl Game<'_> {
     ///
     /// A mob's and a stand's live map (`living_attributes`, which the mod
     /// API's reads and the save use) takes the same write and keeps it
-    /// through a rebuild. A lower max health cuts a mob's health and a
-    /// lowered max absorption clamps its absorption amount at its next
-    /// tick (`LivingEntity.onAttributeUpdated` via
-    /// `refreshDirtyAttributes`).
+    /// through a rebuild. A lower max health cuts a mob's or a player's
+    /// health and a lowered max absorption clamps the absorption amount at
+    /// the entity's next tick (`LivingEntity.onAttributeUpdated` via
+    /// `refreshDirtyAttributes`), so a maximum lowered and raised again
+    /// within a tick costs nothing.
     ///
     /// None when the entity has no such attribute or takes no attribute writes
     /// (the dragon, as `/attribute` refuses it); `Some(false)` when an add

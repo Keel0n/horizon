@@ -941,3 +941,93 @@ fn a_derailed_cart_on_the_ground_drops_a_step_under_the_move_threshold() {
         assert!((moved - 5.859375e-4).abs() < 1e-9, "{moved}");
     });
 }
+
+/// #28183: `AbstractMinecart.createMinecart` makes the cart the used item's entity data
+/// names. A type that is no minecart or a removed component makes none, and
+/// `MinecartItem.useOn`'s FAIL ends the click.
+#[test]
+#[ignore = "daily"]
+fn a_used_minecart_item_places_the_type_its_entity_data_names() {
+    super::super::native_entity_refs::tests::with_game(|game| {
+        game.world.chunks.insert(
+            (0, 0),
+            std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+        );
+        let registry = &game.pack.assets.registry;
+        let rail = registry.default_state("minecraft:rail").unwrap();
+        game.world.set(8, 64, 8, rail).unwrap();
+        game.creative = true;
+        let hit = crate::game::Hit {
+            pos: [8, 64, 8],
+            face: [0, 1, 0],
+            point: [8.5, 64.0625, 8.5],
+            inside: false,
+        };
+        let named = |id: &str| Tag::compound([("id", Tag::String(id.into()))]);
+        let removed = Tag::Compound(Default::default());
+        for (item, key, data, expected) in [
+            (
+                "minecart",
+                "minecraft:entity_data",
+                named("minecraft:tnt_minecart"),
+                Some(CartKind::Tnt),
+            ),
+            (
+                "minecart",
+                "minecraft:entity_data",
+                named("minecraft:oak_boat"),
+                None,
+            ),
+            ("minecart", "!minecraft:entity_data", removed, None),
+            // An item of another kind is no minecart, whatever its entity data names.
+            (
+                "stick",
+                "minecraft:entity_data",
+                named("minecraft:minecart"),
+                None,
+            ),
+        ] {
+            let mut stack = ItemStack::new(&format!("minecraft:{item}"), 1);
+            stack.data_mut().set_other(key, Some(data));
+            game.use_failed = false;
+            let ended = game.place_minecart(&hit, &stack);
+            assert_eq!(ended, item == "minecart", "{item} {key}");
+            assert_eq!(game.use_failed, ended && expected.is_none(), "{item} {key}");
+            let kinds: Vec<CartKind> = game.carts.iter().map(|c| c.kind).collect();
+            assert_eq!(kinds, Vec::from_iter(expected), "{item} {key}");
+            game.carts.clear();
+        }
+    });
+}
+
+/// `MinecartItem.useOn` on a block outside `BlockTags.RAILS` is FAIL: it makes no cart and ends
+/// the click, so `Minecraft.startUseItem` never comes to the off hand.
+#[test]
+#[ignore = "daily"]
+fn a_minecart_item_used_off_a_rail_fails() {
+    super::super::native_entity_refs::tests::with_game(|game| {
+        game.world.chunks.insert(
+            (0, 0),
+            std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+        );
+        let registry = &game.pack.assets.registry;
+        let stone = registry.default_state("minecraft:stone").unwrap();
+        game.world.set(8, 64, 8, stone).unwrap();
+        let hit = crate::game::Hit {
+            pos: [8, 64, 8],
+            face: [0, 1, 0],
+            point: [8.5, 65.0, 8.5],
+            inside: false,
+        };
+        for (item, ends) in [
+            ("minecraft:minecart", true),
+            ("minecraft:chest_minecart", true),
+            ("minecraft:stick", false),
+        ] {
+            game.use_failed = false;
+            let ended = game.place_minecart(&hit, &ItemStack::new(item, 1));
+            assert_eq!([ended, game.use_failed], [ends; 2], "{item}");
+            assert!(game.carts.is_empty(), "{item}");
+        }
+    });
+}

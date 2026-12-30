@@ -172,6 +172,22 @@ fn a_bypassing_type_hurts_a_creative_and_a_spectator_player() {
 
 #[test]
 #[ignore = "daily"]
+fn a_player_damage_command_names_the_player_attacker() {
+    let mut game = game();
+    with_player(&mut game);
+    assert!(game.run_command("damage @s 1 minecraft:player_attack by @s"));
+    let events = std::mem::take(&mut game.player.as_mut().unwrap().events);
+    game.record_combat(&events);
+    let expected = horizon_client::mobs::HurtWho::Player(game.level.ensure_player_uuid());
+    assert_eq!(
+        game.player_hurt_by(),
+        Some((expected, game.world.game_time)),
+        "the victim's last hurt by names the attacking player"
+    );
+}
+
+#[test]
+#[ignore = "daily"]
 fn a_boat_hit_posts_the_damage_event() {
     let mut game = game();
     with_player(&mut game);

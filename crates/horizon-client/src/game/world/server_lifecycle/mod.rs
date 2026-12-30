@@ -353,10 +353,6 @@ impl Game<'_> {
         {
             result = Err(shutdown_panic(payload.as_ref()).into());
         }
-        // The final save above is done or failed, and no entity save follows
-        // it: the failed-read marks go with the world, never carried into the
-        // next one opened on this folder.
-        self.clear_failed_entity_reads();
         if let Err(error) = self.world_writes.flush() {
             log::warn!("Horizon: an autosave's level.dat did not reach the disk: {error}");
         }

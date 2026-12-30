@@ -628,3 +628,36 @@ fn a_sweep_keeps_the_captured_weapon_when_hand_clears_mid_sweep() {
         });
     });
 }
+
+#[test]
+#[ignore = "daily"]
+fn a_spear_jab_tells_the_enchantment_which_crystal_broke() {
+    let listener = Listener::default();
+    with_listener(&listener, || {
+        with_game(|game| {
+            install_test_enchantments(game);
+            game.world
+                .chunks
+                .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
+            (game.yaw, game.pitch) = (0.0, 0.0);
+            game.attack_ticks = 100;
+            game.inventory[game.selected] = Some(enchanted_weapon("minecraft:iron_spear"));
+            game.apply_equipment();
+            game.crystals.push(super::dragon::Crystal::new(
+                41,
+                Vec3::new(0.5, 64.5, 4.0),
+                false,
+                0,
+            ));
+            game.jab();
+            assert!(game.crystals.is_empty());
+            let heard = listener.0.lock().unwrap();
+            let hits: Vec<_> = heard
+                .iter()
+                .filter(|e| e.kind == "example:mark")
+                .map(|e| (e.attacker, e.victim))
+                .collect();
+            assert_eq!(hits, [(77, 41)]);
+        })
+    });
+}

@@ -1,0 +1,2 @@
+# A tamed pet never takes, and drops, an invulnerable or playing-dead mob its owner hurt or was hurt by, using prepared vanilla resources.
+horizon-client-lib mobs::tame::tests::a_pet_leaves_an_invulnerable_or_playing_dead_mob_alone lib daily resources

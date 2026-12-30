@@ -15,7 +15,8 @@ scenario opens the inventory and the chat over an item in use and checks the use
 eaten behind the GUI; the pick scenario
 middle-clicks slots (AbstractContainerScreen's cloning): a full stack in creative, from the hotbar
 and from an item tab, and nothing in survival;
-the suggestions scenario checks slash-command Tab completion on single player's connected client
+the panorama scenario checks the eye position and heading with the control camera on and off.
+The suggestions scenario checks slash-command Tab completion on single player's connected client
 after a fresh launch; the no-ai scenario turns No AI on in a scratch game home and checks that
 horizon-ctl, its MCP server and the game's control socket all refuse.
 
@@ -53,6 +54,7 @@ LOG_KINDS = ['oak_log', 'birch_log', 'spruce_log', 'jungle_log', 'acacia_log', '
              'mangrove_log', 'cherry_log']
 # Positional arguments of the commands the scenario uses, for the CLI.
 POSITIONAL = {
+    'camera': ['action', 'x', 'y', 'z', 'yaw', 'pitch'], 'panorama': ['path'],
     'key': ['key', 'action'],
     'goto': ['x', 'y', 'z'], 'break': ['x', 'y', 'z'], 'place': ['x', 'y', 'z'], 'block': ['x', 'y', 'z'],
     'find_block': ['block', 'radius'], 'entities': ['radius', 'type'], 'click_slot': ['slot'],
@@ -169,7 +171,8 @@ class Mcp:
             raise Failed(f'no MCP tool {tool}')
         result = self.rpc('tools/call', {'name': tool, 'arguments': args})
         texts = [c for c in result['content'] if c['type'] == 'text']
-        reply = json.loads(texts[-1]['text']) if texts else {}
+        # The first text is the reply. Tools such as wait_for append an untrusted-data notice.
+        reply = json.loads(texts[0]['text']) if texts else {}
         images = [c for c in result['content'] if c['type'] == 'image']
         if images:
             reply['_image'] = base64.b64decode(images[0]['data'])
@@ -1053,10 +1056,32 @@ def pause_save_scenario(d, out):
     return {'saved_on_pause': saved}
 
 
+def panorama_scenario(d, out):
+    d('open', world='Panorama', seed=7, mode='creative')
+    d('wait_for', condition='loaded', timeout=400)
+    d('wait_ready', seconds=400)
+    d('wait', ticks=20)
+
+    def capture(name):
+        path = out / f'{d.name}-{name}.png'
+        return d('panorama', path=str(path.resolve()), size=64)
+
+    player = capture('player')
+    x, y, z = player['eye']
+    eye = [round(x) + 2.5, round(y) + 5.25, round(z) - 1.5]
+    d('camera', action='pose', x=eye[0], y=eye[1], z=eye[2], yaw=123, pitch=20)
+    posed = capture('posed')
+    assert posed['eye'] == eye and posed['yaw'] == 123, posed
+    d('camera', action='off')
+    restored = capture('restored')
+    assert restored['eye'] == player['eye'] and restored['yaw'] == player['yaw'], restored
+    return {'camera_eye': eye, 'player_eye': player['eye']}
+
+
 SCENARIOS = {'survival': scenario, 'ui': ui_scenario, 'options': options_scenario, 'events': events_scenario,
              'consume': consume_scenario, 'copper-chest': copper_chest_scenario, 'use-screen': use_screen_scenario, 'pick': pick_scenario,
              'suggestions': suggestions_scenario, 'lan': lan_scenario, 'manage': manage_scenario, 'pause-save': pause_save_scenario,
-             'repro': repro_scenario}
+             'panorama': panorama_scenario, 'repro': repro_scenario}
 
 
 REFUSAL = "AI features are off: turn off No AI in the launcher's settings"

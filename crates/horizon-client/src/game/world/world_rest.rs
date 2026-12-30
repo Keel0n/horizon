@@ -20,12 +20,23 @@ pub(super) fn without_invalid_recipes<'a>(
     items: &Items,
     changes: &horizon_assets::resource_source::ResourceSource,
 ) -> Result<std::borrow::Cow<'a, [(String, Vec<Vec<u8>>)]>> {
-    let skipped = horizon_client::crafting::mod_recipes::SkippedRecipes::find(
+    filter_recipes(root, overlay, items, changes, None)
+}
+
+fn filter_recipes<'a>(
+    root: &std::path::Path,
+    overlay: &horizon_world::loot::PackOverlay<'a>,
+    items: &Items,
+    changes: &horizon_assets::resource_source::ResourceSource,
+    checked: Option<&mut horizon_items::recipe_sources::CheckedRecipes>,
+) -> Result<std::borrow::Cow<'a, [(String, Vec<Vec<u8>>)]>> {
+    let skipped = horizon_client::crafting::mod_recipes::SkippedRecipes::check(
         root,
         overlay,
         items,
         |_, path| changes.owner_of(path).map(str::to_owned),
         |_| true,
+        checked,
     )?;
     if skipped.is_empty() {
         return Ok(overlay.files.into());
@@ -35,11 +46,44 @@ pub(super) fn without_invalid_recipes<'a>(
     Ok(files.into())
 }
 
+pub(super) struct InitialConditions {
+    tables: horizon_world::conditions::LoadConditions,
+    recipes: horizon_world::conditions::LoadConditions,
+}
+
+impl InitialConditions {
+    pub(super) fn recipe_overlay<'a>(
+        &'a self,
+        base: &horizon_world::loot::PackOverlay<'a>,
+    ) -> horizon_world::loot::PackOverlay<'a> {
+        horizon_world::loot::PackOverlay {
+            conditions: &self.recipes,
+            ..*base
+        }
+    }
+}
+
+pub(super) fn initial_conditions(
+    root: &std::path::Path,
+    mods: Option<&mods::ModsState>,
+) -> Result<InitialConditions> {
+    let inventory = horizon_mod_package::enabled::EnabledMods::read(root)?;
+    let tables = horizon_world::conditions::LoadConditions::new(inventory.server_ids());
+    let recipes = match mods {
+        Some(owner) => load_conditions::conditions_for_mods(owner, &inventory, None)?,
+        // A prepared root alone has no registration lifetime. Keep inventory-only lookup.
+        None => tables.clone(),
+    };
+    Ok(InitialConditions { tables, recipes })
+}
+
 pub(super) fn load_world_rest(
     resource_root: &horizon_assets::resource_source::ResourceRoot,
+    conditions: InitialConditions,
     resources: &Resources,
     assets: &Assets,
     behaviour_sources: Option<&resource_load::BehaviourSources>,
+    behaviours_read: Option<&horizon_world::level::data::snapshots::SourceStamps>,
     entity_models: Option<&horizon_client::mobs::EntityModelDocument>,
     item_defaults: &horizon_world::item_defaults::ItemDefaults,
     visibility: horizon_world::block_render::FaceVisibility,
@@ -57,10 +101,8 @@ pub(super) fn load_world_rest(
     // The world tables of this root tick this registry: it takes the root's own mod owners.
     crate::game::code_block_owners::bind(registry, root);
     let files = content_files(resource_root.data_changes());
-    let inventory = horizon_mod_package::enabled::EnabledMods::read(root)?;
-    let conditions = horizon_world::conditions::LoadConditions::new(inventory.server_ids());
     let overlay = &horizon_world::loot::PackOverlay {
-        conditions: &conditions,
+        conditions: &conditions.tables,
         files: &files,
         hidden: &[],
     };
@@ -80,16 +122,29 @@ pub(super) fn load_world_rest(
         // The recipe tables, the stations and the recipe book read one folder:
         // hold its files so it is read once.
         let _recipe_files = horizon_client::json_folder::read(&root.join("data/minecraft/recipe"));
+        // Keep both accepted and conditionally absent recipes for this load only.
+        let recipe_overlay = &conditions.recipe_overlay(overlay);
+        let mut checked = horizon_items::recipe_sources::CheckedRecipes::default();
         let files = startup::time("rest.mod_recipes", || {
-            without_invalid_recipes(root, overlay, &items, resource_root.data_changes())
+            filter_recipes(
+                root,
+                recipe_overlay,
+                &items,
+                resource_root.data_changes(),
+                conditions.recipes.has_registered().then_some(&mut checked),
+            )
+        })?;
+        let sources = startup::time("rest.recipe_sources", || {
+            let filtered = horizon_world::loot::PackOverlay {
+                files: &files,
+                ..*recipe_overlay
+            };
+            lan::sync::initial_sources(root, &resources.core.item_data, &filtered, checked)
         })?;
         let overlay = &horizon_world::loot::PackOverlay {
             files: &files,
             ..*overlay
         };
-        let sources = startup::time("rest.recipe_sources", || {
-            lan::sync::initial_sources(root, &resources.core.item_data, overlay)
-        })?;
         let recipes = startup::time("rest.recipes", || {
             Recipes::from_resolved(root, &items, overlay, &sources)
         })?;
@@ -126,11 +181,12 @@ pub(super) fn load_world_rest(
                         behaviour_json,
                         gameplay_projection,
                         shapes,
+                        behaviours_read,
                     )
                 }
                 // The block facts came from their snapshot: the behaviours
                 // take theirs, or read the sources themselves.
-                None => Behaviours::load_with_shapes(registry, root, shapes),
+                None => Behaviours::load_with_shapes(registry, root, shapes, behaviours_read),
             }
         })
     };
@@ -372,7 +428,7 @@ pub(super) fn load_world_rest(
         table_inputs: WorldTableInputs {
             root: root.to_owned(),
             content: resource_root.data_changes().clone(),
-            conditions,
+            conditions: conditions.recipes,
             registry,
             recipes_use_class_tags,
             mods_shape_recipes: shaped_before || super::world_entry::mods_shape_recipe_tables(),

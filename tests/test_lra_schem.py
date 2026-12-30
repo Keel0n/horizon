@@ -7,7 +7,7 @@ from tools import lra_schem
 
 
 def name(text):
-    raw = text.encode()
+    raw = text if isinstance(text, bytes) else text.encode()
     return struct.pack('>H', len(raw)) + raw
 
 
@@ -43,7 +43,8 @@ def schematic(version, palette, indices, width, height, length, entities=()):
         blocks = tag(10, 'Blocks', compound(tag(10, 'Palette', palette_tag), data_tag, tag(9, 'BlockEntities', entity_list)))
         root = compound(tag(10, 'Schematic', compound(*sizes, blocks)))
     else:
-        root = compound(*sizes, tag(10, 'Palette', palette_tag), data_tag, tag(9, 'BlockEntities', entity_list))
+        root = compound(*sizes, tag(10, 'Palette', palette_tag), data_tag,
+                        tag(9, 'TileEntities' if version == 1 else 'BlockEntities', entity_list))
     return gzip.compress(tag(10, '', root))
 
 
@@ -68,6 +69,42 @@ class SpongeSchematicTests(unittest.TestCase):
         self.assertEqual(out['cells'], [(0, 0, 0, 'minecraft:block_299'), (0, 0, 1, 'minecraft:block_128')])
         self.assertEqual(out['block_entities'][0]['pos'], [0, 0, 1])
         self.assertEqual(out['block_entities'][0]['data']['OutputSignal'], 7)
+
+    def test_nbt_string_names_and_values_are_lossless_in_every_version(self):
+        # Literal bytes from Java writeUTF, plus older writers' ordinary UTF-8.
+        # Neither the expected text nor these bytes use the decoder under test.
+        vectors = (
+            (b"ASCII", "ASCII"),
+            (bytes.fromhex("636166c3a9e697a5"), "caf\u00e9\u65e5"),
+            (bytes.fromhex("61c08062"), "a\x00b"),
+            (bytes.fromhex("610062"), "a\x00b"),
+            (bytes.fromhex("eda0bdedb088"), "\U0001f408"),
+            (bytes.fromhex("f09f9088"), "\U0001f408"),
+            (bytes.fromhex("61f09f90880062"), "a\U0001f408\x00b"),
+            (bytes.fromhex("eda0bd"), "\ud83d"),
+        )
+        for version in (1, 2, 3):
+            for raw, expected in vectors:
+                with self.subTest(version=version, raw=raw.hex()):
+                    entry = tag(8, raw, name(raw))
+                    fields = [tag(10, "Data", compound(entry))] if version == 3 else [entry]
+                    out = self.read(schematic(version, {"minecraft:command_block": 0}, [0],
+                                              1, 1, 1, [((0, 0, 0), "minecraft:command_block", fields)]))
+                    self.assertEqual(out["block_entities"][0]["data"][expected], expected)
+                    self.assertEqual(out["cells"], [(0, 0, 0, "minecraft:command_block")])
+
+    def test_malformed_nbt_string_names_and_values_are_refused(self):
+        malformed = ("80", "c3", "c328", "eda0", "eda028", "f09f90", "f4908080")
+        for version in (1, 2, 3):
+            for hexbytes in malformed:
+                raw = bytes.fromhex(hexbytes)
+                for key, value in ((raw, "valid"), ("valid", raw)):
+                    with self.subTest(version=version, raw=hexbytes, key=key):
+                        entry = tag(8, key, name(value))
+                        fields = [tag(10, "Data", compound(entry))] if version == 3 else [entry]
+                        with self.assertRaises(ValueError):
+                            self.read(schematic(version, {"minecraft:command_block": 0}, [0],
+                                                1, 1, 1, [((0, 0, 0), "minecraft:command_block", fields)]))
 
     def test_wrong_index_count_is_refused(self):
         with self.assertRaises(ValueError):

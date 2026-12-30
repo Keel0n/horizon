@@ -29,16 +29,10 @@ impl Game<'_> {
             r.lang = Arc::new(lang.map().clone());
         }
     }
-    /// A server's chest-like menu (`MenuType.GENERIC_9xN`): its rows and title.
+    /// A server's chest-like menu (`MenuType.GENERIC_9xN`, `JUKEBOX`): its rows and title.
     pub(super) fn remote_chest_menu_body(&self) -> Option<(usize, horizon_client::text::Text)> {
         let r = self.remote.as_ref()?;
-        let rows = r
-            .menu
-            .as_ref()?
-            .1
-            .strip_prefix("minecraft:generic_9x")?
-            .parse()
-            .ok()?;
+        let rows = horizon_client::containers::chest_menu_rows(&r.menu.as_ref()?.1)?;
         Some((
             rows,
             r.menu_title

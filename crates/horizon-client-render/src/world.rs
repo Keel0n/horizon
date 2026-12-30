@@ -12,6 +12,7 @@ use std::sync::{Arc, OnceLock};
 
 mod path_type_cache;
 mod pending_entity;
+mod remesh;
 pub use pending_entity::{EntityLoadReason, PendingEntity};
 
 mod modified;
@@ -138,6 +139,8 @@ pub struct World {
     /// rebuilt synchronously before the frame draws (`SectionRenderDispatcher.rebuildSectionSync`)
     /// so a placed or broken block appears on the same frame as its selection outline.
     pub immediate_sections: DirtySections,
+    /// The block states client mods have drawn in place of the stored ones, never part of `chunks`.
+    pub ghosts: Arc<crate::ghost_blocks::GhostBlocks>,
     /// Nesting depth of active local player block-edit scopes; only writes made while `> 0`
     /// are recorded in `immediate_sections`.
     player_edit_depth: u32,
@@ -421,6 +424,7 @@ impl World {
             fast_lava: false,
             dirty_sections: Default::default(),
             immediate_sections: Default::default(),
+            ghosts: Default::default(),
             player_edit_depth: 0,
             dirty_light: Default::default(),
             seam_light: Default::default(),
@@ -571,7 +575,7 @@ impl World {
         if let Some(log) = self.block_log.as_mut() {
             for p in log.extract_if(.., |p| region_of((p.0 >> 4, p.2 >> 4)).is_some()) {
                 if let Some(r) = region_of((p.0 >> 4, p.2 >> 4)) {
-                    out[r].block_log.get_or_insert_with(Vec::new).push(p);
+                    out[r].block_log.get_or_insert_default().push(p);
                 }
             }
         }
@@ -591,10 +595,7 @@ impl World {
         if let Some(log) = self.light_log.as_mut() {
             for (key, mask) in log.extract_if(|key, _| region_of(*key).is_some()) {
                 if let Some(r) = region_of(key) {
-                    out[r]
-                        .light_log
-                        .get_or_insert_with(Default::default)
-                        .insert(key, mask);
+                    out[r].light_log.get_or_insert_default().insert(key, mask);
                 }
             }
         }
@@ -880,7 +881,7 @@ impl World {
     pub fn end_player_edit(&mut self) {
         self.player_edit_depth = self.player_edit_depth.saturating_sub(1);
     }
-    /// Dirty sections whose center is within `max_dist_sq` of `camera_block` (vanilla
+    /// Dirty sections whose center is strictly within `max_dist_sq` of `camera_block` (vanilla
     /// `PrioritizeChunkUpdates.NEARBY`, 768.0 squared blocks), nearest first, at most `limit`.
     /// Returned apart from `immediate_sections` so the player's own edits are never budgeted.
     pub fn nearby_dirty_sections(
@@ -909,13 +910,13 @@ impl World {
             let sx = f64::from(cx * 16 + 8) - cx0;
             let sz = f64::from(cz * 16 + 8) - cz0;
             let horiz = sx * sx + sz * sz;
-            if horiz > max_dist_sq {
+            if horiz >= max_dist_sq {
                 continue;
             }
             for sy in sections.iter().map(|s| s as i32) {
                 let sy_d = f64::from(bottom_y + sy * 16 + 8) - cy0;
                 let dist_sq = horiz + sy_d * sy_d;
-                if dist_sq <= max_dist_sq {
+                if dist_sq < max_dist_sq {
                     nearby.push((dist_sq, (cx, sy, cz)));
                 }
             }
@@ -968,6 +969,13 @@ impl World {
                     self.immediate_sections.insert_column_mask((cx, cz), mask);
                 }
             }
+        }
+    }
+    /// Queues the sections that draw the block at a stored position, or read it to draw theirs.
+    pub(crate) fn mark_drawn_dirty(&mut self, x: i32, y: i32, z: i32) {
+        if let Some(chunk) = self.chunks.get_chunk(x >> 4, z >> 4) {
+            let (min_y, sections) = (chunk.min_y(), chunk.sections.len() as i32);
+            self.mark_sections_dirty(x, y, z, min_y, sections);
         }
     }
     fn mark_sections_dirty(&mut self, x: i32, y: i32, z: i32, min_y: i32, sections: i32) {
@@ -2041,8 +2049,6 @@ pub struct BlockEntityExtras {
 #[cfg(test)]
 mod region_tests {
     use super::*;
-    use crate::chunk::Chunk;
-    use std::sync::Arc;
 
     /// An edit lit at the edge of a region's part of the level, beside a chunk another region holds, sent light
     /// that way that was not applied. When the chunk comes into the world, the chunks around the edit are lit
@@ -2135,8 +2141,6 @@ mod region_tests {
 #[cfg(test)]
 mod region_stamp_tests {
     use super::*;
-    use crate::chunk::Chunk;
-    use std::sync::Arc;
 
     fn world() -> World {
         let mut w = World::new(BlockStateId(0), 0);

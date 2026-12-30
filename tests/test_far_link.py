@@ -1,3 +1,4 @@
+import queue
 import socket
 import sys
 import threading
@@ -98,6 +99,70 @@ class FarLinkTests(unittest.TestCase):
         self.assertEqual(got, 100_000)
         self.assertGreaterEqual(first, 0.05)
         self.assertLess(last, 0.5)
+
+    def check_half_close(self, client_first):
+        # Both directions have more bytes than the link's normal 64 KiB queue room.
+        # An orderly EOF must follow its queued bytes, and must not end the other direction.
+        first = bytes(range(256)) * 400
+        second = bytes(reversed(range(256))) * 400
+        result = queue.Queue()
+
+        def read_to_eof(conn):
+            chunks = []
+            while chunk := conn.recv(65536):
+                chunks.append(chunk)
+            return b''.join(chunks)
+
+        with socket.socket() as backend:
+            backend.settimeout(3)
+            backend.bind(('127.0.0.1', 0))
+            backend.listen(1)
+
+            def handle():
+                try:
+                    conn, _ = backend.accept()
+                    with conn:
+                        conn.settimeout(3)
+                        if client_first:
+                            received = read_to_eof(conn)
+                            conn.sendall(second)
+                            conn.shutdown(socket.SHUT_WR)
+                        else:
+                            conn.sendall(first)
+                            conn.shutdown(socket.SHUT_WR)
+                            received = read_to_eof(conn)
+                    result.put(received)
+                except OSError as error:
+                    result.put(error)
+
+            thread = threading.Thread(target=handle, daemon=True)
+            thread.start()
+            proxy = far_link.serve(0, backend.getsockname()[1], 800_000, 0.02)
+            try:
+                with socket.create_connection(('127.0.0.1', proxy.sock.getsockname()[1]), timeout=3) as client:
+                    if client_first:
+                        client.sendall(first)
+                        client.shutdown(socket.SHUT_WR)
+                        received = read_to_eof(client)
+                    else:
+                        received = read_to_eof(client)
+                        client.sendall(second)
+                        client.shutdown(socket.SHUT_WR)
+                thread.join(timeout=4)
+                self.assertFalse(thread.is_alive(), 'backend did not receive EOF')
+                backend_received = result.get_nowait()
+                self.assertEqual(len(received), len(second if client_first else first))
+                self.assertEqual(received, second if client_first else first)
+                self.assertEqual(backend_received, first if client_first else second)
+            finally:
+                proxy.close()
+                thread.join(timeout=4)
+
+    def test_client_half_close_preserves_the_delayed_server_reply(self):
+        self.check_half_close(client_first=True)
+
+    def test_server_half_close_preserves_the_client_reply(self):
+        self.check_half_close(client_first=False)
 
     def test_a_second_byte_waits_for_its_own_delay(self):
         sender, src = socket.socketpair()

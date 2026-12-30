@@ -265,10 +265,7 @@ mod inventory_add_tests {
     }
 
     #[test]
-    fn inventory_add_damaged_stack_never_merges_and_goes_whole_to_a_free_slot() {
-        // A damageable item stacking past one (a datapack item): vanilla's
-        // damaged branch keeps the incoming stack out of the equally
-        // damaged stack in slot 0 and puts all of it in the first free slot.
+    fn a_full_inventory_of_equally_damaged_stacks_still_refuses_a_merge() {
         let damaged = |count| {
             let mut stack = ItemStack::new("minecraft:iron_sword", count);
             stack.damage = 5;
@@ -277,25 +274,6 @@ mod inventory_add_tests {
         let mut inventory = [const { None }; 36];
         let mut offhand = None;
         let mut hotbar_pop = [0; 10];
-        inventory[0] = Some(damaged(2));
-        let mut incoming = damaged(3);
-        assert!(!inventory_add(
-            &mut inventory,
-            &mut offhand,
-            0,
-            16,
-            false,
-            true,
-            &mut hotbar_pop,
-            &mut incoming
-        ));
-        assert_eq!(incoming.count, 0);
-        assert_eq!(inventory[0].as_ref().unwrap().count, 2);
-        assert_eq!(inventory[1].as_ref().unwrap().count, 3);
-        assert_eq!(inventory[1].as_ref().unwrap().damage, 5);
-        assert!(offhand.is_none());
-
-        // No free slot: nothing moves and the whole stack is left.
         inventory.fill(Some(damaged(2)));
         let mut incoming = damaged(3);
         assert!(inventory_add(

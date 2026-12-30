@@ -87,6 +87,24 @@ fn next_playlist_disc(
     })
 }
 
+/// `JukeboxBlockEntity.findNextPlaylistPosition`: the first music disc of `chest` after `position`,
+/// which clamps to -1 (none) and the container's size, around to `position` itself.
+fn next_playlist_position(
+    chest: &[Option<ItemStack>],
+    position: i32,
+    items: &horizon_client::items::Items,
+) -> Option<usize> {
+    let size = chest.len() as i32;
+    let start = position.clamp(-1, size);
+    (1..=size)
+        .map(|offset| ((start + offset) % size) as usize)
+        .find(|&slot| {
+            chest[slot]
+                .as_ref()
+                .is_some_and(|disc| jukebox_playable(disc, items).is_some())
+        })
+}
+
 /// A ContentsChanged callback can replace the record or the whole block.
 fn playlist_still_playing(jukebox: Option<&Jukebox>, slot: i32, disc: &ItemStack) -> bool {
     jukebox.is_some_and(|j| j.playing && j.playlist_slot == Some(slot) && j.record() == Some(disc))
@@ -96,6 +114,22 @@ impl Game<'_> {
     fn jukebox(&self, pos: [i32; 3]) -> Option<&Jukebox> {
         match self.world.block_entities.get(&(pos[0], pos[1], pos[2])) {
             Some(BlockEntity::Jukebox(j)) => Some(j),
+            _ => None,
+        }
+    }
+    /// Whether the block at `pos` is a chest (`ChestBlockEntity`) with a jukebox below: its menu is
+    /// the jukebox's (`JukeboxBlockEntity.createMenu`).
+    pub(in crate::game) fn chest_on_jukebox(&self, pos: (i32, i32, i32)) -> bool {
+        self.res
+            .behaviours()
+            .is_chest_block(self.world.block(pos.0, pos.1, pos.2))
+            && self.jukebox([pos.0, pos.1 - 1, pos.2]).is_some()
+    }
+    /// `JukeboxMenu.getPlayingNextPos`: the slot of the open jukebox menu whose disc plays next.
+    pub(super) fn playing_next_slot(&self) -> Option<usize> {
+        let position = self.remote_playlist_position()?;
+        match self.container_kind()? {
+            BlockEntity::Chest(chest) => next_playlist_position(chest, position, self.items()),
             _ => None,
         }
     }
@@ -863,7 +897,7 @@ mod jukebox_play_tests {
     /// A windowless game from the prepared resources with a jukebox at
     /// (0, 64, 0), a disc in hand and its song started, ticked `ticks` times:
     /// the game events it posted, in order. `None` without the resources.
-    fn playing(ticks: i32) -> Option<Vec<String>> {
+    fn recorded_ticks(ticks: i32, eject: bool) -> Option<Vec<String>> {
         use crate::game::{Audio, Game, Options, Progress, Settings, load_resources};
         let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES")?);
         let settings = Settings::default();
@@ -926,7 +960,18 @@ mod jukebox_play_tests {
                 .any(|line| line == "G 0,64,0 minecraft:block_change"),
             "using the jukebox must publish the insertion event: {insertion:?}"
         );
-        // Observe the ticking interval separately from the asserted insertion.
+        if eject {
+            crate::game::dispense_fixture::start_recording();
+            game.eject_record([0, 64, 0]);
+            let stopped = crate::game::dispense_fixture::stop_recording();
+            assert!(
+                stopped
+                    .iter()
+                    .any(|line| line == "G 0,64,0 minecraft:jukebox_stop_play"),
+                "{stopped:?}"
+            );
+        }
+        // Only observe ticks after insertion or ejection.
         crate::game::dispense_fixture::start_recording();
         for _ in 0..ticks {
             game.tick_jukebox((0, 64, 0));
@@ -941,7 +986,9 @@ mod jukebox_play_tests {
     #[test]
     #[ignore = "daily"]
     fn a_playing_jukebox_posts_jukebox_play_every_twenty_ticks() {
-        let Some(lines) = playing(41) else { return };
+        let Some(lines) = recorded_ticks(41, false) else {
+            return;
+        };
         let plays: Vec<&String> = lines
             .iter()
             .filter(|l| l.ends_with("minecraft:jukebox_play"))
@@ -964,15 +1011,15 @@ mod jukebox_play_tests {
         );
     }
 
-    /// A jukebox whose song is stopped posts no play event: only the twenty
-    /// ticks of a playing song do. Its insert's `BLOCK_CHANGE` events are the
-    /// only ones there.
+    /// After ejection even the next two play intervals must be silent.
     #[test]
     #[ignore = "daily"]
     fn a_stopped_jukebox_posts_no_play_event() {
-        let Some(lines) = playing(0) else { return };
+        let Some(lines) = recorded_ticks(41, true) else {
+            return;
+        };
         assert!(
-            lines.iter().all(|l| l.ends_with("minecraft:block_change")),
+            !lines.iter().any(|l| l.ends_with("minecraft:jukebox_play")),
             "{lines:?}"
         );
     }

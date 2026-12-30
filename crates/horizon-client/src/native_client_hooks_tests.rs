@@ -209,6 +209,15 @@ pub(crate) fn install() {
             player_stays_on_ground_surface: |context, _, staying| {
                 *staying |= context.setting("rules_mod", "stack").is_some();
             },
+            powder_snow_walkable: |context, entity, pos, can_walk| match context
+                .setting("rules_mod", "snow")
+                .as_deref()
+            {
+                Some("walk") => *can_walk = true,
+                Some("sink") => *can_walk = false,
+                Some("edge") => *can_walk = entity.id() == u32::MAX && pos.x == 20,
+                _ => {}
+            },
             ender_entity_teleport: |context, _, _, _, target, cancel| {
                 if context.setting("rules_mod", "stack").is_some() {
                     target[1] += 1.0;

@@ -128,6 +128,27 @@ pub fn pack_clip_matrix(view_proj: Mat4) -> Mat4 {
     ADAPT * view_proj
 }
 
+/// Mod offsets use conventional GL depth. Reversed Z keeps the maximum absolute slope,
+/// so both coefficients change sign to reverse the displacement.
+pub(super) enum DepthConvention {
+    World,
+    Pack,
+}
+
+impl DepthConvention {
+    pub(super) fn bias(self, (factor, units): (f32, i32)) -> wgpu::DepthBiasState {
+        let (slope_scale, constant) = match self {
+            Self::World => (-factor, -units),
+            Self::Pack => (factor, units),
+        };
+        wgpu::DepthBiasState {
+            constant,
+            slope_scale,
+            clamp: 0.0,
+        }
+    }
+}
+
 /// What mods wrote into their pipelines' buffers, kept by the game as each write is accepted
 /// ([`keep_write`]), outside any renderer.
 #[derive(Default)]
@@ -264,6 +285,26 @@ pub struct ModPipelines {
     /// Pack-target pipelines by slot (sharing texture bind groups from `pipelines`).
     pack_pipelines: Vec<Option<wgpu::RenderPipeline>>,
     runs: Vec<Run>,
+}
+
+/// A renderer being replaced still uses the load's handles until the new one succeeds.
+#[must_use]
+#[derive(Debug)]
+pub struct PipelineUpdates<'a> {
+    set: &'a Pipelines,
+    slots: Vec<(usize, Result<(), String>)>,
+}
+
+impl PipelineUpdates<'_> {
+    pub fn publish(self) {
+        for (slot, result) in self.slots {
+            match result {
+                Ok(()) => self.set.revalidate(slot),
+                Err(reason) if self.set.invalidate(slot) => log::warn!("Horizon: {reason}"),
+                Err(_) => {}
+            }
+        }
+    }
 }
 
 impl ModPipelines {
@@ -618,7 +659,10 @@ impl ModPipelines {
                     _ => wgpu::CompareFunction::GreaterEqual,
                 }),
                 stencil: Default::default(),
-                bias: Default::default(),
+                bias: built
+                    .depth_bias
+                    .map(|bias| DepthConvention::World.bias(bias))
+                    .unwrap_or_default(),
             }),
             multisample: Default::default(),
             fragment: Some(wgpu::FragmentState {
@@ -832,12 +876,12 @@ impl ModPipelines {
     /// refuses is the error, by id, and leaves this renderer and `set` as they were; an optional
     /// one is logged once, draws nothing and resolves invalid.
     /// A textured pipeline whose texture can't be bound (`textures`) is refused the same way.
-    fn build(
+    pub(super) fn build<'a>(
         &mut self,
         device: &wgpu::Device,
-        set: &Pipelines,
+        set: &'a Pipelines,
         textures: Option<TextureSources<'_>>,
-    ) -> Result<(), String> {
+    ) -> Result<PipelineUpdates<'a>, String> {
         if set.generation() != self.generation {
             self.make_buffers(device, set);
         }
@@ -847,13 +891,17 @@ impl ModPipelines {
         })
     }
 
-    fn build_with(
+    fn build_with<'a>(
         &mut self,
-        set: &Pipelines,
+        set: &'a Pipelines,
         compile: impl Fn(&Self, usize, &Built) -> Result<Compiled, String>,
-    ) -> Result<(), String> {
+    ) -> Result<PipelineUpdates<'a>, String> {
+        let mut updates = PipelineUpdates {
+            set,
+            slots: Vec::new(),
+        };
         if set.generation() == self.generation {
-            return Ok(());
+            return Ok(updates);
         }
         let mut refused = Vec::new();
         let pipelines: Vec<_> = set
@@ -879,13 +927,11 @@ impl ModPipelines {
             if let Some(buffers) = self.buffers.get_mut(slot) {
                 buffers.clear();
             }
-            if set.invalidate(slot) {
-                log::warn!("Horizon: {}", gpu_refusal(built, &error));
-            }
+            updates.slots.push((slot, Err(gpu_refusal(built, &error))));
         }
         for (slot, pipeline) in pipelines.iter().enumerate() {
             if pipeline.is_some() {
-                set.revalidate(slot);
+                updates.slots.push((slot, Ok(())));
             }
         }
         self.generation = set.generation();
@@ -893,7 +939,7 @@ impl ModPipelines {
         self.built = set.built().to_vec();
         self.pack_format = None;
         self.pack_pipelines.clear();
-        Ok(())
+        Ok(updates)
     }
 
     /// Lazily compiles pack-target render pipelines matching `color_format` (GL depth `LessEqual`
@@ -991,7 +1037,10 @@ impl ModPipelines {
                     _ => wgpu::CompareFunction::LessEqual,
                 }),
                 stencil: Default::default(),
-                bias: Default::default(),
+                bias: built
+                    .depth_bias
+                    .map(|bias| DepthConvention::Pack.bias(bias))
+                    .unwrap_or_default(),
             }),
             multisample: Default::default(),
             fragment: Some(wgpu::FragmentState {
@@ -1503,11 +1552,12 @@ impl super::Renderer {
     /// published: the required ones the GPU refuses are the error, by id. A textured pipeline's
     /// sprite is looked up with `sprite` (its `[u0, v0, u1, v1]` in the entity atlas, the 2D
     /// atlas world primitives draw from), and a sprite it doesn't find refuses that pipeline.
-    pub fn build_mod_pipelines(
+    /// Publish the returned handle changes only once the device accepts the whole renderer.
+    pub fn build_mod_pipelines<'a>(
         &mut self,
-        set: &Pipelines,
+        set: &'a Pipelines,
         sprite: &dyn Fn(&str) -> Option<[f32; 4]>,
-    ) -> Result<(), String> {
+    ) -> Result<PipelineUpdates<'a>, String> {
         let textures = TextureSources {
             atlas: &self.entity_atlas,
             sprite,
@@ -1668,7 +1718,11 @@ mod tests {
             wgpu::TextureUsages::TEXTURE_BINDING,
         );
         if let Some(set) = batch.set {
-            primitives.pipelines.build(device, set, None).unwrap();
+            primitives
+                .pipelines
+                .build(device, set, None)
+                .unwrap()
+                .publish();
         }
         let drawn = primitives.prepare(
             device,
@@ -1687,7 +1741,6 @@ mod tests {
         let pass = |encoder: &mut wgpu::CommandEncoder, clear: bool| {
             encoder
                 .begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: None,
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                         view: &color_view,
                         depth_slice: None,
@@ -1824,16 +1877,19 @@ mod tests {
         let id = Identifier::parse("test:p0").unwrap();
         let handle = set.resolve(&id).unwrap();
         let mut renderer = ModPipelines::new(&device, wgpu::TextureFormat::Rgba8Unorm);
-        renderer
+        let updates = renderer
             .build_with(&set, |_, _, _| Err("injected refusal".into()))
             .unwrap();
+        assert_eq!(set.slot(handle), Ok(0), "the previous renderer still draws");
+        updates.publish();
         assert_eq!(renderer.generation, 41);
         assert!(renderer.pipelines[0].is_none());
         assert_eq!(set.slot(handle), Err(mod_api::RenderPipelineError::Invalid));
         assert!(!set.invalidate(0));
         renderer
             .build_with(&set, |_, _, _| panic!("already compiled"))
-            .unwrap();
+            .unwrap()
+            .publish();
     }
 
     #[test]
@@ -1851,10 +1907,11 @@ mod tests {
         let mut refusing = ModPipelines::new(&device, wgpu::TextureFormat::Rgba8Unorm);
         refusing
             .build_with(&set, |_, _, _| Err("injected refusal".into()))
-            .unwrap();
+            .unwrap()
+            .publish();
         assert_eq!(set.slot(handle), Err(mod_api::RenderPipelineError::Invalid));
         let mut recovered = ModPipelines::new(&device, wgpu::TextureFormat::Rgba8Unorm);
-        recovered.build(&device, &set, None).unwrap();
+        recovered.build(&device, &set, None).unwrap().publish();
         assert!(recovered.pipelines[0].is_some());
         assert_eq!(set.slot(handle), Ok(0));
         assert!(set.resolve(&id).is_ok());
@@ -1871,7 +1928,7 @@ mod tests {
             &[(PASS, PipelineBlend::Translucent, WorldDepth::Tested)],
         );
         let mut renderer = ModPipelines::new(&device, wgpu::TextureFormat::Rgba8Unorm);
-        renderer.build(&device, &set, None).unwrap();
+        renderer.build(&device, &set, None).unwrap().publish();
         let shaders = [
             (PASS, PipelineBlend::Translucent, WorldDepth::Tested),
             (PASS, PipelineBlend::Translucent, WorldDepth::Tested),
@@ -1897,10 +1954,73 @@ mod tests {
         assert_eq!(renderer.pipelines.len(), 1);
         assert_eq!(next.slot(handle), Ok(0));
         assert!(next.resolve(&Identifier::parse("test:p1").unwrap()).is_ok());
-        renderer.build(&device, &next, None).unwrap();
+        renderer.build(&device, &next, None).unwrap().publish();
         assert_eq!(renderer.generation, 42);
         assert_eq!(renderer.pipelines.len(), 2);
         assert!(renderer.pipelines.iter().all(Option::is_some));
+    }
+
+    #[test]
+    fn depth_bias_moves_direct_quads_in_reversed_depth_and_reloads_by_slot() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some(gpu) = device() else {
+            eprintln!("no GPU adapter: skipped");
+            return;
+        };
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let mut primitives = WorldPrimitives::new(&gpu.0, (format, false));
+        // Left to right: just behind the wall, just in front, receding from the wall,
+        // and a through-walls draw behind it. The slope term alone can move the ramp.
+        let strip = |x, z| quad([x, 0., x + 16., 64.], z, [255; 4]);
+        let mut ramp = strip(32., 5.);
+        ramp[2..].copy_from_slice(&strip(32., 6.)[2..]);
+        let vertices = [
+            strip(0., 5.000_01),
+            strip(16., 4.999_99),
+            ramp,
+            strip(48., 6.),
+        ]
+        .concat();
+        let runs = [0, 1, 2, 3].map(|slot| PipelineRun {
+            slot,
+            stage: 1,
+            quads: 1,
+            screen: false,
+        });
+        for (generation, biased) in [(1, true), (2, false)] {
+            let registered = [(0., -128), (0., 128), (-1., 0), (0., 128)]
+                .into_iter()
+                .enumerate()
+                .map(|(slot, (factor, units))| {
+                    let depth = if slot == 3 {
+                        WorldDepth::ThroughWalls
+                    } else {
+                        WorldDepth::Tested
+                    };
+                    let pipeline = RenderPipeline::new(
+                        Identifier::parse(&format!("test:strip{slot}")).unwrap(),
+                        Identifier::parse("test:shared").unwrap(),
+                        PipelineBlend::Translucent,
+                        depth,
+                    );
+                    if biased {
+                        pipeline.depth_bias(mod_api::PipelineDepthBias::new(factor, units).unwrap())
+                    } else {
+                        pipeline
+                    }
+                })
+                .collect::<Vec<_>>();
+            let set = Pipelines::build(&registered, generation, |_| Ok(PASS.into())).unwrap();
+            let at = render(
+                &gpu,
+                &mut primitives,
+                format,
+                quad_batch(&set, &vertices, &runs),
+                1,
+            );
+            let visible = [8, 24, 32, 33, 56].map(|x| at(x, 32)[0] > 128.);
+            assert_eq!(visible, [biased, !biased, biased, false, true]);
+        }
     }
 
     #[test]
@@ -2135,7 +2255,8 @@ mod tests {
         primitives
             .pipelines
             .build(device, &set, Some(sources))
-            .unwrap();
+            .unwrap()
+            .publish();
         assert_eq!(
             set.resolve(&id(2)),
             Err(mod_api::RenderPipelineError::Invalid),
@@ -2444,7 +2565,8 @@ mod tests {
         primitives
             .pipelines
             .build(device, &set, Some(sources))
-            .unwrap();
+            .unwrap()
+            .publish();
         let vertices = [
             quad([0.0, 0.0, 32.0, 64.0], 2.0, [255; 4]),
             quad([32.0, 0.0, 64.0, 64.0], 2.0, [255; 4]),
@@ -2882,7 +3004,7 @@ mod tests {
         .unwrap();
         let mut renderer = ModPipelines::new(&gpu.0, wgpu::TextureFormat::Rgba8Unorm);
         NO_ROOM.set(1);
-        renderer.build(&gpu.0, &set, None).unwrap();
+        renderer.build(&gpu.0, &set, None).unwrap().publish();
         NO_ROOM.set(0);
         assert_eq!(
             set.resolve(&id("test:roomless")),
@@ -2944,7 +3066,7 @@ mod tests {
         .unwrap();
         let errors = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let mut renderer = ModPipelines::new(&device, wgpu::TextureFormat::Rgba8Unorm);
-        renderer.build(&device, &set, None).unwrap();
+        renderer.build(&device, &set, None).unwrap().publish();
         assert!(pollster::block_on(errors.pop()).is_none());
         assert_eq!(
             set.resolve(&id("test:two")),

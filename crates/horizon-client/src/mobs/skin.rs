@@ -14,6 +14,8 @@ use crate::gfx::entity_skin::{SkinFrame, SkinJob, SkinPart, SkinVertex};
 use horizon_assets::item_bake::BakedItemModel;
 use std::sync::Arc;
 
+mod creeper;
+
 /// Unique ID for each [`Stored`] model's precomputed pose table.
 static NEXT_STORED_TABLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -21,8 +23,11 @@ static NEXT_STORED_TABLE: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 /// own vertices and the end of its subtree, for the walk.
 struct Stored {
     first: u32,
+    creeper: Option<Box<creeper::Rig>>,
     table_id: u64,
     parts: Vec<StoredPart>,
+    /// First right and left arms in draw order and their parent parts.
+    arms: [Option<(u32, u32)>; 2],
     /// Deduplicated `putIfAbsent` pose table for `Poses::reset_from_table`.
     default_keys: Vec<u64>,
     default_poses: Vec<[f32; 9]>,
@@ -65,6 +70,8 @@ pub struct SkinModels {
     /// render type's (spiders', endermen's...) as [`SkinJob::FLAT_MODEL`] draws, and
     /// `entityTranslucent` layers (a horse's markings, a slime's outer cube).
     pub tagged: bool,
+    /// Plain world frames without hooks or retained poses.
+    pub creeper_poses: bool,
     /// Counts the store's restarts: draws kept from before one point at
     /// vertices that are gone.
     generation: u32,
@@ -425,10 +432,18 @@ fn flatten(model: &Part, first: u32, out: &mut Vec<SkinVertex>) -> Option<Stored
     } else {
         0
     };
+    let arms = ["right_arm", "left_arm"].map(|name| {
+        let key = super::anim::key(name);
+        let arm = parts.iter().position(|p| p.key == key)?;
+        let parent = parts[..arm].iter().rposition(|p| p.end > arm as u32)?;
+        Some((arm as u32, parent as u32))
+    });
     Some(Stored {
         first,
+        creeper: creeper::Rig::new(&parts, &bounds),
         table_id,
         parts,
+        arms,
         default_keys,
         default_poses,
         bounds,
@@ -562,13 +577,9 @@ impl Retained {
         // Most frames only the place changes: add it, and multiply only for a turn.
         if glam::Mat3::from_mat4(base) == glam::Mat3::from_mat4(self.base) {
             let by = (base.w_axis - self.base.w_axis).truncate();
-            frame.parts.extend(self.parts.iter().map(|p| {
-                let mut p = *p;
-                p.matrix[12] += by.x;
-                p.matrix[13] += by.y;
-                p.matrix[14] += by.z;
-                p
-            }));
+            frame
+                .parts
+                .extend(self.parts.iter().map(|p| p.translated(by)));
             return self.bounds.map(|(lo, hi)| (lo + by, hi + by));
         }
         let moved = base * self.base.inverse();
@@ -583,9 +594,11 @@ impl Retained {
         };
         let turn = unit(base) * unit(self.base).transpose();
         let turned = glam::Mat3::from_mat4(moved);
-        frame.parts.extend(self.parts.iter().map(|p| SkinPart {
-            matrix: (moved * glam::Mat4::from_cols_array(&p.matrix)).to_cols_array(),
-            normal: (turn * glam::Mat3::from_cols_array(&p.normal)).to_cols_array(),
+        frame.parts.extend(self.parts.iter().map(|p| {
+            SkinPart::new(
+                moved * p.transform(),
+                turn * glam::Mat3::from_cols_array(&p.normal),
+            )
         }));
         self.bounds.map(|(lo, hi)| {
             let center = moved.transform_point3((lo + hi) * 0.5);
@@ -603,6 +616,7 @@ struct Walked {
     model: usize,
     base: glam::Mat4,
     poses: u64,
+    first_part: u32,
     jobs: std::ops::Range<usize>,
 }
 
@@ -682,13 +696,9 @@ impl<'a> Skin<'a> {
     pub fn replay(&mut self, retained: &Retained, at: glam::Vec3) {
         let part = self.frame.parts.len() as u32;
         let dst = self.frame.vertices;
-        self.frame.parts.extend(retained.parts.iter().map(|p| {
-            let mut p = *p;
-            p.matrix[12] += at.x;
-            p.matrix[13] += at.y;
-            p.matrix[14] += at.z;
-            p
-        }));
+        self.frame
+            .parts
+            .extend(retained.parts.iter().map(|p| p.translated(at)));
         self.frame
             .jobs
             .extend(retained.jobs.iter().map(|job| SkinJob {
@@ -749,6 +759,7 @@ impl<'a> Skin<'a> {
             }
             return true;
         }
+        let compact = self.models().creeper_poses;
         let cache_enabled = !self.models().rotation_cache_disabled;
         let entry = match &mut self.store {
             Store::Own(models) => models.entry(model, self.frame),
@@ -765,11 +776,34 @@ impl<'a> Skin<'a> {
         };
         let jobs = self.frame.jobs.len();
         let first_part = self.frame.parts.len() as u32;
+        let direct = stored.table_id != 0 && poses.table_id() == stored.table_id;
+        if compact
+            && let Some(rig) = &stored.creeper
+            && let Some((pose, normal)) = rig.pose(stored, poses, direct, base)
+        {
+            let mut job = paint.job(
+                stored.first,
+                rig.vertices,
+                first_part,
+                u32::from(stored.cull),
+            );
+            job.mode = SkinJob::CREEPER;
+            job.dst = self.frame.vertices;
+            self.frame.parts.push(SkinPart::new(base, normal));
+            self.frame
+                .parts
+                .extend(bytemuck::cast::<_, [SkinPart; 2]>(pose));
+            self.frame.jobs.push(job);
+            self.frame.vertices += job.count;
+            self.last = None;
+            let bounds = rig.bounds;
+            self.grow_bounds(base, bounds);
+            return true;
+        }
         self.frame.parts.resize(
             self.frame.parts.len() + stored.parts.len(),
             bytemuck::Zeroable::zeroed(),
         );
-        let direct = stored.table_id != 0 && poses.table_id() == stored.table_id;
         if cache_enabled {
             let mut walk = CachedWalk {
                 rotations,
@@ -806,9 +840,47 @@ impl<'a> Skin<'a> {
             model: key,
             base,
             poses: poses.version(),
+            first_part,
             jobs: jobs..self.frame.jobs.len(),
         });
         true
+    }
+
+    /// Read the arm already posed for this body, before its armour layers draw.
+    /// A different walk (including parts hidden by a mod) uses the normal lookup.
+    pub(super) fn arm_matrix(
+        &self,
+        model: &Part,
+        base: glam::Mat4,
+        poses: &Poses,
+        left: bool,
+        offset: f32,
+    ) -> Option<glam::Mat4> {
+        let last = self.last.as_ref()?;
+        if last.model != std::ptr::from_ref(model) as usize
+            || last.base != base
+            || last.poses != poses.version()
+        {
+            return None;
+        }
+        let stored = self.models().stored.get(&last.model)?.1.as_ref()?;
+        let (arm, parent) = stored.arms[usize::from(left)]?;
+        let parts = &self.frame.parts[last.first_part as usize..];
+        let part = parts[arm as usize];
+        // Hidden and zero-scale subtrees leave their slots zeroed.
+        if part.matrix == [0.0; 12] {
+            return None;
+        }
+        let mut matrix = part.transform();
+        if offset != 0.0 {
+            // SkeletonModel shifts the pivot before rotating. Keep the same
+            // rounding as translateAndRotate, even under a scaled parent.
+            let arm = stored.parts[arm as usize];
+            let p = poses.pose_by_key(arm.key, arm.pose);
+            let pivot = glam::Vec3::new(p[0] + offset, p[1], p[2]) / 16.0;
+            matrix.w_axis = parts[parent as usize].transform() * pivot.extend(1.0);
+        }
+        Some(matrix)
     }
 }
 
@@ -885,10 +957,7 @@ impl Walk<'_> {
                 normals.matrix.z_axis.normalize_or_zero(),
             )
         };
-        self.parts[index as usize] = SkinPart {
-            matrix: m.to_cols_array(),
-            normal: n.to_cols_array(),
-        };
+        self.parts[index as usize] = SkinPart::new(m, n);
         let skipped = if self.direct {
             self.poses.is_skipped_slot(stored.slot as usize, stored.key)
         } else {
@@ -999,10 +1068,7 @@ impl CachedWalk<'_> {
                 normals.matrix.z_axis.normalize_or_zero(),
             )
         };
-        self.parts[index as usize] = SkinPart {
-            matrix: m.to_cols_array(),
-            normal: n.to_cols_array(),
-        };
+        self.parts[index as usize] = SkinPart::new(m, n);
         let skipped = if self.direct {
             self.poses.is_skipped_slot(stored.slot as usize, stored.key)
         } else {
@@ -1058,6 +1124,42 @@ mod tests {
     use super::*;
     use crate::gfx::entity_skin::expand;
     use crate::mobs::{Mob, MobData, MobTypes, render};
+
+    #[test]
+    fn an_arm_belongs_to_the_last_visible_body_pose() {
+        let model = Arc::new(Part::parse(
+            "root",
+            &serde_json::json!({"children": {"body": {
+                "pose": [2, 3, 0, 0.4, -0.1, 0, 1, 0.75, 1],
+                "children": {"left_arm": {"pose": [5, 2, -1, 0, 0.7, -0.3]}}
+            }}}),
+        ));
+        let mut poses = Poses::new(&model);
+        let mut models = SkinModels::default();
+        let mut frame = SkinFrame::default();
+        let mut skin = Skin::new(&mut models, &mut frame);
+        let base = glam::Mat4::from_rotation_y(0.33);
+        let paint = Paint {
+            uv: [0.0, 0.0, 1.0, 1.0],
+            scroll: 0.0,
+            color: !0,
+            light: 0,
+            overlay: 0,
+        };
+        assert!(skin.draw(&model, base, &poses, paint));
+        for offset in [0.0, -1.0] {
+            let expected = render::part_matrix(&model, base, &poses, "left_arm", offset).unwrap();
+            let arm = skin.arm_matrix(&model, base, &poses, true, offset).unwrap();
+            assert_eq!(
+                arm.to_cols_array().map(f32::to_bits),
+                expected.to_cols_array().map(f32::to_bits)
+            );
+        }
+        poses.visible("body", false);
+        assert!(skin.arm_matrix(&model, base, &poses, true, 0.0).is_none());
+        assert!(skin.draw(&model, base, &poses, paint));
+        assert!(skin.arm_matrix(&model, base, &poses, true, 0.0).is_none());
+    }
 
     #[test]
     fn a_kept_pose_moves_and_turns_with_its_entity() {
@@ -1180,6 +1282,91 @@ mod tests {
                 bytemuck::cast_slice::<_, u8>(&expand(&store, &frame)),
                 bytemuck::cast_slice::<_, u8>(&expected),
             );
+        }
+    }
+
+    #[test]
+    fn a_rigid_creeper_uses_the_same_vertices_and_falls_back_when_edited() {
+        let mut root = Part::parse(
+            "root",
+            &serde_json::json!({
+                "pose": [0,0,0,0,0,0,1,1,1]
+            }),
+        );
+        for (i, name) in [
+            "left_front_leg",
+            "body",
+            "head",
+            "right_front_leg",
+            "left_hind_leg",
+            "right_hind_leg",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            root.children.push(Part::parse(
+                name,
+                &serde_json::json!({
+                    "pose": [i,6,2,0,0,0,1,1,1],
+                    "polygons": [[[0,0,0,0,0], [0,16,0,0,1], [0,16,16,1,1], [0,0,16,1,0]]],
+                    "normals": [[1,0,0]]
+                }),
+            ));
+        }
+        let model = Arc::new(root);
+        let paint = Paint {
+            uv: [0., 0., 0.5, 0.5],
+            scroll: 0.,
+            color: 0xfffedcba,
+            light: 0x70a0,
+            overlay: 0,
+        };
+        for case in 0..5 {
+            let mut poses = Poses::new(&model);
+            poses.xrot("head", -0.19);
+            poses.yrot("head", 0.83);
+            poses.xrot("left_hind_leg", 0.91);
+            poses.xrot("right_front_leg", 0.91);
+            let mut base = glam::Mat4::from_rotation_y(-1.13);
+            match case {
+                1 => poses.visible("head", false),
+                2 => poses.xrot("left_front_leg", -0.75),
+                3 => base *= glam::Mat4::from_scale(glam::Vec3::new(1., 1.1, 1.)),
+                4 => poses.get("body")[1] += 2.0,
+                _ => {}
+            }
+            let mut frame = SkinFrame::default();
+            let mut models = SkinModels {
+                creeper_poses: true,
+                ..Default::default()
+            };
+            let mut skin = Skin::new(&mut models, &mut frame);
+            assert!(skin.draw(&model, base, &poses, paint));
+            let (lo, hi) = skin.bounds.unwrap();
+            assert_eq!(frame.parts.len(), if case == 0 { 3 } else { 7 });
+            let mut expected = Vec::new();
+            render::draw(
+                &model,
+                base,
+                &poses,
+                paint.uv,
+                paint.color,
+                paint.light,
+                paint.overlay,
+                &mut expected,
+            );
+            let actual = expand(&frame.new_model, &frame);
+            assert_eq!(
+                bytemuck::cast_slice::<_, u8>(&actual),
+                bytemuck::cast_slice::<_, u8>(&expected)
+            );
+            for v in actual {
+                let p = glam::Vec3::from_array(v.pos);
+                assert!(
+                    p.cmpge(lo - glam::Vec3::splat(1e-5)).all()
+                        && p.cmple(hi + glam::Vec3::splat(1e-5)).all()
+                );
+            }
         }
     }
 
@@ -1318,10 +1505,9 @@ mod tests {
         let mut models = SkinModels::default();
         let mut frame = SkinFrame::default();
         frame.jobs.push(Default::default());
-        frame.parts.push(SkinPart {
-            matrix: [0.0; 16],
-            normal: [0.0; 9],
-        });
+        frame
+            .parts
+            .push(SkinPart::new(glam::Mat4::ZERO, glam::Mat3::ZERO));
         frame.vertices = 4;
         frame.outline_jobs.push(Default::default());
         frame.outline_vertices = 4;

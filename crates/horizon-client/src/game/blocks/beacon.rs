@@ -198,6 +198,11 @@ impl Game<'_> {
     }
     /// `BeaconBlockEntity.tick` of the beacon at `key`.
     pub(super) fn tick_beacon_at(&mut self, key: (i32, i32, i32)) {
+        // Only every 80th tick changes the levels, and with them runs the effects,
+        // the sounds and the advancement.
+        if self.world.game_time % 80 != 0 && self.tick_beacon_in_place(key, false) {
+            return;
+        }
         let Some((lease, BlockEntity::Beacon(mut b))) = self.world.block_entities.take(&key) else {
             return;
         };
@@ -220,6 +225,9 @@ impl Game<'_> {
             .map(|(k, _)| *k)
             .collect();
         for key in keys {
+            if self.tick_beacon_in_place(key, true) {
+                continue;
+            }
             let Some((lease, BlockEntity::Beacon(mut b))) = self.world.block_entities.take(&key)
             else {
                 continue;
@@ -227,6 +235,26 @@ impl Game<'_> {
             self.tick_beacon(key, &mut b, true);
             self.world.block_entities.put(lease, BlockEntity::Beacon(b));
         }
+    }
+    /// Ticks a beacon that stays in the map, its state out of it for the while.
+    /// Taking the block entity out and putting it back costs several times the
+    /// tick itself with thousands of beacons. For ticks that run nothing which
+    /// could replace the block entity. False, with nothing done, when a mod
+    /// listens to the colour hook: it must read no block entity here while the
+    /// beacon ticks.
+    fn tick_beacon_in_place(&mut self, key: (i32, i32, i32), client: bool) -> bool {
+        if mod_api::__private::has_scoped_hook(mod_api::HookId::BeaconColorMultiplier) {
+            return false;
+        }
+        let Some(BlockEntity::Beacon(slot)) = self.world.block_entities.get_mut(&key) else {
+            return true;
+        };
+        let mut b = std::mem::take(&mut **slot);
+        self.tick_beacon(key, &mut b, client);
+        if let Some(BlockEntity::Beacon(slot)) = self.world.block_entities.get_mut(&key) {
+            **slot = b;
+        }
+        true
     }
     fn tick_beacon(&mut self, (x, y, z): (i32, i32, i32), b: &mut Beacon, client: bool) {
         let mut check = if b.last_check_y < y {
@@ -684,11 +712,13 @@ impl Game<'_> {
             self.draw_mod_browser_tooltip(batch, tooltip);
         }
     }
-    /// `BeaconRenderer`: each section's rotating solid beam and its glow.
+    /// `BeaconRenderer`: each section's rotating solid beam and its glow. `frustum` is the
+    /// camera's, widened by the frame's jitter.
     pub(super) fn beacon_geometry(
         &mut self,
         camera: glam::DVec3,
         alpha: f64,
+        frustum: Option<horizon_client::gfx::JoinedFrusta>,
         out: &mut Vec<Vertex>,
     ) {
         let Some(s) = self
@@ -706,7 +736,22 @@ impl Game<'_> {
         // terrain extends that to its own distance.
         let view = f64::from(self.terrain_distance() * 16);
         let world = &self.world;
-        if self.lod.is_some() {
+        // What the camera cannot see is not built. A shader pack may move vertices or draw
+        // from another view (its shadow pass), so it gets every beam.
+        let frustum =
+            frustum.filter(|_| self.pack_ids.is_none() && self.native_shaders.picked.is_empty());
+        let mut test_beams: Vec<_> = world
+            .block_entities
+            .boxes()
+            .filter_map(|(k, e)| Some((*k, self.test_instance_beam(e)?)))
+            .collect();
+        let mut beacons = world
+            .block_entities
+            .listed(horizon_client::block_entities::Listed::Beacon)
+            .filter_map(|(k, e)| Some((k, beam(e)?)));
+        if self.lod.is_none() {
+            self.far_beacons.clear();
+        } else {
             // The beam stays after its chunk unloads; once the chunk is back,
             // its block entity decides whether the beam is still there.
             self.far_beacons.retain(|&pos, _| {
@@ -717,19 +762,7 @@ impl Game<'_> {
                         .get(&pos)
                         .is_some_and(|e| beam(e).is_some() || is_test_instance_beam(e))
             });
-        } else {
-            self.far_beacons.clear();
-        }
-        let test_beams: Vec<_> = world
-            .block_entities
-            .boxes()
-            .filter_map(|(k, e)| Some((*k, self.test_instance_beam(e)?)))
-            .collect();
-        for (k, e) in world
-            .block_entities
-            .listed(horizon_client::block_entities::Listed::Beacon)
-        {
-            if let Some(sections) = beam(e) {
+            for (k, sections) in beacons.by_ref() {
                 match self.far_beacons.get_mut(k) {
                     Some(kept) if kept.as_slice() == sections => {}
                     Some(kept) => {
@@ -741,16 +774,18 @@ impl Game<'_> {
                     }
                 }
             }
+            self.far_beacons.extend(test_beams.drain(..));
         }
-        for (k, sections) in test_beams {
-            self.far_beacons.insert(k, sections);
-        }
-        for (k, sections) in &self.far_beacons {
+        let draws = self.world_block_draws(camera, alpha as f32, &[]);
+        // With OIT the glow belongs to a separate pass. Otherwise both parts are ordinary
+        // entity quads and can share one draw at the same point in the stream.
+        let mut instanced = !self.settings.improved_transparency && self.instances_blocks();
+        let mut draw = |k: &(i32, i32, i32), sections: &[(u32, i32)]| {
             let base = glam::DVec3::new(f64::from(k.0) + 0.5, f64::from(k.1), f64::from(k.2) + 0.5);
             let offset = base - camera;
             let horizontal = glam::DVec2::new(offset.x, offset.z).length();
             if horizontal >= view {
-                continue;
+                return;
             }
             let distance = horizontal as f32;
             let scale = if scoping {
@@ -761,14 +796,87 @@ impl Game<'_> {
             let origin = (glam::DVec3::new(f64::from(k.0), f64::from(k.1), f64::from(k.2))
                 - camera)
                 .as_vec3();
-            let start = out.len();
-            horizon_client::block_entity_render::beacon_beam(origin, sections, time, scale, s, out);
-            // HDR output: the beam shines (entity.wgsl hdr_entity_mark).
-            for v in &mut out[start..] {
-                v.layer |= u32::from(horizon_client::mesher::BRIGHT) << 16;
+            if let Some(frustum) = &frustum {
+                let (min, max) = beam_bounds(origin, sections, scale);
+                if !frustum.intersects(min, max) {
+                    return;
+                }
             }
+            let mut stock = |out: &mut Vec<Vertex>| {
+                let start = out.len();
+                // Keep the flags and earlier beams if this beam needs a larger
+                // instance buffer than the device can provide.
+                if instanced {
+                    instanced = self.renderer.as_ref().is_some_and(|r| {
+                        r.reserve_block_instances(
+                            &mut self.block_instances.borrow_mut(),
+                            sections.len(),
+                        )
+                    });
+                }
+                if instanced
+                    && self.block_instances.borrow_mut().beacon(
+                        &mut self.prepared_model_draws.borrow_mut(),
+                        start as u32,
+                        origin,
+                        sections,
+                        time,
+                        scale,
+                        s,
+                    )
+                {
+                    return;
+                }
+                horizon_client::block_entity_render::beacon_beam(
+                    origin, sections, time, scale, s, out,
+                );
+                // HDR output: the beam shines (entity.wgsl hdr_entity_mark).
+                for v in &mut out[start..] {
+                    v.layer |= u32::from(horizon_client::mesher::BRIGHT) << 16;
+                }
+            };
+            // Far terrain may retain a beam after its owner unloads. A test
+            // instance's diagnostic beam is not a beacon renderer either.
+            if let Some(draws) = &draws
+                && world.block_entities.get(k).and_then(beam).is_some()
+            {
+                draws.draw([k.0, k.1, k.2], world.block(k.0, k.1, k.2), out, stock);
+            } else {
+                stock(out);
+            }
+        };
+        if self.lod.is_none() {
+            // Every beam's chunk is loaded: nothing to keep between frames.
+            for (k, sections) in beacons {
+                draw(k, sections);
+            }
+            for (k, sections) in test_beams {
+                draw(&k, &sections);
+            }
+            return;
+        }
+        for (k, sections) in &self.far_beacons {
+            draw(k, sections);
         }
     }
+}
+/// The camera-relative box round what `beacon_beam` draws at `origin`, with a
+/// block of margin: the glow's radius (the turning core stays inside it) and the
+/// sections' height, the last one 2048.
+fn beam_bounds(
+    origin: glam::Vec3,
+    sections: &[(u32, i32)],
+    scale: f32,
+) -> (glam::Vec3, glam::Vec3) {
+    let below: i32 = sections
+        .split_last()
+        .map_or(0, |(_, rest)| rest.iter().map(|s| s.1).sum());
+    let reach = 0.25 * scale + 1.0;
+    let center = origin + glam::Vec3::new(0.5, 0.0, 0.5);
+    (
+        center - glam::Vec3::new(reach, 1.0, reach),
+        center + glam::Vec3::new(reach, (below + 2048) as f32 + 1.0, reach),
+    )
 }
 /// Whether a test instance block shows a beam (`getBeamSections` not empty).
 fn is_test_instance_beam(e: &BlockEntity) -> bool {
@@ -866,6 +974,84 @@ mod tests {
             beam(&BlockEntity::Beacon(Box::new(b))),
             Some(&[(0xFFFFFF, 10)][..])
         );
+    }
+    /// A beacon ticked where it lies walks its beam and counts its pyramid as
+    /// one taken out of the map does, on the 80th tick and between.
+    #[test]
+    #[ignore = "daily"]
+    fn a_beacon_builds_its_beam_and_levels_on_both_sides() {
+        let mut resources = None;
+        let mut game = super::super::game_tests::tests::server_game(&mut resources);
+        let registry = game.pack.assets.registry;
+        let state = |name: &str| registry.default_state(name).unwrap();
+        let mut chunk = horizon_client::chunk::Chunk::empty(0, 0);
+        chunk.lit = true;
+        game.world.chunks.insert((0, 0), std::sync::Arc::new(chunk));
+        for x in 3..=5 {
+            for z in 3..=5 {
+                game.world
+                    .set(x, 63, z, state("minecraft:iron_block"))
+                    .unwrap();
+            }
+        }
+        game.world.set(4, 64, 4, state("minecraft:beacon")).unwrap();
+        game.world
+            .set(4, 66, 4, state("minecraft:red_stained_glass"))
+            .unwrap();
+        game.world
+            .block_entities
+            .insert((4, 64, 4), BlockEntity::Beacon(Box::default()));
+        for client in [false, true] {
+            game.world
+                .block_entities
+                .insert((4, 64, 4), BlockEntity::Beacon(Box::default()));
+            for _ in 0..200 {
+                game.world.game_time += 1;
+                if client {
+                    game.client_tick_beacons();
+                } else {
+                    game.tick_beacon_at((4, 64, 4));
+                }
+            }
+            let Some(BlockEntity::Beacon(b)) = game.world.block_entities.get(&(4, 64, 4)) else {
+                panic!("the beacon left the map");
+            };
+            assert_eq!(b.levels, 1, "client {client}");
+            assert_eq!(
+                b.sections,
+                vec![(DYE[0], 2), (DYE[14], 2)],
+                "client {client}"
+            );
+        }
+    }
+    /// The frustum test must never drop a beam that has a vertex in view: its box
+    /// holds every vertex, the far radius and each section included.
+    #[test]
+    fn beam_bounds_hold_every_vertex() {
+        let sprite = horizon_client::hud::Rect {
+            u0: 0.0,
+            v0: 0.0,
+            u1: 1.0,
+            v1: 1.0,
+            w: 1,
+            h: 1,
+        };
+        let origin = glam::Vec3::new(-300.0, -5.0, 40.0);
+        let sections = [(0xFF0000, 7), (0x00FF00, 90), (0x0000FF, 1)];
+        for scale in [1.0, 5.5] {
+            let (min, max) = beam_bounds(origin, &sections, scale);
+            for time in [0.0, 13.7, 39.9] {
+                let mut out = Vec::new();
+                horizon_client::block_entity_render::beacon_beam(
+                    origin, &sections, time, scale, sprite, &mut out,
+                );
+                assert!(!out.is_empty());
+                for v in out {
+                    let p = glam::Vec3::from(v.pos);
+                    assert!(p.cmpge(min).all() && p.cmple(max).all(), "{p} {min} {max}");
+                }
+            }
+        }
     }
     #[test]
     fn effect_box_uses_player_overlap() {

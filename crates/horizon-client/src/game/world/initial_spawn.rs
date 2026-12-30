@@ -497,26 +497,26 @@ impl Game<'_> {
         self.search_spawn(suggestion, state)
             .map(|feet| [feet.x, feet.y, feet.z])
     }
-    /// The chunks of the 7x7 around `feet`'s chunk that are not there yet
-    /// (neither resident nor lit): `PrepareSpawnTask.Preparing` loads that
-    /// area (`addTicketAndLoadWithRadius(PLAYER_SPAWN, spawnChunk, 3)`) and
-    /// `Ready.spawn` waits for its entities before placing the player, so
-    /// quarters of it still loading hold the placement back.
-    pub(super) fn spawn_area_missing(&self, feet: [f64; 3]) -> Vec<(i32, i32)> {
+    /// The 7x7 chunks around `feet`'s chunk while any of them is not there yet
+    /// (neither resident nor lit), else none: `PrepareSpawnTask.Preparing`
+    /// loads that area (`addTicketAndLoadWithRadius(PLAYER_SPAWN, spawnChunk,
+    /// 3)`) and `Ready.spawn` waits for its entities before placing the
+    /// player, so quarters of it still loading hold the placement back. The
+    /// whole area is asked for until its last chunk is in: one that is done
+    /// would unload again while the others generate.
+    pub(super) fn spawn_area_to_load(&self, feet: [f64; 3]) -> Vec<(i32, i32)> {
         let (cx, cz) = ((feet[0].floor() as i32) >> 4, (feet[2].floor() as i32) >> 4);
-        let mut missing = Vec::new();
-        for dz in -3..=3 {
-            for dx in -3..=3 {
-                let key = (cx + dx, cz + dz);
-                if !self.streaming.is_lit(key.0, key.1)
-                    && !self.world.chunks.contains_key(&key)
-                    && !self.regions.join_ready.contains(&key)
-                {
-                    missing.push(key);
-                }
-            }
+        let area = (-3..=3).flat_map(|dz| (-3..=3).map(move |dx| (cx + dx, cz + dz)));
+        let missing = |key: (i32, i32)| {
+            !self.streaming.is_lit(key.0, key.1)
+                && !self.world.chunks.contains_key(&key)
+                && !self.regions.join_ready.contains(&key)
+        };
+        if area.clone().any(missing) {
+            area.collect()
+        } else {
+            Vec::new()
         }
-        missing
     }
     /// PlayerSpawnFinder.noCollisionNoLiquid: a player's box standing at the
     /// block's bottom centre touches no block or liquid.
@@ -777,8 +777,17 @@ mod server_spawn_tests {
                     }
                 }
             }
+            game.spawn_wait.clear();
             game.resume_pending_spawns();
             assert_eq!(game.pending_spawns.len(), 1, "the spawn area still loads");
+            // The 48 that are in stay asked for, or they would unload meanwhile.
+            let wait: std::collections::HashSet<_> = game.spawn_wait.iter().copied().collect();
+            for x in 59..=65 {
+                for z in 59..=65 {
+                    let chunk = (crate::game::Dim::Overworld, (x, z));
+                    assert!(wait.contains(&chunk), "({x}, {z}) may unload");
+                }
+            }
             let guest = game.lan.as_ref().unwrap().hub.guest(13).unwrap();
             assert!(!guest.placed, "the placement waits for the last corner");
             game.streaming

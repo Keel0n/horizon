@@ -1187,12 +1187,7 @@ mod tests {
     ];
     pub(super) const ALL: [bool; SLOTS] = [true; SLOTS];
 
-    pub(super) fn atlas() -> HudAtlas {
-        HudAtlas::build(&horizon_assets::resource_source::ResourceSource::directory(
-            "/nonexistent/horizon-test-assets".into(),
-        ))
-        .unwrap()
-    }
+    pub(super) use crate::hud::test_atlas as atlas;
 
     pub(super) fn rooms(w: f32, h: f32) -> Vec<Room> {
         let bar = |n: usize| {
@@ -1356,6 +1351,14 @@ mod tests {
         batch
     }
 
+    fn selection(page: usize, slot: usize) -> Seen {
+        Seen {
+            page,
+            selected: Some(slot),
+            waiting: false,
+        }
+    }
+
     pub(super) fn shown(seen: Seen) -> Look {
         let mut look = Look::default();
         look.observe(Some(seen), Instant::now());
@@ -1374,11 +1377,7 @@ mod tests {
         ] {
             let (w, h) = (size[0] as f32, size[1] as f32);
             let room = Room::new(w, h);
-            let seen = Seen {
-                page: 1,
-                selected: Some(2),
-                waiting: false,
-            };
+            let seen = selection(1, 2);
             let batch = draw(size, &dial(&pages, &room, seen, ALL), &shown(seen));
             // The dark fills (the vignette's rim) may run past the view's edge, where nothing draws;
             // the tiles, the text, the header and the hint may not.
@@ -1409,11 +1408,7 @@ mod tests {
         let page = pages.page(0);
         let slot = (0..SLOTS).find(|i| !page.slot(*i).is_empty()).unwrap();
         let room = Room::new(427.0, 240.0);
-        let seen = Seen {
-            page: 0,
-            selected: Some(slot),
-            waiting: false,
-        };
+        let seen = selection(0, slot);
         let mut available = ALL;
         let live = draw(
             [427, 240],
@@ -1441,11 +1436,7 @@ mod tests {
         let mut pages = Pages::default();
         pages.set_slot(0, 0, Slot::Action(RadialAction::SmoothCamera));
         let room = Room::new(427.0, 240.0);
-        let seen = Seen {
-            page: 0,
-            selected: Some(0),
-            waiting: false,
-        };
+        let seen = selection(0, 0);
         let mut d = dial(&pages, &room, seen, ALL);
         let (lines, picture) = hub_lines(&atlas(), 60.0, &d, pages.page(0));
         assert_eq!(lines.len(), 3);
@@ -1483,11 +1474,7 @@ mod tests {
                 let room = Room::new(w, h);
                 let lay = Layout::new(w, h, &room);
                 for slot in [0, 2] {
-                    let seen = Seen {
-                        page: 0,
-                        selected: Some(slot),
-                        waiting: false,
-                    };
+                    let seen = selection(0, slot);
                     let batch = draw(
                         [w as u32 * 3, h as u32 * 3],
                         &dial(&pages, &room, seen, ALL),
@@ -1544,11 +1531,7 @@ mod tests {
     fn a_missing_slot_shows_its_mark_and_the_hub_names_its_id_body() {
         let pages = Pages::parse([("radial_0_slots", "mymod:dash,,,,,,,")].into_iter()).unwrap();
         let room = Room::new(427.0, 240.0);
-        let seen = Seen {
-            page: 0,
-            selected: Some(0),
-            waiting: false,
-        };
+        let seen = selection(0, 0);
         let mut available = ALL;
         available[0] = false;
         let d = dial(&pages, &room, seen, available);
@@ -1671,14 +1654,7 @@ mod tests {
         assert_eq!(look.slide(Clock::new(t0 + ms(500), false)), -TURN_SLIDE);
         assert_eq!(look.slide(Clock::new(t0 + ms(1000), false)), 0.0);
         // A commit flashes its slot, then fades; it shows what it showed until then.
-        look.observe(
-            Some(Seen {
-                page: 1,
-                selected: Some(5),
-                waiting: false,
-            }),
-            t0 + ms(600),
-        );
+        look.observe(Some(selection(1, 5)), t0 + ms(600));
         look.ran(5);
         look.observe(None, t0 + ms(700));
         assert!(!look.open());

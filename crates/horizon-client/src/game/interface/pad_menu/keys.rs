@@ -432,7 +432,7 @@ impl Game<'_> {
             if matches!(event, WindowEvent::CursorMoved { .. }) {
                 self.pad_gives_pointer();
             }
-            self.pad_yield_input(event_loop);
+            self.pad_yield_to_desktop(event_loop);
         }
         match event {
             WindowEvent::CursorMoved { position, .. } => {
@@ -484,7 +484,7 @@ impl Game<'_> {
         menu.pending = None;
         menu.nudge = None;
         let real = menu.real_pointer;
-        if let (Some(position), Some(id)) = (real, self.window.as_ref().map(|w| w.id())) {
+        if let (Some(position), Some(id)) = (real, self.virtual_window_id()) {
             let moved = WindowEvent::CursorMoved {
                 device_id: DeviceId::dummy(),
                 position,

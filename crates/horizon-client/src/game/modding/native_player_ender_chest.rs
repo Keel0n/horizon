@@ -96,7 +96,7 @@ impl Game<'_> {
     /// The acting player's ender chest. An open ender chest menu holds the live copy until it
     /// closes. A replaced block entity is not that copy: its items belong to the replacement, so
     /// the player's own inventory stands.
-    fn live_ender_items(&self) -> &[Option<ItemStack>] {
+    pub(super) fn live_ender_items(&self) -> &[Option<ItemStack>] {
         if let Some((key, expected)) = self.ender_open
             && expected.is_none_or(|generation| {
                 self.world.block_entities.generation(&key) == Some(generation)

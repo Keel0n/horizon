@@ -1,5 +1,6 @@
 package dev.horizonlab.parity;
 import com.google.gson.*;import com.mojang.serialization.*;import java.io.*;import java.lang.reflect.*;import java.nio.file.*;import java.util.*;
+import net.minecraft.advancements.predicates.DamageSourcePredicate;
 import net.minecraft.core.*;import net.minecraft.core.registries.*;import net.minecraft.resources.*;import net.minecraft.tags.*;import net.minecraft.world.entity.*;import net.minecraft.world.entity.player.*;import net.minecraft.world.damagesource.*;import net.minecraft.world.item.*;import net.minecraft.world.phys.Vec3;
 /** Native decoded damage definitions, resolved tags and source query behavior. */
 public final class VanillaDamageSourceOracle {
@@ -46,6 +47,15 @@ Data d;int id;
             for(var id:names){var holder=registry.get(id).orElseThrow();var source=new DamageSource(holder);var t=source.type();out.println("definition "+id+" "+source.getMsgId()+" "+bits(source.getFoodExhaustion())+" "+t.scaling().getSerializedName()+" "+t.effects().getSerializedName()+" "+t.deathMessageType().getSerializedName());for(var tag:tagNames)out.println("tag "+tag+" "+source.is(TagKey.create(Registries.DAMAGE_TYPE,Identifier.parse(tag))));}
             for(var line:(Iterable<String>)lines::iterator){var d=new Data();d.f=JsonParser.parseString(line).getAsJsonObject();d.out=out;var other=make(Other.class);other.d=d;other.id=1;var living=make(Living.class);living.d=d;living.id=2;var a=make(Human.class);a.d=d;a.id=3;var b=make(Human.class);b.d=d;b.id=4;d.entities=new Entity[]{null,other,living,a,b};var f=d.f;var holder=registry.get(Identifier.parse(f.get("type").getAsString())).orElseThrow();int direct=f.get("direct").getAsInt(),causing=f.get("causing").getAsInt();var source=switch(f.get("constructor").getAsInt()){case 0->new Source(holder,d.entities[direct],d.entities[causing]);case 1->new Source(holder,d.entities[direct]);case 2->new Source(holder,position(f.get("position")));case 3->new Source(holder);default->throw new AssertionError();};source.d=d;
                 try{out.println("direct "+source.isDirect()+" "+d.id(source.getDirectEntity())+" "+d.id(source.stored()));out.println("scales "+source.scalesWithDifficulty());out.println("weapon-result "+(source.getWeaponItem()!=null));out.println("creative "+source.isCreativePlayer());out.println("position-result "+vec(source.getSourcePosition()));out.println("raw "+vec(source.sourcePositionRaw()));out.println("type "+source.is(ResourceKey.create(Registries.DAMAGE_TYPE,Identifier.parse(f.get("check_type").getAsString()))));out.println("result ok");}catch(Stop e){out.println("result error");}out.println("queries "+d.calls+" "+d.changed);
+            }
+            var access = new RegistryAccess.ImmutableRegistryAccess(List.of(registry));
+            var ops = RegistryOps.create(JsonOps.INSTANCE, access);
+            var loot = JsonParser.parseString(Files.readString(dir.resolve("loot_predicates.json"))).getAsJsonArray();
+            for (int i = 0; i < loot.size(); i++) {
+                var fixture = loot.get(i).getAsJsonObject();
+                var predicate = DamageSourcePredicate.CODEC.parse(ops, fixture.get("predicate")).getOrThrow();
+                var holder = registry.get(Identifier.parse(fixture.get("damage").getAsString())).orElseThrow();
+                out.println("loot " + i + " " + predicate.matches(null, Vec3.ZERO, new DamageSource(holder)));
             }
         }
     }

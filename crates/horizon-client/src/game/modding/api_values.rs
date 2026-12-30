@@ -836,15 +836,23 @@ impl super::Game<'_> {
         &self,
         pos: [i32; 3],
     ) -> Option<horizon_core::nbt::Compound> {
+        Self::mod_entity_components_in(&self.world, pos, || self.level(self.dim.id()))
+    }
+    /// [`Self::mod_entity_components`] for a caller that holds the world alone.
+    pub(in crate::game) fn mod_entity_components_in(
+        world: &horizon_client::world::World,
+        pos: [i32; 3],
+        level: impl FnOnce() -> Option<mod_api::LevelRef>,
+    ) -> Option<horizon_core::nbt::Compound> {
         if !mod_api::__private::has_part_hook(mod_api::HookId::BlockEntityCollectComponents) {
             return None;
         }
         let Some(crate::containers::BlockEntity::Mod(entity)) =
-            self.world.block_entities.get(&(pos[0], pos[1], pos[2]))
+            world.block_entities.get(&(pos[0], pos[1], pos[2]))
         else {
             return None;
         };
-        let (Some(level), Ok(api)) = (self.level(self.dim.id()), entity.try_into_api()) else {
+        let (Some(level), Ok(api)) = (level(), entity.try_into_api()) else {
             return None;
         };
         let mut added = None;
@@ -980,6 +988,83 @@ impl super::Game<'_> {
                     log::warn!("mod menu_button cursor write refused: {error:?}");
                 }
             },
+        }
+    }
+    /// `menu_quick_move_v2`: like [`Self::api_menu_quick_move`], but a mod may leave nothing of
+    /// `stack`, whose count is then 0. The ask is one transaction: a click no mod took, or whose
+    /// changes can't all stand, leaves `entity`, `stack` and what the mods moved elsewhere as
+    /// they were.
+    pub(in crate::game) fn api_menu_quick_move_v2(
+        &mut self,
+        pos: [i32; 3],
+        entity: &mut crate::containers::ModBlockEntity,
+        container_slots: usize,
+        slot: usize,
+        stack: &mut EngineStack,
+        handled: &mut bool,
+    ) {
+        if !mod_api::__private::has_part_hook(mod_api::HookId::MenuQuickMoveV2) {
+            return;
+        }
+        let (Ok(mut api), Ok(original)) = (entity.try_into_api(), stack.try_into_api()) else {
+            return;
+        };
+        let revision = api.revision();
+        let fields = (**entity).clone();
+        let queued = entity.take_client_update_fields();
+        if let Some(queued) = &queued {
+            entity.set_client_update_fields(queued.clone());
+        }
+        let mut written = false;
+        let left = self.commit_or_undo(|game| {
+            let mut held = Some(original.clone());
+            let mut taken = false;
+            game.native_menu_quick_move_v2(
+                pos,
+                &mut api,
+                container_slots,
+                slot,
+                &mut held,
+                &mut taken,
+            );
+            if !taken {
+                return None;
+            }
+            let left = if held.as_ref() == Some(&original) {
+                Ok(Some(stack.clone()))
+            } else {
+                held.try_into_engine(game.items())
+                    .map_err(|_| BlockEntitySnapshotError::InvalidStack)
+            };
+            let left = finish_block_entity_writeback(
+                entity,
+                &api,
+                revision,
+                game.items(),
+                "menu_quick_move_v2",
+                left,
+            );
+            written = left.is_ok();
+            left.ok()
+        });
+        match left {
+            Some(left) => {
+                match left {
+                    Some(left) => *stack = left,
+                    None => stack.count = 0,
+                }
+                *handled = true;
+            }
+            // The commit was refused after the block entity took the mod's changes.
+            None if written => {
+                let changes = entity.revision().changes().saturating_add(1);
+                entity.apply_snapshot(fields, changes);
+                drop(entity.take_client_update_fields());
+                if let Some(queued) = queued {
+                    entity.set_client_update_fields(queued);
+                }
+            }
+            None => {}
         }
     }
     pub(in crate::game) fn api_menu_quick_move(

@@ -535,7 +535,7 @@ impl Component {
                 }
             }
             // InstrumentComponent.STREAM_CODEC: a holder, a reference's id plus one.
-            // A direct instrument has no registry name: read past.
+            // Keep a direct instrument's bytes for the item's component codec.
             INSTRUMENT => {
                 let start = r.position();
                 skip::component(INSTRUMENT, r)?;
@@ -705,9 +705,11 @@ impl Component {
                 color,
                 rest,
             } => {
+                // A potion an older client lacks goes out as none.
+                let potion = potion.and_then(ids::potion_down);
                 w.bool(potion.is_some());
                 if let Some(id) = potion {
-                    w.varint(*id);
+                    w.varint(id);
                 }
                 w.bool(color.is_some());
                 if let Some(color) = color {
@@ -1052,30 +1054,6 @@ fn typed_entity_data_up(kind: i32, active: &ids::Ids, r: &mut Reader) -> Result<
     w.bytes(r.since(start));
     Ok(w.data)
 }
-/// A direct instrument (holder 0) before 26.3 has no durability_damage VarInt after its range: sound,
-/// use duration, range, then the description. Written this way for 1.21.2 to 26.2 (`Way::Down`); 1.21.1
-/// and older take `v1_21_1::write_instrument`.
-fn write_instrument_down(bytes: &[u8]) -> Option<Vec<u8>> {
-    // Only before 26.3: a 26.3 client reads the durability damage too.
-    if !matches!(ids::active(), Some((ids, ids::Way::Down))
-        if !ids.quirks.components_before_1_21_2 && ids.quirks.tag_slot_display_is_id)
-    {
-        return None;
-    }
-    let mut r = Reader::new(bytes);
-    if r.varint().ok()? != 0 {
-        return None;
-    }
-    skip::sound(&mut r).ok()?;
-    r.f32().ok()?;
-    r.f32().ok()?;
-    let durability = r.position();
-    r.varint().ok()?;
-    let mut w = Writer::new();
-    w.bytes(&bytes[..durability]);
-    w.bytes(r.rest());
-    Some(w.data)
-}
 
 /// Whether `damage_resistant` is being written down as a bare `TagKey` string (1.21.2–1.21.11).
 fn bare_tag_resistance_down() -> bool {
@@ -1097,6 +1075,11 @@ pub(crate) fn sendable_added(kind: i32, c: &Component) -> bool {
     }
     if kind == component::DAMAGE_RESISTANT && bare_tag_resistance_down() {
         return matches!(c, Component::Raw(bytes) if write_tag_resistance(bytes).is_ok());
+    }
+    // Pre-1.21.5 patches and merchant costs count their entries before writing each value.
+    // Leave out a direct instrument if the client's registry lacks its sound.
+    if kind == component::INSTRUMENT {
+        return raw_bytes(kind, c).is_ok();
     }
     true
 }
@@ -1221,11 +1204,34 @@ fn pot_templates(r: &mut Reader, w: &mut Writer) -> Result<()> {
     Ok(())
 }
 
+/// EitherHolder.streamCodec writes a flag before the holder until 26.1. Instruments only
+/// gained this wrapper in 1.21.5, when InstrumentComponent replaced the plain holder.
+fn either_holder(kind: i32, quirks: ids::Quirks) -> bool {
+    use component::*;
+    if !quirks.either_holders_and_tag_resistance {
+        return false;
+    }
+    match kind {
+        JUKEBOX_PLAYABLE
+        | PROVIDES_TRIM_MATERIAL
+        | DAMAGE_TYPE
+        | CHICKEN_VARIANT
+        | ZOMBIE_NAUTILUS_VARIANT => true,
+        INSTRUMENT => !quirks.components_before_1_21_5,
+        _ => false,
+    }
+}
+
 /// Reads the start of a component `kind` (a pinned id) whose layout changed since the version of the
 /// server whose packet is read on this thread ([`ids::quirks`]).
 fn older_layout(kind: i32, r: &mut Reader) -> Result<Older> {
     use component::*;
     let quirks = ids::quirks();
+    // Unwrap before converting the holder itself. A ResourceKey has no registry id here.
+    if either_holder(kind, quirks) && !r.bool()? {
+        r.string(32767)?;
+        return Ok(Older::Dropped);
+    }
     // An older server's typed entity data and holder sets (below) renumber and drop what the pinned
     // registries lack; the 26.3 bridge, which refuses it, is for the layouts of the rest.
     let renumbered_below = older_than_26_3()
@@ -1237,24 +1243,6 @@ fn older_layout(kind: i32, r: &mut Reader) -> Result<Older> {
         return Ok(Older::Rewritten(bytes));
     }
     Ok(match kind {
-        // EitherHolder.streamCodec: ByteBufCodecs.either(the holder, its ResourceKey), a flag set for the
-        // holder, which then reads as the pinned one does. A key names an entry of the server's registry
-        // that the pinned holder can't point to without its numbering.
-        DAMAGE_TYPE
-        | INSTRUMENT
-        | PROVIDES_TRIM_MATERIAL
-        | JUKEBOX_PLAYABLE
-        | CHICKEN_VARIANT
-        | ZOMBIE_NAUTILUS_VARIANT
-            if quirks.either_holders_and_tag_resistance =>
-        {
-            if r.bool()? {
-                Older::Pinned
-            } else {
-                r.string(32767)?;
-                Older::Dropped
-            }
-        }
         // TagKey.streamCodec: the tag's id. A HolderSet names a tag behind a 0. provides_banner_patterns
         // is a bare tag too until 26.1 (1.21.5 to 1.21.11 clients).
         DAMAGE_RESISTANT | PROVIDES_BANNER_PATTERNS if quirks.either_holders_and_tag_resistance => {
@@ -1659,6 +1647,34 @@ impl WirePatch {
         }
         Ok((added, read_removed(&mut r, negative)?))
     }
+
+    /// Whether [`Self::decode`] of `patch` could add or remove one of `kinds`, read from the
+    /// component ids alone. A caller that wants a component or two asks this first: decoding
+    /// parses and allocates every value in the patch. A patch whose ids can't be read answers
+    /// true, so decoding it decides.
+    pub fn mentions(patch: &[u8], kinds: &[i32]) -> bool {
+        fn scan(patch: &[u8], kinds: &[i32]) -> Result<bool> {
+            let wanted =
+                |raw| ids::dropped_component(raw).is_none() && kinds.contains(&ids::component(raw));
+            let mut r = Reader::new(patch);
+            let positive = r.count(65536)?;
+            let negative = r.count(65536)?;
+            for _ in 0..positive {
+                if wanted(r.varint()?) {
+                    return Ok(true);
+                }
+                let len = r.count(r.remaining())?;
+                r.bytes(len)?;
+            }
+            for _ in 0..negative {
+                if wanted(r.varint()?) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        scan(patch, kinds).unwrap_or(true)
+    }
 }
 impl PartialEq for WirePatch {
     fn eq(&self, _: &Self) -> bool {
@@ -1828,19 +1844,7 @@ fn write_prepared(kind: i32, c: &Component, raw: Option<&[u8]>, w: &mut Writer) 
         PROVIDES_BANNER_PATTERNS => quirks.either_holders_and_tag_resistance,
         _ => false,
     };
-    // These are EitherHolders until 26.1 (the codecs go through EitherHolder.streamCodec in the 1.21.4, 1.21.5,
-    // 1.21.8, 1.21.10 and 1.21.11 client jars): a flag set for the holder, which is what the pinned value is.
-    // An instrument is a plain holder until 1.21.4 (its InstrumentComponent wrapper is 1.21.5's).
-    let either = match kind {
-        JUKEBOX_PLAYABLE
-        | PROVIDES_TRIM_MATERIAL
-        | DAMAGE_TYPE
-        | CHICKEN_VARIANT
-        | ZOMBIE_NAUTILUS_VARIANT => true,
-        INSTRUMENT => !quirks.components_before_1_21_5,
-        _ => false,
-    };
-    if renumbered && either && quirks.either_holders_and_tag_resistance {
+    if either_holder(kind, quirks) {
         w.bool(true);
     }
     // A direct TrimMaterial is a MaterialAssetGroup for these clients, as the trim component's is
@@ -2016,11 +2020,6 @@ fn raw_for_client(kind: i32, bytes: &[u8]) -> Result<Option<Vec<u8>>> {
     if kind == component::DAMAGE_RESISTANT && bare_tag_resistance_down() {
         // A direct-list holder set has no bare-tag form: an error, so it is left out.
         return write_tag_resistance(bytes).map(Some);
-    }
-    if kind == component::INSTRUMENT
-        && let Some(bytes) = write_instrument_down(bytes)
-    {
-        return Ok(Some(bytes));
     }
     if let Some(bytes) = v1_21_5::write(kind, bytes)? {
         return Ok(Some(bytes));
@@ -2355,13 +2354,14 @@ impl Codec<Option<Hashed>> for HashedSlot {
 }
 
 // Generated retained-allocation traversals; regenerate with protocol-retained-gen.
-impl crate::retained::OwnedHeap for Nested {
+use crate::retained::OwnedHeap;
+impl OwnedHeap for Nested {
     fn owned_heap_bytes(&self) -> usize {
         let Self = self;
         0usize
     }
 }
-impl crate::retained::OwnedHeap for WrittenBook {
+impl OwnedHeap for WrittenBook {
     fn owned_heap_bytes(&self) -> usize {
         let Self {
             title,
@@ -2372,116 +2372,73 @@ impl crate::retained::OwnedHeap for WrittenBook {
             pages_filtered,
             resolved,
         } = self;
-        0usize
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(title))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(title_filtered))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(author))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(generation))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(pages))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(pages_filtered))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(resolved))
+        OwnedHeap::owned_heap_bytes(title)
+            .saturating_add(OwnedHeap::owned_heap_bytes(title_filtered))
+            .saturating_add(OwnedHeap::owned_heap_bytes(author))
+            .saturating_add(OwnedHeap::owned_heap_bytes(generation))
+            .saturating_add(OwnedHeap::owned_heap_bytes(pages))
+            .saturating_add(OwnedHeap::owned_heap_bytes(pages_filtered))
+            .saturating_add(OwnedHeap::owned_heap_bytes(resolved))
     }
 }
-impl crate::retained::OwnedHeap for Component {
+impl OwnedHeap for Component {
     fn owned_heap_bytes(&self) -> usize {
         match self {
-            Self::Int(field_0) => {
-                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
-            }
+            Self::Int(field_0) => OwnedHeap::owned_heap_bytes(field_0),
             Self::Unit => 0usize,
-            Self::Bool(field_0) => {
-                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
-            }
-            Self::Text(field_0) => {
-                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
-            }
-            Self::Nbt(field_0) => {
-                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
-            }
-            Self::Ident(field_0) => {
-                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
-            }
-            Self::Lore(field_0) => {
-                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
-            }
-            Self::Enchantments(field_0) => {
-                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
-            }
-            Self::AttackRange(field_0) => {
-                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
-            }
+            Self::Bool(field_0) => OwnedHeap::owned_heap_bytes(field_0),
+            Self::Text(field_0) => OwnedHeap::owned_heap_bytes(field_0),
+            Self::Nbt(field_0) => OwnedHeap::owned_heap_bytes(field_0),
+            Self::Ident(field_0) => OwnedHeap::owned_heap_bytes(field_0),
+            Self::Lore(field_0) => OwnedHeap::owned_heap_bytes(field_0),
+            Self::Enchantments(field_0) => OwnedHeap::owned_heap_bytes(field_0),
+            Self::AttackRange(field_0) => OwnedHeap::owned_heap_bytes(field_0),
             Self::Potion {
                 potion,
                 color,
                 rest,
-            } => 0usize
-                .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(potion))
-                .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(color))
-                .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(rest)),
-            Self::Profile(field_0) => {
-                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
-            }
+            } => OwnedHeap::owned_heap_bytes(potion)
+                .saturating_add(OwnedHeap::owned_heap_bytes(color))
+                .saturating_add(OwnedHeap::owned_heap_bytes(rest)),
+            Self::Profile(field_0) => OwnedHeap::owned_heap_bytes(field_0),
             Self::CustomModelData {
                 floats,
                 flags,
                 strings,
                 colors,
-            } => 0usize
-                .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(floats))
-                .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(flags))
-                .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(strings))
-                .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(colors)),
+            } => OwnedHeap::owned_heap_bytes(floats)
+                .saturating_add(OwnedHeap::owned_heap_bytes(flags))
+                .saturating_add(OwnedHeap::owned_heap_bytes(strings))
+                .saturating_add(OwnedHeap::owned_heap_bytes(colors)),
             Self::TooltipDisplay {
                 split,
                 hide,
                 hidden,
-            } => 0usize
-                .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(split))
-                .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(hide))
-                .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(hidden)),
-            Self::WritableBook { pages, filtered } => 0usize
-                .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(pages))
-                .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(filtered)),
-            Self::WrittenBook(field_0) => {
-                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
-            }
-            Self::Stacks(field_0) => {
-                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
-            }
-            Self::Fireworks { flight, explosions } => 0usize
-                .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(flight))
-                .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(explosions)),
-            Self::FireworkExplosion(field_0) => {
-                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
-            }
-            Self::LodestoneTracker { target, tracked } => 0usize
-                .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(target))
-                .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(tracked)),
-            Self::Trim { material, pattern } => 0usize
-                .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(material))
-                .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(pattern)),
-            Self::TrimDirect { material, pattern } => 0usize
-                .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(material))
-                .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(pattern)),
-            Self::StewEffects(field_0) => {
-                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
-            }
-            Self::Instrument(field_0) => {
-                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
-            }
-            Self::BannerPatterns(field_0) => {
-                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
-            }
-            Self::PaintingVariant(field_0) => {
-                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
-            }
-            Self::Raw(field_0) => {
-                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
-            }
+            } => OwnedHeap::owned_heap_bytes(split)
+                .saturating_add(OwnedHeap::owned_heap_bytes(hide))
+                .saturating_add(OwnedHeap::owned_heap_bytes(hidden)),
+            Self::WritableBook { pages, filtered } => OwnedHeap::owned_heap_bytes(pages)
+                .saturating_add(OwnedHeap::owned_heap_bytes(filtered)),
+            Self::WrittenBook(field_0) => OwnedHeap::owned_heap_bytes(field_0),
+            Self::Stacks(field_0) => OwnedHeap::owned_heap_bytes(field_0),
+            Self::Fireworks { flight, explosions } => OwnedHeap::owned_heap_bytes(flight)
+                .saturating_add(OwnedHeap::owned_heap_bytes(explosions)),
+            Self::FireworkExplosion(field_0) => OwnedHeap::owned_heap_bytes(field_0),
+            Self::LodestoneTracker { target, tracked } => OwnedHeap::owned_heap_bytes(target)
+                .saturating_add(OwnedHeap::owned_heap_bytes(tracked)),
+            Self::Trim { material, pattern } => OwnedHeap::owned_heap_bytes(material)
+                .saturating_add(OwnedHeap::owned_heap_bytes(pattern)),
+            Self::TrimDirect { material, pattern } => OwnedHeap::owned_heap_bytes(material)
+                .saturating_add(OwnedHeap::owned_heap_bytes(pattern)),
+            Self::StewEffects(field_0) => OwnedHeap::owned_heap_bytes(field_0),
+            Self::Instrument(field_0) => OwnedHeap::owned_heap_bytes(field_0),
+            Self::BannerPatterns(field_0) => OwnedHeap::owned_heap_bytes(field_0),
+            Self::PaintingVariant(field_0) => OwnedHeap::owned_heap_bytes(field_0),
+            Self::Raw(field_0) => OwnedHeap::owned_heap_bytes(field_0),
         }
     }
 }
-impl crate::retained::OwnedHeap for FireworkExplosion {
+impl OwnedHeap for FireworkExplosion {
     fn owned_heap_bytes(&self) -> usize {
         let Self {
             shape,
@@ -2490,15 +2447,14 @@ impl crate::retained::OwnedHeap for FireworkExplosion {
             trail,
             twinkle,
         } = self;
-        0usize
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(shape))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(colors))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(fade))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(trail))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(twinkle))
+        OwnedHeap::owned_heap_bytes(shape)
+            .saturating_add(OwnedHeap::owned_heap_bytes(colors))
+            .saturating_add(OwnedHeap::owned_heap_bytes(fade))
+            .saturating_add(OwnedHeap::owned_heap_bytes(trail))
+            .saturating_add(OwnedHeap::owned_heap_bytes(twinkle))
     }
 }
-impl crate::retained::OwnedHeap for Profile {
+impl OwnedHeap for Profile {
     fn owned_heap_bytes(&self) -> usize {
         let Self {
             name,
@@ -2506,14 +2462,13 @@ impl crate::retained::OwnedHeap for Profile {
             properties,
             skin,
         } = self;
-        0usize
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(name))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(id))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(properties))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(skin))
+        OwnedHeap::owned_heap_bytes(name)
+            .saturating_add(OwnedHeap::owned_heap_bytes(id))
+            .saturating_add(OwnedHeap::owned_heap_bytes(properties))
+            .saturating_add(OwnedHeap::owned_heap_bytes(skin))
     }
 }
-impl crate::retained::OwnedHeap for SkinPatch {
+impl OwnedHeap for SkinPatch {
     fn owned_heap_bytes(&self) -> usize {
         let Self {
             body,
@@ -2521,31 +2476,28 @@ impl crate::retained::OwnedHeap for SkinPatch {
             elytra,
             slim,
         } = self;
-        0usize
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(body))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(cape))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(elytra))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(slim))
+        OwnedHeap::owned_heap_bytes(body)
+            .saturating_add(OwnedHeap::owned_heap_bytes(cape))
+            .saturating_add(OwnedHeap::owned_heap_bytes(elytra))
+            .saturating_add(OwnedHeap::owned_heap_bytes(slim))
     }
 }
-impl crate::retained::OwnedHeap for WirePatch {
+impl OwnedHeap for WirePatch {
     fn owned_heap_bytes(&self) -> usize {
         let Self(field_0) = self;
-        0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
+        OwnedHeap::owned_heap_bytes(field_0)
     }
 }
-impl crate::retained::OwnedHeap for Older {
+impl OwnedHeap for Older {
     fn owned_heap_bytes(&self) -> usize {
         match self {
             Self::Pinned => 0usize,
             Self::Dropped => 0usize,
-            Self::Rewritten(field_0) => {
-                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
-            }
+            Self::Rewritten(field_0) => OwnedHeap::owned_heap_bytes(field_0),
         }
     }
 }
-impl crate::retained::OwnedHeap for Stack {
+impl OwnedHeap for Stack {
     fn owned_heap_bytes(&self) -> usize {
         let Self {
             item,
@@ -2554,33 +2506,32 @@ impl crate::retained::OwnedHeap for Stack {
             removed,
             wire,
         } = self;
-        0usize
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(item))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(count))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(added))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(removed))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(wire))
+        OwnedHeap::owned_heap_bytes(item)
+            .saturating_add(OwnedHeap::owned_heap_bytes(count))
+            .saturating_add(OwnedHeap::owned_heap_bytes(added))
+            .saturating_add(OwnedHeap::owned_heap_bytes(removed))
+            .saturating_add(OwnedHeap::owned_heap_bytes(wire))
     }
 }
-impl crate::retained::OwnedHeap for Slot {
+impl OwnedHeap for Slot {
     fn owned_heap_bytes(&self) -> usize {
         let Self = self;
         0usize
     }
 }
-impl crate::retained::OwnedHeap for DelimitedSlot {
+impl OwnedHeap for DelimitedSlot {
     fn owned_heap_bytes(&self) -> usize {
         let Self = self;
         0usize
     }
 }
-impl crate::retained::OwnedHeap for Template {
+impl OwnedHeap for Template {
     fn owned_heap_bytes(&self) -> usize {
         let Self = self;
         0usize
     }
 }
-impl crate::retained::OwnedHeap for Hashed {
+impl OwnedHeap for Hashed {
     fn owned_heap_bytes(&self) -> usize {
         let Self {
             item,
@@ -2588,14 +2539,13 @@ impl crate::retained::OwnedHeap for Hashed {
             added,
             removed,
         } = self;
-        0usize
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(item))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(count))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(added))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(removed))
+        OwnedHeap::owned_heap_bytes(item)
+            .saturating_add(OwnedHeap::owned_heap_bytes(count))
+            .saturating_add(OwnedHeap::owned_heap_bytes(added))
+            .saturating_add(OwnedHeap::owned_heap_bytes(removed))
     }
 }
-impl crate::retained::OwnedHeap for HashedSlot {
+impl OwnedHeap for HashedSlot {
     fn owned_heap_bytes(&self) -> usize {
         let Self = self;
         0usize
@@ -2606,10 +2556,10 @@ impl crate::retained::OwnedHeap for HashedSlot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::adapter::{ServerVersion, ids::Way};
 
     #[test]
     fn hashed_stacks_go_to_an_older_side_and_back_in_its_ids() {
-        use crate::adapter::{ServerVersion, ids::Way};
         let old = ServerVersion::V1_21_5.ids().unwrap();
         // An item whose id moved since 1.21.5.
         let moved = (1..2000)
@@ -2634,10 +2584,6 @@ mod tests {
     /// spelling when written down, and keeps the pinned spelling for a pinned client.
     #[test]
     fn item_text_takes_the_older_event_spelling_when_written_down() {
-        use crate::adapter::{
-            ServerVersion,
-            ids::{self, Way},
-        };
         let click = Tag::compound([
             ("text", Tag::String("x".into())),
             (
@@ -2681,10 +2627,6 @@ mod tests {
 
     #[test]
     fn an_older_servers_repairable_items_take_pinned_ids_and_back() {
-        use crate::adapter::{
-            ServerVersion,
-            ids::{self, Way},
-        };
         let old = ServerVersion::V1_21_11.ids().unwrap();
         // A HolderSet<Item> in 1.21.11 ids: emerald 899 (1036 pinned), stone 1.
         let mut stored = Writer::new();
@@ -2722,10 +2664,6 @@ mod tests {
 
     #[test]
     fn repairable_down_write_keeps_only_direct_counterparts() {
-        use crate::adapter::{
-            ServerVersion,
-            ids::{self, Way},
-        };
         let old = ServerVersion::V1_21_11.ids().unwrap();
         // Pinned 278 has no 1.21.11 counterpart (its stand-in is 817, 687 there):
         // written down, it drops out instead of becoming a repair material.
@@ -2754,11 +2692,6 @@ mod tests {
 
     #[test]
     fn an_older_servers_damage_resistant_types_take_pinned_ids_and_back() {
-        use crate::adapter::{
-            ServerVersion,
-            ids::{self, Way},
-        };
-        use std::sync::Arc;
         // Damage types are a synchronised registry: this fake maps pinned 5 to the
         // client's 7, and pinned 999 to its generic stand-in (0) downward, as the
         // real synced maps do.
@@ -2862,10 +2795,6 @@ mod tests {
 
     #[test]
     fn potion_custom_effects_written_down_drop_the_pinned_only_effect() {
-        use crate::adapter::{
-            ServerVersion,
-            ids::{self, Way},
-        };
         let old = ServerVersion::V1_21_8.ids().unwrap();
         fn details(w: &mut Writer) {
             w.varint(0);
@@ -2918,12 +2847,33 @@ mod tests {
         );
     }
 
+    /// 26.3's `Potions` ends at `infested` (45); 26.4's `freezing` (46) and `long_freezing` (47) follow it.
+    #[test]
+    fn a_potion_an_older_client_lacks_is_written_as_no_potion() {
+        let written = |version: ServerVersion, potion: i32| {
+            let _down = ids::renumbering(version.ids().unwrap(), Way::Down);
+            let contents = Component::Potion {
+                potion: Some(potion),
+                color: None,
+                rest: Vec::new(),
+            };
+            let mut w = Writer::new();
+            write_value(component::POTION_CONTENTS, &contents, &mut w);
+            w.data
+        };
+        // Potion, colour, custom effects, and the custom name 1.21.1 has no field for.
+        for lacked in [46, 47] {
+            assert_eq!(written(ServerVersion::V26_3, lacked), [0, 0, 0, 0]);
+            assert_eq!(written(ServerVersion::V1_21_8, lacked), [0, 0, 0, 0]);
+            assert_eq!(written(ServerVersion::V1_21_1, lacked), [0, 0, 0]);
+        }
+        assert_eq!(written(ServerVersion::V26_3, 45), [1, 45, 0, 0, 0]);
+        assert_eq!(written(ServerVersion::V1_21_1, 45), [1, 45, 0, 0]);
+        assert_eq!(written(ServerVersion::V26_4, 46), [1, 46, 0, 0, 0]);
+    }
+
     #[test]
     fn an_older_servers_typed_entity_data_takes_pinned_ids_and_back() {
-        use crate::adapter::{
-            ServerVersion,
-            ids::{self, Way},
-        };
         let old = ServerVersion::V1_21_11.ids().unwrap();
         // 1.21.11 wire bytes: block_entity_data kind 58 (62 pinned) over chest (26 there,
         // 25 pinned), entity_data kind 56 (60 pinned) over a zombie (150 there, 154 pinned),
@@ -2990,10 +2940,6 @@ mod tests {
 
     #[test]
     fn an_older_servers_predicate_blocks_take_pinned_ids() {
-        use crate::adapter::{
-            ServerVersion,
-            ids::{self, Way},
-        };
         let old = ServerVersion::V1_21_11.ids().unwrap();
         // can_place_on with bamboo_planks (23 in 1.21.11, 24 pinned) as its only block.
         let mut place = Writer::new();
@@ -3058,10 +3004,6 @@ mod tests {
 
     #[test]
     fn mob_visibility_holders_take_pinned_entity_ids() {
-        use crate::adapter::{
-            ServerVersion,
-            ids::{self, Way},
-        };
         let old = ServerVersion::V26_2.ids().unwrap();
         let _up = ids::renumbering(old, Way::Up);
         // Holder [zombie 151 in 26.2, 156 pinned] + visibility 0.5.
@@ -3102,10 +3044,6 @@ mod tests {
 
     #[test]
     fn an_older_servers_partial_matchers_take_pinned_component_ids() {
-        use crate::adapter::{
-            ServerVersion,
-            ids::{self, Way},
-        };
         let old = ServerVersion::V1_21_11.ids().unwrap();
         // can_place_on with one predicate and three partial matchers: dyed_color
         // (42 in 1.21.11, 48 pinned), a predicate-type entry (0, unchanged), and
@@ -3155,10 +3093,6 @@ mod tests {
 
     #[test]
     fn stew_effects_written_down_drop_the_pinned_only_effect() {
-        use crate::adapter::{
-            ServerVersion,
-            ids::{self, Way},
-        };
         let old = ServerVersion::V1_21_8.ids().unwrap();
         let mut stack = Stack::new(1, 1);
         stack.added.push((
@@ -3185,10 +3119,6 @@ mod tests {
 
     #[test]
     fn consumable_effects_written_down_drop_the_pinned_only_effect() {
-        use crate::adapter::{
-            ServerVersion,
-            ids::{self, Way},
-        };
         let old = ServerVersion::V1_21_8.ids().unwrap();
         fn details(w: &mut Writer) {
             w.varint(0);
@@ -3264,10 +3194,6 @@ mod tests {
 
     #[test]
     fn an_older_servers_exact_matchers_read_with_pinned_kinds() {
-        use crate::adapter::{
-            ServerVersion,
-            ids::{self, Way},
-        };
         // Exact list: 1.21.11's dyed_color (42 there, 47 pinned) with its i32
         // colour, then custom_data (0 in both) with an empty NBT; the partial
         // list is empty. Read as pinned kinds, 42 would be the varint-shaped
@@ -3283,7 +3209,6 @@ mod tests {
 
     #[test]
     fn an_item_the_older_side_lacks_goes_as_no_stack_not_as_minus_one() {
-        use crate::adapter::{ServerVersion, ids::Way};
         let old = ServerVersion::V1_21_5.ids().unwrap();
         let _down = ids::renumbering(old, Way::Down);
         let missing = (1..3000)
@@ -3304,7 +3229,6 @@ mod tests {
     /// client loses the last byte of that effect (1.21.8 read a float and then a stray bool and kicked).
     #[test]
     fn teleport_randomly_has_no_flag_for_older_clients() {
-        use crate::adapter::{ServerVersion, ids::Way};
         // consumeSeconds 1.0, animation EAT, sound present as holder 0, particles, one effect:
         // teleport_randomly 16.0, flag true.
         let pinned: [u8; 15] = [0x3f, 0x80, 0, 0, 1, 1, 1, 1, 1, 3, 0x41, 0x80, 0, 0, 1];
@@ -3323,7 +3247,6 @@ mod tests {
     /// and read from an older client the flag comes back.
     #[test]
     fn a_death_protection_converts_its_teleport_flag_like_a_consumable() {
-        use crate::adapter::{ServerVersion, ids::Way};
         // Two effects: teleport_randomly 16.0 with the flag, then clear_all_effects.
         let pinned: [u8; 8] = [2, 3, 0x41, 0x80, 0, 0, 1, 2];
         let older: [u8; 7] = [2, 3, 0x41, 0x80, 0, 0, 2];
@@ -3342,7 +3265,6 @@ mod tests {
     /// An older client writes teleport_randomly without the flag: reading its slot adds the flag (true).
     #[test]
     fn teleport_randomly_from_an_older_client_gets_the_flag() {
-        use crate::adapter::{ServerVersion, ids::Way};
         let older: [u8; 13] = [0x3f, 0x80, 0, 0, 1, 1, 1, 1, 3, 0x41, 0x80, 0, 0];
         let pinned: [u8; 15] = [0x3f, 0x80, 0, 0, 1, 1, 1, 1, 1, 3, 0x41, 0x80, 0, 0, 1];
         for version in [ServerVersion::V1_21_8, ServerVersion::V26_2] {
@@ -3356,7 +3278,6 @@ mod tests {
 
     #[test]
     fn stacks_the_older_side_lacks_are_left_out_of_a_crossbow() {
-        use crate::adapter::{ServerVersion, ids::Way};
         let _down = ids::renumbering(ServerVersion::V26_1.ids().unwrap(), Way::Down);
         // Pinned 38 is sulfur, which 26.1 has no id for; pinned 1 is stone, which it has as 1.
         let stacks = Component::Stacks(vec![Stack::new(38, 1), Stack::new(1, 2)]);
@@ -3505,6 +3426,29 @@ mod tests {
         assert!(WirePatch::adds(&w.data, component::CAN_BREAK));
         assert!(!WirePatch::adds(&w.data, component::ENCHANTMENTS));
         assert!(!WirePatch::adds(&[], component::CAN_BREAK));
+    }
+
+    #[test]
+    fn a_wire_patch_mentions_what_decoding_it_would_change() {
+        let mut w = Writer::new();
+        w.varint(1);
+        w.varint(1);
+        w.varint(component::DAMAGE);
+        w.byte_array(&[3]);
+        w.varint(component::EQUIPPABLE);
+        let (added, removed) = WirePatch::decode(&w.data).unwrap();
+        assert_eq!(
+            (added[0].0, removed[0]),
+            (component::DAMAGE, component::EQUIPPABLE)
+        );
+        assert!(WirePatch::mentions(&w.data, &[component::DAMAGE]));
+        assert!(WirePatch::mentions(
+            &w.data,
+            &[component::GLIDER, component::EQUIPPABLE]
+        ));
+        assert!(!WirePatch::mentions(&w.data, &[component::GLIDER]));
+        // A patch that can't be read is left to `decode`.
+        assert!(WirePatch::mentions(&[], &[component::GLIDER]));
     }
 
     #[test]
@@ -3872,7 +3816,6 @@ mod tests {
 
     #[test]
     fn a_direct_provides_trim_material_is_an_asset_group_for_1_21_5_to_26_2() {
-        use crate::adapter::{ServerVersion, ids::Way};
         let mut pinned = Writer::new();
         pinned.varint(0);
         TrimMaterial {
@@ -3937,7 +3880,6 @@ mod tests {
 
     #[test]
     fn direct_trim_material_is_dispatched_through_slot_write_per_version() {
-        use crate::adapter::{ServerVersion, ids::Way};
         let written = |version: ServerVersion, palette_id: &str| {
             let mut stack = Stack::new(1035, 1);
             stack.added = vec![(
@@ -4008,7 +3950,6 @@ mod tests {
 
     #[test]
     fn components_read_past_keep_their_bytes() {
-        use crate::adapter::{ServerVersion, ids::Way};
         // Vanilla 26.3's encoding (tools/test_item_wire_parity.py) of a chestplate's
         // armour trim (decoded: both holders are references), a banner's patterns
         // (one direct), a pot's sherds and a stew's effects: one server's
@@ -4173,7 +4114,6 @@ mod tests {
     /// zombie_nautilus/variant are EitherHolders: a flag set for the holder goes before the pinned holder.
     #[test]
     fn either_holder_components_are_written_with_their_flag_for_older_clients() {
-        use crate::adapter::{ServerVersion, ids::Way};
         let written = |version: ServerVersion, added: Vec<(i32, Component)>| {
             let mut stack = Stack::new(1035, 1); // minecraft:diamond
             stack.added = added;
@@ -4223,7 +4163,6 @@ mod tests {
 
     #[test]
     fn bees_lose_the_entity_type_before_1_21_9() {
-        use crate::adapter::{ServerVersion, ids::Way};
         // Two occupants, each: entity type, an empty compound, ticks in hive, minimum ticks.
         let pinned = Component::Raw(vec![2, 5, 0x0a, 0, 100, 10, 1, 0x0a, 0, 0, 0]);
         let mut w = Writer::new();
@@ -4258,7 +4197,6 @@ mod tests {
     /// A client before 1.21.9 writes bees without the entity type: reading its creative slot puts a bee's type back.
     #[test]
     fn bees_from_a_client_before_1_21_9_get_the_bee_type() {
-        use crate::adapter::{ServerVersion, ids::Way};
         let older = [2, 0x0a, 0, 100, 10, 0x0a, 0, 0, 0];
         let read = |version: ServerVersion| {
             let _up = ids::renumbering(version.ids().unwrap(), Way::Up);
@@ -4272,7 +4210,6 @@ mod tests {
 
     #[test]
     fn entity_data_and_block_entity_data_follow_the_older_layout() {
-        use crate::adapter::{ServerVersion, ids::Way};
         // The pinned pig and an empty compound; 1.21.10 numbers the pig differently.
         let pig = crate::adapter::pinned_ids::entity_type::PIG as u8;
         let pig_1_21_10 = {
@@ -4344,7 +4281,6 @@ mod tests {
     /// not as a type VarInt followed by one: the bee gets its type back, a bare entity data is refused.
     #[test]
     fn older_layout_reads_bare_compounds_before_1_21_9() {
-        use crate::adapter::{ServerVersion, ids::Way};
         let _up = ids::renumbering(ServerVersion::V1_21_8.ids().unwrap(), Way::Up);
         let bees = [1, 0x0a, 0, 100, 10];
         let Ok(Older::Rewritten(bytes)) = older_layout(component::BEES, &mut Reader::new(&bees))
@@ -4360,7 +4296,6 @@ mod tests {
     /// A client before 1.21.9 sends a bare compound, which is refused instead of read as a type id.
     #[test]
     fn entity_data_and_block_entity_data_from_a_client_are_renumbered_once() {
-        use crate::adapter::{ServerVersion, ids::Way};
         let pig = crate::adapter::pinned_ids::entity_type::PIG as u8;
         let pig_1_21_10 = {
             let _down = ids::renumbering(ServerVersion::V1_21_10.ids().unwrap(), Way::Down);
@@ -4384,7 +4319,6 @@ mod tests {
     /// The pinned damage_resistant is a holder set: a 0, then the tag. A 1.21.11 client reads the bare tag.
     #[test]
     fn damage_resistant_tags_are_bare_for_1_21_11() {
-        use crate::adapter::{ServerVersion, ids::Way};
         let _down = ids::renumbering(ServerVersion::V1_21_11.ids().unwrap(), Way::Down);
         let mut pinned: Vec<u8> = vec![0, 17];
         pinned.extend(b"minecraft:is_fire");
@@ -4404,7 +4338,6 @@ mod tests {
     /// Slot, DelimitedSlot, Template, and merchant costs instead of emitting malformed bytes.
     #[test]
     fn damage_resistant_down_roundtrips_tags_and_drops_direct_holder_sets_before_26_1() {
-        use crate::adapter::{ServerVersion, ids::Way};
         use crate::packets::play::{NetCost, NetOffer, Offers};
 
         let mut pinned_tag: Vec<u8> = vec![0, 17];
@@ -4574,7 +4507,6 @@ mod tests {
     /// A direct instrument's durability_damage VarInt is 26.3's alone: an older side gets the bytes without it.
     #[test]
     fn a_direct_instrument_has_no_durability_before_26_3() {
-        use crate::adapter::{ServerVersion, ids::Way};
         // Holder 0, sound "minecraft:x" with no fixed range, use duration 1.0, range 16.0, durability 2
         // (26.3 only), an empty description.
         let sound = b"minecraft:x";
@@ -4600,7 +4532,6 @@ mod tests {
     /// client read the HolderSet form as a tag id. Diamond 845 (0xcd 0x06), the tag as raw id 56.
     #[test]
     fn banner_pattern_tags_are_bare_for_1_21_5() {
-        use crate::adapter::{ServerVersion, ids::Way};
         let version = ServerVersion::V1_21_5;
         let tag = vec![0, 3, b'a', b':', b'b'];
         let mut stack = Stack::new(1035, 1);
@@ -4626,7 +4557,6 @@ mod tests {
     /// (a 1.21.11 client threw "Invalid tag id" on bundle_contents and container written item-first).
     #[test]
     fn stacks_nested_in_components_are_count_first_for_1_21_11() {
-        use crate::adapter::{ServerVersion, ids::Way};
         let version = ServerVersion::V1_21_11;
         let _down = ids::renumbering(version.ids().unwrap(), Way::Down);
         // Pinned 1035 is diamond (898 = 0x82 0x07) in 1.21.11.

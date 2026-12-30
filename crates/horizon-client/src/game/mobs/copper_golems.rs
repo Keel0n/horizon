@@ -530,7 +530,7 @@ impl Game<'_> {
             self.level_event_at(3003, block, 0);
             self.audio
                 .play("minecraft:item.honeycomb.wax_on", Some(at), 1.0, 1.0);
-            self.consume_held();
+            self.use_player_item();
             return true;
         }
         if is_axe && waxed {

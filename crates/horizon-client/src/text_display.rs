@@ -418,66 +418,105 @@ impl Lines {
 
 /// Local geometry, independent of the display's interpolated world pose.
 pub struct CachedQuads {
-    key: (Arc<Text>, i32, i32, i8, u8, u32, u64, u64, bool),
+    layout_key: (Arc<Text>, i32, u64, u64, bool),
+    paint_key: (i32, i8, u8, u32),
     /// Drawn differently every frame: obfuscated (`§k`) glyphs, legacy codes
     /// included, or an inline object (a head whose skin arrives later).
     animated: bool,
     pub lines: Lines,
     pub batch: crate::hud::HudBatch,
+    /// Where the opaque lines start in `batch` ([`Self::blended_and_solid`]).
+    solid: usize,
     bounds: (glam::Vec3, glam::Vec3),
 }
 
 impl CachedQuads {
+    fn same_layout(&self, d: &TextDisplayData, epoch: u64, revision: u64) -> bool {
+        let (text, width, font, atlas, bidi) = &self.layout_key;
+        *width == d.line_width
+            && *font == epoch
+            && *atlas == revision
+            && *bidi == crate::lang::bidirectional()
+            && text == &d.text
+    }
+
+    fn same_paint(&self, d: &TextDisplayData, background: u32) -> bool {
+        !self.animated && self.paint_key == (d.background, d.opacity, d.flags, background)
+    }
+
     pub fn matches(&self, d: &TextDisplayData, background: u32, epoch: u64, revision: u64) -> bool {
-        !self.animated
-            && self.key
-                == (
-                    d.text.clone(),
-                    d.line_width,
-                    d.background,
-                    d.opacity,
-                    d.flags,
-                    background,
-                    epoch,
-                    revision,
-                    crate::lang::bidirectional(),
-                )
+        self.same_paint(d, background) && self.same_layout(d, epoch, revision)
+    }
+
+    /// `TextDisplay.clientDisplayCache` keeps the wrapped lines. Obfuscation draws
+    /// new glyphs each frame, but `Font.split` measures the original characters.
+    /// Fading text and inline objects also repaint without changing the wrap.
+    pub fn refresh(&mut self, atlas: &crate::hud::HudAtlas, d: &TextDisplayData, background: u32) {
+        if !self.same_layout(d, atlas.font.epoch(), atlas.revision) {
+            *self = Self::new(atlas, d, background);
+        } else if !self.same_paint(d, background) {
+            self.batch.reset(
+                [1, 1],
+                crate::hud::GuiScale {
+                    requested: 0,
+                    unicode: false,
+                },
+            );
+            self.paint(atlas, d, background);
+        }
     }
 
     pub fn new(atlas: &crate::hud::HudAtlas, d: &TextDisplayData, background: u32) -> Self {
         let lines = Lines::split(&atlas.font, &d.text, d.line_width);
-        let mut batch = crate::hud::HudBatch::scratch([1, 1]);
-        draw(&mut batch, atlas, d, &lines, background);
-        let mut lo = glam::Vec3::splat(f32::INFINITY);
-        let mut hi = glam::Vec3::splat(f32::NEG_INFINITY);
-        for v in &batch.vertices {
-            let p = glam::Vec3::new(v.pos[0], v.pos[1], v.depth);
-            lo = lo.min(p);
-            hi = hi.max(p);
-        }
         let animated = d
             .text
             .resolved()
             .spans
             .iter()
             .any(|s| s.style.obfuscated == Some(true) || s.style.inline_object.is_some());
-        Self {
-            key: (
+        let mut cached = Self {
+            layout_key: (
                 d.text.clone(),
                 d.line_width,
-                d.background,
-                d.opacity,
-                d.flags,
-                background,
                 atlas.font.epoch(),
                 atlas.revision,
                 crate::lang::bidirectional(),
             ),
+            paint_key: Default::default(),
             animated,
             lines,
-            batch,
-            bounds: (lo, hi),
+            batch: crate::hud::HudBatch::scratch([1, 1]),
+            solid: 0,
+            bounds: Default::default(),
+        };
+        cached.paint(atlas, d, background);
+        cached
+    }
+
+    fn paint(&mut self, atlas: &crate::hud::HudAtlas, d: &TextDisplayData, background: u32) {
+        self.paint_key = (d.background, d.opacity, d.flags, background);
+        let behind = draw(&mut self.batch, atlas, d, &self.lines, background);
+        // `canRenderAsSolid` looks at the text's colour alone: a translucent shadow stays with it.
+        self.solid = if d.opacity as u8 == u8::MAX {
+            behind
+        } else {
+            self.batch.vertices.len()
+        };
+        let mut lo = glam::Vec3::splat(f32::INFINITY);
+        let mut hi = glam::Vec3::splat(f32::NEG_INFINITY);
+        for v in &self.batch.vertices {
+            let p = glam::Vec3::new(v.pos[0], v.pos[1], v.depth);
+            lo = lo.min(p);
+            hi = hi.max(p);
         }
+        self.bounds = (lo, hi);
+    }
+
+    /// `SubmitNodeCollection.submitTextPart`: what blends (the background, and the lines of a
+    /// translucent display), then the opaque lines, which vanilla draws before anything that
+    /// blends. Only depth-tested text is split: see-through text has a phase of its own.
+    pub fn blended_and_solid(&self) -> (&[crate::hud::HudVertex], &[crate::hud::HudVertex]) {
+        self.batch.vertices.split_at(self.solid)
     }
 
     pub fn transformed_bounds(&self, matrix: glam::Mat4) -> (glam::Vec3, glam::Vec3) {
@@ -514,14 +553,16 @@ pub const CORNERS: [usize; 4] = [5, 2, 1, 0];
 /// -height, 0)`: the background and each line, in text units, each quad's
 /// `depth` its z (the background 0.01 behind, `Font.prepareBackground`).
 /// `default_background` is `Options.getBackgroundOpacity(0.25)` as a colour.
+/// Returns how many vertices the background takes, the first ones.
 pub fn draw(
     batch: &mut crate::hud::HudBatch,
     atlas: &crate::hud::HudAtlas,
     d: &TextDisplayData,
     lines: &Lines,
     default_background: u32,
-) {
+) -> usize {
     use crate::hud::rgba;
+    let start = batch.vertices.len();
     let (width, height) = (lines.width, lines.height());
     let bg = if d.flags & 4 != 0 {
         default_background
@@ -529,14 +570,10 @@ pub fn draw(
         d.background as u32
     };
     if bg != 0 {
-        let start = batch.vertices.len();
-        batch.fill(
+        batch.text_background(
             atlas,
             // submitTextBackground(-1, -1, width, height): corners, not a size.
-            -1.0,
-            -1.0,
-            width + 1.0,
-            height + 1.0,
+            [-1.0, -1.0, width + 1.0, height + 1.0],
             rgba(
                 (bg >> 16) as u8,
                 (bg >> 8) as u8,
@@ -548,6 +585,7 @@ pub fn draw(
             v.depth = -0.01;
         }
     }
+    let behind = batch.vertices.len() - start;
     let align = d.align();
     for (i, (line, line_width)) in lines.lines.iter().enumerate() {
         let x = match align {
@@ -564,6 +602,7 @@ pub fn draw(
             d.flags & 1 != 0,
         );
     }
+    behind
 }
 
 #[cfg(test)]
@@ -598,6 +637,29 @@ mod tests {
         let right =
             matrix.project_point3(glam::Vec3::X).x > matrix.project_point3(glam::Vec3::ZERO).x;
         [ccw, right]
+    }
+
+    /// `SubmitNodeCollection.canRenderAsSolid`: never a background, and only fully opaque lines.
+    #[test]
+    fn only_opaque_lines_draw_ahead_of_what_blends() {
+        let atlas = crate::hud::HudAtlas::boot();
+        let split = |background, opacity| {
+            let d = TextDisplayData {
+                text: Arc::new(Text::literal("Hologram")),
+                background,
+                opacity,
+                ..Default::default()
+            };
+            let quads = CachedQuads::new(&atlas, &d, 0);
+            let (blends, solid) = quads.blended_and_solid();
+            assert!(solid.iter().all(|v| v.depth >= 0.0));
+            (blends.len() / 6, solid.len() / 6)
+        };
+        let (behind, letters) = split(0, -1);
+        assert!(behind == 0 && letters > 0);
+        assert_eq!(split(0x4000_0000, -1), (1, letters));
+        assert_eq!(split(-1, -1), (1, letters));
+        assert_eq!(split(-1, 40), (1 + letters, 0));
     }
 
     #[test]

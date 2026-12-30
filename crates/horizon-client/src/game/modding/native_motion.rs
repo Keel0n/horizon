@@ -202,6 +202,22 @@ impl Game<'_> {
         })
     }
 
+    /// `PlayerRef::hold_up`: the hub counts the player as standing on something
+    /// (`Hub::hold_up`), and what it has fallen so far is forgotten. False for a stale or
+    /// unavailable player, and on a client.
+    pub(super) fn player_hold_up(&mut self, player: PlayerRef) -> bool {
+        use super::commands::Target;
+        let conn = match self.native_entity_target(player.entity()) {
+            Some(Target::Player) => self.lan_acting,
+            Some(Target::Guest(conn)) => Some(conn),
+            _ => return false,
+        };
+        // False only for a guest whose body the server hasn't made yet, which hasn't fallen.
+        self.entity_reset_fall_distance(player.entity());
+        // The server's own player has no moves to judge.
+        conn.is_none_or(|conn| self.lan.as_mut().is_some_and(|host| host.hub.hold_up(conn)))
+    }
+
     /// The four collision flags `Entity.move` left on a player's body, copied without rescanning
     /// collisions. Covers the local player's client prediction and a server-owned body
     /// (integrated-server host or fake player) that ran the local move path; connected server
@@ -388,8 +404,7 @@ mod motion_tests {
         let mut resources = None;
         let mut game = crate::game::native_machines::tests::server_game(&mut resources);
         let start = horizon_core::geometry::Vec3::new(0.5, 64.0, 0.5);
-        game.player =
-            Some(horizon_client::motion::PlayerMotion::new(game.motion, start).unwrap());
+        game.player = Some(horizon_client::motion::PlayerMotion::new(game.motion, start).unwrap());
         game.previous_position = start;
         game.player.as_mut().unwrap().velocity = horizon_core::geometry::Vec3::new(0.1, 0.2, 0.3);
         let host = |g: &mut crate::game::Game<'_>, to: [f64; 3]| {
@@ -400,17 +415,18 @@ mod motion_tests {
         assert!(!host(&mut game, [20.5, 64.0, 0.5]));
         assert_eq!(game.player.as_ref().unwrap().position, start);
 
-        game.world
-            .chunks
-            .insert((1, 0), std::sync::Arc::new(horizon_client::chunk::Chunk::empty(1, 0)));
+        game.world.chunks.insert(
+            (1, 0),
+            std::sync::Arc::new(horizon_client::chunk::Chunk::empty(1, 0)),
+        );
         assert!(host(&mut game, [20.5, 70.0, 0.5]));
         let to = horizon_core::geometry::Vec3::new(20.5, 70.0, 0.5);
         let p = game.player.as_ref().unwrap();
-        assert_eq!((p.position, p.old_position, game.previous_position), (to, to, to));
         assert_eq!(
-            (p.velocity.x, p.velocity.y, p.velocity.z),
-            (0.1, 0.2, 0.3)
+            (p.position, p.old_position, game.previous_position),
+            (to, to, to)
         );
+        assert_eq!((p.velocity.x, p.velocity.y, p.velocity.z), (0.1, 0.2, 0.3));
 
         // Not finite, or a hop past the distance limit: refused.
         assert!(!host(&mut game, [f64::NAN, 70.0, 0.5]));

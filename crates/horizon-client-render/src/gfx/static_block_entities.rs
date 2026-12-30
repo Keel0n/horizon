@@ -180,6 +180,7 @@ impl Renderer {
         }
         // A Horizon pack's shadow pass places every resident section, in view or not.
         let placed = !frame.visible_static_block_entity_sections.is_empty()
+            || frame.still_skulls.is_some_and(|s| !s.sections.is_empty())
             || (self.native_entity_shadow() && !self.static_entity_sections.is_empty());
         if placed && self.static_entity_camera != Some(frame.camera) {
             let camera_floor = [
@@ -208,5 +209,40 @@ impl Renderer {
         self.static_entity_frame_stats = frame.static_block_entity_stats;
         self.static_entity_frame_stats.static_bytes_uploaded = static_bytes_uploaded;
         Some(static_entity_quads)
+    }
+
+    /// Uploads the still skulls' changed sections. False without the room for them.
+    pub(super) fn upload_still_skulls(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        frame: Option<&StillSkullFrame>,
+    ) -> bool {
+        let Some(frame) = frame else {
+            self.skull_draws = None;
+            return true;
+        };
+        if self.skull_draws.is_none() && !frame.sections.is_empty() {
+            let camera = self.static_entity_pipeline.get_bind_group_layout(1);
+            self.skull_draws =
+                frame_targets::made(&self.device, frame_targets::Kind::Buffers, || {
+                    still_skulls::SkullDraws::new(
+                        &self.device,
+                        &self.reuse,
+                        &self.entity_bindings,
+                        &camera,
+                        self.output.frame.format,
+                        self.output.frame.linear_light,
+                    )
+                });
+            if self.skull_draws.is_none() {
+                return false;
+            }
+        }
+        let Some(draws) = &mut self.skull_draws else {
+            return true;
+        };
+        let uploaded = draws.upload(&self.device, &self.queue, &mut self.uploads, encoder, frame);
+        draws.trim();
+        uploaded
     }
 }

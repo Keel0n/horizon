@@ -2,7 +2,8 @@
 //! (`LevelChunkSection.isRandomlyTicking`), memoized per section.
 use crate::{
     blocks::BlockFacts,
-    chunk::{Chunk, MIN_Y, Section},
+    chunk::{BlockPrefetch, Chunk, MIN_Y, Section},
+    chunk_map::ChunkMap,
     fast_hash::FxHashMap,
     section_mask::SectionMask,
 };
@@ -218,6 +219,11 @@ impl RandomTickSections {
         self.chunks.shrink_to_fit();
         self.empty.shrink_to_fit();
     }
+    /// Gives back room far above what the chunks read now call for.
+    pub fn trim(&mut self) {
+        horizon_core::room::map(&mut self.chunks);
+        horizon_core::room::map(&mut self.empty);
+    }
     pub fn remove(&mut self, key: &(i32, i32)) {
         self.chunks.remove(key);
         self.empty.remove(key);
@@ -277,6 +283,42 @@ impl RandomTickSections {
             sections: Sections::default(),
             masks: Vec::new(),
         })
+    }
+    /// The fewest ticking chunks [`Self::prefetch_ahead`] is worth calling for. A few players'
+    /// chunks stay in the CPU's caches from tick to tick, and there asking for them only costs.
+    pub const PREFETCH_FROM: usize = 2048;
+    /// Starts loading what the random ticks a few chunks on read, `rest` being the tick's chunks
+    /// from the current one on: a chunk's record and section list first, then the block storage
+    /// and palettes of the sections that ticked in it last. The chunks lie far apart in memory, so
+    /// without this each one waits for memory at every step. It changes no value and draws nothing.
+    pub fn prefetch_ahead(&self, chunks: &ChunkMap, rest: &[(i32, i32)]) {
+        let ahead = |n: usize| {
+            let &key = rest.get(n)?;
+            Some((key, chunks.get_chunk(key.0, key.1)?))
+        };
+        if let Some((_, chunk)) = ahead(12) {
+            chunk.prefetch_blocks(BlockPrefetch::Record);
+        }
+        if let Some((_, chunk)) = ahead(8) {
+            chunk.prefetch_blocks(BlockPrefetch::Lists);
+        }
+        for (n, palettes) in [(5, false), (2, true)] {
+            let Some((key, chunk)) = ahead(n) else {
+                continue;
+            };
+            let Some(cached) = self.chunks.get(&key) else {
+                continue;
+            };
+            for y in cached.sections {
+                if let Some((_, blocks)) = chunk.section_blocks(y) {
+                    if palettes {
+                        blocks.prefetch_palette();
+                    } else {
+                        horizon_simd::prefetch::prefetch_read(blocks);
+                    }
+                }
+            }
+        }
     }
     /// Take `key`'s cached sections out of the map for one chunk's random
     /// tick, so its sections are asked of the cursor ([`ChunkCursor`]) with

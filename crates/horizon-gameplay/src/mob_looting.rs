@@ -140,6 +140,11 @@ pub fn equip_item_if_possible<L: LootingLevel + ?Sized>(
     if !l.equip_can_apply(&prepared, id) {
         return None;
     }
+    let mut equipped = stack.clone();
+    equipped.count = taken;
+    if taken < stack.count {
+        l.rekey_copied_stack(&mut equipped);
+    }
     let m = &mut l.parts().mobs[index];
     let old = finalize::item_stack(m, slot.index());
     let chance = stored_drop_chance(m, slot.index());
@@ -147,8 +152,6 @@ pub fn equip_item_if_possible<L: LootingLevel + ?Sized>(
     let drop_old = old.is_some() && (m.random.next_float() - 0.1).max(0.0) < chance;
     // The whole stack comes with it: its enchantments (a Sharpness V sword
     // stays sharp), damage, name and components.
-    let mut equipped = stack.clone();
-    equipped.count = taken;
     set_item_stack(m, slot.index(), equipped);
     // `setItemSlotAndDropWhenKilled`, then `persistenceRequired`.
     set_drop_chance(m, slot.index(), 2.0);

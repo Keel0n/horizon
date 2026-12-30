@@ -5,6 +5,33 @@ use std::{fs, path::PathBuf};
 use syn::{Fields, Item};
 const MARKER: &str =
     "// Generated retained-allocation traversals; regenerate with protocol-retained-gen.";
+
+// Destructure every field so adding a field still requires regenerating the traversal.
+fn traversal(fields: &Fields) -> (impl quote::ToTokens, impl quote::ToTokens) {
+    let names: Vec<_> = fields
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            f.ident
+                .clone()
+                .unwrap_or_else(|| format_ident!("field_{i}"))
+        })
+        .collect();
+    let pattern = match fields {
+        Fields::Named(_) => quote! {{ #(#names),* }},
+        Fields::Unnamed(_) => quote! {( #(#names),* )},
+        Fields::Unit => quote! {},
+    };
+    let bytes = match names.split_first() {
+        None => quote!(0usize),
+        Some((first, rest)) => quote! {
+            OwnedHeap::owned_heap_bytes(#first)
+                #(.saturating_add(OwnedHeap::owned_heap_bytes(#rest)))*
+        },
+    };
+    (pattern, bytes)
+}
+
 fn main() {
     let root = PathBuf::from("crates/horizon-protocol/src");
     let mut paths = vec![
@@ -49,52 +76,34 @@ fn main() {
         };
         let original = original.trim_end();
         let file = syn::parse_file(original).unwrap();
-        let mut generated = Vec::new();
+        let mut generated = quote! {};
         for item in file.items {
             let (name, arms) = match item {
                 Item::Struct(s) if s.generics.params.is_empty() => {
-                    let name = s.ident;
-                    let names: Vec<_> = s
-                        .fields
-                        .iter()
-                        .enumerate()
-                        .map(|(i, f)| {
-                            f.ident
-                                .clone()
-                                .unwrap_or_else(|| format_ident!("field_{i}"))
-                        })
-                        .collect();
-                    let pat = match s.fields {
-                        Fields::Named(_) => quote! {{ #(#names),* }},
-                        Fields::Unnamed(_) => quote! {( #(#names),* )},
-                        Fields::Unit => quote! {},
-                    };
-                    (
-                        name,
-                        quote! { let Self #pat = self; 0usize #(.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(#names)))* },
-                    )
+                    let (pattern, bytes) = traversal(&s.fields);
+                    (s.ident, quote! { let Self #pattern = self; #bytes })
                 }
                 Item::Enum(e) if e.generics.params.is_empty() => {
-                    let name = e.ident;
-                    let arms: Vec<_> = e.variants.into_iter().map(|v| {
-                        let variant = v.ident;
-                        let names: Vec<_> = v.fields.iter().enumerate().map(|(i,f)| f.ident.clone().unwrap_or_else(|| format_ident!("field_{i}"))).collect();
-                        let pat = match v.fields { Fields::Named(_) => quote!{{ #(#names),* }}, Fields::Unnamed(_) => quote!{( #(#names),* )}, Fields::Unit => quote!{} };
-                        quote! { Self::#variant #pat => 0usize #(.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(#names)))* }
-                    }).collect();
-                    (name, quote! { match self { #(#arms),* } })
+                    let variants = e.variants.iter().map(|v| {
+                        let name = &v.ident;
+                        let (pattern, bytes) = traversal(&v.fields);
+                        quote! { Self::#name #pattern => #bytes }
+                    });
+                    (e.ident, quote! { match self { #(#variants),* } })
                 }
                 _ => continue,
             };
-            generated.push(quote! { impl crate::retained::OwnedHeap for #name { fn owned_heap_bytes(&self) -> usize { #arms } } });
+            if generated.is_empty() {
+                generated.extend(quote! { use crate::retained::OwnedHeap; });
+            }
+            generated.extend(quote! { impl OwnedHeap for #name { fn owned_heap_bytes(&self) -> usize { #arms } } });
         }
         let at = original.find("\n#[cfg(test)]").unwrap_or(original.len());
         let (before, after) = original.split_at(at);
         fs::write(
             path,
             format!(
-                "{before}\n\n{MARKER}\n{}\n// End generated retained traversals.\n{after}\n",
-                quote! { #(#generated)* }
+                "{before}\n\n{MARKER}\n{generated}\n// End generated retained traversals.\n{after}\n"
             ),
         )
         .unwrap();

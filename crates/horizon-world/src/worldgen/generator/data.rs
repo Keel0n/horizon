@@ -6,10 +6,40 @@ pub(in crate::worldgen) struct FeatureResources {
     pub(in crate::worldgen) features: BTreeMap<String, String>,
     pub(in crate::worldgen) placed: BTreeMap<String, String>,
     pub(in crate::worldgen) feature_tags: BTreeMap<String, String>,
+    /// Data pack tag files (`tags/worldgen/feature`) layered over `feature_tags` in pack order.
+    /// They tag configured features only: placed features have a registry, and tags, of their own.
+    pub(in crate::worldgen) feature_tag_layers: Vec<(String, String, String)>,
     pub(in crate::worldgen) fluid_tags: BTreeMap<String, Vec<String>>,
     pub(in crate::worldgen) state_providers: BTreeMap<String, String>,
     /// Block properties, support, collision and survival for placement checks.
     pub(in crate::worldgen) blocks: Option<super::super::generator_blocks::BlockBehavior>,
+}
+
+impl FeatureResources {
+    /// The tags placed features are looked up in: the prepared `feature_tags`, without the data
+    /// packs' configured feature tags.
+    pub(in crate::worldgen) fn placed_tag_definitions(
+        &self,
+    ) -> Result<TagDefinitions, DecodeError> {
+        let mut definitions = TagDefinitions::default();
+        for (name, json) in &self.feature_tags {
+            definitions.apply_json(name, "vanilla", json)?;
+        }
+        Ok(definitions)
+    }
+    /// The configured feature tags: the prepared `feature_tags` with data pack
+    /// `tags/worldgen/feature` layers applied in pack order.
+    pub(in crate::worldgen) fn feature_tag_definitions(
+        &self,
+    ) -> Result<TagDefinitions, DecodeError> {
+        let mut definitions = self.placed_tag_definitions()?;
+        for (name, pack, json) in &self.feature_tag_layers {
+            // A file that does not decode still leaves its tag there, empty, for the tags naming
+            // it, as in `build_tags`; the load has already warned about it.
+            let _ = definitions.apply_json(name, pack, json);
+        }
+        Ok(definitions)
+    }
 }
 
 /// Raw structure, structure-set and template-pool resources.
@@ -31,6 +61,7 @@ pub struct GeneratorData {
     pub(super) integers: BTreeSet<(String, String)>,
     pub(super) noises: BTreeMap<String, String>,
     pub(super) densities: BTreeMap<String, String>,
+    tectonic_settings: TectonicWorldgenSettings,
     pub(super) rules: BTreeMap<String, String>,
     pub(super) settings: BTreeMap<String, String>,
     pub(super) presets: BTreeMap<String, String>,
@@ -93,6 +124,44 @@ type DecorationSlot =
 /// Biome sources whose decoration is kept: the three dimensions and a spare.
 const DECORATION_CACHE_LIMIT: usize = 4;
 type Bundle = BTreeMap<String, String>;
+
+/// Tectonic settings carried by a converted world pack's Horizon density
+/// functions. `None` keeps vanilla behavior when the pack has no value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TectonicWorldgenSettings {
+    /// Height offset from sea level at which cold biomes begin cooling.
+    pub snow_start_offset: Option<i32>,
+    /// Vertical offset applied to the vanilla ocean monument floor.
+    pub monument_offset: Option<i32>,
+}
+
+impl TectonicWorldgenSettings {
+    fn from_densities(densities: &Bundle, warnings: &mut Vec<String>) -> Self {
+        let read = |id: &str, warnings: &mut Vec<String>| {
+            let raw = densities.get(id)?;
+            let value = serde_json::from_str::<serde_json::Value>(raw).ok();
+            let integer = value.as_ref().and_then(|value| {
+                value.as_i64().or_else(|| {
+                    (value.get("type")?.as_str()? == "minecraft:constant")
+                        .then(|| value.get("argument")?.as_i64())
+                        .flatten()
+                })
+            });
+            let setting = integer.and_then(|value| i32::try_from(value).ok());
+            if setting.is_none() {
+                warnings.push(format!(
+                    "density function {id} is not an integer constant; its Tectonic setting is ignored"
+                ));
+            }
+            setting
+        };
+        Self {
+            snow_start_offset: read("horizon:tectonic/snow_start_offset", warnings),
+            monument_offset: read("horizon:tectonic/monument_offset", warnings),
+        }
+    }
+}
+
 /// The bundle `name` with the data packs' entries over it.
 fn read_bundle(
     dir: &Path,
@@ -183,7 +252,8 @@ pub(super) fn build_tags(
             dropped.push(format!("{name}: tag {tag} from vanilla skipped: {e}"));
         }
     }
-    let mut has_pack_layers = false;
+    // A pack's filter may hide a tag that another one names, too.
+    let mut has_pack_layers = overrides.changes(name);
     for (id, pack, json) in overrides.tags(name) {
         has_pack_layers = true;
         // A malformed layer is skipped, not fatal. `apply_json` decodes the
@@ -414,15 +484,26 @@ impl GeneratorData {
             read_optional_bundle(dir, ov, "features")?,
             read_optional_bundle(dir, ov, "placed_features")?,
         ) {
-            (Some(features), Some(placed)) => Some(FeatureResources {
-                features,
-                placed,
-                feature_tags: read_optional_bundle(dir, ov, "feature_tags")?.unwrap_or_default(),
-                blocks: joined(blocks)?,
-                fluid_tags,
-                state_providers: read_optional_bundle(dir, ov, "state_providers")?
-                    .unwrap_or_default(),
-            }),
+            (Some(features), Some(placed)) => {
+                let mut feature_tag_layers = Vec::new();
+                for (id, pack, json) in ov.tags("feature_tags") {
+                    if let Err(e) = TagDefinitions::default().apply_json(id, pack, json) {
+                        warnings.push(format!("feature_tags: pack {pack} tag {id} skipped: {e}"));
+                    }
+                    feature_tag_layers.push((id.to_owned(), pack.to_owned(), json.to_owned()));
+                }
+                Some(FeatureResources {
+                    features,
+                    placed,
+                    feature_tags: read_optional_bundle(dir, ov, "feature_tags")?
+                        .unwrap_or_default(),
+                    feature_tag_layers,
+                    blocks: joined(blocks)?,
+                    fluid_tags,
+                    state_providers: read_optional_bundle(dir, ov, "state_providers")?
+                        .unwrap_or_default(),
+                })
+            }
             _ => None,
         };
         let structures = joined(structures)?;
@@ -442,6 +523,7 @@ impl GeneratorData {
         let noises = read_bundle(dir, ov, "noises")?;
         let mut densities = read_bundle(dir, ov, "densities")?;
         drop_broken_mod_densities(ov, &noises, &mut densities, &mut warnings);
+        let tectonic_settings = TectonicWorldgenSettings::from_densities(&densities, &mut warnings);
         Ok(Arc::new(Self {
             behaviours,
             structure_resources,
@@ -451,6 +533,7 @@ impl GeneratorData {
             integers,
             noises,
             densities,
+            tectonic_settings,
             rules: read_bundle(dir, ov, "rules")?,
             settings: read_bundle(dir, ov, "settings")?,
             world_presets: read_bundle(dir, ov, overrides::WORLD_PRESETS)?,
@@ -562,6 +645,9 @@ impl GeneratorData {
             .resolve(&self.presets, 0)
             .map_err(|e| resource(format!("biome source: {e}")))?;
         self.decoration_for(&source_json, &source).map(drop)
+    }
+    pub fn tectonic_settings(&self) -> TectonicWorldgenSettings {
+        self.tectonic_settings
     }
     pub fn registry(&self) -> &'static BlockRegistry {
         self.registry
@@ -771,6 +857,15 @@ impl GeneratorData {
 }
 
 impl GeneratorData {
+    /// `dimension`'s level stem in world preset `preset`, null if the preset has none.
+    pub fn preset_stem(&self, preset: &str, dimension: &str) -> Result<Value, GeneratorError> {
+        let preset: Value = serde_json::from_str(
+            self.world_presets
+                .get(preset)
+                .ok_or_else(|| GeneratorError::Missing("world preset", preset.to_owned()))?,
+        )?;
+        Ok(preset["dimensions"][dimension].clone())
+    }
     /// The loaded worldgen registry's retained table, not files present in a resource pack.
     /// Lazily retain successful codec results. Raw bundles are resources, not registry entries.
     fn named_registry(&self, registry: &str) -> Option<&RegistryNames> {
@@ -1152,5 +1247,40 @@ mod broken_mod_density_tests {
         let mut densities = overrides.apply("densities", prepared);
         drop_broken_mod_densities(&overrides, &noises, &mut densities, &mut Vec::new());
         assert!(densities.contains_key("pack:broken"));
+    }
+}
+
+#[cfg(test)]
+mod tectonic_worldgen_settings_tests {
+    use super::*;
+
+    #[test]
+    fn reads_named_integer_constants_and_ignores_malformed_values() {
+        let densities = BTreeMap::from([
+            ("horizon:tectonic/snow_start_offset".into(), "128".into()),
+            (
+                "horizon:tectonic/monument_offset".into(),
+                r#"{"type":"minecraft:constant","argument":-30}"#.into(),
+            ),
+        ]);
+        let mut warnings = Vec::new();
+        assert_eq!(
+            TectonicWorldgenSettings::from_densities(&densities, &mut warnings),
+            TectonicWorldgenSettings {
+                snow_start_offset: Some(128),
+                monument_offset: Some(-30),
+            }
+        );
+        assert!(warnings.is_empty());
+
+        let malformed = BTreeMap::from([(
+            "horizon:tectonic/snow_start_offset".into(),
+            r#"{"type":"minecraft:add","argument1":1,"argument2":2}"#.into(),
+        )]);
+        assert_eq!(
+            TectonicWorldgenSettings::from_densities(&malformed, &mut warnings),
+            TectonicWorldgenSettings::default()
+        );
+        assert_eq!(warnings.len(), 1);
     }
 }

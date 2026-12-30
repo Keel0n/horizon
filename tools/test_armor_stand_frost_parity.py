@@ -26,7 +26,8 @@ def boots(level):
     return f'minecraft:leather_boots[minecraft:enchantments={{"minecraft:frost_walker":{level}}}]'
 
 
-SCRIPT = [('setup', ['chat on', cmd('gamerule spawn_mobs false'),
+# one_player waits on game time. Keep the minimum ticks per step and run them faster.
+SCRIPT = [('setup', [cmd('tick rate 80'), 'chat on', cmd('gamerule spawn_mobs false'),
                      cmd('gamerule random_tick_speed 0'), cmd('tp @s 4.5 83 -3.5')])]
 EXPECTED = []
 
@@ -115,7 +116,7 @@ def check(native, all_lines):
 
 
 def main():
-    lines = net.one_player('armor-stand-frost-parity', SCRIPT, shown, check, __doc__, step_seconds=1.5)
+    lines = net.one_player('armor-stand-frost-parity', SCRIPT, shown, check, __doc__, step_seconds=1.5, fast=True)
     print(f'armor-stand Frost Walker: {len(lines)} results match vanilla')
 
 

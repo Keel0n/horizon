@@ -1362,6 +1362,9 @@ fn a_large_fixed_size_kept_texture_is_written_read_and_cleared() {
     computes(manifest, &files, &frames);
 }
 
+const INCREMENT_SUM: &str = "fn compute(input: ComputeInput) { sum[0] = sum[0] + 1u; }\n";
+const INCREMENT_SECOND: &str = "fn compute(input: ComputeInput) { sum[1] = sum[1] + 1u; }\n";
+
 /// A compute pass adding one to the kept buffer `sum` each frame, and the last pass showing it
 /// ×0.25 in red.
 const SUMMING: (&str, [(&str, &str); 2]) = (
@@ -1369,10 +1372,7 @@ const SUMMING: (&str, [(&str, &str); 2]) = (
      [[post]]\nfile = \"c.wgsl\"\ncompute = true\ndispatch = [1, 1, 1]\n\
      workgroup = [1, 1, 1]\nwrites = [\"sum\"]\n[[post]]\nfile = \"l.wgsl\"\nreads = [\"sum\"]\n",
     [
-        (
-            "c.wgsl",
-            "fn compute(input: ComputeInput) { sum[0] = sum[0] + 1u; }\n",
-        ),
+        ("c.wgsl", INCREMENT_SUM),
         (
             "l.wgsl",
             "fn post(input: PostInput) -> vec4<f32> {\n    \
@@ -1868,14 +1868,8 @@ fn before_world_and_compute_post_passes_both_run_once_a_frame() {
                     workgroup = [1, 1, 1]\nwrites = [\"sum\"]\n\
                     [[post]]\nfile = \"l.wgsl\"\nreads = [\"sum\"]\n";
     let files = [
-        (
-            "w.wgsl",
-            "fn compute(input: ComputeInput) { sum[0] = sum[0] + 1u; }\n",
-        ),
-        (
-            "c.wgsl",
-            "fn compute(input: ComputeInput) { sum[1] = sum[1] + 1u; }\n",
-        ),
+        ("w.wgsl", INCREMENT_SUM),
+        ("c.wgsl", INCREMENT_SECOND),
         (
             "l.wgsl",
             "fn post(input: PostInput) -> vec4<f32> {\n    \
@@ -1898,10 +1892,7 @@ fn a_before_world_pass_runs_without_a_post_chain() {
     let manifest = "[[resource]]\nname = \"sum\"\nbuffer = 16\nelement = \"u32\"\nkeep = \"view\"\n\
                     [[before_world]]\nfile = \"w.wgsl\"\ndispatch = [1, 1, 1]\n\
                     workgroup = [1, 1, 1]\nwrites = [\"sum\"]\n";
-    let files = [(
-        "w.wgsl",
-        "fn compute(input: ComputeInput) { sum[0] = sum[0] + 1u; }\n",
-    )];
+    let files = [("w.wgsl", INCREMENT_SUM)];
     computes(manifest, &files, &[([1, 1], [4, 4], [0.0, 0.0, 0.0])]);
 }
 
@@ -2189,14 +2180,8 @@ fn a_timed_frame_times_each_compute_pass_under_its_name() {
                     dispatch = [1, 1, 1]\nworkgroup = [1, 1, 1]\nwrites = [\"sum\"]\n\
                     [[post]]\nfile = \"l.wgsl\"\nreads = [\"sum\"]\n";
     let files = [
-        (
-            "w.wgsl",
-            "fn compute(input: ComputeInput) { sum[0] = sum[0] + 1u; }\n",
-        ),
-        (
-            "c.wgsl",
-            "fn compute(input: ComputeInput) { sum[1] = sum[1] + 1u; }\n",
-        ),
+        ("w.wgsl", INCREMENT_SUM),
+        ("c.wgsl", INCREMENT_SECOND),
         ("l.wgsl", SUMMING.1[1].1),
     ];
     let frame = Chain::frame(&device, &queue);

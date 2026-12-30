@@ -1,6 +1,6 @@
 //! Proof for draw-time slot registration: every slot of each container screen is
 //! reachable by D-pad steps over the registered targets, and the ui tree keeps one
-//! authoritative slot-{i} node per game slot with an overlay open or closed.
+//! authoritative slot-{i} node per game slot.
 //! Layouts mirror slot_position and the station tables; creative layouts come from
 //! Creative itself.
 
@@ -236,13 +236,4 @@ fn ui_tree_keeps_one_authoritative_slot_node_per_game_slot() {
 
     assert!(!item_registered.is_empty());
     assert!(item_registered.iter().all(|t| t.kind == Kind::Slot));
-
-    let mut overlay = item_registered;
-    overlay.push(Target {
-        rect: slot(300.0, 200.0),
-        kind: Kind::Button,
-    });
-    overlay.retain(|t| t.kind != Kind::Slot);
-    assert!(overlay.iter().all(|t| t.kind != Kind::Slot));
-    assert!(overlay.iter().any(|t| t.kind == Kind::Button));
 }

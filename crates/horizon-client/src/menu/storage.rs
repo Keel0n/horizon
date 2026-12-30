@@ -156,6 +156,11 @@ pub struct State {
     /// Stacks taken from brewing stand bottle slots, for
     /// `PlayerBrewedPotionEvent`.
     pub brewed_potion_takes: Vec<ItemStack>,
+    /// Set on the server for a mod block menu while `menu_slot_take` is listened to.
+    pub mod_result_hook: bool,
+    /// Each declared mod result slot and total actual stack taken in the click.
+    /// The caller snapshots what remains, then dispatches after inventory writeback.
+    pub mod_result_takes: Vec<(usize, ItemStack)>,
     /// Set by a server caller when a mod listens: every
     /// `FurnaceResultSlot.checkTakeAchievements` then goes to `item_smelted`.
     pub item_smelted_hook: bool,

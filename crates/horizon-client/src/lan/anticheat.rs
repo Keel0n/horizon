@@ -5,16 +5,21 @@ use super::guest::Guest;
 use super::hub::{HostEvent, Hub, TickCtx};
 use super::prediction::{self, LagCredit};
 use crate::collisions::SceneCollisions;
-use horizon_anticheat::{Check, CircuitBreaker, Config, FlagContext, GraceReason, SkipMetrics};
+use horizon_anticheat::{
+    AlertDecision, CaseStore, Check, CheckEvidence, CircuitBreaker, Config, EnglishCatalog,
+    ExportEvent, Exporter, FlagContext, FlagReport, GlideLog, GraceReason, MessageCatalog,
+    MessageKey, RuledOutFactors, SkipMetrics,
+};
 use horizon_core::geometry::{Aabb, Vec3};
 use horizon_core::nbt::{JavaString, Tag};
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet, VecDeque},
     io::Write,
     path::Path,
     sync::{
         Arc, Mutex, PoisonError,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -30,6 +35,8 @@ const LAG_MSPT_THRESHOLD_MS: f64 = 40.0;
 const MSPT_WINDOW: usize = 20;
 /// Bounded capacity for the async flag-log channel.
 const LOG_CHANNEL_CAP: usize = 4096;
+/// The server ticks between one player's glide lines.
+const GLIDE_LOG_GAP: u64 = 40;
 
 /// Whether a flag may issue a teleport setback to the player.
 enum Setback {
@@ -44,10 +51,36 @@ const RECENT_KEEP: Duration = Duration::from_secs(60 * 60);
 /// At most this many flags are kept; the oldest go first.
 const RECENT_CAP: usize = 4096;
 
+/// What the log says of `blatant`'s gross ticks in `over`.
+fn blatant_detail(over: &super::prediction::Over, dimension: &str, using: &str) -> String {
+    let ticks = if over.gross == 1 { "tick" } else { "ticks" };
+    let worst = over.gross_worst.map_or(String::new(), |p| {
+        format!("; {}, dim {dimension}, using {using}", p.describe())
+    });
+    let kind = if over.gross_air {
+        "air flight exceeded replay"
+    } else {
+        "ground speed exceeded replay"
+    };
+    format!("{kind} ({} {ticks}{worst})", over.gross)
+}
+
+/// What the log says of `prediction`'s ticks in `over`.
+fn prediction_detail(over: &super::prediction::Over, dimension: &str, using: &str) -> String {
+    let ticks = if over.ticks == 1 { "tick" } else { "ticks" };
+    let worst = over.at_worst.map_or(String::new(), |p| {
+        format!("; {}, dim {dimension}, using {using}", p.describe())
+    });
+    format!(
+        "moved up to {:.3} blocks off what its keys allow ({} {ticks}{worst})",
+        over.worst, over.ticks
+    )
+}
+
 /// What `/anticheat` reads and sets, shared with the anticheats of the resident regions.
 #[derive(Default)]
 struct FlagBook {
-    /// Moderators who turned their chat alerts off (`/anticheat alerts off`) until the server stops.
+    /// Moderators who turned their chat alerts off (`/anticheat alerts off`) until they leave.
     muted: HashSet<u128>,
     /// Every logged flag, oldest first: when, the player, the check and its level.
     recent: VecDeque<(Instant, String, &'static str, f32)>,
@@ -89,6 +122,16 @@ pub struct Anticheat {
     pub breaker: Arc<Mutex<CircuitBreaker>>,
     /// Data-reliability / skip counters.
     pub skips: SkipMetrics,
+    /// Shared moderator review case store (locked only on slow-path flags / commands).
+    pub cases: Arc<Mutex<CaseStore>>,
+    /// Shared versioned JSONL exporter & hook dispatcher.
+    pub exporter: Arc<Mutex<Exporter>>,
+    /// Lock-free sender for async export dispatch off the tick path (declared before `export_writer`).
+    export_tx: Arc<std::sync::OnceLock<std::sync::mpsc::SyncSender<ExportEvent>>>,
+    /// Background thread draining `ExportEvent`s into `exporter` so disk I/O never stalls ticks.
+    export_writer: Arc<Mutex<Option<ExportWriter>>>,
+    /// What of the export was lost, shared with its thread.
+    export_state: Arc<ExportState>,
     /// `[anticheat.recorder]`, when it is on.
     pub recorder: Option<Box<super::recorder::Recorder>>,
 }
@@ -113,7 +156,7 @@ fn client_context(guest: &Guest) -> String {
     }
     let version = guest
         .sender
-        .older_client
+        .client_release()
         .unwrap_or(horizon_protocol::adapter::ServerVersion::Current);
     format!(
         "brand={} version={} build={}",
@@ -121,6 +164,48 @@ fn client_context(guest: &Guest) -> String {
         version.name(),
         label(guest.sender.client_build().unwrap_or_default())
     )
+}
+
+/// How often the export's old files are looked for.
+const EXPORT_CLEAN_UP: Duration = Duration::from_secs(60 * 60);
+
+#[derive(Default)]
+struct ExportState {
+    /// The last record could not be written.
+    failing: AtomicBool,
+    /// Events the export lacks: the queue was full, or they could not be written.
+    lost: AtomicU64,
+    /// Those of `lost` the export has a record about.
+    told: AtomicU64,
+}
+
+/// Writes `event` to the export, and behind it how many were lost since the last such record.
+/// Tells the console once when writing starts to fail and when it works again.
+fn export(exporter: &mut Exporter, event: ExportEvent, state: &ExportState) {
+    exporter.emit(event);
+    if exporter.failure().is_some() {
+        state.lost.fetch_add(1, Ordering::Relaxed);
+    }
+    let lost = state.lost.load(Ordering::Relaxed);
+    let count = lost - state.told.load(Ordering::Relaxed);
+    if count > 0 && exporter.failure().is_none() {
+        exporter.emit(ExportEvent::EventsLost { count });
+        if exporter.failure().is_none() {
+            state.told.store(lost, Ordering::Relaxed);
+        }
+    }
+    tell_export_failure(exporter, state);
+}
+
+fn tell_export_failure(exporter: &Exporter, state: &ExportState) {
+    let failure = exporter.failure();
+    if state.failing.swap(failure.is_some(), Ordering::Relaxed) == failure.is_some() {
+        return;
+    }
+    match failure {
+        Some(why) => log::warn!("[Anticheat] events are not exported: {why}"),
+        None => log::info!("[Anticheat] events are exported again"),
+    }
 }
 
 impl Anticheat {
@@ -133,7 +218,9 @@ impl Anticheat {
             recorder.start_writer();
             Box::new(recorder)
         });
-        Self {
+        let exporter = Exporter::new(config.export.clone());
+        let cases = CaseStore::numbered_from(horizon_anticheat::unix_ms(), exporter.last_case_id());
+        let anticheat = Self {
             recorder,
             config,
             book: Arc::default(),
@@ -156,7 +243,17 @@ impl Anticheat {
             budget_skips: 0,
             breaker: Arc::default(),
             skips: SkipMetrics::default(),
+            cases: Arc::new(Mutex::new(cases)),
+            exporter: Arc::new(Mutex::new(exporter)),
+            export_tx: Arc::default(),
+            export_writer: Arc::default(),
+            export_state: Arc::default(),
+        };
+        if anticheat.config.export.enabled {
+            // Also without an event: old files are deleted on time.
+            anticheat.export_sender();
         }
+        anticheat
     }
 
     /// The anticheat of a resident region's hub (`game/runtime/regions.rs`).
@@ -183,6 +280,11 @@ impl Anticheat {
             budget_skips: 0,
             breaker: Arc::clone(&self.breaker),
             skips: SkipMetrics::default(),
+            cases: Arc::clone(&self.cases),
+            exporter: Arc::clone(&self.exporter),
+            export_tx: Arc::clone(&self.export_tx),
+            export_writer: Arc::clone(&self.export_writer),
+            export_state: Arc::clone(&self.export_state),
             recorder: self.recorder.as_deref().map(|r| Box::new(r.for_region())),
         }
     }
@@ -255,7 +357,7 @@ impl Anticheat {
 
     /// Monotonic wall-clock time (ms) for VL decay and restriction expiration.
     /// Falls back to `ticks * 50.0` in tests that call `flag()` without `anticheat_tick()`.
-    pub(super) fn now_ms(&self, hub_ticks: u64) -> f64 {
+    pub fn now_ms(&self, hub_ticks: u64) -> f64 {
         #[cfg(any(test, feature = "test-anticheat-clock"))]
         if let Some(now) = self.test_now_ms {
             return now;
@@ -315,6 +417,73 @@ impl Anticheat {
         let configured = self.config.actions(check).mode;
         let breaker = self.breaker.lock().unwrap_or_else(PoisonError::into_inner);
         breaker.effective_mode(check, configured, &self.config.circuit_breaker, now_ms)
+    }
+
+    /// Enqueues an `ExportEvent` for off-tick JSONL writing & hook dispatch. False when it was
+    /// lost: the queue is full, or there is no thread. `/anticheat status` has the count, and the
+    /// export a record of it once writing goes on.
+    pub fn enqueue_export(&self, event: ExportEvent) -> bool {
+        let queued = (self.export_sender()).is_some_and(|tx| tx.try_send(event).is_ok());
+        if !queued && self.config.export.enabled {
+            self.export_state.lost.fetch_add(1, Ordering::Relaxed);
+        }
+        queued
+    }
+
+    /// The queue of the export's thread, which starts with the first call.
+    fn export_sender(&self) -> Option<&std::sync::mpsc::SyncSender<ExportEvent>> {
+        if let Some(tx) = self.export_tx.get() {
+            return Some(tx);
+        }
+        let mut guard = self
+            .export_writer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if guard.is_none() {
+            let (send, rx) = std::sync::mpsc::sync_channel::<ExportEvent>(LOG_CHANNEL_CAP);
+            let exporter = Arc::clone(&self.exporter);
+            let state = Arc::clone(&self.export_state);
+            let thread = std::thread::Builder::new()
+                .name("horizon-anticheat-export".into())
+                .spawn(move || {
+                    use std::sync::mpsc::RecvTimeoutError;
+                    let mut cleaned = Instant::now();
+                    loop {
+                        let wait = EXPORT_CLEAN_UP.saturating_sub(cleaned.elapsed());
+                        let event = match rx.recv_timeout(wait) {
+                            Ok(event) => Some(event),
+                            Err(RecvTimeoutError::Timeout) => None,
+                            Err(RecvTimeoutError::Disconnected) => return,
+                        };
+                        let mut exporter = exporter.lock().unwrap_or_else(PoisonError::into_inner);
+                        for event in event.into_iter().chain(rx.try_iter()) {
+                            export(&mut exporter, event, &state);
+                        }
+                        if cleaned.elapsed() >= EXPORT_CLEAN_UP {
+                            exporter.clean_up();
+                            tell_export_failure(&exporter, &state);
+                            cleaned = Instant::now();
+                        }
+                    }
+                })
+                .ok()?;
+            let _ = self.export_tx.set(send.clone());
+            *guard = Some(ExportWriter {
+                send: Some(send),
+                thread: Some(thread),
+            });
+        }
+        self.export_tx.get()
+    }
+
+    /// Whether the export lost its last record (the console says why); the next one tries again.
+    pub fn export_failing(&self) -> bool {
+        self.export_state.failing.load(Ordering::Relaxed)
+    }
+
+    /// Events of this run the export lacks: its queue was full, or they could not be written.
+    pub fn export_lost(&self) -> u64 {
+        self.export_state.lost.load(Ordering::Relaxed)
     }
 
     /// Total log entries dropped due to bounded channel saturation.
@@ -448,13 +617,10 @@ fn near_moving_piston<T>(pistons: &[([i32; 3], T)], player: [f64; 3]) -> bool {
     })
 }
 
-/// The chat alert: one short line (`[AC] Steve failed prediction (VL 7.0), sent back`), with the
-/// full detail in its hover text. `outcome` is what was done, or empty.
-fn alert_component(name: &str, check: &str, vl: f32, outcome: &str, hover: &str) -> Tag {
-    let comma = if outcome.is_empty() { "" } else { ", " };
-    let line = format!("{name} failed {check} (VL {vl:.1}){comma}{outcome}");
+/// The chat alert: one short line rendered via [`MessageCatalog`], with full detail in its hover text.
+fn alert_component(short_line: &str, hover: &str) -> Tag {
     let body = Tag::compound([
-        ("text", Tag::String(JavaString::from(line.as_str()))),
+        ("text", Tag::String(JavaString::from(short_line))),
         ("color", Tag::String(JavaString::from("gray"))),
         (
             "hover_event",
@@ -497,6 +663,16 @@ impl Hub {
                 ac.test_now_ms = clock.1;
             }
         }
+    }
+
+    /// Keeps the case numbers of this server apart over restarts, by a file in `folder`, whether or
+    /// not the export is on.
+    pub fn keep_anticheat_case_numbers(&mut self, folder: &Path) -> std::io::Result<()> {
+        let Some(ac) = self.anticheat.as_ref() else {
+            return Ok(());
+        };
+        let mut cases = ac.cases.lock().unwrap_or_else(PoisonError::into_inner);
+        cases.keep_numbers(&folder.join(CASE_NUMBERS_FILE))
     }
 
     /// The start of a server tick (or of a resident region's): updates wall-clock time and
@@ -600,6 +776,7 @@ impl Hub {
 
     /// ServerboundClientTickEndPacket: one client tick spent.
     pub(super) fn anticheat_tick_end(&mut self, i: usize, events: &mut Vec<HostEvent>) {
+        self.anticheat_clicks(i, events);
         let Some(ac) = self.anticheat.as_deref() else {
             return;
         };
@@ -693,6 +870,7 @@ impl Hub {
         &mut self,
         i: usize,
         target: i32,
+        ctx: &TickCtx,
         events: &mut Vec<HostEvent>,
     ) -> bool {
         let Some(ac) = self.anticheat.as_deref() else {
@@ -700,53 +878,118 @@ impl Hub {
         };
         let runs_reach = ac.config.runs(Check::Reach);
         let runs_combat = ac.config.runs(Check::Combat);
-        if !runs_reach && !runs_combat {
+        let runs_criticals = ac.config.runs(Check::Criticals);
+        let runs_rotation = ac.config.runs(Check::Rotation);
+        if !runs_reach && !runs_combat && !runs_criticals && !runs_rotation {
             return false;
         }
+        let now_ms = ac.now_ms(self.ticks);
+        self.guests
+            .update(i, |g| g.anticheat.last_attack_ms = now_ms);
         if runs_reach {
+            let now_ticks = self.ticks;
             let attacker = &self.guests[i];
+            let attacker_creative = attacker.creative();
+            let attacker_reach = attacker.entity_interaction_range();
+            let attacker_yaw = attacker.yaw;
+            let attacker_pitch = attacker.pitch;
+            let eye_h = f64::from(attacker.dimensions().eye_height);
+            let attacker_eye = [
+                attacker.position[0],
+                attacker.position[1] + eye_h,
+                attacker.position[2],
+            ];
+            let ping_ms = attacker
+                .latency
+                .load(Ordering::Relaxed)
+                .clamp(0, i32::from(u16::MAX)) as u16;
             if let Some(victim) = self
                 .guests
                 .iter()
                 .find(|g| g.entity_id == target && g.placed && g.dimension == attacker.dimension)
             {
                 let dims = victim.dimensions();
-                let eye_h = f64::from(attacker.dimensions().eye_height);
-                let input = horizon_anticheat::combat::ReachInput {
-                    attacker_eye: [
-                        attacker.position[0],
-                        attacker.position[1] + eye_h,
-                        attacker.position[2],
-                    ],
-                    target_pos: victim.position,
-                    target_half_width: f64::from(dims.width) * 0.5,
-                    target_height: f64::from(dims.height),
-                    creative: attacker.creative(),
-                    ping_ms: attacker
-                        .latency
-                        .load(Ordering::Relaxed)
-                        .clamp(0, i32::from(u16::MAX)) as u16,
-                };
-                if let Some(foul) = horizon_anticheat::combat::check_reach(input, &ac.config.reach)
-                {
-                    let detail = format!(
-                        "attacked target {target} at {:.2} blocks (allowed {:.2})",
-                        foul.observed, foul.allowed
-                    );
-                    if self.flag_with_obs(
+                let reach_foul = victim.anticheat.target_history.check_reach_lag_comp(
+                    attacker_eye,
+                    horizon_anticheat::combat::TargetPosSample {
+                        tick: now_ticks,
+                        pos: victim.position,
+                        half_width: f64::from(dims.width) * 0.5,
+                        height: f64::from(dims.height),
+                    },
+                    ping_ms,
+                    attacker_creative,
+                    Some(attacker_reach),
+                    &ac.config.reach,
+                );
+                if let Some(foul) = reach_foul {
+                    let hitbox_miss =
+                        foul.hitbox_ray(attacker_eye, attacker_yaw, attacker_pitch, 0.45);
+                    let sig = if hitbox_miss.is_some() {
+                        horizon_anticheat::SignalKind::HitboxAngle
+                    } else {
+                        horizon_anticheat::SignalKind::ReachDistance
+                    };
+                    let detail = if let Some(hb) = hitbox_miss {
+                        format!(
+                            "attacked target {target} at {:.2}b (allowed {:.2}b, ray miss {:.2}b)",
+                            foul.observed, foul.allowed, hb.ray_miss_blocks
+                        )
+                    } else {
+                        format!(
+                            "attacked target {target} at {:.2} blocks (allowed {:.2})",
+                            foul.observed, foul.allowed
+                        )
+                    };
+                    if self.flag_with_evidence(
                         i,
                         Check::Reach,
                         1.0,
                         &detail,
                         foul.observed,
                         foul.allowed,
-                        Some(horizon_anticheat::SignalKind::ReachDistance),
+                        Some(sig),
+                        Some(CheckEvidence::Reach {
+                            observed_blocks: foul.observed,
+                            allowed_blocks: foul.allowed,
+                            eye_height: eye_h as f32,
+                            target_half_width: foul.target_half_width as f32,
+                        }),
                         events,
                         Setback::Allow(None),
                     ) {
                         return true;
                     }
                 }
+            }
+        }
+        let Some(ac) = self.anticheat.as_deref() else {
+            return false;
+        };
+        if runs_criticals {
+            let g = &self.guests[i];
+            let max_hop = ac.config.criticals.max_hop;
+            let hop = (!g.on_ground && g.vehicle.is_none() && !g.fall_flying)
+                .then(|| g.anticheat.hop.faked(max_hop))
+                .flatten()
+                .filter(|_| !self.hop_has_a_reason(g, ctx));
+            if let Some(rise) = hop {
+                self.flag_with_evidence(
+                    i,
+                    Check::Criticals,
+                    1.0,
+                    &format!("hit claimed in the air after a hop of {rise:.4} blocks"),
+                    rise,
+                    max_hop,
+                    Some(horizon_anticheat::SignalKind::FakeCritical),
+                    Some(CheckEvidence::Combat {
+                        detail_code: 1,
+                        observed: rise,
+                        expected: max_hop,
+                    }),
+                    events,
+                    Setback::Allow(None),
+                );
             }
         }
         let Some(ac) = self.anticheat.as_deref() else {
@@ -774,11 +1017,386 @@ impl Hub {
                 .is_some_and(|g| g.anticheat.is_restricted(&ac.config, Check::Combat, now_ms))
     }
 
-    /// ServerboundPunchPacket: the arm swung, for `combat`.
-    pub(super) fn anticheat_swing(&mut self, i: usize) {
-        if self.anticheat.is_some() {
-            self.guests.update(i, |g| g.anticheat.attacks.swing());
+    /// Whether what is around `g` can make a real hop as low as a faked one: a block or fluid it is
+    /// in or that is close over its head, a piston, or an entity that carries it.
+    fn hop_has_a_reason(&self, g: &Guest, ctx: &TickCtx) -> bool {
+        let [x, y, z] = g.position;
+        let dims = g.dimensions();
+        let half = f64::from(dims.width) / 2.0;
+        // The rise a jump's first tick has with nothing over the head.
+        let top = y + f64::from(dims.height) + 0.42;
+        let lo = [x - half, y, z - half].map(|v| v.floor() as i32);
+        let hi = [x + half, top, z + half].map(|v| v.floor() as i32);
+        let blocked = (lo[0]..=hi[0]).any(|x| {
+            (lo[2]..=hi[2]).any(|z| {
+                !ctx.world.loaded(x, z)
+                    || (lo[1]..=hi[1]).any(|y| !self.encoder.is_air(ctx.world.block(x, y, z).0))
+            })
+        });
+        blocked
+            || near_moving_piston(&ctx.world.moving_pistons, g.position)
+            || (ctx.entities.iter()).any(|e| carries_player(&e.kind, e.position, g.position))
+    }
+
+    /// Records `(yaw, pitch)` rotation deltas for `rotation` when in combat.
+    pub(super) fn anticheat_rotation(
+        &mut self,
+        i: usize,
+        rot: Option<(f32, f32)>,
+        events: &mut Vec<HostEvent>,
+    ) {
+        let Some((yaw, pitch)) = rot else {
+            return;
+        };
+        let Some(ac) = self.anticheat.as_deref() else {
+            return;
+        };
+        if !ac.config.runs(Check::Rotation) {
+            return;
         }
+        let now_ms = ac.now_ms(self.ticks);
+        let cfg = ac.config.rotation.clone();
+        let in_combat = now_ms - self.guests[i].anticheat.last_attack_ms <= 2000.0;
+        let foul = self.guests.update(i, |g| {
+            g.anticheat
+                .rotation
+                .record(yaw - g.yaw, pitch - g.pitch, now_ms, in_combat, &cfg)
+        });
+        if let Some(foul) = foul {
+            let detail = format!(
+                "rotation anomaly (mean dyaw {:.1}deg, max snap {:.1}deg, gcd {:.2})",
+                foul.mean_dyaw, foul.max_snap_deg, foul.gcd_anomaly
+            );
+            self.flag_with_evidence(
+                i,
+                Check::Rotation,
+                1.5,
+                &detail,
+                foul.max_snap_deg,
+                cfg.snap_deg,
+                Some(horizon_anticheat::SignalKind::RotationPattern),
+                Some(CheckEvidence::Rotation {
+                    mean_dyaw: foul.mean_dyaw,
+                    max_snap_deg: foul.max_snap_deg,
+                    gcd_anomaly: foul.gcd_anomaly,
+                }),
+                events,
+                Setback::Allow(None),
+            );
+        }
+    }
+
+    /// ServerboundPunchPacket: the arm swung, for `combat` and `autoclicker`.
+    pub(super) fn anticheat_swing(&mut self, i: usize) {
+        let Some(ac) = self.anticheat.as_deref() else {
+            return;
+        };
+        let run_auto = ac.config.runs(Check::Autoclicker);
+        self.guests.update(i, |g| {
+            g.anticheat.attacks.swing();
+            // Attack held on a block swings every tick: no click to count.
+            if run_auto && !g.anticheat.digs.mining() {
+                g.anticheat.autoclicker.click();
+            }
+        });
+    }
+
+    /// ServerboundClientTickEndPacket for `autoclicker`: the client tick's clicks are all heard.
+    fn anticheat_clicks(&mut self, i: usize, events: &mut Vec<HostEvent>) {
+        let Some(ac) = self.anticheat.as_deref() else {
+            return;
+        };
+        if !ac.config.runs(Check::Autoclicker) {
+            return;
+        }
+        let config = &ac.config.autoclicker;
+        let max_drift = config.max_drift_clicks;
+        let foul = (self.guests).update(i, |g| g.anticheat.autoclicker.tick_end(config));
+        if let Some(foul) = foul {
+            let detail = format!(
+                "clicked {:.1} times a second for 10 s, never more than {:.2} clicks off that rate",
+                foul.clicks_per_second, foul.drift_clicks
+            );
+            self.flag_with_evidence(
+                i,
+                Check::Autoclicker,
+                2.0,
+                &detail,
+                foul.drift_clicks,
+                max_drift,
+                Some(horizon_anticheat::SignalKind::ClickCadence),
+                Some(CheckEvidence::Autoclicker {
+                    clicks_per_second: foul.clicks_per_second,
+                    drift_clicks: foul.drift_clicks,
+                }),
+                events,
+                Setback::Allow(None),
+            );
+        }
+    }
+
+    /// A `ServerboundPlayerActionPacket` as it arrives: what the client's own ticks say of its digs.
+    pub fn anticheat_dig_packet(&mut self, i: usize, action: i32, pos: [i32; 3]) {
+        self.guests.update(i, |g| match action {
+            0 => g.anticheat.digs.start(pos),
+            2 => g.anticheat.digs.released(),
+            3 => g.anticheat.digs.stop(pos),
+            _ => {}
+        });
+    }
+
+    /// The START on `pos` broke its block at once, so no STOP or ABORT will end that dig.
+    pub fn anticheat_dig_broke_at_once(&mut self, conn: u32, pos: [i32; 3]) {
+        let _ = self.update_guest(conn, |g| g.anticheat.digs.broke_at_once(pos));
+    }
+
+    /// Records the progress a tick of the dig on `pos` makes now.
+    pub fn anticheat_dig_progress(&mut self, conn: u32, pos: [i32; 3], per_tick_progress: f32) {
+        if self
+            .anticheat
+            .as_deref()
+            .is_some_and(|ac| ac.config.runs(Check::WorldInteraction))
+        {
+            let _ = self.update_guest(conn, |g| {
+                g.anticheat
+                    .world_tracker
+                    .on_dig_progress(pos, per_tick_progress);
+            });
+        }
+    }
+
+    /// Records a survival block dig start for `world_interaction`.
+    pub fn anticheat_dig_start(&mut self, conn: u32, pos: [i32; 3]) {
+        let Some(ac) = self.anticheat.as_deref() else {
+            return;
+        };
+        if !ac.config.runs(Check::WorldInteraction) {
+            return;
+        }
+        let ticks = self.ticks;
+        let _ = self.update_guest(conn, |g| {
+            g.anticheat.world_tracker.on_dig_start(ticks, pos);
+            g.anticheat.world_tracker.started = g.anticheat.action_tick(ticks);
+        });
+    }
+
+    /// Judges a survival STOP on the block its START named for `world_interaction`: `fast_break`,
+    /// whatever the server makes of the STOP.
+    pub fn anticheat_dig_stop(
+        &mut self,
+        conn: u32,
+        pos: [i32; 3],
+        per_tick_progress: f32,
+    ) -> Vec<HostEvent> {
+        let mut events = Vec::new();
+        let Some(ac) = self.anticheat.as_deref() else {
+            return events;
+        };
+        if !ac.config.runs(Check::WorldInteraction) {
+            return events;
+        }
+        let Some(i) = self.guests.connection_index(conn) else {
+            return events;
+        };
+        if self.guests[i].creative() || self.guests[i].spectator() {
+            return events;
+        }
+        let ticks = self.ticks;
+        let cfg = ac.config.world_interaction.clone();
+        let ping_ms = self.guests[i]
+            .latency
+            .load(Ordering::Relaxed)
+            .clamp(0, i32::from(u16::MAX)) as u16;
+        let foul = self.guests.update(i, |g| {
+            let client_ticks = g.anticheat.digs.take_stop(pos);
+            let tracker = &mut g.anticheat.world_tracker;
+            tracker.on_dig_stop(ticks, pos, per_tick_progress, client_ticks, ping_ms, &cfg)
+        });
+        if let Some(horizon_anticheat::world::WorldFoul::FastBreak {
+            observed_ticks,
+            expected_ticks,
+        }) = foul
+        {
+            let detail = format!(
+                "fast-break at {pos:?}: {observed_ticks:.0} ticks (min expected {expected_ticks:.0})"
+            );
+            self.flag_with_evidence(
+                i,
+                Check::WorldInteraction,
+                2.0,
+                &detail,
+                observed_ticks,
+                expected_ticks,
+                Some(horizon_anticheat::SignalKind::WorldBreak),
+                Some(CheckEvidence::WorldInteraction {
+                    observed_ticks,
+                    expected_ticks,
+                    same_tick_actions: 1,
+                }),
+                &mut events,
+                Setback::Allow(None),
+            );
+        }
+        events
+    }
+
+    /// Counts a survival block the digging of `conn` removed, for `world_interaction` (`nuker`).
+    /// `at_once`: its START broke it, which the server does after the packets of its tick.
+    pub fn anticheat_block_broken(&mut self, conn: u32, at_once: bool) -> Vec<HostEvent> {
+        let mut events = Vec::new();
+        let Some(ac) = self.anticheat.as_deref() else {
+            return events;
+        };
+        if !ac.config.runs(Check::WorldInteraction) {
+            return events;
+        }
+        let Some(i) = self.guests.connection_index(conn) else {
+            return events;
+        };
+        if self.guests[i].creative() || self.guests[i].spectator() {
+            return events;
+        }
+        let ticks = self.ticks;
+        let cfg = ac.config.world_interaction.clone();
+        let foul = self.guests.update(i, |g| {
+            let tick = g.anticheat.action_tick(ticks);
+            let tracker = &mut g.anticheat.world_tracker;
+            let tick = if at_once { tracker.started } else { tick };
+            tracker.on_block_broken(tick, &cfg)
+        });
+        if let Some(horizon_anticheat::world::WorldFoul::Nuker { same_tick_breaks }) = foul {
+            self.flag_with_evidence(
+                i,
+                Check::WorldInteraction,
+                3.0,
+                &format!("broke {same_tick_breaks} blocks in a single tick"),
+                f64::from(same_tick_breaks),
+                f64::from(cfg.max_breaks_per_tick),
+                Some(horizon_anticheat::SignalKind::WorldBreak),
+                Some(CheckEvidence::WorldInteraction {
+                    observed_ticks: 0.0,
+                    expected_ticks: 0.0,
+                    same_tick_actions: same_tick_breaks,
+                }),
+                &mut events,
+                Setback::Allow(None),
+            );
+        }
+        events
+    }
+
+    /// Records a block placement for `world_interaction` (`scaffold` / `fast_place`).
+    pub fn anticheat_block_place(&mut self, conn: u32) -> Vec<HostEvent> {
+        let mut events = Vec::new();
+        let Some(ac) = self.anticheat.as_deref() else {
+            return events;
+        };
+        if !ac.config.runs(Check::WorldInteraction) {
+            return events;
+        }
+        let Some(i) = self.guests.connection_index(conn) else {
+            return events;
+        };
+        if self.guests[i].creative() || self.guests[i].spectator() {
+            return events;
+        }
+        let ticks = self.ticks;
+        let cfg = ac.config.world_interaction.clone();
+        if let Some(horizon_anticheat::world::WorldFoul::Scaffold { places_in_window }) =
+            self.guests.update(i, |g| {
+                let tick = g.anticheat.action_tick(ticks);
+                g.anticheat.world_tracker.on_block_place(tick, &cfg)
+            })
+        {
+            let detail = format!(
+                "placed {places_in_window} blocks within 1s (max {})",
+                cfg.max_places_per_second
+            );
+            self.flag_with_evidence(
+                i,
+                Check::WorldInteraction,
+                2.0,
+                &detail,
+                f64::from(places_in_window),
+                f64::from(cfg.max_places_per_second),
+                Some(horizon_anticheat::SignalKind::WorldPlace),
+                Some(CheckEvidence::WorldInteraction {
+                    observed_ticks: 0.0,
+                    expected_ticks: 20.0,
+                    same_tick_actions: places_in_window,
+                }),
+                &mut events,
+                Setback::Allow(None),
+            );
+        }
+        events
+    }
+
+    /// Records a container click for `inventory` (`sprinting while clicking` / `burst`).
+    /// Called before the click changes a slot.
+    pub fn anticheat_container_click(
+        &mut self,
+        conn: u32,
+        p: &horizon_protocol::packets::play::ContainerClick,
+    ) -> Vec<HostEvent> {
+        let mut events = Vec::new();
+        let Some(ac) = self.anticheat.as_deref() else {
+            return events;
+        };
+        if !ac.config.runs(Check::Inventory) {
+            return events;
+        }
+        let Some(i) = self.guests.connection_index(conn) else {
+            return events;
+        };
+        if self.guests[i].creative() || self.guests[i].spectator() {
+            return events;
+        }
+        let ticks = self.ticks;
+        let cfg = ac.config.inventory.clone();
+        if let Some(foul) = self.guests.update(i, |g| {
+            let item = usize::try_from(p.slot).ok().and_then(|slot| {
+                // The slot as the player saw it: one of the open menu's, else of the inventory's.
+                let sent = match &g.menu {
+                    Some(m) if m.window == p.container => &m.sent,
+                    _ => &g.menu_sent,
+                };
+                Some(sent.get(slot)?.as_ref()?.item.clone())
+            });
+            let click = horizon_anticheat::inventory::ContainerClick {
+                slot: p.slot,
+                button: p.button,
+                input: p.input,
+                item: item.as_deref(),
+            };
+            let tick = g.anticheat.action_tick(ticks);
+            g.anticheat.inventory_tracker.on_packet(tick, click, &cfg)
+        }) {
+            let detail = if foul.moving_while_open {
+                "sprinted on between two container clicks".to_owned()
+            } else {
+                format!(
+                    "{} container clicks within 1s (max {})",
+                    foul.clicks_in_window, cfg.max_clicks_per_second
+                )
+            };
+            self.flag_with_evidence(
+                i,
+                Check::Inventory,
+                1.5,
+                &detail,
+                f64::from(foul.clicks_in_window),
+                f64::from(cfg.max_clicks_per_second),
+                Some(horizon_anticheat::SignalKind::InventoryAction),
+                Some(CheckEvidence::Inventory {
+                    clicks_in_window: foul.clicks_in_window,
+                    moving_while_open: foul.moving_while_open,
+                }),
+                &mut events,
+                Setback::Allow(None),
+            );
+        }
+        events
     }
 
     fn combat_foul(
@@ -1065,6 +1683,11 @@ impl Hub {
                 .update(i, |g| g.anticheat.ground = Some((self.ticks, to[1])));
             return None;
         }
+        // What a mod holds the player up on is ground too, though nothing here can see it. Not
+        // kept as ground seen: that would excuse claims after the mod lets go.
+        if self.held_up(&self.guests[i]) {
+            return None;
+        }
         let g = &self.guests[i];
         if g.creative() || g.spectator() || g.fall_flying {
             return None;
@@ -1147,6 +1770,9 @@ impl Hub {
             return None;
         }
         let binding = ctx.collision?;
+        if self.mod_box_supports(g, to) {
+            return Some(true);
+        }
         let half = f64::from(g.dimensions().width) / 2.0;
         let lo =
             [to[0] - half - 0.0625, to[1] - 0.6, to[2] - half - 0.0625].map(|v| v.floor() as i32);
@@ -1199,9 +1825,11 @@ impl Hub {
         };
         let down = Vec3::new(0.0, -0.1, 0.0);
         #[allow(clippy::disallowed_methods)]
-        let held = scene
-            .resolve(feet, down, 0.0, false)
-            .is_ok_and(|done| done.y > down.y);
+        let held = g.with_client_collisions(|| {
+            scene
+                .resolve(feet, down, 0.0, false)
+                .is_ok_and(|done| done.y > down.y)
+        });
         Some(held)
     }
 
@@ -1239,6 +1867,30 @@ impl Hub {
         dimension: &str,
         using: &str,
     ) -> Vec<HostEvent> {
+        self.anticheat_prediction_with_thresholds(
+            conn,
+            over,
+            agreed,
+            blatant_boundary,
+            dimension,
+            using,
+            f64::INFINITY,
+            f64::INFINITY,
+        )
+    }
+
+    /// `prediction`: guest `conn`'s ticks that landed off the replay, with effective thresholds.
+    pub fn anticheat_prediction_with_thresholds(
+        &mut self,
+        conn: u32,
+        over: &super::prediction::Over,
+        agreed: [f64; 3],
+        blatant_boundary: Option<super::prediction::MoveBoundary>,
+        dimension: &str,
+        using: &str,
+        eff_tolerance: f64,
+        eff_blatant_speed: f64,
+    ) -> Vec<HostEvent> {
         let mut events = Vec::new();
         let Some(ac) = self.anticheat.as_deref() else {
             return events;
@@ -1252,25 +1904,21 @@ impl Hub {
             return events;
         };
         if over.gross > 0 && runs_blatant {
-            let gticks = if over.gross == 1 { "tick" } else { "ticks" };
-            let gworst = over.gross_worst.map_or(String::new(), |p| {
-                format!("; {}, dim {dimension}, using {using}", p.describe())
-            });
-            let kind = if over.gross_air {
-                "air flight exceeded replay"
+            let gdetail = blatant_detail(over, dimension, using);
+            let exp_speed = if eff_blatant_speed.is_finite() {
+                eff_blatant_speed
             } else {
-                "ground speed exceeded replay"
+                self.anticheat
+                    .as_deref()
+                    .map_or(0.25, |ac| ac.config.blatant.speed)
             };
-            let gdetail = format!("{kind} ({} {gticks}{gworst})", over.gross);
             self.flag_with_obs(
                 i,
                 Check::Blatant,
                 over.gross as f32,
                 &gdetail,
                 over.gross_worst.map_or(f64::from(over.gross), |p| p.offset),
-                self.anticheat
-                    .as_deref()
-                    .map_or(0.25, |ac| ac.config.blatant.speed),
+                exp_speed,
                 Some(horizon_anticheat::SignalKind::BlatantSpeed),
                 &mut events,
                 Setback::Allow(Some((over.gross_from.unwrap_or(agreed), blatant_boundary))),
@@ -1278,18 +1926,14 @@ impl Hub {
             self.blatant_shadow(i, over.gross, over.gross_weight);
         }
         if over.ticks > 0 && runs_prediction {
-            let ticks = if over.ticks == 1 { "tick" } else { "ticks" };
-            let worst = over.at_worst.map_or(String::new(), |p| {
-                format!("; {}, dim {dimension}, using {using}", p.describe())
-            });
-            let detail = format!(
-                "moved up to {:.3} blocks off what its keys allow ({} {ticks}{worst})",
-                over.worst, over.ticks
-            );
-            let exp = self
-                .anticheat
-                .as_deref()
-                .map_or(0.03, |ac| ac.config.prediction.tolerance);
+            let detail = prediction_detail(over, dimension, using);
+            let exp = if eff_tolerance.is_finite() {
+                eff_tolerance
+            } else {
+                self.anticheat
+                    .as_deref()
+                    .map_or(0.03, |ac| ac.config.prediction.tolerance)
+            };
             self.flag_with_obs(
                 i,
                 Check::Prediction,
@@ -1303,6 +1947,93 @@ impl Hub {
             );
         }
         events
+    }
+
+    /// A glide's turn that landed off ([`Judged::Glide`]): a log line and a flag in the
+    /// recorder's window (`glide_prediction`, `glide_blatant`), whatever the checks' modes, each
+    /// check at most once in [`GLIDE_LOG_GAP`]: its next line tells of the turns held back. No
+    /// violation level, case, alert, shadow score, restriction, setback or kick.
+    ///
+    /// [`Judged::Glide`]: super::prediction::excuse::Judged::Glide
+    pub fn anticheat_glide(
+        &mut self,
+        conn: u32,
+        over: &super::prediction::Over,
+        dimension: &str,
+        using: &str,
+    ) {
+        let tick = self.ticks;
+        let Some(i) = self.guests.iter().position(|g| g.conn == conn) else {
+            return;
+        };
+        let Some(ac) = self.anticheat.as_deref_mut() else {
+            return;
+        };
+        if !self.guests[i].left_reason.is_empty() {
+            return;
+        }
+        let now = ac.now_ms(tick);
+        let failed = [
+            (
+                Check::Blatant,
+                "glide_blatant",
+                over.gross,
+                over.gross as f32,
+                over.gross_worst.map_or(0.0, |p| p.offset),
+            ),
+            (
+                Check::Prediction,
+                "glide_prediction",
+                over.ticks,
+                over.weight,
+                over.worst,
+            ),
+        ];
+        for (n, (check, flag, ticks, weight, worst)) in failed.into_iter().enumerate() {
+            let grace = &self.guests[i].anticheat.grace;
+            if ticks == 0 || !ac.config.runs(check) || grace.active_for(check, now).is_some() {
+                continue;
+            }
+            let mut log = self.guests[i].anticheat.glides[n];
+            if log
+                .at
+                .is_some_and(|at| tick.saturating_sub(at) < GLIDE_LOG_GAP)
+            {
+                log.held = log.held.saturating_add(1);
+                log.worst = log.worst.max(worst);
+                self.guests.update(i, |g| g.anticheat.glides[n] = log);
+                continue;
+            }
+            let held = if log.held > 0 {
+                format!(
+                    " {} more turns not logged, up to {:.3} blocks off;",
+                    log.held, log.worst
+                )
+            } else {
+                String::new()
+            };
+            let detail = if check == Check::Blatant {
+                blatant_detail(over, dimension, using)
+            } else {
+                prediction_detail(over, dimension, using)
+            };
+            let guest = &self.guests[i];
+            ac.write_log(&format!(
+                "{} gliding, would fail {}: {detail};{held} log only {}",
+                guest.name,
+                check.name(),
+                client_context(guest)
+            ));
+            if let Some(recorder) = ac.recorder.as_deref_mut() {
+                recorder.flag(conn, flag, weight, 0.0, false, false, tick, false);
+            }
+            self.guests.update(i, |g| {
+                g.anticheat.glides[n] = GlideLog {
+                    at: Some(tick),
+                    ..GlideLog::default()
+                };
+            });
+        }
     }
 
     /// Blatant's shadow score ([`horizon_anticheat::shadow`]).
@@ -1348,6 +2079,24 @@ impl Hub {
         events: &mut Vec<HostEvent>,
         setback: Setback,
     ) -> bool {
+        self.flag_with_evidence(
+            i, check, weight, detail, observed, expected, signal, None, events, setback,
+        )
+    }
+
+    fn flag_with_evidence(
+        &mut self,
+        i: usize,
+        check: Check,
+        weight: f32,
+        detail: &str,
+        observed: f64,
+        expected: f64,
+        signal: Option<horizon_anticheat::SignalKind>,
+        custom_evidence: Option<CheckEvidence>,
+        events: &mut Vec<HostEvent>,
+        setback: Setback,
+    ) -> bool {
         let (allow_setback, back) = match setback {
             Setback::Allow(back) => (true, back),
             Setback::Skip => (false, None),
@@ -1365,8 +2114,9 @@ impl Hub {
             let breaker = ac.breaker.lock().unwrap_or_else(PoisonError::into_inner);
             breaker.effective_mode(check, configured_mode, &ac.config.circuit_breaker, now_ms)
         };
-        let mut eff_cfg = ac.config.clone();
+        let mut eff_cfg = Cow::Borrowed(&ac.config);
         if effective_mode != configured_mode {
+            let eff_cfg = eff_cfg.to_mut();
             match check {
                 Check::Timer => eff_cfg.timer.mode = effective_mode,
                 Check::Ground => eff_cfg.ground.mode = effective_mode,
@@ -1375,46 +2125,68 @@ impl Hub {
                 Check::Combat => eff_cfg.combat.mode = effective_mode,
                 Check::Reach => eff_cfg.reach.mode = effective_mode,
                 Check::Packets => eff_cfg.packets.mode = effective_mode,
+                Check::Rotation => eff_cfg.rotation.mode = effective_mode,
+                Check::Autoclicker => eff_cfg.autoclicker.mode = effective_mode,
+                Check::Criticals => eff_cfg.criticals.mode = effective_mode,
+                Check::WorldInteraction => eff_cfg.world_interaction.mode = effective_mode,
+                Check::Inventory => eff_cfg.inventory.mode = effective_mode,
             }
         }
-        let (v, uuid, name, ping_ms, jitter_ms) = self.guests.update(i, |g| {
-            let ping = g
-                .latency
-                .load(Ordering::Relaxed)
-                .clamp(0, i32::from(u16::MAX)) as u16;
-            let verdict = match signal {
-                Some(sig) => g
-                    .anticheat
-                    .flag_with_signal(&eff_cfg, check, weight, now_ms, sig),
-                None => g.anticheat.flag_at(&eff_cfg, check, weight, now_ms),
-            };
-            (verdict, g.uuid, g.name.clone(), ping, g.jitter_ms)
-        });
+        let (v, uuid, name, ping_ms, jitter_ms, flag_pos, dim, samples) =
+            self.guests.update(i, |g| {
+                let ping = g
+                    .latency
+                    .load(Ordering::Relaxed)
+                    .clamp(0, i32::from(u16::MAX)) as u16;
+                let verdict = match signal {
+                    Some(sig) => g
+                        .anticheat
+                        .flag_with_signal(&eff_cfg, check, weight, now_ms, sig),
+                    None => g.anticheat.flag_at(&eff_cfg, check, weight, now_ms),
+                };
+                let samples = if verdict.log && effective_mode.records_case() {
+                    g.anticheat.history.snapshot()
+                } else {
+                    Vec::new()
+                };
+                (
+                    verdict,
+                    g.uuid,
+                    g.name.clone(),
+                    ping,
+                    g.jitter_ms,
+                    g.position,
+                    g.dimension,
+                    samples,
+                )
+            });
         if !v.log {
             return false;
         }
+        let catalog = EnglishCatalog;
         let breaker_trip = {
             let mut breaker = ac.breaker.lock().unwrap_or_else(PoisonError::into_inner);
             breaker.record_flag(check, uuid, now_ms, &ac.config.circuit_breaker)
         };
-        if let Some(trip) = breaker_trip {
-            let msg = format!(
-                "Calibration warning: {} downgraded to {:?} for {:.0}s ({} distinct players, {} flags)",
-                trip.check.name(),
-                trip.downgraded_to,
-                trip.cooldown_ms / 1000.0,
-                trip.distinct_players,
-                trip.total_flags,
-            );
+        if let Some(trip) = &breaker_trip {
+            let msg = catalog.render(&MessageKey::CircuitBreakerTripped {
+                check: trip.check,
+                downgraded_to: trip.downgraded_to,
+                cooldown_s: (trip.cooldown_ms / 1000.0).round() as u64,
+                distinct_players: trip.distinct_players,
+                total_flags: trip.total_flags,
+            });
             ac.write_log(&msg);
             events.push(HostEvent::Warn(format!("[Anticheat] {msg}")));
+            ac.enqueue_export(ExportEvent::from_breaker(trip));
         }
         let is_lagging = ac.is_lagging();
         let lag_suppressed = v.restrict && allow_setback && is_lagging;
         let kick_lag_suppressed = v.kick && is_lagging;
         // A packet foul is log-only: it never restricts or sets the player back.
         let restricted = v.restrict && allow_setback && !lag_suppressed && check != Check::Packets;
-        let kicked = v.kick && !kick_lag_suppressed;
+        // The flag that trips the breaker is one of those that show the check itself is wrong.
+        let kicked = v.kick && !kick_lag_suppressed && breaker_trip.is_none();
         let kick_reason = kicked.then(|| ac.config.punishment.kick_reason.clone());
         let sends_setback = restricted
             && !matches!(check, Check::Combat | Check::Ground)
@@ -1446,6 +2218,94 @@ impl Hub {
             expected,
             temp_restriction_applied: restricted,
         };
+        let mut ruled_out = RuledOutFactors::default();
+        if !ac.is_lagging() {
+            ruled_out = ruled_out.with(RuledOutFactors::TPS_NORMAL);
+        }
+        if !ac.config.jitter.should_skip(jitter_ms) {
+            ruled_out = ruled_out.with(RuledOutFactors::PING_WITHIN_TOL);
+        }
+        let evidence = if let Some(ev) = custom_evidence {
+            ev
+        } else {
+            match check {
+                Check::Reach => CheckEvidence::Reach {
+                    observed_blocks: observed,
+                    allowed_blocks: expected,
+                    eye_height: 1.62,
+                    target_half_width: 0.3,
+                },
+                Check::Timer => CheckEvidence::Timer {
+                    ahead_ms: observed,
+                    tolerance_ms: expected,
+                },
+                Check::Prediction | Check::Blatant => CheckEvidence::Movement {
+                    observed_offset: observed,
+                    expected_limit: expected,
+                    ruled_out: ruled_out.0,
+                },
+                Check::Combat | Check::Criticals => CheckEvidence::Combat {
+                    detail_code: 0,
+                    observed,
+                    expected,
+                },
+                Check::Rotation => CheckEvidence::Rotation {
+                    mean_dyaw: observed,
+                    max_snap_deg: observed,
+                    gcd_anomaly: expected,
+                },
+                Check::Autoclicker => CheckEvidence::Autoclicker {
+                    clicks_per_second: 0.0,
+                    drift_clicks: observed,
+                },
+                Check::WorldInteraction => CheckEvidence::WorldInteraction {
+                    observed_ticks: observed,
+                    expected_ticks: expected,
+                    same_tick_actions: observed as u16,
+                },
+                Check::Inventory => CheckEvidence::Inventory {
+                    clicks_in_window: observed as u16,
+                    moving_while_open: expected == 0.0,
+                },
+                Check::Ground | Check::Packets => CheckEvidence::Generic { observed, expected },
+            }
+        };
+        let (case_id, alert_decision) = if effective_mode.records_case() {
+            let mut cases = ac.cases.lock().unwrap_or_else(PoisonError::into_inner);
+            let recorded = cases.record_flag(FlagReport {
+                player_id: uuid,
+                player_name: &name,
+                check,
+                now_ms,
+                vl: v.vl,
+                confidence: v.confidence,
+                severity: v.severity,
+                alert: v.alert && ac.config.alerts,
+                ping_ms,
+                jitter_ms,
+                server_tick_ms: ac.last_tick_ms,
+                why: detail,
+                ruled_out,
+                data_reliability: if ac.skips.missing_data == 0 {
+                    "all required signals available"
+                } else {
+                    "some skipped checks recorded"
+                },
+                flag_pos,
+                dimension: &dim,
+                evidence,
+                samples,
+            });
+            if let Some(error) = cases.take_number_failure() {
+                events.push(HostEvent::Warn(format!(
+                    "[Anticheat] a restart may use case numbers again: {error}"
+                )));
+            }
+            recorded
+        } else {
+            (0, AlertDecision::First)
+        };
+        ac.enqueue_export(ExportEvent::from_flag(&ctx, &name, case_id, detail));
         let action = if lag_suppressed {
             ", restriction suppressed (server lag)"
         } else if restricted && check == Check::Combat {
@@ -1458,20 +2318,23 @@ impl Hub {
             ""
         };
         let outcome = if lag_suppressed {
-            "suppressed (lag)"
+            "restriction suppressed (server lag)"
         } else {
             action.trim_start_matches(", ")
         };
-        let log_line = format!("{name} failed {} ({ctx}): {detail}{action}", check.name());
+        let log_line = format!(
+            "{name} failed {} ({ctx}, case #{case_id}): {detail}{action}",
+            check.name()
+        );
         ac.write_log(&format!("{log_line} {}", client_context(&self.guests[i])));
         ac.record_flag(&name, check.name(), v.vl);
 
         let send_alerts = ac.config.alerts;
         let alert_level = ac.config.alert_level;
         let muted = ac.book().muted.clone();
-        if v.alert {
+        if v.alert && v.confidence >= 0.5 {
             let mod_summary = format!(
-                "{name} failed {} (VL {:.1}, {}, conf {:.0}%, ping {}ms): {detail}{action}",
+                "{name} failed {} (VL {:.1}, {}, conf {:.0}%, ping {}ms, case #{case_id}): {detail}{action}",
                 check.name(),
                 v.vl,
                 v.severity.as_str(),
@@ -1479,16 +2342,42 @@ impl Hub {
                 ping_ms,
             );
             events.push(HostEvent::Warn(format!("[Anticheat] {mod_summary}")));
-            if send_alerts {
-                let hover = format!(
-                    "{name} failed {}\nVL {:.1}, {}, conf {:.0}%, ping {}ms\n{detail}{action}",
-                    check.name(),
-                    v.vl,
-                    v.severity.as_str(),
-                    v.confidence * 100.0,
+            if send_alerts && alert_decision != AlertDecision::Suppressed {
+                let short = match alert_decision {
+                    AlertDecision::Summary { count, peak_vl } => {
+                        catalog.render(&MessageKey::AlertAggregated {
+                            player: &name,
+                            check,
+                            count,
+                            window_s: 20,
+                            peak_vl,
+                        })
+                    }
+                    AlertDecision::First | AlertDecision::Suppressed => {
+                        catalog.render(&MessageKey::AlertShort {
+                            player: &name,
+                            check,
+                            vl: v.vl,
+                            outcome,
+                        })
+                    }
+                };
+                let ruled_str = ruled_out.summary();
+                let hover = catalog.render(&MessageKey::AlertHover {
+                    player: &name,
+                    check,
+                    vl: v.vl,
+                    severity: v.severity,
+                    confidence: v.confidence,
                     ping_ms,
-                );
-                let content = alert_component(&name, check.name(), v.vl, outcome, &hover);
+                    jitter_ms,
+                    server_tick_ms: ac.last_tick_ms,
+                    why: detail,
+                    ruled_out: &ruled_str,
+                    reliability: "all required signals available",
+                    outcome,
+                });
+                let content = alert_component(&short, &hover);
                 self.system_message_to_guests(
                     content,
                     |o| {
@@ -1559,6 +2448,23 @@ impl Hub {
         restricted
     }
 }
+
+struct ExportWriter {
+    send: Option<std::sync::mpsc::SyncSender<ExportEvent>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for ExportWriter {
+    fn drop(&mut self) {
+        self.send.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// The last case number the server may have used ([`CaseStore::keep_numbers`]).
+const CASE_NUMBERS_FILE: &str = "anticheat-last-case.txt";
 
 /// Maximum size of `anticheat.log` before rotating to `anticheat.log.1` (50 MiB).
 const ANTICHEAT_LOG_MAX_BYTES: u64 = 50 * 1024 * 1024;
@@ -1777,10 +2683,53 @@ mod tests {
         assert!(ac.alerts_on_for(7));
     }
 
+    /// The breaker's flags are worth more than the queue holds while the file can't be written:
+    /// what is lost shows in the count, and in the export once writing goes on.
+    #[test]
+    fn a_full_export_queue_leaves_a_record_of_what_was_lost() {
+        let dir = std::env::temp_dir().join(format!("horizon-export-full-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("events.jsonl");
+        let mut config = Config::default();
+        config.export.enabled = true;
+        config.export.path = path.to_str().unwrap().into();
+        let ac = Anticheat::new(config);
+        let region = ac.for_region();
+        let trip = || ExportEvent::CircuitBreaker {
+            check: "reach".into(),
+            distinct_players: 5,
+            total_flags: 5,
+            cooldown_ms: 1.0,
+        };
+        let sent = LOG_CHANNEL_CAP as u64 + 50;
+        let lost = {
+            // The thread waits for the exporter, as behind a slow disk.
+            let _writing = ac.exporter.lock().unwrap();
+            let lost = (0..sent).filter(|_| !region.enqueue_export(trip())).count() as u64;
+            // The thread has at most one event in hand.
+            assert!((49..=50).contains(&lost), "{lost}");
+            assert_eq!(ac.export_lost(), lost);
+            lost
+        };
+        drop((region, ac)); // Waits for the thread to write the queue.
+        let text = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(horizon_anticheat::export::verify_chain(&text));
+        let told: u64 = (text.lines())
+            .map(|l| serde_json::from_str::<horizon_anticheat::ExportEnvelope>(l).unwrap())
+            .filter_map(|e| match e.payload {
+                ExportEvent::EventsLost { count } => Some(count),
+                _ => None,
+            })
+            .sum();
+        assert_eq!(told, lost);
+        assert_eq!(text.lines().count() as u64, sent - lost + 1);
+    }
+
     #[test]
     fn alert_is_one_short_line_with_the_detail_on_hover() {
         let hover = "Steve failed prediction\nVL 7.0\nmoved up to 0.110 blocks off";
-        let alert = alert_component("Steve", "prediction", 7.0, "sent back", hover);
+        let alert = alert_component("Steve failed prediction (VL 7.0), sent back", hover);
         let Some(Tag::List(extra)) = alert.get("extra") else {
             panic!("alert has extra");
         };

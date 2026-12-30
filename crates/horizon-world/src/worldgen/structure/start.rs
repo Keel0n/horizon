@@ -21,7 +21,7 @@ use horizon_core::{
 use serde_json::{Value, value::RawValue};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 use {
     super::{
@@ -386,6 +386,21 @@ pub struct StructureRegistry {
     pub(in crate::worldgen) spread_seed: std::sync::OnceLock<Arc<dyn SpreadSeed>>,
     candidate_selectors: Option<Box<LevelSelectors>>,
 }
+/// Says that `what` `name` never generates, as neither the game nor a mod has its `ty`: the only
+/// clue that a mod is missing or its code was left behind. Once each, however often a registry
+/// is built.
+fn warn_unprovided(what: &str, name: &str, kind: &str, ty: &str) {
+    static WARNED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    let line = format!("{what} {name} won't generate: nothing provides its {kind} {ty}");
+    // Record the warning and release the lock before a logger can re-enter or panic.
+    let first = WARNED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(line.clone());
+    if first {
+        log::warn!("Horizon: {line}");
+    }
+}
 impl StructureRegistry {
     pub fn new(
         structures: &BTreeMap<String, String>,
@@ -491,7 +506,10 @@ impl StructureRegistry {
                             DecodeError::Registry(format!("structure {name}: {error}"))
                         })?,
                     }),
-                    None => StructureKind::Unsupported(other.to_owned()),
+                    None => {
+                        warn_unprovided("structure", name, "type", other);
+                        StructureKind::Unsupported(other.to_owned())
+                    }
                 },
             };
             defs.push(StructureDef {
@@ -551,7 +569,10 @@ impl StructureRegistry {
                 },
                 id => match super::mod_placements::Placed::decode(id, p)? {
                     Some(placed) => Placement::Mod(placed),
-                    None => Placement::Unsupported,
+                    None => {
+                        warn_unprovided("structure set", name, "placement type", id);
+                        Placement::Unsupported
+                    }
                 },
             };
             let mut structures = Vec::new();
@@ -805,6 +826,12 @@ impl StructureRegistry {
             return selector.alternate(world_seed);
         }
         world_seed
+    }
+
+    /// With custom placement callbacks, the next cell cannot be asked
+    /// for until the previous one has been checked.
+    pub(in crate::worldgen) fn can_batch_spread(&self, set: &StructureSet) -> bool {
+        self.candidate_selectors.is_none() && set.avoid.is_none() && set.exclusion.is_none()
     }
 
     pub(in crate::worldgen) fn spread_candidates(
@@ -1104,10 +1131,17 @@ fn reduce(method: Reduction, seed: i64, salt: i32, x: i32, z: i32, probability: 
     }
 }
 
+/// Boxed, so that a start's list of pieces stays small: a cached start keeps it for long, and a
+/// list of hundreds of whole pieces would hold a large page of the allocator with it.
 #[derive(Debug)]
 pub enum Piece {
-    Pool(PoolPiece),
+    Pool(Box<PoolPiece>),
     Legacy(Box<dyn LegacyPiece>),
+}
+impl From<PoolPiece> for Piece {
+    fn from(piece: PoolPiece) -> Self {
+        Self::Pool(Box::new(piece))
+    }
 }
 impl Piece {
     pub fn bounding_box(&self) -> BoundingBox {
@@ -1275,12 +1309,22 @@ pub trait StartContext: JigsawContext {
     fn is_old_chunk(&self, _chunk: ChunkPos) -> bool {
         false
     }
+    /// See `OldWorld::prefetch_old_chunks`.
+    fn prefetch_old_chunks(&self, _chunks: &mut [ChunkPos]) {}
+    /// See `OldWorld::may_have_saved_start`.
+    fn may_have_saved_start(&self, _chunk: ChunkPos, _names: &[String]) -> bool {
+        true
+    }
     /// The starts that old chunk saved: see `OldWorld::saved_starts`.
     fn saved_starts(&self, _chunk: ChunkPos) -> Vec<crate::worldgen::blending::SavedStart> {
         Vec::new()
     }
     fn seed(&self) -> i64;
     fn sea_level(&self) -> i32;
+    /// Tectonic's offset from the vanilla ocean monument floor, if present.
+    fn monument_offset(&self) -> Option<i32> {
+        None
+    }
     /// The level's chunk alias (none by default). With one, only stored chunks own starts: an
     /// alias of a stored chunk would build its starts again at another position (another seed),
     /// putting a second structure beside the first. A chunk beside an aliased edge gets the starts
@@ -1646,7 +1690,7 @@ fn generate(
             }
             (
                 position,
-                pieces.into_iter().map(Piece::Pool).collect::<Vec<_>>(),
+                pieces.into_iter().map(Piece::from).collect::<Vec<_>>(),
             )
         }
         StructureKind::BuriedTreasure => {
@@ -1709,15 +1753,16 @@ fn generate(
             }
             let stub = top_of_chunk_center(context, chunk, HeightmapType::OceanFloorWg)?;
             let direction = super::legacy::random_horizontal(&mut random);
-            let piece = super::monument::MonumentBuilding::new(
+            let piece = super::monument::MonumentBuilding::new_with_floor_offset(
                 &mut random,
                 chunk.x * 16 - 29,
                 chunk.z * 16 - 29,
                 direction,
+                context.monument_offset(),
             );
             (stub, legacy(vec![piece]))
         }
-        StructureKind::Mansion => {
+        StructureKind::Mansion | StructureKind::EndCity => {
             let (x, z) = (chunk.x * 16 + 7, chunk.z * 16 + 7);
             if !context.column_has_valid_biome(x, z, context.min_y() - 1, context.max_y()) {
                 return None;
@@ -1737,8 +1782,29 @@ fn generate(
                 return None;
             }
             let start = [x, y, z];
-            let pieces = super::mansion::pieces(resources, start, rotation, &mut random)?;
-            (start, legacy(pieces))
+            let pieces = if matches!(&def.kind, StructureKind::EndCity) {
+                if !any_biome
+                    && !def
+                        .biomes
+                        .contains(&context.noise_biome(start.map(|v| v >> 2)))
+                {
+                    return None;
+                }
+                legacy(super::end_city::pieces(
+                    resources,
+                    start,
+                    rotation,
+                    &mut random,
+                )?)
+            } else {
+                legacy(super::mansion::pieces(
+                    resources,
+                    start,
+                    rotation,
+                    &mut random,
+                )?)
+            };
+            (start, pieces)
         }
         StructureKind::RuinedPortal(setups) => {
             let (position, piece) = super::ruined_portal::start(
@@ -1821,36 +1887,6 @@ fn generate(
                 super::stronghold::generate(&mut random, seed, [chunk.x, chunk.z], sea, min);
             ([chunk.x * 16, 0, chunk.z * 16], legacy(pieces))
         }
-        StructureKind::EndCity => {
-            let (x, z) = (chunk.x * 16 + 7, chunk.z * 16 + 7);
-            if !context.column_has_valid_biome(x, z, context.min_y() - 1, context.max_y()) {
-                return None;
-            }
-            let rotation = super::Rotation::random(&mut random);
-            let (sx, sz) = match rotation {
-                super::Rotation::None => (5, 5),
-                super::Rotation::Clockwise90 => (-5, 5),
-                super::Rotation::Clockwise180 => (-5, -5),
-                super::Rotation::Counterclockwise90 => (5, -5),
-            };
-            let y = corner_heights(context, x, sx, z, sz)
-                .into_iter()
-                .min()
-                .unwrap_or(0);
-            if y < 60 {
-                return None;
-            }
-            let start = [x, y, z];
-            if !any_biome
-                && !def
-                    .biomes
-                    .contains(&context.noise_biome(start.map(|v| v >> 2)))
-            {
-                return None;
-            }
-            let pieces = super::end_city::pieces(resources, start, rotation, &mut random)?;
-            (start, legacy(pieces))
-        }
         StructureKind::Fortress => {
             let pieces = super::fortress::generate(&mut random, [chunk.x, chunk.z]);
             ([chunk.x * 16, 64, chunk.z * 16], legacy(pieces))
@@ -1890,7 +1926,7 @@ fn generate(
                 &mut random,
                 chunk,
             )?;
-            (position, pieces.into_iter().map(Piece::Pool).collect())
+            (position, pieces.into_iter().map(Piece::from).collect())
         }
         StructureKind::Mod(mod_type) => {
             // The type's own start and pieces; the biome check below and the
@@ -2285,7 +2321,7 @@ mod tests {
         let mut registry = registry(&[("t:a", json!({"type": "minecraft:ocean_monument"}))], &[]);
         registry.structures[0].terrain = TerrainAdjustment::BeardThin;
         let start_at = |registry: &StructureRegistry, x: i32, z: i32| {
-            let piece = Piece::Pool(PoolPiece {
+            let piece = Piece::from(PoolPiece {
                 element: Arc::new(PoolElement::Feature {
                     feature: "t:f".into(),
                     projection: Projection::Rigid,
@@ -2377,6 +2413,56 @@ mod tests {
             &ModStructureTypes::new(),
         )
         .unwrap()
+    }
+
+    /// A structure or a set whose type nobody provides never generates; the log names it once,
+    /// however often the registry is built.
+    #[test]
+    fn a_type_nobody_provides_is_warned_of_once() {
+        let build = || {
+            registry(
+                &[
+                    ("t:known", json!({"type": "minecraft:igloo", "biomes": []})),
+                    ("t:lost", json!({"type": "t:gone", "biomes": []})),
+                ],
+                &[(
+                    "t:lost_set",
+                    json!({"structures": [{"structure": "t:known", "weight": 1}],
+                        "placement": {"type": "t:nowhere"}}),
+                )],
+            )
+        };
+        crate::test_log::capture();
+        build();
+        build();
+        let said: Vec<_> = crate::test_log::with_records(|records| {
+            records.iter().map(|(_, line)| line.clone()).collect()
+        });
+        assert_eq!(
+            said,
+            [
+                "Horizon: structure t:lost won't generate: nothing provides its type t:gone",
+                "Horizon: structure set t:lost_set won't generate: \
+                 nothing provides its placement type t:nowhere",
+            ]
+        );
+    }
+
+    #[test]
+    fn registry_builds_resume_after_a_logger_panics() {
+        let build = |name| registry(&[(name, json!({"type": "t:missing", "biomes": []}))], &[]);
+        crate::test_log::capture();
+        // Hold the capture buffer borrowed so the logger panics when it tries to append.
+        let first =
+            std::panic::catch_unwind(|| crate::test_log::with_records(|_| build("t:interrupted")));
+        assert!(first.is_err());
+
+        build("t:interrupted");
+        build("t:later");
+        crate::test_log::with_records(|records| {
+            assert_eq!(records.len(), 1);
+            assert!(records[0].1.contains("t:later"));
+        });
     }
 
     fn try_registry(placement: Value) -> Result<StructureRegistry, DecodeError> {

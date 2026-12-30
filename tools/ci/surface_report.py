@@ -215,9 +215,10 @@ def historical_surface(tool: str | os.PathLike[str] | Sequence[str], sha: str, w
 
 def unpack(sha: str, into: Path) -> None:
     fetch_commit(sha)
-    archive = subprocess.Popen(["git", "archive", sha, "crates", "tools/layering"], cwd=ROOT, stdout=subprocess.PIPE)
-    subprocess.run(["tar", "-x", "-C", str(into)], stdin=archive.stdout, check=True)
-    if archive.wait() != 0:
+    with subprocess.Popen(["git", "archive", sha, "crates", "tools/layering"],
+                          cwd=ROOT, stdout=subprocess.PIPE) as archive:
+        subprocess.run(["tar", "-x", "-C", str(into)], stdin=archive.stdout, check=True)
+    if archive.returncode != 0:
         raise subprocess.CalledProcessError(archive.returncode, "git archive")
 
 
@@ -258,8 +259,8 @@ def stored_layouts(store: Path | None, sha: str) -> str | None:
     if path.is_symlink() or not path.is_file():
         return None
     try:
-        text = path.read_text()
-    except OSError:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
         return None
     return text if layout_calls(text) else None
 
@@ -317,7 +318,7 @@ def store_layouts(store: Path, build=build_layouts, run_git=git) -> Path:
     store.mkdir(parents=True, exist_ok=True)
     path = store / f"{run_git('rev-parse', 'HEAD').strip()}.json"
     path.unlink(missing_ok=True)
-    path.write_text(text)
+    path.write_text(text, encoding="utf-8")
     for old in sorted(store.glob("*.json"), key=lambda f: f.stat().st_mtime, reverse=True)[LAYOUTS_KEPT:]:
         old.unlink()
     return path
@@ -428,6 +429,15 @@ def report(tool: str | os.PathLike[str] | Sequence[str], base: Path, head: Path,
         return 1, f"The surface export of this tree failed: {last_line(results['head'][1])}.\n"
     if exports["base"].returncode != 0:
         return unchecked(gate_on, f"the head's horizon-stage cannot read the base tree ({last_line(results['base'][1])})")
+    # The advisory step runs separately, without the SDK token. A missing export only
+    # makes its warning inconclusive and must never affect the surface gate.
+    if dest := os.environ.get("MOD_IMPACT_DIR"):
+        try:
+            Path(dest).mkdir()
+            for name in ("base.json", "head.json"):
+                (Path(dest) / name).write_bytes((work / name).read_bytes())
+        except OSError as error:
+            print(f"::warning::Could not keep surfaces for published mods: {error}")
     compiled, said = False, ""
     if layouts is not None:
         try:

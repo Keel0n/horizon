@@ -8,7 +8,7 @@ pub(super) fn encode(
     if options.ty != crate::particles::ParticleType::Item {
         return None;
     }
-    let stack = crate::lan::guest::stack_to_network(
+    let stack = crate::lan::guest::stack_with_blocks(
         |name| {
             hub.sync
                 .builtin
@@ -18,6 +18,7 @@ pub(super) fn encode(
         },
         |registry, name| hub.sync.id(registry, name),
         &options.item_stack,
+        hub.encoder.blocks,
     )?;
     Some(Particle {
         id,

@@ -836,11 +836,7 @@ impl<'a> View<'a> {
                 }
             }
         }
-        if let Some(Tag::List(passengers)) = tag.get_mut("Passengers") {
-            for passenger in passengers {
-                self.entity_tree(passenger);
-            }
-        }
+        crate::entity_nbt::for_each_rider(tag, |rider| self.entity_tree(rider));
     }
 
     fn saved_entity_stack(&mut self, uuid: u128, slot: u16, tag: &mut horizon_core::nbt::Tag) {
@@ -1000,6 +996,37 @@ mod report_tests {
             slot: 0,
         }));
         assert_eq!(held[0].item.as_ref(), "minecraft:diamond");
+    }
+
+    #[test]
+    fn mobs_riding_a_mods_entity_are_censused_in_saved_and_ridden_vehicles() {
+        use horizon_core::nbt::Tag;
+        let diamond = crate::save::item_to_nbt(&ItemStack::new("minecraft:diamond", 1));
+        let pig = Tag::compound([
+            ("id", Tag::String("minecraft:pig".into())),
+            ("UUID", Tag::IntArray(vec![0, 0, 0, 2])),
+            ("equipment", Tag::compound([("mainhand", diamond)])),
+        ]);
+        let mut root = Tag::compound([
+            ("id", Tag::String("mymod:robot".into())),
+            ("UUID", Tag::IntArray(vec![0, 0, 0, 1])),
+            ("HorizonMobPassengers", Tag::List(vec![pig])),
+        ]);
+        for ridden in [false, true] {
+            let mut view = View::new(Policy::default(), None, &|_| 1);
+            if ridden {
+                view.saved_vehicle_tree(&mut root);
+            } else {
+                view.saved_entity_tree(&mut root);
+            }
+            let held = view.finish();
+            assert_eq!(held.len(), 1, "in a RootVehicle: {ridden}");
+            assert!(held[0].at.same_slot(Location::Entity {
+                uuid: super::super::playerdata::ints_uuid([0, 0, 0, 2]),
+                slot: 0,
+            }));
+            assert_eq!(held[0].item.as_ref(), "minecraft:diamond");
+        }
     }
 
     #[test]

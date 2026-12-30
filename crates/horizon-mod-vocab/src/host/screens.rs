@@ -1,5 +1,4 @@
 //! Host method declarations; access defaults and game forwarders are generated.
-#![allow(unused_variables)]
 use crate::*;
 /// The client host's methods of the `screens` area, implemented by the game and reached through [`crate::ClientHost`].
 #[horizon_mod_api_macros::host_area]
@@ -224,6 +223,20 @@ pub trait ScreensClientHost {
     /// None when no such editor is active or a modal prompt covers it.
     #[access(ClientSetup)]
     fn editor_overlay(&self) -> Option<EditorOverlayView>;
+    /// Side: client.
+    /// Replaces the four lines of the open sign editor, top to bottom, as a
+    /// player clearing each line and typing the new one would: each character
+    /// is typed in turn, one that signs do not take (a control character, `§`)
+    /// is skipped, and so is one that would make the line wider than the sign
+    /// allows, while a later, narrower one may still fit. The line with the
+    /// cursor stays the same, with the cursor at its end and nothing selected.
+    /// Nothing is sent until the editor closes, which sends the lines as usual.
+    /// The `screen_char_typed_pre` hook does not fire for these characters.
+    /// False, with nothing changed, when no sign editor is open, when something
+    /// covers it (a modal prompt, a book, a loading screen or its preview), or
+    /// when a line is longer than 384 UTF-16 units, the most the server takes.
+    #[access(WorldOnly)]
+    fn set_sign_editor_lines(&mut self, lines: [String; 4]) -> bool;
     /// Side: client.
     /// The mod whose own screen is open, if one is (Escape, or another screen
     /// replacing it, closes it).

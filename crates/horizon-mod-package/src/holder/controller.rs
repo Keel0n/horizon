@@ -99,10 +99,20 @@ pub enum Started {
     Holder { child: Child },
 }
 pub fn launch(
+    holder: Command,
+    marker: &Marker,
+    prepared: &Prepared,
+    deadline: Instant,
+) -> io::Result<Started> {
+    launch_while(holder, marker, prepared, deadline, || Ok(()))
+}
+/// [`launch`], which also gives up the holder with `waiting`'s error, asked until it connects.
+pub fn launch_while(
     mut holder: Command,
     marker: &Marker,
     prepared: &Prepared,
     deadline: Instant,
+    mut waiting: impl FnMut() -> io::Result<()>,
 ) -> io::Result<Started> {
     if cfg!(windows) || !capable(Path::new(holder.get_program()))? {
         return Ok(Started::Legacy(prepared.request.program.command()?));
@@ -118,7 +128,7 @@ pub fn launch(
         ENV,
         serde_json::to_string(marker).map_err(io::Error::other)?,
     );
-    let child = holder.spawn().map_err(|error| {
+    let mut child = holder.spawn().map_err(|error| {
         io::Error::new(
             error.kind(),
             format!(
@@ -128,7 +138,10 @@ pub fn launch(
         )
     })?;
     let handshake = (|| {
-        let stream = endpoint.accept(deadline)?;
+        let stream = endpoint.accept_while(deadline, || {
+            still_running(&mut child)?;
+            waiting()
+        })?;
         let channel =
             Channel::authenticate(stream, marker, true, deadline)?.send(&prepared.request)?;
         let (channel, reply) = channel.receive::<Reply>()?;
@@ -145,6 +158,26 @@ pub fn launch(
         return Err(error);
     }
     Ok(Started::Holder { child })
+}
+
+/// The error in [`launch_while`]'s when the holder ended before it answered.
+#[derive(Debug)]
+pub struct Ended(pub ExitStatus);
+
+impl std::fmt::Display for Ended {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "holder ended before it answered ({})", self.0)
+    }
+}
+
+impl std::error::Error for Ended {}
+
+/// An error once `child` has ended: it can't answer any more.
+fn still_running(child: &mut Child) -> io::Result<()> {
+    match child.try_wait()? {
+        None => Ok(()),
+        Some(status) => Err(io::Error::new(io::ErrorKind::UnexpectedEof, Ended(status))),
+    }
 }
 
 // Only the launch path polls within the remaining budget. The background owner only waits:

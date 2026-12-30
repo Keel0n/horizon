@@ -99,6 +99,22 @@ fn translucent_layer(m: &Mob, layer: &Layer) -> bool {
         || layer.texture.starts_with("entity/horse/horse_markings")
 }
 
+/// The transform an `EquipmentLayerRenderer` layer draws under: `RenderTypes.armorCutoutNoCull`
+/// and `armorTrim` are `LayeringTransform.VIEW_OFFSET_Z_LAYERING`, which in the world
+/// (`ProjectionType.PERSPECTIVE`) scales by 4095/4096 about the camera, `base`'s origin. The
+/// horse armour's body is no larger than the horse's own (both inflated 0.05), so without it
+/// the markings, drawn after every opaque layer with improved transparency on, tie with the
+/// armour and cover it. A screen's preview keeps its transform: its origin is the mob's feet,
+/// and its quads are drawn in layer order.
+fn layer_base(layer: &Layer, base: glam::Mat4) -> glam::Mat4 {
+    let equipment = layer.worn.is_some() || layer.texture.starts_with("entity/equipment/");
+    if equipment && !super::cem_anim::drawing_in_gui() {
+        glam::Mat4::from_scale(glam::Vec3::splat(1.0 - 1.0 / 4096.0)) * base
+    } else {
+        base
+    }
+}
+
 /// Whether a layer is the eyes render type's (`RenderTypes.eyes`: full bright, no
 /// normal, at `EYES_TIER`) on a mob whose other draws are plain: spiders',
 /// endermen's, phantoms', the creaking's and the copper golem's. The GPU path
@@ -1540,16 +1556,38 @@ impl super::MobType {
         super::species::def(self.species).model
     }
 }
+
+/// `EntityRenderer.extractRenderState` samples the world at the interpolated
+/// feet. `EntityRenderDispatcher.submit` then translates the model and its
+/// effects together, without moving the light probe or the entity's hitbox.
+pub struct MobFrame {
+    pub feet: glam::DVec3,
+    pub(crate) offset: glam::DVec3,
+}
+
+impl MobFrame {
+    pub fn origin(&self, camera: glam::DVec3) -> glam::DVec3 {
+        self.feet - camera + self.offset
+    }
+}
+
+impl Mob {
+    pub fn render_pose(&self, partial: f32) -> MobFrame {
+        let offset = match self.species() {
+            Species::Enderman if self.extra.flag => enderman_render_offset(self, partial),
+            Species::Shulker => super::shulker::render_offset(self, partial),
+            _ => glam::DVec3::ZERO,
+        };
+        MobFrame {
+            feet: self.presentation_pose().feet(partial),
+            offset,
+        }
+    }
+}
+
 /// The mob's root transform (LivingEntityRenderer.submit + setupRotations).
 pub fn base_transform(m: &Mob, alpha: f32, camera: glam::DVec3) -> glam::Mat4 {
-    let a = f64::from(alpha);
-    let p = glam::DVec3::new(
-        m.previous.x + (m.position.x - m.previous.x) * a,
-        m.previous.y + (m.position.y - m.previous.y) * a,
-        m.previous.z + (m.position.z - m.previous.z) * a,
-    ) - camera
-        + enderman_render_offset(m, alpha)
-        + super::shulker::render_offset(m, alpha);
+    let p = m.render_pose(alpha).origin(camera);
     base_transform_at(m, alpha, glam::Mat4::from_translation(p.as_vec3()))
 }
 /// `EndermanRenderer.getRenderOffset`: a creepy (angry) enderman is moved by
@@ -1558,9 +1596,6 @@ pub fn base_transform(m: &Mob, alpha: f32, camera: glam::DVec3) -> glam::Mat4 {
 /// age, so the body, its carried block and its eyes agree within a frame.
 fn enderman_render_offset(m: &Mob, alpha: f32) -> glam::DVec3 {
     use horizon_core::random::{LegacyRandom, RandomSource};
-    if m.species() != Species::Enderman || !m.extra.flag {
-        return glam::DVec3::ZERO;
-    }
     let frame = (m.age as f32 + alpha).to_bits();
     let mut random = LegacyRandom::new((i64::from(m.id) << 32) ^ i64::from(frame));
     // `0.02 * state.scale`.
@@ -1597,19 +1632,16 @@ pub fn base_transform_at(m: &Mob, alpha: f32, origin: glam::Mat4) -> glam::Mat4 
         let ticks = (m.age as f32 + alpha).floor();
         body += (f64::from(ticks * 3.25).cos() * std::f64::consts::PI * 0.4) as f32;
     }
-    // A sleeping villager, or another player lying in their bed.
-    let sleep = (m.species() == Species::Villager || avatar(m))
-        .then(|| super::villager::sleep_pose(m))
-        .flatten()
-        // setupRotations with no bed orientation: a sleeping mannequin lies
-        // the way its body faces, and `submit` moves it toward no pillow.
-        // The death roll comes first: a dying one is not laid down too.
-        .or_else(|| {
-            (m.species() == Species::Mannequin
-                && m.extra.avatar_pose == crate::pose::Pose::Sleeping
-                && m.death_time == 0)
-                .then_some((body, [0.0, 0.0]))
-        });
+    // `state.hasPose(Pose.SLEEPING)`: a villager in its bed, or a player or
+    // mannequin whose pose is sleeping, a bed under it or not.
+    let asleep = if avatar(m) {
+        m.extra.avatar_pose == crate::pose::Pose::Sleeping
+    } else {
+        m.species() == Species::Villager && super::villager::sleeping(m)
+    };
+    // With no bed orientation a sleeper lies the way its body faces, and
+    // `submit` moves it toward no pillow.
+    let sleep = asleep.then(|| super::villager::sleep_pose(m).unwrap_or((body, [0.0, 0.0])));
     // `LivingEntityRenderer.submit` moves a sleeper toward the pillow before
     // it scales the model, so the bed offset is not scaled and the pose after
     // it is. Keep the two apart.
@@ -1631,10 +1663,16 @@ pub fn base_transform_at(m: &Mob, alpha: f32, origin: glam::Mat4) -> glam::Mat4 
                     0.0,
                     -step[1] * head,
                 )),
-                // setupRotations for Pose.SLEEPING.
-                glam::Mat4::from_rotation_y(angle.to_radians())
-                    * glam::Mat4::from_rotation_z(90.0_f32.to_radians())
-                    * glam::Mat4::from_rotation_y(270.0_f32.to_radians()),
+                // setupRotations for Pose.SLEEPING: the death roll and
+                // Riptide's spin come first, and neither lays the sleeper
+                // down or turns it by its body yaw.
+                if m.death_time > 0 || m.extra.auto_spin_attack {
+                    glam::Mat4::IDENTITY
+                } else {
+                    glam::Mat4::from_rotation_y(angle.to_radians())
+                        * glam::Mat4::from_rotation_z(90.0_f32.to_radians())
+                        * glam::Mat4::from_rotation_y(270.0_f32.to_radians())
+                },
             )
         }
         None => (
@@ -1779,11 +1817,11 @@ fn shaking(m: &Mob) -> bool {
     match m.species() {
         Species::Strider => super::strider::suffocating(m),
         Species::ZombieVillager => super::zombie_villager::is_converting(m),
-        Species::Zombie | Species::Husk | Species::Skeleton => m.extra.counter2 > 0,
+        Species::Skeleton => m.extra.counter2 > 0,
         Species::Piglin | Species::PiglinBrute | Species::Hoglin => {
             !m.extra.flag2 && m.extra.counter2 > 0
         }
-        _ => false,
+        _ => super::undead::shivering(m),
     }
 }
 fn flip_degrees(m: &Mob) -> f32 {
@@ -1811,7 +1849,7 @@ fn species_rotations(m: &Mob, alpha: f32) -> glam::Mat4 {
     }
 }
 /// Creeper.getSwelling: the fuse's progress, past 1 in its last two ticks.
-fn creeper_swelling(m: &Mob, alpha: f32) -> f32 {
+pub fn creeper_swelling(m: &Mob, alpha: f32) -> f32 {
     (m.previous_swell as f32 + alpha * (m.swell - m.previous_swell) as f32)
         / (m.max_swell - 2) as f32
 }
@@ -2154,6 +2192,12 @@ impl RenderPacks<'_> {
     pub fn has_cem(&self) -> bool {
         !self.cem.is_empty()
     }
+
+    /// A retained atlas pose would keep the old UVs when a pack switches
+    /// to a random variant or its blink frame between pose updates.
+    pub fn has_sprite_variants(&self, texture: &str) -> bool {
+        self.random.get(texture).is_some() || self.blinks.get(texture).is_some()
+    }
 }
 /// Acquires [`RenderPacks`] once for a batch of mob renders.
 pub fn packs(data: &MobData) -> RenderPacks<'_> {
@@ -2354,12 +2398,7 @@ pub fn cape(
     let mut poses = Poses::pooled();
     poses.reset(model);
     anim::setup(m, &s, &mut poses, &data.animations);
-    let a = f64::from(alpha);
-    let at = [
-        m.previous.x + (m.position.x - m.previous.x) * a,
-        m.previous.y + (m.position.y - m.previous.y) * a,
-        m.previous.z + (m.position.z - m.previous.z) * a,
-    ];
+    let at = m.presentation_pose().position(alpha).components();
     let body = anim::body_rot(m, alpha);
     // LivingEntityRenderState.fallFlyingScale.
     let ticks = m.extra.fall_fly_ticks as f32 + alpha;
@@ -3109,7 +3148,7 @@ fn posed_body(
 }
 /// The humanoid parts of a body drawn with `poses`, for the mods' post hooks and layers: read from the poses the
 /// draw already made, so nothing is posed twice; fixed-size, nothing allocated.
-fn posed_parts(poses: &Poses) -> Option<mod_api::PosedParts> {
+pub fn posed_parts(poses: &Poses) -> Option<mod_api::PosedParts> {
     mod_api::PosedParts::new(|part| {
         let name = part.model_name();
         Some((poses.pose_of(name)?, !poses.is_hidden_named(name)))
@@ -3125,7 +3164,7 @@ pub fn hides_cape(m: &Mob, hidden: &mod_api::HiddenParts) -> bool {
 // Validate names against this frame's model before mutating its body poses; the cape is a
 // part of the cape layer's model (`hides_cape`), which the body's poses don't hold.
 // Return the borrowed name so a repeated refusal never allocates an error string.
-fn hide_parts<'a>(
+pub fn hide_parts<'a>(
     poses: &mut Poses,
     hidden: &'a mod_api::HiddenParts,
     has_cape: bool,
@@ -3170,7 +3209,7 @@ impl HiddenPartReports {
     }
 }
 
-fn report_unknown_hidden_part(kind: &str, name: &str) {
+pub fn report_unknown_hidden_part(kind: &str, name: &str) {
     // Shared by every renderer, including mirror views and different render threads.
     static REPORTS: std::sync::Mutex<Option<HiddenPartReports>> = std::sync::Mutex::new(None);
     let mut reports = REPORTS
@@ -3305,41 +3344,6 @@ fn render_visible_with_packs(
             });
         }
     });
-    // An ordinary armed humanoid used to resolve the model, walk its rest poses and
-    // run setupAnim once again per occupied hand. Here the base and *unhidden* body
-    // pose are exactly the ones posed_body would build. Leave custom animations,
-    // alternate skin geometry and non-humanoid item layers on their own paths.
-    if let Some(hands) = hands
-        && (m.extra.main_hand_id().is_some() || m.extra.off_hand_id().is_some())
-        && custom_body.is_none()
-        && m.skin_3d.is_none()
-        && m.emote.is_none()
-        && matches!(
-            m.species(),
-            Species::Zombie
-                | Species::Husk
-                | Species::Drowned
-                | Species::ZombieVillager
-                | Species::Skeleton
-                | Species::Stray
-                | Species::Bogged
-                | Species::Parched
-                | Species::WitherSkeleton
-                | Species::Piglin
-                | Species::PiglinBrute
-                | Species::ZombifiedPiglin
-        )
-    {
-        for (off, item) in [
-            (false, m.extra.main_hand_id()),
-            (true, m.extra.off_hand_id()),
-        ] {
-            if item.is_some() {
-                let left = m.main_arm_left() != off;
-                hands.0[usize::from(left)] = posed_hand(m, &s, model, base, &poses, &[], left);
-            }
-        }
-    }
     let mut all_layers = PooledLayers::take();
     if armor_only {
         if layers_shown(m) {
@@ -3374,7 +3378,7 @@ fn render_visible_with_packs(
     let mut skin = skin;
     let posable = match skin.as_deref_mut() {
         Some(skin) => {
-            dynamic_handle.is_none()
+            (dynamic_handle.is_none() || skin.models().tagged)
                 && custom_body.is_none()
                 && extra.is_empty()
                 && m.species() != Species::SulfurCube
@@ -3462,7 +3466,7 @@ fn render_visible_with_packs(
         };
         if let (Some(tint), Some(uv)) = (paint, uv) {
             let start = out.len();
-            let first_job = skin.as_deref().map(|skin| skin.frame.jobs.len());
+            let mark = skin.as_deref().map(|skin| skin.frame.mark());
             put(
                 skin,
                 model,
@@ -3475,15 +3479,31 @@ fn render_visible_with_packs(
                 body_overlay(m, alpha),
                 out,
             );
-            let body_end = out.len();
             if let Some(handle) = dynamic_handle {
+                if let (Some(s), Some(mark)) = (skin.as_deref_mut(), mark)
+                    && !s.frame.cutout_since(mark.0, handle)
+                {
+                    s.frame.truncate(mark);
+                    *skin = None;
+                    draw_scrolled(
+                        model,
+                        base,
+                        body_main,
+                        uv,
+                        0.0,
+                        tint,
+                        light,
+                        body_overlay(m, alpha),
+                        out,
+                    );
+                }
                 let dynamic_layer = if translucent_body(m) || tint >> 24 != 0xFF {
                     crate::gfx::DYNAMIC_TRANSLUCENT_OVERLAY
                 } else {
                     crate::gfx::DYNAMIC_OPAQUE_OVERLAY
                 };
                 let glint_uv = crate::gfx::encode_dynamic_texture_handle(handle);
-                for v in &mut out[start..body_end] {
+                for v in &mut out[start..] {
                     v.layer = (v.layer & !0xffff) | dynamic_layer;
                     v.glint_uv = glint_uv;
                 }
@@ -3538,7 +3558,7 @@ fn render_visible_with_packs(
             // A body below full alpha (`forceTransparent`'s 654311423) blends too.
             if dynamic_handle.is_none() && (translucent_body(m) || tint >> 24 != 0xFF) {
                 mark_oit(&mut out[start..]);
-                if let (Some(skin), Some(first)) = (skin.as_deref_mut(), first_job) {
+                if let (Some(skin), Some((first, ..))) = (skin.as_deref_mut(), mark) {
                     for job in &mut skin.frame.jobs[first..] {
                         job.overlay |= crate::gfx::OIT_ENTITY;
                     }
@@ -3550,6 +3570,43 @@ fn render_visible_with_packs(
     let shell_last = m.species() == Species::SulfurCube;
     if !shell_last {
         draw_body(out, &mut skin);
+    }
+    // Reuse this body's arm matrices before a layer replaces the last skin
+    // walk. The normal lookup still sees the unhidden pose for a CPU draw,
+    // missing body texture or hidden arm.
+    if let Some(hands) = hands
+        && (m.extra.main_hand_id().is_some() || m.extra.off_hand_id().is_some())
+        && custom_body.is_none()
+        && m.skin_3d.is_none()
+        && m.emote.is_none()
+        && matches!(
+            m.species(),
+            Species::Zombie
+                | Species::Husk
+                | Species::Drowned
+                | Species::Frostbite
+                | Species::ZombieVillager
+                | Species::Skeleton
+                | Species::Stray
+                | Species::Bogged
+                | Species::Parched
+                | Species::WitherSkeleton
+                | Species::Piglin
+                | Species::PiglinBrute
+                | Species::ZombifiedPiglin
+        )
+    {
+        for (off, item) in [
+            (false, m.extra.main_hand_id()),
+            (true, m.extra.off_hand_id()),
+        ] {
+            if item.is_some() {
+                let left = m.main_arm_left() != off;
+                hands.0[usize::from(left)] =
+                    hand_base(m, model, base, &poses, &[], left, skin.as_deref())
+                        .map(|t| posed_hand(m, &s, t, left));
+            }
+        }
     }
     // The worn armour's layers (and their emissive overlays, full bright).
     for (part, uv, color, layer_overlay, glows) in extra {
@@ -3732,6 +3789,7 @@ fn render_visible_with_packs(
             only_painted_by(part, &layer_painters, None, active_poses, sp);
             &*sp
         };
+        let base = layer_base(layer, base);
         let start = out.len();
         let first_job = skin.as_deref().map(|skin| skin.frame.jobs.len());
         put(
@@ -3812,7 +3870,7 @@ fn render_visible_with_packs(
                 }
                 if eyes {
                     job.overlay |= u32::from(EYES_TIER) << 16;
-                    job.mode = crate::gfx::entity_skin::SkinJob::FLAT_MODEL;
+                    job.mode |= crate::gfx::entity_skin::SkinJob::FLAT_MODEL;
                 }
             }
         }
@@ -3909,7 +3967,8 @@ pub fn render_single(
     draw(&model, base, &poses, uv, 0xFFFF_FFFF, light, overlay, out);
 }
 
-/// The transform of a named part (ModelPart.translateAndRotate down the tree).
+/// The transform of a named part (ModelPart.translateAndRotate down the tree):
+/// the first part of that name, depth first.
 pub fn part_matrix(
     part: &Part,
     parent: glam::Mat4,
@@ -3917,30 +3976,49 @@ pub fn part_matrix(
     name: &str,
     x_offset: f32,
 ) -> Option<glam::Mat4> {
-    // No matching descendant is possible in a leaf. In particular, walking to an
-    // arm needn't compose matrices for each preceding leg, sleeve and hat.
-    if part.name != name && part.children.is_empty() {
-        return None;
+    /// A part and the parts above it.
+    struct Chain<'a> {
+        part: &'a Part,
+        above: Option<&'a Chain<'a>>,
     }
-    let mut p = poses.pose(part);
-    if part.name == name {
+    // Matrices are composed only once the part is found, and only down to it:
+    // an armed crowd asks for each arm every frame.
+    fn compose(chain: &Chain, parent: glam::Mat4, poses: &Poses, x_offset: f32) -> glam::Mat4 {
+        let parent = chain
+            .above
+            .map_or(parent, |above| compose(above, parent, poses, 0.0));
+        let mut p = poses.pose(chain.part);
         p[0] += x_offset;
+        parent
+            * glam::Mat4::from_translation(glam::Vec3::new(p[0], p[1], p[2]) / 16.0)
+            * glam::Mat4::from_quat(glam::Quat::from_euler(
+                glam::EulerRot::ZYX,
+                p[5],
+                p[4],
+                p[3],
+            ))
+            * glam::Mat4::from_scale(glam::Vec3::new(p[6], p[7], p[8]))
     }
-    let m = parent
-        * glam::Mat4::from_translation(glam::Vec3::new(p[0], p[1], p[2]) / 16.0)
-        * glam::Mat4::from_quat(glam::Quat::from_euler(
-            glam::EulerRot::ZYX,
-            p[5],
-            p[4],
-            p[3],
-        ))
-        * glam::Mat4::from_scale(glam::Vec3::new(p[6], p[7], p[8]));
-    if part.name == name {
-        return Some(m);
+    fn find(
+        chain: Chain,
+        parent: glam::Mat4,
+        poses: &Poses,
+        name: &str,
+        x_offset: f32,
+    ) -> Option<glam::Mat4> {
+        if chain.part.name == name {
+            return Some(compose(&chain, parent, poses, x_offset));
+        }
+        chain.part.children.iter().find_map(|part| {
+            let below = Chain {
+                part,
+                above: Some(&chain),
+            };
+            find(below, parent, poses, name, x_offset)
+        })
     }
-    part.children
-        .iter()
-        .find_map(|c| part_matrix(c, m, poses, name, x_offset))
+    let root = Chain { part, above: None };
+    find(root, parent, poses, name, x_offset)
 }
 /// The first part named `name`, depth first.
 pub(super) fn find_part<'a>(part: &'a Part, name: &str) -> Option<&'a Part> {
@@ -4003,6 +4081,7 @@ fn hand_base(
     poses: &Poses,
     anchors: &[(String, String, [f32; 3])],
     left: bool,
+    skin: Option<&super::skin::Skin>,
 ) -> Option<glam::Mat4> {
     // A pack's `attachments` anchor (`right_handheld_item`...) replaces the whole hand
     // anchor: the walk to the part that declares it and its offset, none of the vanilla
@@ -4042,7 +4121,8 @@ fn hand_base(
     let mut t = if m.species() == Species::Allay {
         allay_hand(model, base, poses)?
     } else {
-        part_matrix(model, base, poses, arm, offset)?
+        skin.and_then(|skin| skin.arm_matrix(model, base, poses, left, offset))
+            .or_else(|| part_matrix(model, base, poses, arm, offset))?
     };
     // A bent arm (`set_player_pose`) carries the item on its forearm, about the arm's own
     // joint: the hand's offset stays the one the arm gives it.
@@ -4277,19 +4357,11 @@ pub fn held_item_transform(
         }
         return crossed_arms_matrix(&model, base, &poses);
     }
-    posed_hand(m, &s, &model, base, &poses, &anchors, left)
+    let t = hand_base(m, &model, base, &poses, &anchors, left, None)?;
+    Some(posed_hand(m, &s, t, left))
 }
 
-fn posed_hand(
-    m: &Mob,
-    s: &anim::State,
-    model: &Part,
-    base: glam::Mat4,
-    poses: &Poses,
-    anchors: &[(String, String, [f32; 3])],
-    left: bool,
-) -> Option<glam::Mat4> {
-    let mut t = hand_base(m, model, base, poses, anchors, left)?;
+fn posed_hand(m: &Mob, s: &anim::State, mut t: glam::Mat4, left: bool) -> glam::Mat4 {
     // ItemInHandLayer: a STAB swing of this arm thrusts its item out
     // (SpearAnimations.thirdPersonAttackItem, the main hand's forward
     // movement), and a spear in use moves with it (ArmPose.SPEAR's
@@ -4316,7 +4388,7 @@ fn posed_hand(
         let time_held = m.extra.using_item as f32 + s.partial;
         t *= crate::spear::third_person_use_item(&kinetic, time_held, s.swing, 0.0, !left);
     }
-    Some(t)
+    t
 }
 
 /// `ArmedEntityRenderState.extractArmedEntityRenderState`: each arm's item
@@ -4348,6 +4420,18 @@ fn empty_mob_data() -> MobData {
         resolved: Default::default(),
         mod_spawns: Default::default(),
     }
+}
+
+#[cfg(test)]
+fn test_models() -> Option<(std::path::PathBuf, super::MobTypes)> {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.local/horizon-client")
+        .join(horizon_core::VANILLA_VERSION);
+    if !root.join("entity-models.json").exists() {
+        return None;
+    }
+    let types = super::MobTypes::load(&root).unwrap();
+    Some((root, types))
 }
 
 #[cfg(test)]
@@ -5096,7 +5180,7 @@ mod tests {
             0.0,
         );
         let hand = |poses: &Poses| {
-            hand_base(&mob, &model, glam::Mat4::IDENTITY, poses, &[], false).unwrap()
+            hand_base(&mob, &model, glam::Mat4::IDENTITY, poses, &[], false, None).unwrap()
         };
         let mut poses = Poses::new(&model);
         let straight = hand(&poses);
@@ -5138,12 +5222,9 @@ mod tests {
     /// prepared resources: a missing one draws nothing.
     #[test]
     fn villager_layers_name_textures_that_exist() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client/26.4.1");
-        if !root.join("entity-models.json").exists() {
+        let Some((root, types)) = super::test_models() else {
             return;
-        }
-        let types = super::super::MobTypes::load(&root).unwrap();
+        };
         for kind in ["minecraft:villager", "minecraft:zombie_villager"] {
             let kind = std::sync::Arc::new(types.types[kind].clone());
             for baby in [false, true] {
@@ -5174,12 +5255,9 @@ mod tests {
 
     #[test]
     fn sulfur_cube_opaque_core_is_submitted_before_its_translucent_shell() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client/26.4.1");
-        if !root.join("entity-models.json").exists() {
+        let Some((_, mut types)) = super::test_models() else {
             return;
-        }
-        let mut types = super::super::MobTypes::load(&root).unwrap();
+        };
         let kind = std::sync::Arc::new(types.types.remove("minecraft:sulfur_cube").unwrap());
         let data = empty_mob_data();
         let atlas = |name: &str| {
@@ -5254,12 +5332,9 @@ mod tests {
     /// showed the body texture's black sockets.
     #[test]
     fn copper_golem_eyes_are_drawn_on_the_body_model() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client/26.4.1");
-        if !root.join("entity-models.json").exists() {
+        let Some((_, types)) = super::test_models() else {
             return;
-        }
-        let types = super::super::MobTypes::load(&root).unwrap();
+        };
         let kind = std::sync::Arc::new(types.types["minecraft:copper_golem"].clone());
         let data = empty_mob_data();
         let atlas = |name: &str| {
@@ -5296,12 +5371,9 @@ mod tests {
     /// vanilla shows. It was drawn at the full size, like a zombie's.
     #[test]
     fn the_vex_holds_its_item_at_the_small_scale() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client/26.4.1");
-        if !root.join("entity-models.json").exists() {
+        let Some((_, types)) = super::test_models() else {
             return;
-        }
-        let types = super::super::MobTypes::load(&root).unwrap();
+        };
         let kind = std::sync::Arc::new(types.types["minecraft:vex"].clone());
         let mob = Mob::new(1, kind, horizon_core::geometry::Vec3::ZERO, 0.0);
         let data = empty_mob_data();
@@ -5323,12 +5395,9 @@ mod tests {
     /// main hand's item over the folded arms, and nothing in the off hand.
     #[test]
     fn villagers_and_traders_hold_items_in_crossed_arms() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client/26.4.1");
-        if !root.join("entity-models.json").exists() {
+        let Some((root, types)) = super::test_models() else {
             return;
-        }
-        let types = super::super::MobTypes::load(&root).unwrap();
+        };
         let assets = crate::assets::Assets::load(&root).unwrap();
         let facts = crate::blocks::BlockFacts::load(&root, assets.registry).unwrap();
         let data = MobData::load(
@@ -5358,6 +5427,7 @@ mod tests {
         mob.body_yaw = 42.0;
         for (species, anim) in [
             (Species::Zombie, super::super::Anim::Zombie),
+            (Species::Frostbite, super::super::Anim::Zombie),
             (Species::WitherSkeleton, super::super::Anim::Skeleton),
             (Species::Piglin, super::super::Anim::Piglin),
         ] {
@@ -5444,12 +5514,9 @@ mod tests {
     /// the size's scale), not 1.501 like other mobs (#3008).
     #[test]
     fn the_phantom_model_sits_in_its_box() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client/26.4.1");
-        if !root.join("entity-models.json").exists() {
+        let Some((_, types)) = super::test_models() else {
             return;
-        }
-        let types = super::super::MobTypes::load(&root).unwrap();
+        };
         let kind = std::sync::Arc::new(types.types["minecraft:phantom"].clone());
         let mut mob = Mob::new(1, kind, horizon_core::geometry::Vec3::ZERO, 0.0);
         for (size, scale) in [(0, 1.0f32), (5, 1.75)] {
@@ -5491,12 +5558,9 @@ mod tests {
             ]
             .contains(&ARMOR_GLINT)
         );
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client/26.4.1");
-        if !root.join("entity-models.json").exists() {
+        let Some((_, types)) = super::test_models() else {
             return;
-        }
-        let types = super::super::MobTypes::load(&root).unwrap();
+        };
         let kind = std::sync::Arc::new(types.types["minecraft:zombie"].clone());
         let mut mob = Mob::new(1, kind.clone(), horizon_core::geometry::Vec3::ZERO, 0.0);
         mob.hurt_time = 5;
@@ -5576,12 +5640,9 @@ mod tests {
     /// the dye colour, the baby model and the shears still win.
     #[test]
     fn a_jeb_sheep_cycles_its_wool_colour_and_keeps_the_undercoat() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client/26.4.1");
-        if !root.join("entity-models.json").exists() {
+        let Some((_, types)) = super::test_models() else {
             return;
-        }
-        let types = super::super::MobTypes::load(&root).unwrap();
+        };
         let kind = std::sync::Arc::new(types.types["minecraft:sheep"].clone());
         let mut mob = Mob::new(1, kind, horizon_core::geometry::Vec3::ZERO, 0.0);
         mob.custom_name = Some("jeb_".into());
@@ -5673,12 +5734,9 @@ mod scroll_tests {
     /// dyed sheep keeps its undercoat and loses only its wool.
     #[test]
     fn a_sheared_dyed_sheep_keeps_its_wool_undercoat() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client/26.4.1");
-        if !root.join("entity-models.json").exists() {
+        let Some((_, types)) = super::test_models() else {
             return;
-        }
-        let types = super::super::MobTypes::load(&root).unwrap();
+        };
         let kind = std::sync::Arc::new(types.types["minecraft:sheep"].clone());
         let sheep = |color: u8, sheared: bool, baby: bool| {
             let mut m = Mob::new(1, kind.clone(), horizon_core::geometry::Vec3::ZERO, 0.0);
@@ -5730,18 +5788,15 @@ mod scroll_tests {
     /// different names never share one (they would share a pose).
     #[test]
     fn no_two_part_names_share_a_key() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client/26.4.1");
-        if !root.join("entity-models.json").exists() {
+        let Some((_, types)) = super::test_models() else {
             return;
-        }
+        };
         fn names<'a>(p: &'a Part, out: &mut Vec<&'a str>) {
             out.push(&p.name);
             for c in &p.children {
                 names(c, out);
             }
         }
-        let types = super::super::MobTypes::load(&root).unwrap();
         let mut models = 0;
         for kind in types.types.values() {
             for model in std::iter::once(&kind.model).chain(kind.layers.values()) {
@@ -5767,12 +5822,9 @@ mod scroll_tests {
     #[ignore = "manual benchmark; needs the prepared resources"]
     fn benchmark_mob_farm_geometry() {
         use std::{hash::Hasher, hint::black_box, time::Instant};
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client/26.4.1");
-        if !root.join("entity-models.json").exists() {
+        let Some((_, types)) = super::test_models() else {
             return;
-        }
-        let types = super::super::MobTypes::load(&root).unwrap();
+        };
         let kinds = [
             "husk", "creeper", "cow", "pig", "sheep", "chicken", "villager", "spider",
         ]
@@ -6012,6 +6064,20 @@ mod emissive_tests {
             glow.iter().map(|v| v.normal).collect::<Vec<_>>(),
             body.iter().map(|v| v.normal).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn retained_avatars_exclude_only_skins_with_sprite_variants() {
+        let data = data(&[
+            "assets/minecraft/textures/entity/player/wide/steve.png",
+            "assets/minecraft/textures/entity/player/wide/steve_blink.png",
+            "assets/minecraft/optifine/random/entity/player/slim/alex.properties",
+            "assets/minecraft/optifine/random/entity/player/slim/alex2.png",
+        ]);
+        let packs = packs(&data);
+        assert!(packs.has_sprite_variants("entity/player/wide/steve"));
+        assert!(packs.has_sprite_variants("entity/player/slim/alex"));
+        assert!(!packs.has_sprite_variants("entity/player/wide/kai"));
     }
 
     #[test]
@@ -6405,6 +6471,7 @@ mod emissive_tests {
 #[cfg(test)]
 mod random_texture_tests {
     use super::*;
+    use horizon_core::geometry::Vec3;
     use horizon_optifine::random_textures::RandomTextures;
     use std::sync::RwLock;
 
@@ -6487,7 +6554,6 @@ mod random_texture_tests {
     /// gaussian offset doubles, and at the default it is the old 0.02.
     #[test]
     fn a_scaled_creepy_endermans_render_offset_scales() {
-        use horizon_core::geometry::Vec3;
         let mut kind = (*crate::mobs::sensor_scan_tests::kind()).clone();
         kind.id = "minecraft:enderman".into();
         kind.species = Species::Enderman;
@@ -6495,10 +6561,10 @@ mod random_texture_tests {
         // Enderman.isCreepy: the angry flag that adds the offset.
         m.extra.flag = true;
         m.extra.model_scale = 1.0;
-        let one = enderman_render_offset(&m, 0.5);
+        let one = m.render_pose(0.5).origin(glam::DVec3::ZERO);
         assert!(one.length() > 0.0, "the offset is the renderer's gaussian");
         m.extra.model_scale = 2.0;
-        let two = enderman_render_offset(&m, 0.5);
+        let two = m.render_pose(0.5).origin(glam::DVec3::ZERO);
         assert!((two.x - 2.0 * one.x).abs() < 1.0e-12, "{two:?} vs {one:?}");
         assert!((two.z - 2.0 * one.z).abs() < 1.0e-12, "{two:?} vs {one:?}");
         assert_eq!(two.y, 0.0);
@@ -6512,7 +6578,6 @@ mod random_texture_tests {
     #[test]
     fn a_scaled_sleepers_bed_offset_is_not_scaled() {
         use crate::mobs::Species;
-        use horizon_core::geometry::Vec3;
         let mut kind = (*crate::mobs::sensor_scan_tests::kind()).clone();
         kind.id = "minecraft:villager".into();
         kind.species = Species::Villager;
@@ -6548,11 +6613,11 @@ mod random_texture_tests {
     /// bed offset is 3.14, not the type's 1.52, and the pose after it doubles.
     #[test]
     fn a_scaled_sleeping_avatar_uses_its_scaled_eye_height() {
-        use horizon_core::geometry::Vec3;
         let mut kind = (*crate::mobs::sensor_scan_tests::kind()).clone();
         kind.id = "minecraft:player".into();
         (kind.width, kind.height, kind.eye_height) = (0.6, 1.8, 1.62);
         let mut m = Mob::new(1, std::sync::Arc::new(kind), Vec3::ZERO, 0.0);
+        m.extra.avatar_pose = crate::pose::Pose::Sleeping;
         m.extra.ints[1] = 1;
         let bed = |m: &Mob| {
             let eye = m.kind.eye_height as f32 * m.model_scale();
@@ -6581,7 +6646,6 @@ mod random_texture_tests {
     /// the model's, not 3.75, so the submitted scale is not applied twice.
     #[test]
     fn an_avatar_at_scale_two_scales_its_model_once() {
-        use horizon_core::geometry::Vec3;
         let mut kind = (*crate::mobs::sensor_scan_tests::kind()).clone();
         kind.id = "minecraft:player".into();
         let mut m = Mob::new(1, std::sync::Arc::new(kind), Vec3::ZERO, 0.0);
@@ -7221,6 +7285,81 @@ mod texture_table_tests {
             [("nautilus_armor#main", "entity/equipment/nautilus_body/gold")]
         );
         assert!(super::layers(&nautilus, 0.0, &super::WornArmor::default()).is_empty());
+    }
+
+    /// horizon-rust/horizon#29147: the horse armour's body is the horse's own box, so it has to
+    /// draw nearer to the camera than the markings (`VIEW_OFFSET_Z_LAYERING`), which blend in
+    /// after it with improved transparency on. A screen's preview draws in layer order and has
+    /// no camera to move toward.
+    #[test]
+    fn horse_armour_draws_in_front_of_the_markings() {
+        let face = serde_json::json!({"children": {"body": {"polygons": [
+            [[-5.0, 3.0, -17.0, 0.0, 0.0], [5.0, 3.0, -17.0, 1.0, 0.0],
+             [5.0, 13.0, -17.0, 1.0, 1.0], [-5.0, 13.0, -17.0, 0.0, 1.0]]]}}});
+        let mut kind = (*crate::mobs::sensor_scan_tests::kind()).clone();
+        kind.id = "minecraft:horse".into();
+        kind.species = Species::Horse;
+        kind.model = Arc::new(Part::parse("root", &face));
+        for layer in ["horse#main", "horse#saddle", "horse_armor#main"] {
+            kind.layers.insert(layer.into(), kind.model.clone());
+        }
+        let mut horse = Mob::new(
+            1,
+            Arc::new(kind),
+            horizon_core::geometry::Vec3::new(3.0, 64.0, -5.0),
+            30.0,
+        );
+        // White dots, a saddle and leather armour: a dyed base and its overlay.
+        horse.extra.variant2 = 3;
+        horse.extra.set_saddled(true);
+        let leather = [
+            (
+                "entity/equipment/horse_body/leather".to_owned(),
+                Some(0x00FF_FFFF),
+            ),
+            (
+                "entity/equipment/horse_body/leather_overlay".to_owned(),
+                None,
+            ),
+        ];
+        let worn = super::WornArmor {
+            body: Some(&leather[..]),
+            ..Default::default()
+        };
+        let data = super::empty_mob_data();
+        let draw = || {
+            let mut out = Vec::new();
+            super::render_with(
+                &horse,
+                1.0,
+                glam::DVec3::new(0.0, 65.6, 0.0),
+                &|_| Some([0.0, 0.0, 1.0, 1.0]),
+                0xF0_00F0,
+                &data,
+                &worn,
+                &[],
+                &mut out,
+            );
+            // The body, the markings, the saddle and the armour's two layers.
+            assert_eq!(out.len(), 5 * 4);
+            out.chunks(4)
+                .map(|quad| std::array::from_fn::<_, 4, _>(|i| glam::Vec3::from_array(quad[i].pos)))
+                .collect::<Vec<_>>()
+        };
+        let world = draw();
+        assert_eq!(world[0], world[1], "the markings lie on the body");
+        for layer in &world[2..] {
+            for (equipment, marking) in layer.iter().zip(&world[1]) {
+                let expected = *marking * (4095.0 / 4096.0);
+                assert!(
+                    equipment.abs_diff_eq(expected, 2e-6),
+                    "{equipment} is not {marking} moved toward the camera"
+                );
+                assert!(equipment.length() < marking.length());
+            }
+        }
+        let preview = crate::mobs::cem_anim::in_gui(draw);
+        assert!(preview.iter().all(|layer| *layer == world[0]));
     }
 
     #[test]

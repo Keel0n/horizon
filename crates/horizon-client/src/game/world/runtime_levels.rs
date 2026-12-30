@@ -88,6 +88,20 @@ impl Default for RuntimeTable {
 }
 
 impl RuntimeTable {
+    /// A queued close, delete or rebuild must not inherit one side of an exchange.
+    pub(in crate::game) fn changing(&self, id: &str) -> bool {
+        self.entries
+            .get(id)
+            .is_some_and(|entry| entry.state != State::Open)
+            || self.queue.iter().any(|request| match request {
+                Request::Open(level)
+                | Request::Unload(level)
+                | Request::Delete(_, level)
+                | Request::UnloadWorld(_, level) => level == id,
+                Request::Reset(..) => Dim::is_vanilla(id),
+            })
+    }
+
     /// Forget every level, at the end of a world open. The cap and the generations stay.
     pub(in crate::game) fn clear(&mut self) {
         self.entries.clear();
@@ -329,8 +343,6 @@ struct Leaked {
     /// A level's names and dimension type, by its id and the dimension type it was opened with.
     /// `resolve_type` reads only startup data, so the same pair always gives the same facts.
     levels: HashMap<(String, String), (&'static str, &'static str, &'static DimensionFacts)>,
-    /// Every table of extra levels an open or unload made, reused when the same set comes back.
-    tables: Vec<&'static [ExtraLevel]>,
 }
 
 static LEAKED: LazyLock<Mutex<Leaked>> = LazyLock::new(Mutex::default);
@@ -353,20 +365,6 @@ fn leaked_level(
                 Box::leak(Box::new(facts)),
             )
         })
-}
-
-/// `levels` as a `&'static` table: one leaked before with the same levels, or a new one.
-fn leaked_table(levels: Vec<ExtraLevel>) -> &'static [ExtraLevel] {
-    if levels.is_empty() {
-        return &[];
-    }
-    let mut leaked = LEAKED.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(table) = leaked.tables.iter().find(|table| ***table == levels[..]) {
-        return table;
-    }
-    let table: &'static [ExtraLevel] = levels.leak();
-    leaked.tables.push(table);
-    table
 }
 
 /// The shape and facts of the dimension type `level` names, for the level `id`: a vanilla type,
@@ -864,15 +862,13 @@ impl Game<'_> {
         // The tables the game reads a level's shape, type and place from learn it first; a failure
         // below takes it out of them again (`unpublish_runtime_level`).
         let (id_name, dimension_type, facts) = leaked_level(id, &level.dimension_type, facts);
-        let mut extras = self.level_shapes.extra.to_vec();
-        extras.push(ExtraLevel {
+        self.level_shapes.push_extra(ExtraLevel {
             id: id_name,
             dimension_type,
             shape,
         });
-        self.level_shapes.extra = leaked_table(extras);
         if let Some(host) = self.lan.as_mut() {
-            host.hub.config.levels = self.level_shapes;
+            host.hub.config.levels = self.level_shapes.clone();
             host.hub.config.level_seeds = self.levels.runtime.seeds();
         }
         if let Ok(key) = LevelKey::parse(id) {
@@ -972,16 +968,9 @@ impl Game<'_> {
         }
         self.levels.runtime.remove(id);
         Dim::remove_extra(id);
-        let extras: Vec<_> = self
-            .level_shapes
-            .extra
-            .iter()
-            .copied()
-            .filter(|level| level.id != id)
-            .collect();
-        self.level_shapes.extra = leaked_table(extras);
+        self.level_shapes.remove_extra(id);
         if let Some(host) = self.lan.as_mut() {
-            host.hub.config.levels = self.level_shapes;
+            host.hub.config.levels = self.level_shapes.clone();
             host.hub.config.level_seeds = self.levels.runtime.seeds();
             host.hub.close_views_of(id);
         }
@@ -990,6 +979,7 @@ impl Game<'_> {
             // The sea level this opening registered leaves with it, so reopening the same
             // id (say, as flat) does not inherit the previous generator's sea level.
             horizon_world::level::remove_sea_level(key);
+            horizon_world::level::remove_tectonic_snow_start_offset(key);
         }
     }
 

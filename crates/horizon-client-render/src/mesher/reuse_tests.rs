@@ -212,7 +212,8 @@ fn a_shader_pack_lights_the_faces_itself() {
 
 /// Run explicitly with prepared assets. With a shader pack lighting the faces, every face of a
 /// block and of a lava source takes the dimension's up-face brightness, as Iris 1.11.7 gives our
-/// probe pack: 0.9 in the Nether (`CardinalLighting.NETHER`'s up, 229 of 255), 1.0 elsewhere.
+/// probe pack: 0.9 in the Nether (`CardinalLighting.NETHER`'s up), 1.0 elsewhere. Of 255 that is
+/// 229 for the block and 230 for the lava, whose shade `FluidRenderer` rounds since 26.4.
 #[test]
 #[ignore = "daily"]
 fn a_shader_pack_lights_every_nether_face_like_an_up_face() {
@@ -236,12 +237,11 @@ fn a_shader_pack_lights_every_nether_face_like_an_up_face() {
     let visibility = crate::models::load_visibility(&root, assets.registry).unwrap();
     let tables = MeshTables::new(&assets, &render, &facts, visibility.clone(), None).unwrap();
     let state = |name| assets.registry.default_state(name).unwrap().0;
-    let mut chunk = Chunk::empty(0, 0);
-    chunk.set(4, MIN_Y + 8, 4, state("minecraft:netherrack"));
-    chunk.set(11, MIN_Y + 8, 11, state("minecraft:lava"));
-    let mut region = [[None; 3]; 3];
-    region[1][1] = Some(&chunk);
-    let colours = |nether_shading| {
+    let colours = |block, nether_shading| {
+        let mut chunk = Chunk::empty(0, 0);
+        chunk.set(4, MIN_Y + 8, 4, state(block));
+        let mut region = [[None; 3]; 3];
+        region[1][1] = Some(&chunk);
         let mut mesher = Mesher {
             nether_shading,
             shader_pack_lighting: true,
@@ -265,16 +265,21 @@ fn a_shader_pack_lights_every_nether_face_like_an_up_face() {
             model_data: &[],
         };
         let mesh = mesher.mesh(&region, 0);
-        // Both blocks' six faces: 2 × 6 quads of 4 vertices.
+        // Its six faces: quads of 4 vertices.
         let all: Vec<_> = mesh.solid.iter().chain(&mesh.translucent).collect();
-        assert!(all.len() >= 48, "{} vertices", all.len());
+        assert!(all.len() >= 24, "{block}: {} vertices", all.len());
         let mut colours: Vec<u32> = all.iter().map(|v| v.color & 0xFF_FFFF).collect();
         colours.sort_unstable();
         colours.dedup();
         colours
     };
-    assert_eq!(colours(true), [0xE5_E5E5]);
-    assert_eq!(colours(false), [0xFF_FFFF]);
+    for (block, nether) in [
+        ("minecraft:netherrack", 0xE5_E5E5),
+        ("minecraft:lava", 0xE6_E6E6),
+    ] {
+        assert_eq!(colours(block, true), [nether], "{block}");
+        assert_eq!(colours(block, false), [0xFF_FFFF], "{block}");
+    }
 }
 
 #[test]

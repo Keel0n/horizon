@@ -601,6 +601,11 @@ impl Game<'_> {
             None => game_of.iter().position(|x| *x == Some(g)),
         };
         menu.brewed_potion_hook = !mod_api::__private::mods().is_empty();
+        menu.mod_result_hook = self.remote.is_none()
+            && matches!(kind, Kind::Mod(_))
+            && self.container.is_some()
+            && menu.registry_id().is_some()
+            && mod_api::__private::listened(mod_api::HookId::MenuSlotTake);
         menu.prepare_result_hook = kind == Kind::Smithing
             && self.remote.is_none()
             && mod_api::__private::listened(mod_api::HookId::PrepareSmithingResult);
@@ -694,7 +699,13 @@ impl Game<'_> {
             menu.anvil.name = self.station.as_ref().map(|s| self.anvil_item_name(s));
         }
         for (i, stack) in before.iter().enumerate() {
-            menu.set_slot(&env, i, stack.clone());
+            // Restoring an open anvil is not an input change. Only the
+            // operation below can run `AnvilMenu.createResult`.
+            if anvil_open {
+                menu.load_slot(i, stack.clone());
+            } else {
+                menu.set_slot(&env, i, stack.clone());
+            }
         }
         // The off hand is part of the inventory even when the menu has no slot for it.
         let offhand_mapped = game_of.contains(&Some(564));
@@ -791,6 +802,7 @@ impl Game<'_> {
         let crafted = std::mem::take(&mut menu.crafted);
         let brewed = std::mem::take(&mut menu.brewed);
         let brewed_potion_takes = std::mem::take(&mut menu.brewed_potion_takes);
+        let mod_result_takes = menu.take_mod_result_notices();
         let equipped = std::mem::take(&mut menu.equipped);
         let item_crafted = std::mem::take(&mut menu.item_crafted);
         for (_, stack, _) in &item_crafted {
@@ -806,6 +818,23 @@ impl Game<'_> {
             self.offhand = menu.player_item(40).cloned();
         }
         if !predicting {
+            // The result slot and the player's inventory are already written.
+            // A listener can now refill the machine without being overwritten.
+            if !mod_result_takes.is_empty()
+                && let (Some(menu_id), Some((x, y, z))) = (menu.registry_id(), self.container)
+            {
+                let uuid = self.native_acting_id();
+                for (slot, taken, left) in &mod_result_takes {
+                    self.native_menu_slot_take(
+                        uuid,
+                        menu_id,
+                        Some([x, y, z]),
+                        *slot,
+                        taken,
+                        left.as_ref(),
+                    );
+                }
+            }
             if !brewed_potion_takes.is_empty() {
                 let (player, entity_id) = (self.native_acting_id(), self.own_entity_id());
                 for stack in &brewed_potion_takes {
@@ -869,7 +898,9 @@ impl Game<'_> {
         {
             self.grindstone_taken(pos, amount);
         }
-        if kind == Kind::Anvil || kind == Kind::Smithing {
+        // `ItemCombinerMenu.slotsChanged`: changing a player slot does not
+        // recreate the anvil result, even if a reload changed its eligibility.
+        if kind == Kind::Smithing || (anvil_open && menu.anvil_created()) {
             self.combiner_session_end(&menu, predicting);
         }
         if kind == Kind::Enchanting && (menu.enchant_changed || before[0] != menu.slot(0).cloned())

@@ -5,6 +5,16 @@
 /// Longest setting key, in bytes.
 pub const SETTING_KEY_MAX: usize = 64;
 
+/// The longest a text setting, or one entry of a text list, may allow, in UTF-16 units.
+pub const SETTING_TEXT_MAX: usize = 1024;
+
+/// The most bytes a text list's file holds, its line breaks counted: a larger one would be left
+/// out of what a mod reads while it registers.
+const SETTING_LIST_BYTES: usize = 64 * 1024;
+
+/// The most entries a text list holds. All of them together take at most 64 KiB.
+pub const SETTING_LIST_MAX: usize = 64;
+
 /// What a setting is, with its default.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
@@ -38,6 +48,22 @@ pub enum SettingKind {
         /// The colour before the player changes it.
         default: u32,
     },
+    /// One line of text, typed into a field.
+    #[wire(since = 6)]
+    TextLine {
+        /// The text before the player changes it.
+        default: String,
+        /// The longest it may be, in UTF-16 units, 1 to [`SETTING_TEXT_MAX`].
+        max_len: usize,
+    },
+    /// Up to [`SETTING_LIST_MAX`] lines of text, drawn as rows the player adds and removes.
+    #[wire(since = 6)]
+    TextList {
+        /// The entries before the player changes them.
+        default: Vec<String>,
+        /// The longest one entry may be, in UTF-16 units, 1 to [`SETTING_TEXT_MAX`].
+        max_len: usize,
+    },
 }
 
 /// A setting's value, as the game keeps it and the mod reads it.
@@ -53,6 +79,10 @@ pub enum SettingValue {
     Range(f64),
     /// A colour, `0xRRGGBB`.
     Color(u32),
+    /// A text or a list of texts. It holds nothing: read it with
+    /// `ConfigClientHost::setting_text` or `setting_text_list`.
+    #[wire(since = 6)]
+    TextLine,
 }
 
 /// A setting a mod registers with `Registrar::register_setting`: its key (unique within the
@@ -92,7 +122,9 @@ pub enum SettingError {
     EmptyRange,
     /// A range's `step` is zero, negative, not finite or wider than the range.
     InvalidStep,
-    /// A range's default is outside `min..=max`.
+    /// A range's default is outside `min..=max`, or a text's doesn't fit: its longest length
+    /// is 0 or above [`SETTING_TEXT_MAX`], it is longer than that length, it holds a control
+    /// character, or a list has more than [`SETTING_LIST_MAX`] entries.
     DefaultOutOfRange,
     /// A colour holds alpha or more than 24 bits.
     ColorAlpha,
@@ -107,7 +139,7 @@ impl std::fmt::Display for SettingError {
             Self::InvalidChoice => f.write_str("a choice needs options and a default among them"),
             Self::EmptyRange => f.write_str("a range needs finite bounds with min below max"),
             Self::InvalidStep => f.write_str("a range's step must be above zero and fit in it"),
-            Self::DefaultOutOfRange => f.write_str("a range's default is outside min..=max"),
+            Self::DefaultOutOfRange => f.write_str("a setting's default is outside its bounds"),
             Self::ColorAlpha => f.write_str("a colour is 0xRRGGBB, without alpha"),
         }
     }
@@ -232,6 +264,28 @@ impl SettingSpec {
         Self::new(key, label, SettingKind::Color { default })
     }
 
+    /// One line of text of at most `max_len` UTF-16 units.
+    pub fn text(
+        key: impl Into<String>,
+        label: impl Into<String>,
+        default: impl Into<String>,
+        max_len: usize,
+    ) -> Self {
+        let default = default.into();
+        Self::new(key, label, SettingKind::TextLine { default, max_len })
+    }
+
+    /// A list of texts of at most `max_len` UTF-16 units each.
+    pub fn text_list<S: Into<String>>(
+        key: impl Into<String>,
+        label: impl Into<String>,
+        default: impl IntoIterator<Item = S>,
+        max_len: usize,
+    ) -> Self {
+        let default = default.into_iter().map(Into::into).collect();
+        Self::new(key, label, SettingKind::TextList { default, max_len })
+    }
+
     /// Sets the tooltip's translation key.
     pub fn tooltip(mut self, tooltip: impl Into<String>) -> Self {
         self.tooltip = Some(tooltip.into());
@@ -282,6 +336,10 @@ impl SettingSpec {
             }
             SettingKind::Color { default } if *default > 0xFF_FFFF => Err(SettingError::ColorAlpha),
             SettingKind::Color { .. } => Ok(()),
+            SettingKind::TextLine { default, max_len } => {
+                check_texts(std::slice::from_ref(default), *max_len)
+            }
+            SettingKind::TextList { default, max_len } => check_texts(default, *max_len),
         }
     }
 
@@ -292,6 +350,7 @@ impl SettingSpec {
             SettingKind::Choice { default, .. } => SettingValue::Choice(*default),
             SettingKind::Range { default, .. } => SettingValue::Range(*default),
             SettingKind::Color { default } => SettingValue::Color(*default),
+            SettingKind::TextLine { .. } | SettingKind::TextList { .. } => SettingValue::TextLine,
         }
     }
 
@@ -322,6 +381,54 @@ impl SettingSpec {
         value.unwrap_or_else(|| self.default_value())
     }
 
+    /// A text setting's value kept as `stored`: the text itself, one trailing line break
+    /// aside, or the default when nothing is kept or what is kept doesn't fit. None for
+    /// another kind.
+    pub fn read_text(&self, stored: Option<&str>) -> Option<String> {
+        let SettingKind::TextLine { default, max_len } = &self.kind else {
+            return None;
+        };
+        let stored = stored.map(|text| {
+            let text = text.strip_suffix('\n').unwrap_or(text);
+            text.strip_suffix('\r').unwrap_or(text)
+        });
+        Some(
+            stored
+                .filter(|text| text_fits(text, *max_len))
+                .map_or_else(|| default.clone(), str::to_owned),
+        )
+    }
+
+    /// A text list's entries kept as `stored`, one per line, or the default when nothing is
+    /// kept or what is kept doesn't fit. None for another kind.
+    pub fn read_text_list(&self, stored: Option<&str>) -> Option<Vec<String>> {
+        let SettingKind::TextList { default, max_len } = &self.kind else {
+            return None;
+        };
+        let stored: Option<Vec<String>> =
+            stored.map(|text| text.lines().map(str::to_owned).collect());
+        Some(
+            stored
+                .filter(|list| check_texts(list, *max_len).is_ok())
+                .unwrap_or_else(|| default.clone()),
+        )
+    }
+
+    /// How a text or text list setting keeps `entries` (a text's is its one entry). None for
+    /// another kind, or entries that don't fit.
+    pub fn store_texts(&self, entries: &[String]) -> Option<String> {
+        match &self.kind {
+            SettingKind::TextLine { max_len, .. } => match entries {
+                [text] if text_fits(text, *max_len) => Some(text.clone()),
+                _ => None,
+            },
+            SettingKind::TextList { max_len, .. } => check_texts(entries, *max_len)
+                .is_ok()
+                .then(|| entries.iter().map(|entry| format!("{entry}\n")).collect()),
+            _ => None,
+        }
+    }
+
     /// How `value` is kept: the text [`SettingSpec::read`] gives back. None when `value` isn't
     /// one of this setting's (another kind, out of range).
     pub fn store(&self, value: SettingValue) -> Option<String> {
@@ -344,6 +451,19 @@ impl SettingSpec {
         };
         Some(text)
     }
+}
+
+/// Whether a text setting of longest length `max_len` can hold `text`.
+fn text_fits(text: &str, max_len: usize) -> bool {
+    text.encode_utf16().count() <= max_len && !text.chars().any(char::is_control)
+}
+
+fn check_texts(entries: &[String], max_len: usize) -> Result<(), SettingError> {
+    let fits = (1..=SETTING_TEXT_MAX).contains(&max_len)
+        && entries.len() <= SETTING_LIST_MAX
+        && entries.iter().all(|entry| text_fits(entry, max_len))
+        && entries.iter().map(|entry| entry.len() + 1).sum::<usize>() <= SETTING_LIST_BYTES;
+    fits.then_some(()).ok_or(SettingError::DefaultOutOfRange)
 }
 
 // no wire: a mod-side builder; it produces SettingSpec values, which carry the wire shape.
@@ -459,6 +579,30 @@ impl SettingSpecBuilder {
     pub fn color(&mut self, name: impl Into<String>, default: u32) -> &mut BuiltSettingSpec {
         let (key, label, category) = self.derived(name);
         let spec = SettingSpec::color(key, label, default);
+        self.push(spec, category)
+    }
+
+    /// Declares a text named `name`.
+    pub fn text(
+        &mut self,
+        name: impl Into<String>,
+        default: impl Into<String>,
+        max_len: usize,
+    ) -> &mut BuiltSettingSpec {
+        let (key, label, category) = self.derived(name);
+        let spec = SettingSpec::text(key, label, default, max_len);
+        self.push(spec, category)
+    }
+
+    /// Declares a text list named `name`.
+    pub fn text_list<S: Into<String>>(
+        &mut self,
+        name: impl Into<String>,
+        default: impl IntoIterator<Item = S>,
+        max_len: usize,
+    ) -> &mut BuiltSettingSpec {
+        let (key, label, category) = self.derived(name);
+        let spec = SettingSpec::text_list(key, label, default, max_len);
         self.push(spec, category)
     }
 
@@ -601,6 +745,54 @@ mod tests {
         assert_eq!(toggle.store(SettingValue::Choice(0)), None);
         assert_eq!(range.store(SettingValue::Range(4.5)), None);
         assert_eq!(color.store(SettingValue::Color(0x0100_0000)), None);
+    }
+
+    #[test]
+    fn texts_keep_what_fits_and_read_anything_else_as_the_default() {
+        let text = SettingSpec::text("prefix", "l", "[a]", 4);
+        let list = SettingSpec::text_list("skip", "l", ["stone"], 6);
+        assert_eq!(text.check(), Ok(()));
+        assert_eq!(list.check(), Ok(()));
+        for (default, max_len) in [("", 0), ("abcde", 4), ("a\nb", 4)] {
+            assert_eq!(
+                SettingSpec::text("t", "l", default, max_len).check(),
+                Err(SettingError::DefaultOutOfRange)
+            );
+        }
+        assert_eq!(
+            SettingSpec::text("t", "l", "", SETTING_TEXT_MAX + 1).check(),
+            Err(SettingError::DefaultOutOfRange)
+        );
+        assert_eq!(text.read(Some("x")), SettingValue::TextLine);
+        assert_eq!(text.read_text(None).as_deref(), Some("[a]"));
+        assert_eq!(text.read_text(Some(" b \r\n")).as_deref(), Some(" b "));
+        assert_eq!(text.read_text(Some("")).as_deref(), Some(""));
+        assert_eq!(text.read_text(Some("abcde")).as_deref(), Some("[a]"));
+        assert_eq!(list.read_text(Some("x")), None);
+        for entries in [
+            vec![],
+            vec![String::new()],
+            vec!["dirt".into(), "sand".into()],
+        ] {
+            let kept = list
+                .store_texts(&entries)
+                .expect("entries that fit are kept");
+            assert_eq!(list.read_text_list(Some(&kept)), Some(entries));
+        }
+        let default = Some(vec!["stone".to_owned()]);
+        assert_eq!(list.read_text_list(None), default);
+        assert_eq!(list.read_text_list(Some("toolongentry")), default);
+        assert_eq!(
+            list.store_texts(&vec![String::new(); SETTING_LIST_MAX + 1]),
+            None
+        );
+        assert_eq!(text.store_texts(&[]), None);
+        let long = SettingSpec::text_list("long", "a.long", [""; 0], SETTING_TEXT_MAX);
+        let mut entries = vec!["a".repeat(SETTING_TEXT_MAX); SETTING_LIST_MAX - 1];
+        assert!(long.store_texts(&entries).is_some());
+        entries.push("a".repeat(SETTING_TEXT_MAX));
+        assert_eq!(long.store_texts(&entries), None, "more than 64 KiB");
+        assert_eq!(text.store(SettingValue::TextLine), None);
     }
 
     #[test]

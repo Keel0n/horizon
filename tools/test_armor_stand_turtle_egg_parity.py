@@ -24,7 +24,8 @@ def cmd(command):
     return 'cmd Alice ' + command
 
 
-SCRIPT = [('setup', ['chat on', cmd('gamerule spawn_mobs false'),
+# one_player waits on game time. Keep the minimum ticks per step and run them faster.
+SCRIPT = [('setup', [cmd('tick rate 200'), 'chat on', cmd('gamerule spawn_mobs false'),
                      cmd('gamerule random_tick_speed 0'), cmd('tp @s 4.5 83 -4.5'),
                      cmd('fill -2 79 -2 15 79 2 minecraft:stone'),
                      cmd('fill -2 80 -2 15 84 2 minecraft:air')])]
@@ -99,7 +100,7 @@ def check_vanilla(native, all_lines):
 
 def main():
     lines = net.one_player('armor-stand-turtle-egg-parity', SCRIPT, shown, check_vanilla, __doc__,
-                           step_seconds=STEP_SECONDS)
+                           step_seconds=STEP_SECONDS, share=True)
     print(f'armor-stand turtle eggs: {len(lines)} results match vanilla')
 
 

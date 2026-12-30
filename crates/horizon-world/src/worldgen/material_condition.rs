@@ -56,6 +56,19 @@ pub trait MaterialSurfaceQueries {
     ) -> Result<usize, DecodeError> {
         self.bind_density(sampler, eager)
     }
+    /// `bind_density_rows` for a density an ore vein only reads in `rows`, its
+    /// lowest and highest y. `eager` is false for one few chunks read at all: a
+    /// provider may then sample it when it is first read.
+    fn bind_vein_density(
+        &mut self,
+        sampler: Arc<dyn horizon_core::density::DensitySampler>,
+        _eager: bool,
+        two_d: bool,
+        revision: i64,
+        _rows: [i32; 2],
+    ) -> Result<usize, DecodeError> {
+        self.bind_density_rows(sampler, true, two_d, revision)
+    }
     /// `revision` is the caller's column (2D roots) or block (3D roots)
     /// update counter, keying the scalar cache like vanilla's
     /// `PrefillableDensityGetter.lastUpdate`.
@@ -133,6 +146,16 @@ impl<T: MaterialSurfaceQueries + ?Sized> MaterialSurfaceQueries for &mut T {
         revision: i64,
     ) -> Result<usize, DecodeError> {
         (**self).bind_density_rows(sampler, eager, two_d, revision)
+    }
+    fn bind_vein_density(
+        &mut self,
+        sampler: Arc<dyn horizon_core::density::DensitySampler>,
+        eager: bool,
+        two_d: bool,
+        revision: i64,
+        rows: [i32; 2],
+    ) -> Result<usize, DecodeError> {
+        (**self).bind_vein_density(sampler, eager, two_d, revision, rows)
     }
     fn density(
         &mut self,
@@ -837,22 +860,27 @@ impl<R: RandomSource> Compiled<R> {
                 stone <= range.limit(context)
             }
             Kind::Gradient { low, high, random } => {
-                let y = context.position.y;
-                if y <= *low {
-                    true
-                } else if y >= *high {
-                    false
-                } else {
-                    let probability = 1.0
-                        + ((f64::from(y) - f64::from(*low)) / (f64::from(*high) - f64::from(*low)))
-                            * (0.0 - 1.0);
-                    f64::from(random.at(context.position).next_float()) < probability
-                }
+                gradient([*low, *high], random, context.position)
             }
             _ => unreachable!("all recursive and gradient definitions are compiled"),
         };
         self.result = Some(result);
         Ok(result)
+    }
+}
+
+/// `VerticalGradientConditionSource`'s test at `position`.
+#[inline]
+fn gradient<P: PositionalRandom>([low, high]: [i32; 2], random: &P, position: BlockPos) -> bool {
+    let y = position.y;
+    if y <= low {
+        true
+    } else if y >= high {
+        false
+    } else {
+        let probability = 1.0
+            + ((f64::from(y) - f64::from(low)) / (f64::from(high) - f64::from(low))) * (0.0 - 1.0);
+        f64::from(random.at(position).next_float()) < probability
     }
 }
 

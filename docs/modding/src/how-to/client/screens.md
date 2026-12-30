@@ -1,8 +1,9 @@
 # Screens, the inventory key and the sign editor
 
-A client mod can close the screen a player has open, open the player's inventory, and read which sign
-the sign editor is on. The two writes take the same paths as the keys the player uses, so the server
-sees only the packets of a normal client.
+A client mod can close the screen a player has open, open the player's inventory, read which sign
+the sign editor is on and fill in its lines. Closing and opening take the same paths as the keys the
+player uses, and filled lines go out with the editor's ordinary close, so the server sees only the
+packets of a normal client.
 
 ```rust
 // Escape: close whatever is open.
@@ -18,6 +19,11 @@ if host.open_inventory() {
 // Which sign the editor is on, if any.
 if let Some(sign) = host.sign_editor() {
     let _ = (sign.pos, sign.front);
+}
+
+// Fill it in. The player sees the text and can go on editing it.
+if host.set_sign_editor_lines(["Shop", "Diamonds", "", "5 each"].map(str::to_owned)) {
+    // the four lines are in the editor, to be sent when it closes
 }
 ```
 
@@ -39,6 +45,16 @@ with its own inventory (a tamed mount or a chest boat), it sends the open-invent
 the sign's block position and whether its front side is being edited. It returns `None` with no sign
 editor open, or outside a world. A close of the sign editor always sends the sign update, however it
 closes; there is no close that skips it, because the vanilla client never omits that packet.
+
+`ClientHost::set_sign_editor_lines(lines)` replaces all four lines of the open editor, top to bottom,
+under the limits of typing them. Each line is emptied and then typed a character at a time: a
+character a sign does not take (a control character or `§`) is skipped, and so is one that would make
+the line wider than the sign allows (90 pixels, 60 on a hanging sign), while a later, narrower one may
+still fit. Read `editor_overlay` to see what stayed. The line with the cursor stays the same, with the
+cursor at its end and nothing selected. The call sends nothing and does not fire
+`screen_char_typed_pre`. It returns `false`, changing nothing, with no sign editor open, with
+something over it (a modal prompt, a book, a loading screen or its preview), or with a line longer
+than 384 UTF-16 units, the most the server takes.
 
 ## Adding buttons to vanilla and title screens
 

@@ -226,8 +226,9 @@ pub const MAX_POST_PASSES: usize = 40;
 /// Options a pack may declare: a port of a full Iris ray-traced pack (camera and lens presets,
 /// colour grading, cloud styles) offers about 810; the pages still bound what one screen lists.
 pub const MAX_OPTIONS: usize = 1024;
-/// Settings pages a pack may declare, and the items one page may hold.
-pub const MAX_PAGES: usize = 32;
+/// Large packs group their options into over 160 small settings pages.
+pub const MAX_PAGES: usize = 256;
+/// Items one settings page may hold, including links and empty slots.
 pub const MAX_PAGE_ITEMS: usize = 64;
 /// The most GPU time a pack may declare for itself, in milliseconds.
 pub const MAX_GPU_MS: f32 = 16.0;
@@ -317,6 +318,12 @@ pub struct Manifest {
     pub fog: Fog,
     /// `[frame] jitter`.
     pub jitter: Jitter,
+    /// `[frame] antialiasing = "engine"`: the player's TAA resolves (and upscales) the picture the last
+    /// `[[post]]` pass draws, at the world's size, before the pack's tonemap (#16126 steps 6-7).
+    pub engine_antialiasing: bool,
+    /// `[frame] option`: the option at whose 0 (a bool off) the pack doesn't run, by its place in
+    /// `options`. The frame is then the game's own, as with no pack picked.
+    pub runs_while: Option<usize>,
     pub options: Vec<PackOption>,
     /// How the settings page lays the options out; the first page is the one it opens on.
     /// Empty: one page with every option.
@@ -357,6 +364,8 @@ pub struct Manifest {
     /// 0.2: `blocks = true`: the post, compute and `[[before_world]]` stages whose files name
     /// them get the blocks around the camera (`block_at`, `stages::BLOCK_NAMES`).
     pub blocks: bool,
+    /// Width, height and depth of the optional block grid in blocks.
+    pub block_grid_size: [u32; 3],
     /// 0.2: kept resources and compute passes.
     pub kept: crate::kept::Kept,
 }
@@ -417,6 +426,12 @@ pub const DISPLACEMENT_CELLS: std::ops::RangeInclusive<u32> = 4..=64;
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Shadow {
+    /// Standalone terrain shadow fragment function. Absent keeps engine coverage.
+    #[serde(default)]
+    pub file: Option<String>,
+    /// Optional coverage function shared by opaque and retained entity casters.
+    #[serde(default)]
+    pub entity_file: Option<String>,
     /// The map's side, in texels.
     #[serde(default = "default_shadow_resolution")]
     pub resolution: u32,
@@ -443,12 +458,17 @@ pub struct Shadow {
     /// the terrain is drawn, and entities keep vanilla's round shadows as without a map.
     #[serde(default)]
     pub entities_option: Option<String>,
+    /// Also retain the untinted translucent terrain sample for post passes.
+    #[serde(default)]
+    pub sprite: bool,
 }
 
 impl Default for Shadow {
     /// `[shadow]` with no keys.
     fn default() -> Self {
         Shadow {
+            file: None,
+            entity_file: None,
             resolution: default_shadow_resolution(),
             distance: default_shadow_distance(),
             solid_materials: Vec::new(),
@@ -456,6 +476,7 @@ impl Default for Shadow {
             resolution_option: None,
             distance_option: None,
             entities_option: None,
+            sprite: false,
         }
     }
 }
@@ -586,16 +607,18 @@ pub struct EntityMaterial {
 /// numbered as `EntityInput.kind`: an entity type (0), a block entity's block (1) or an item (2);
 /// 0 when none does, and for every other kind.
 pub fn entity_material(materials: &[EntityMaterial], name: &str, kind: u32) -> u32 {
-    let names = |m: &EntityMaterial| {
+    for m in materials {
         let patterns = match kind {
             0 => &m.entities,
             1 => &m.block_entities,
             2 => &m.items,
-            _ => return false,
+            _ => return 0,
         };
-        patterns.iter().any(|pattern| sprite_matches(pattern, name))
-    };
-    materials.iter().find(|m| names(m)).map_or(0, |m| m.id)
+        if patterns.iter().any(|p| sprite_matches(p, name)) {
+            return m.id;
+        }
+    }
+    0
 }
 
 /// `[[biomes]]`: `frame.biome_key` is `key` while the camera is in one of the biomes the entry
@@ -798,9 +821,8 @@ pub struct Stage {
     /// other than 0), if any; while it is 0 the moon is Minecraft's.
     #[serde(default)]
     pub moon_period_option: Option<String>,
-    /// A post pass, or the sky stage: its target's size against the world's, 1, 0.5 or 0.25 (1
-    /// when absent); below 1 a post pass writes an `output`, and the sky is drawn that small and
-    /// stretched over the world.
+    /// Size relative to the world, 1 by default. A smaller post pass writes a named
+    /// output. Sky uses the shared scales only and stretches over the world.
     #[serde(default)]
     pub scale: Option<f32>,
     /// A post pass only: the pack target it writes in place of the chain of passes. The
@@ -815,7 +837,7 @@ pub struct Stage {
     #[serde(default)]
     pub dispatch: Option<crate::kept::Dispatch>,
     /// 0.2, a compute pass only: its workgroup's size.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::kept::dimensions")]
     pub workgroup: Option<[u32; 3]>,
     /// 0.2: the `[[resource]]` names the pass reads, `x` this frame's, `x_previous` last frame's.
     #[serde(default)]
@@ -829,8 +851,10 @@ pub struct Stage {
     pub option: Option<String>,
 }
 
-/// The scales a post pass may draw at.
+/// The scales shared by sky, kept textures and post passes.
 pub const POST_SCALES: [f32; 3] = [1.0, 0.5, 0.25];
+/// Transient post outputs can continue a bloom pyramid down to 1/128.
+const OUTPUT_SCALES: [f32; 8] = [1.0, 0.5, 0.25, 0.125, 0.0625, 0.03125, 0.015625, 0.0078125];
 /// The scales the water mirror (`[reflection] scale`) may draw at.
 pub const REFLECTION_SCALES: [f32; 2] = [1.0, 0.5];
 /// The tilts `[sky] sun_path_rotation` may take, in degrees.
@@ -959,6 +983,8 @@ struct Raw {
     post_opaque: bool,
     #[serde(default)]
     blocks: bool,
+    #[serde(default, deserialize_with = "crate::kept::dimensions")]
+    block_grid_size: Option<[u32; 3]>,
     kept: Option<crate::kept::RawKept>,
     #[serde(default)]
     resource: Vec<crate::kept::RawResource>,
@@ -990,6 +1016,8 @@ struct RawFrame {
     primaries: Option<String>,
     fog: Option<String>,
     jitter: Option<RawJitter>,
+    antialiasing: Option<String>,
+    option: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -1070,7 +1098,7 @@ pub(crate) fn target_name(name: &str) -> bool {
         && !name.starts_with("horizon_")
 }
 
-/// `[[post]] scale` and `output`: scales from `POST_SCALES`, below 1 only with an output,
+/// `[[post]] scale` and `output`: scales from `OUTPUT_SCALES`, below 1 only with an output,
 /// the last pass drawing the picture itself, outputs named as WGSL names no other resource
 /// takes (under `[ray_tracing]`, `ray_tracing`, nor its functions'; under `[motion]`, nor the
 /// guide's `scene_motion` and `motion_at`), each at one scale, `MAX_POST_TARGETS` at most, and
@@ -1090,9 +1118,9 @@ fn check_post_targets(
     let mut targets: Vec<(&str, f32)> = Vec::new();
     for (i, p) in post.iter().enumerate() {
         let scale = p.scale.unwrap_or(1.0);
-        if !POST_SCALES.contains(&scale) {
+        if !OUTPUT_SCALES.contains(&scale) {
             return Err(format!(
-                "{}: scale {scale} is not one of {POST_SCALES:?}",
+                "{}: scale {scale} is not one of {OUTPUT_SCALES:?}",
                 p.file
             ));
         }
@@ -1151,31 +1179,32 @@ fn check_post_targets(
             targets.len()
         ));
     }
-    // In sixteenths of a render-size `rgba16float` texture, exact: a scale's square is 16, 4 or 1
-    // of them, and a kept texture's two versions take that times its 4, 8 or 16 bytes a texel
-    // over 4, at least 1.
-    let sixteenths = |scale: f32| {
-        [16, 4, 1][POST_SCALES
+    // Count 1/128 × 1/128 tiles so even the smallest output has a nonzero cost.
+    // The scales above are exact powers of two. Kept textures have two versions.
+    const FULL: u32 = 128 * 128;
+    let tiles = |scale: f32| {
+        let level = OUTPUT_SCALES
             .iter()
             .position(|&s| s == scale)
-            .expect("a checked scale")]
+            .expect("a checked scale");
+        FULL >> (2 * level)
     };
-    let mut costs: Vec<(&str, u32)> = targets.iter().map(|&(n, s)| (n, sixteenths(s))).collect();
+    let mut costs: Vec<(&str, u32)> = targets.iter().map(|&(n, s)| (n, tiles(s))).collect();
     costs.extend(kept_targets.into_iter().map(|(n, format, scale)| {
         let bytes = u32::try_from(format.bytes()).expect("a texel's few bytes");
-        (n, sixteenths(scale) * bytes / 4)
+        (n, tiles(scale) * bytes / 4)
     }));
     let used: u32 = costs.iter().map(|c| c.1).sum();
-    if used > 16 * POST_TARGET_BUDGET {
+    if used > FULL * POST_TARGET_BUDGET {
         costs.sort_by_key(|c| std::cmp::Reverse(c.1));
         let largest: Vec<String> = (costs.iter().take(3))
-            .map(|&(n, c)| format!("{n} {}", f64::from(c) / 16.0))
+            .map(|&(n, c)| format!("{n} {}", f64::from(c) / f64::from(FULL)))
             .collect();
         return Err(format!(
             "post targets take {} render-size rgba16float textures (an `output` its scale², an \
              R-relative [[resource]] texture 2 × scale² × bytes a texel / 8); a pack may use \
              {POST_TARGET_BUDGET}; largest: {}",
-            f64::from(used) / 16.0,
+            f64::from(used) / f64::from(FULL),
             largest.join(", ")
         ));
     }
@@ -1244,6 +1273,17 @@ impl Manifest {
             Some(RawJitter::On(true)) => Jitter::On,
             Some(RawJitter::While(id)) => Jitter::While(id.clone()),
         };
+        let engine_antialiasing = match raw.frame.as_ref().and_then(|f| f.antialiasing.as_deref()) {
+            None => false,
+            Some("engine") => true,
+            Some(a) => return Err(err(format!("frame.antialiasing {a:?}: engine, or no key"))),
+        };
+        if engine_antialiasing && raw.post.is_empty() {
+            return Err(err(
+                "frame.antialiasing needs [[post]]: without it Horizon resolves the world already"
+                    .into(),
+            ));
+        }
         let id_ok = (1..=64).contains(&raw.id.len())
             && raw
                 .id
@@ -1303,77 +1343,47 @@ impl Manifest {
                 "`coverage` is a key of [material] and [entity] only".into()
             ));
         }
-        if raw
-            .sky
-            .iter()
-            .chain(&raw.material)
-            .chain(&raw.vertex)
-            .chain(&raw.weather)
-            .chain(&raw.post)
-            .chain(&raw.tonemap)
-            .chain(&raw.before_world)
-            .any(|s| s.hand.is_some())
-        {
+        let non_entity = || {
+            raw.sky
+                .iter()
+                .chain(&raw.material)
+                .chain(&raw.vertex)
+                .chain(&raw.weather)
+                .chain(&raw.post)
+                .chain(&raw.tonemap)
+                .chain(&raw.before_world)
+        };
+        if non_entity().any(|s| s.hand.is_some()) {
             return Err(err("`hand` is a key of [entity] only".into()));
         }
-        if raw
-            .sky
-            .iter()
-            .chain(&raw.material)
-            .chain(&raw.vertex)
-            .chain(&raw.weather)
-            .chain(&raw.post)
-            .chain(&raw.tonemap)
-            .chain(&raw.before_world)
-            .any(|s| s.surface.is_some())
-        {
+        if non_entity().any(|s| s.surface.is_some()) {
             return Err(err("`surface` is a key of [entity] only".into()));
         }
         let entity_surface = raw.entity.as_ref().and_then(|s| s.surface) == Some(true);
-        if raw
-            .sky
-            .iter()
-            .chain(&raw.material)
-            .chain(&raw.vertex)
-            .chain(&raw.weather)
-            .chain(&raw.post)
-            .chain(&raw.tonemap)
-            .chain(&raw.before_world)
-            .any(|s| s.entity_maps.is_some())
-        {
+        if non_entity().any(|s| s.entity_maps.is_some()) {
             return Err(err("`entity_maps` is a key of [entity] only".into()));
         }
         let entity_maps = raw.entity.as_ref().and_then(|s| s.entity_maps) == Some(true);
-        if raw
-            .sky
-            .iter()
-            .chain(&raw.vertex)
-            .chain(&raw.weather)
-            .chain(&raw.post)
-            .chain(&raw.tonemap)
-            .chain(&raw.entity)
-            .chain(&raw.before_world)
-            .any(|s| s.translucent_coverage.is_some())
-        {
+        let non_material = || {
+            raw.sky
+                .iter()
+                .chain(&raw.vertex)
+                .chain(&raw.weather)
+                .chain(&raw.post)
+                .chain(&raw.tonemap)
+                .chain(&raw.entity)
+                .chain(&raw.before_world)
+        };
+        if non_material().any(|s| s.translucent_coverage.is_some()) {
             return Err(err(
                 "`translucent_coverage` is a key of [material] only".into()
             ));
         }
-        if raw
-            .sky
-            .iter()
-            .chain(&raw.vertex)
-            .chain(&raw.weather)
-            .chain(&raw.post)
-            .chain(&raw.tonemap)
-            .chain(&raw.entity)
-            .chain(&raw.before_world)
-            .any(|s| {
-                s.surface_material.is_some()
-                    || s.surface_albedo.is_some()
-                    || s.translucent_surface.is_some()
-            })
-        {
+        if non_material().any(|s| {
+            s.surface_material.is_some()
+                || s.surface_albedo.is_some()
+                || s.translucent_surface.is_some()
+        }) {
             return Err(err(
                 "`surface_material`, `surface_albedo` and `translucent_surface` are keys of \
                  [material] only"
@@ -1495,6 +1505,21 @@ impl Manifest {
                 "[motion] needs a [[post]] pass: the motion guide is the post stage's".into(),
             ));
         }
+        let block_grid_size = raw
+            .block_grid_size
+            .unwrap_or([crate::stages::BLOCK_GRID; 3]);
+        if raw.block_grid_size.is_some() && !raw.blocks {
+            return Err("block_grid_size needs blocks = true".into());
+        }
+        // Validate each dimension before multiplying. Even the largest permitted
+        // grid takes at most 16 MiB for the GPU texture and as much for staging.
+        if block_grid_size
+            .iter()
+            .any(|&s| !(32..=256).contains(&s) || s % 32 != 0)
+            || block_grid_size.iter().product::<u32>() > 4 * 1024 * 1024
+        {
+            return Err("block_grid_size needs three multiples of 32 from 32 to 256 and at most 4194304 cells".into());
+        }
         if raw.blocks && raw.post.is_empty() && kept.before_world.is_empty() {
             return Err(err(
                 "blocks needs a [[post]] or [[before_world]] pass: `block_at` is theirs".into(),
@@ -1522,6 +1547,8 @@ impl Manifest {
         for file in raw
             .shared
             .iter()
+            .chain(raw.shadow.iter().filter_map(|s| s.file.as_ref()))
+            .chain(raw.shadow.iter().filter_map(|s| s.entity_file.as_ref()))
             .chain(stages.flat_map(|s| s.files.iter().chain(std::iter::once(&s.file))))
         {
             if !crate::package::plain_path(file) || !file.ends_with(".wgsl") {
@@ -1579,6 +1606,13 @@ impl Manifest {
             }
             options.push(option);
         }
+        let runs_while = match raw.frame.as_ref().and_then(|f| f.option.as_ref()) {
+            None => None,
+            Some(id) => Some(
+                (options.iter().position(|o| o.id == *id))
+                    .ok_or_else(|| err(format!("frame.option: `{id}` is no option")))?,
+            ),
+        };
         // `option` names a declared option; the last `[[post]]` entry always draws the picture.
         let declared = |id: &str| options.iter().any(|o| o.id == id);
         for (i, p) in raw.post.iter().enumerate() {
@@ -1637,7 +1671,10 @@ impl Manifest {
                 )));
             }
         }
-        let solid_ids = raw.shadow.iter().any(|s| !s.solid_materials.is_empty());
+        let solid_ids = raw
+            .shadow
+            .iter()
+            .any(|s| s.file.is_some() || !s.solid_materials.is_empty());
         if !raw.materials.is_empty()
             && raw.material.is_none()
             && !solid_ids
@@ -2158,6 +2195,8 @@ impl Manifest {
             translucent_surface,
             fog,
             jitter,
+            engine_antialiasing,
+            runs_while,
             options,
             pages,
             tags: raw.tags,
@@ -2175,6 +2214,7 @@ impl Manifest {
             motion: raw.motion,
             post_opaque: raw.post_opaque,
             blocks: raw.blocks,
+            block_grid_size,
             kept,
         })
     }
@@ -2331,6 +2371,8 @@ impl Manifest {
         for file in self
             .shared
             .iter()
+            .chain(self.shadow.iter().filter_map(|s| s.file.as_ref()))
+            .chain(self.shadow.iter().filter_map(|s| s.entity_file.as_ref()))
             .chain(stages.flat_map(|s| s.files.iter().chain(std::iter::once(&s.file))))
         {
             if !files.contains(&file.as_str()) {

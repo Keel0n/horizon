@@ -1,5 +1,32 @@
 use super::*;
 
+#[test]
+fn graceful_stop_survives_a_saturated_console_and_is_sent_once() {
+    let (sender, engine) = mpsc::sync_channel(1);
+    sender.try_send("save-all".to_owned()).unwrap();
+    let mut stdin = EngineWriter {
+        sender: Some(sender),
+        ..EngineWriter::default()
+    };
+    stdin.request_stop();
+    stdin.try_send_stop();
+    stdin.request_stop();
+    stdin.try_send_stop();
+    assert_eq!(engine.try_recv().unwrap(), "save-all");
+    stdin.try_send_stop();
+    assert_eq!(engine.try_recv().unwrap(), "stop");
+    stdin.try_send_stop();
+    assert_eq!(engine.try_recv(), Err(mpsc::TryRecvError::Empty));
+}
+
+#[test]
+fn only_a_second_signal_forces_shutdown_while_saving() {
+    assert!(!force_stop_requested(false, 1));
+    assert!(!force_stop_requested(true, 0));
+    assert!(force_stop_requested(true, 1));
+    assert!(!force_stop_requested(false, 2));
+}
+
 /// A backup refused during a restart is tried at the next tick, not after
 /// another whole interval; an ordinary failure waits the interval out.
 #[test]
@@ -658,6 +685,24 @@ fn pump_accepts_done_when_no_control_endpoint_exists() {
 }
 
 #[test]
+fn the_console_keeps_reading_after_a_line_that_is_not_utf8() {
+    let dir = std::env::temp_dir().join(format!(
+        "horizon-server-console-non-utf8-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let console = console_lines(
+        std::io::Cursor::new(b"say caf\xe9\nstop\n".to_vec()),
+        Shared::with_install(&dir, None),
+        Default::default(),
+    );
+    let lines: Vec<String> = console.iter().collect();
+    assert_eq!(lines, ["say caf\u{fffd}", "stop"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn pump_keeps_reading_after_a_line_that_is_not_utf8() {
     let dir = std::env::temp_dir().join(format!(
         "horizon-server-pump-non-utf8-{}",
@@ -755,7 +800,7 @@ fn dispatch_after_done_waits_for_readiness_then_answers() {
     ));
     let _ = std::fs::remove_dir_all(&dir);
     let shared = Shared::with_install(&dir, None);
-    let note_rx = crate::management::test_outbox(&shared);
+    let (_client, note_rx) = crate::management::test_outbox(&shared);
     let pid = std::process::id();
     shared.state.lock().unwrap().engine_pid = Some(pid);
     // The probe's retry, then the dispatch's `players` (`server-status`).
@@ -792,7 +837,10 @@ fn dispatch_after_done_waits_for_readiness_then_answers() {
 
     gate_tx.send(()).unwrap();
     assert_eq!(
-        note_rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+        note_rx
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .as_str(),
         r#"{"jsonrpc":"2.0","method":"minecraft:notification/server/started"}"#
     );
     let reply = reply_rx
@@ -818,7 +866,7 @@ fn dispatch_after_done_fails_when_the_run_ends_before_readiness() {
     ));
     let _ = std::fs::remove_dir_all(&dir);
     let shared = Shared::with_install(&dir, None);
-    let note_rx = crate::management::test_outbox(&shared);
+    let (_client, note_rx) = crate::management::test_outbox(&shared);
     let pid = std::process::id();
     shared.state.lock().unwrap().engine_pid = Some(pid);
     let (error_rx, gate_tx, server) = startup_stub(&dir, &[]);
@@ -1049,8 +1097,26 @@ fn the_restart_exit_code_starts_the_game_again_and_others_do_not() {
 fn one_supervisor_per_folder() {
     let dir = std::env::temp_dir().join(format!("horizon-server-lock-{}", std::process::id()));
     let first = lock(&dir).unwrap();
-    assert!(lock(&dir).unwrap_err().contains("already running"));
+    assert!(matches!(lock(&dir), Err(LockError::Held { .. })));
+    assert!(lock_if_idle(&dir).unwrap().is_none());
     drop(first);
-    retried(|| lock(&dir)).unwrap();
+    let released = retried(|| lock(&dir)).unwrap();
+    drop(released);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn an_unusable_state_directory_is_not_a_running_server() {
+    let dir = std::env::temp_dir().join(format!("horizon-lock-error-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let state = dir.join(".horizon");
+    std::fs::write(&state, "not a directory").unwrap();
+    let Err(LockError::Io { path, source }) = lock(&dir) else {
+        panic!("a failed probe must report a filesystem error");
+    };
+    assert_eq!(path, state);
+    let expected = format!("{}: {source}", state.display());
+    assert_eq!(lock_if_idle(&dir).unwrap_err(), expected);
+    assert_eq!(api::Client::open(&dir).err().unwrap(), expected);
     std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -115,13 +115,14 @@ protocol! {
 /// takes the number after the last published SDK's:
 ///
 /// 1. `11cd4438` (2026-12-06), 2. `7ec3f5b4` (2026-12-13), 3. `c666da0c` (2026-12-19),
-/// 4. `fe2aeab5` (2026-12-23), 5. the next one
+/// 4. `fe2aeab5` (2026-12-23), 5. `0342a42b` (2026-12-25), 6. `050b3041` (2026-12-27),
+/// 7. `a397caea` (2026-12-28), 8. the next one
 ///
 /// No mod says which one it was built with: the game finds the revision whose call hashes are the
 /// mod's own (`horizon-mod-wasm`'s `calls`), so a wrong mark refuses a mod instead of misreading it.
 // hidden: transport plumbing used by the Wire derive.
 #[doc(hidden)]
-pub const REVISION: u32 = 5;
+pub const REVISION: u32 = 8;
 
 /// [`INIT`]'s input.
 // hidden: transport plumbing used by generated boundary code.
@@ -287,6 +288,9 @@ impl Writer {
     /// would have.
     #[cold]
     fn put_known<T>(&mut self, items: impl ExactSizeIterator<Item = T>, put: fn(T, &mut Self)) {
+        if self.error.is_some() {
+            return;
+        }
         let count = self.bytes.len();
         self.put_len(items.len());
         let mut kept = 0u32;
@@ -1244,10 +1248,7 @@ impl<T: Wire> Wire for Arc<[T]> {
     }
     const MIN: usize = 4;
     fn put(&self, out: &mut Writer) {
-        out.put_len(self.len());
-        for item in self.iter() {
-            out.put(item);
-        }
+        T::put_list(self, out);
     }
     fn take(input: &mut Reader<'_>) -> Result<Self, WireError> {
         Vec::<T>::take(input).map(Into::into)
@@ -1261,10 +1262,10 @@ impl<T: Wire> Wire for Box<[T]> {
     }
     const MIN: usize = 4;
     fn put(&self, out: &mut Writer) {
-        out.put_len(self.len());
-        for item in self.iter() {
-            out.put(item);
-        }
+        T::put_list(self, out);
+    }
+    fn put_owned(self, out: &mut Writer) {
+        T::put_owned_list(self.into_vec(), out);
     }
     fn take(input: &mut Reader<'_>) -> Result<Self, WireError> {
         Vec::<T>::take(input).map(Into::into)
@@ -1297,6 +1298,12 @@ impl<T: Wire> Wire for Arc<T> {
     fn put(&self, out: &mut Writer) {
         out.nested(|out| (**self).put(out));
     }
+    fn put_owned(self, out: &mut Writer) {
+        match Arc::try_unwrap(self) {
+            Ok(value) => out.nested(|out| out.put_owned(value)),
+            Err(shared) => shared.put(out),
+        }
+    }
     fn take(input: &mut Reader<'_>) -> Result<Self, WireError> {
         input.nested(T::take).map(Arc::new)
     }
@@ -1326,12 +1333,18 @@ impl<T: Wire> Wire for VecDeque<T> {
     }
     const MIN: usize = 4;
     fn put(&self, out: &mut Writer) {
+        if !out.knows(REVISION) {
+            return out.put_known(self.iter(), |item, out| out.put(item));
+        }
         out.put_len(self.len());
         for item in self {
             item.put(out);
         }
     }
     fn put_owned(self, out: &mut Writer) {
+        if !out.knows(REVISION) {
+            return out.put_known(self.into_iter(), |item, out| out.put_owned(item));
+        }
         out.put_len(self.len());
         for item in self {
             out.put_owned(item);
@@ -1377,12 +1390,23 @@ macro_rules! sets {
     fn layout(visiting: &mut Vec<&'static str>) -> u64 { layout_mix(Self::LAYOUT_SEED, T::layout(visiting)) }
     const MIN: usize = 4;
             fn put(&self, out: &mut Writer) {
+                if !out.knows(REVISION) {
+                    return out.put_known(self.iter(), |item, out| out.put(item));
+                }
                 out.put_len(self.len());
                 for item in self {
                     item.put(out);
                 }
             }
-            fn put_owned(self,out:&mut Writer) { out.put_len(self.len()); for item in self { out.put_owned(item); } }
+            fn put_owned(self, out: &mut Writer) {
+                if !out.knows(REVISION) {
+                    return out.put_known(self.into_iter(), |item, out| out.put_owned(item));
+                }
+                out.put_len(self.len());
+                for item in self {
+                    out.put_owned(item);
+                }
+            }
     fn take(input: &mut Reader<'_>) -> Result<Self, WireError> {
                 let len = input.take_len(T::MIN)?;
                 let mut set = Self::default();
@@ -1403,13 +1427,31 @@ macro_rules! maps {
     fn layout(visiting: &mut Vec<&'static str>) -> u64 { layout_mix(layout_mix(Self::LAYOUT_SEED, K::layout(visiting)), V::layout(visiting)) }
     const MIN: usize = 4;
             fn put(&self, out: &mut Writer) {
+                if !out.knows(REVISION) {
+                    return out.put_known(self.iter(), |(key, value), out| {
+                        out.put(key);
+                        out.put(value);
+                    });
+                }
                 out.put_len(self.len());
                 for (key, value) in self {
                     key.put(out);
                     value.put(out);
                 }
             }
-            fn put_owned(self,out:&mut Writer) { out.put_len(self.len()); for (key,value) in self { out.put_owned(key); out.put_owned(value); } }
+            fn put_owned(self, out: &mut Writer) {
+                if !out.knows(REVISION) {
+                    return out.put_known(self.into_iter(), |(key, value), out| {
+                        out.put_owned(key);
+                        out.put_owned(value);
+                    });
+                }
+                out.put_len(self.len());
+                for (key, value) in self {
+                    out.put_owned(key);
+                    out.put_owned(value);
+                }
+            }
     fn take(input: &mut Reader<'_>) -> Result<Self, WireError> {
                 let len = input.take_len(K::MIN + V::MIN)?;
                 let mut map = Self::default();
@@ -1525,7 +1567,7 @@ mod fieldless_enum_goldens;
 mod tests;
 
 #[cfg(test)]
-mod revision_tests;
+pub(crate) mod revision_tests;
 
 #[cfg(test)]
 mod depth_tests;

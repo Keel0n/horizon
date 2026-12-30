@@ -216,7 +216,7 @@ impl Launcher {
     /// A sidebar row's state line and its dot (the mockup's `statusOf`), from what the launcher
     /// knows of the instance.
     fn row_state(&self, i: &Instance) -> (Tone, String) {
-        let running = running_ids(self.client.is_some(), self.client_run.as_ref());
+        let running = self.running_instances();
         let phase = row_phase(&i.id, &running, self.starting_instance.as_deref());
         if phase == Some(RowPhase::Running) {
             return (Tone::Live, tr("Running").into());
@@ -322,10 +322,18 @@ impl Launcher {
                 InstanceKind::Default | InstanceKind::Own => {
                     !(on_packs && self.pack_open.is_some()) && selected.as_ref() == Some(&i.id)
                 }
+                InstanceKind::Pack => {
+                    !(on_packs && self.pack_open.is_some())
+                        && selected.as_ref() == Some(&i.id)
+                        && crate::instances_page::registry_pack_on_home(
+                            &self.instances.list,
+                            &i.work,
+                        )
+                        .is_some()
+                }
                 InstanceKind::Port => {
                     on_packs && self.pack_open.as_deref() == Some(&i.id["port:".len()..])
                 }
-                InstanceKind::Pack => false,
             };
             let state = self.row_state(&i);
             let icon = self.glass_instance_icon(&i, 38.);
@@ -407,7 +415,7 @@ impl Launcher {
                                 InstanceKind::Port => {
                                     this.show_modpack(Some(clicked.id["port:".len()..].into()))
                                 }
-                                InstanceKind::Pack => this.show_modpack(None),
+                                InstanceKind::Pack => this.open_registry_pack_home(&clicked.work),
                             }
                             cx.notify();
                         }))
@@ -733,7 +741,6 @@ impl Launcher {
             ));
         }
         let links = [
-            ("roadmap", tr("Roadmap"), "map", self.links.roadmap.clone()),
             ("docs", tr("Documentation"), "book", self.links.docs.clone()),
             (
                 "website",
@@ -1048,7 +1055,7 @@ impl Launcher {
                     }
                     this.account_menu = !this.account_menu;
                     if this.account_menu {
-                        this.accounts = Accounts::load();
+                        this.replace_accounts(Accounts::load());
                         this.load_profile_heads();
                     }
                     cx.notify();
@@ -1442,7 +1449,7 @@ impl Launcher {
             );
         // Horizon's own instance can be removed once another instance exists; none while a game runs.
         let can_delete = (instance.kind != InstanceKind::Default || self.instances.list.len() > 1)
-            && self.client.is_none()
+            && !self.game_running()
             && self.starting_client.is_none();
         let gone = instance.id.clone();
         let delete = ui::menu_row("row-menu-delete", "delete-02", delete_label, true, &t);

@@ -11,9 +11,19 @@ fn a_glide_hurts_by_what_a_collision_took_off_its_speed() {
 }
 
 use super::*;
+use crate::test_fixtures::{Vanilla, vanilla};
+
+fn motion_scene(v: &Vanilla, radius: i32) -> World {
+    World::test_scene(&v.assets, &v.render, radius).unwrap()
+}
+
+fn vanilla_scene(radius: i32) -> Option<(&'static Vanilla, World)> {
+    let v = vanilla()?;
+    Some((v, motion_scene(v, radius)))
+}
 
 fn motion_world<'p, 'w>(
-    v: &'static crate::test_fixtures::Vanilla,
+    v: &'static Vanilla,
     player: &'p mut PlayerMotion,
     scene: &'w mut World,
 ) -> MotionWorld<'p, 'w, 'static> {
@@ -63,7 +73,7 @@ fn horizontal_collision_minor_by_angle() {
 #[test]
 #[ignore = "daily"]
 fn a_glide_that_just_ended_moves_slowly_until_the_pose_changes() {
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some(v) = vanilla() else {
         eprintln!("skipped glide exit regression: prepared resources unavailable");
         return;
     };
@@ -87,7 +97,7 @@ fn a_glide_that_just_ended_moves_slowly_until_the_pose_changes() {
 #[test]
 #[ignore = "daily"]
 fn sword_sweep_requires_charge_ground_and_slow_horizontal_movement() {
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some(v) = vanilla() else {
         eprintln!("skipped sword sweep regression: prepared resources unavailable");
         return;
     };
@@ -120,7 +130,7 @@ fn sword_sweep_requires_charge_ground_and_slow_horizontal_movement() {
 #[test]
 #[ignore = "daily"]
 fn the_idle_food_tick_and_the_settled_set_health_match_the_full_ones() {
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some(v) = vanilla() else {
         eprintln!("skipped idle food tick: prepared resources unavailable");
         return;
     };
@@ -214,7 +224,7 @@ fn the_idle_food_tick_and_the_settled_set_health_match_the_full_ones() {
 fn max_health_modifier_changes_clamp_health() {
     // #8573: LivingEntity.onAttributeUpdated clamps health to max_health
     // for every modifier change, with no explicit clamp call.
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some(v) = vanilla() else {
         eprintln!("skipped health clamp: prepared resources unavailable");
         return;
     };
@@ -288,7 +298,7 @@ fn max_health_modifier_changes_clamp_health() {
 fn attribute_bases_survive_a_save_and_reload() {
     // #4425: LivingEntity.addAdditionalSaveData writes AttributeMap.pack
     // and readAdditionalSaveData applies it (before the health).
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some(v) = vanilla() else {
         eprintln!("skipped attribute save: prepared resources unavailable");
         return;
     };
@@ -346,7 +356,7 @@ fn attribute_bases_survive_a_save_and_reload() {
 #[test]
 #[ignore = "daily"]
 fn saved_spawn_extra_particles_on_fall_restores_the_live_flag() {
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some(v) = vanilla() else {
         eprintln!("skipped: prepared resources unavailable");
         return;
     };
@@ -403,12 +413,11 @@ fn auto_jump_detects_collidable_entities() {
     let root = std::path::PathBuf::from(
         std::env::var_os("HORIZON_TEST_RESOURCES").expect("HORIZON_TEST_RESOURCES"),
     );
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some(v) = vanilla() else {
         panic!("no prepared resources at {}", root.display());
     };
-    let (assets, render, resources) = (&v.assets, &v.render, &v.motion);
-    let mut scene = World::test_scene(assets, render, 1).unwrap();
-    let mut player = PlayerMotion::new(resources, Vec3::new(10.0, 100.0, 10.0)).unwrap();
+    let mut scene = motion_scene(v, 1);
+    let mut player = PlayerMotion::new(&v.motion, Vec3::new(10.0, 100.0, 10.0)).unwrap();
     player.auto_jump_enabled = true;
     player.ground.on_ground = true;
     player.move_vector = [0.0, 1.0];
@@ -428,11 +437,9 @@ fn auto_jump_detects_collidable_entities() {
 #[test]
 #[ignore = "daily"]
 fn piston_push_does_not_arm_auto_jump_for_passenger() {
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some((v, mut scene)) = vanilla_scene(1) else {
         return;
     };
-    let (assets, render, resources) = (&v.assets, &v.render, &v.motion);
-    let mut scene = World::test_scene(assets, render, 1).unwrap();
     let entities = [
         // Floor under the player so a downward piston push keeps on_ground = true.
         Aabb::new(Vec3::new(9.0, 99.0, 9.0), Vec3::new(11.0, 100.0, 11.0)),
@@ -440,7 +447,7 @@ fn piston_push_does_not_arm_auto_jump_for_passenger() {
         Aabb::new(Vec3::new(9.5, 100.0, 10.5), Vec3::new(10.5, 100.8, 11.5)),
     ];
     let mut run = |is_passenger| {
-        let mut player = PlayerMotion::new(resources, Vec3::new(10.0, 100.0, 10.0)).unwrap();
+        let mut player = PlayerMotion::new(&v.motion, Vec3::new(10.0, 100.0, 10.0)).unwrap();
         player.auto_jump_enabled = true;
         player.ground.on_ground = true;
         player.move_vector = [0.0, 1.0];
@@ -460,16 +467,14 @@ fn piston_push_does_not_arm_auto_jump_for_passenger() {
 #[test]
 #[ignore = "daily"]
 fn player_stands_walks_sneaks_and_jumps_on_ghast() {
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some((v, mut scene)) = vanilla_scene(1) else {
         return;
     };
-    let (assets, render, resources) = (&v.assets, &v.render, &v.motion);
-    let mut scene = World::test_scene(assets, render, 1).unwrap();
     let entities = [Aabb::new(
         Vec3::new(10.0, 80.0, 10.0),
         Vec3::new(14.0, 84.0, 14.0),
     )];
-    let mut player = PlayerMotion::new(resources, Vec3::new(12.0, 84.0, 12.0)).unwrap();
+    let mut player = PlayerMotion::new(&v.motion, Vec3::new(12.0, 84.0, 12.0)).unwrap();
     let mut tick = |player: &mut PlayerMotion, keys| {
         MotionWorld {
             entities: &entities,
@@ -526,11 +531,10 @@ fn player_stands_walks_sneaks_and_jumps_on_ghast() {
 #[test]
 #[ignore = "daily"]
 fn a_player_lands_on_a_block_a_piston_is_moving() {
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some((v, mut scene)) = vanilla_scene(1) else {
         return;
     };
-    let (assets, render, resources) = (&v.assets, &v.render, &v.motion);
-    let mut scene = World::test_scene(assets, render, 1).unwrap();
+    let assets = &v.assets;
     let registry = assets.registry;
     let moving = registry.default_state("minecraft:moving_piston").unwrap();
     let stone = registry.default_state("minecraft:stone").unwrap();
@@ -546,7 +550,7 @@ fn a_player_lands_on_a_block_a_piston_is_moving() {
             previous_progress: 0.0,
         },
     ));
-    let mut player = PlayerMotion::new(resources, Vec3::new(20.5, 6.0, 20.5)).unwrap();
+    let mut player = PlayerMotion::new(&v.motion, Vec3::new(20.5, 6.0, 20.5)).unwrap();
     for _ in 0..30 {
         motion_world(v, &mut player, &mut scene)
             .controlled_simulation_tick(Default::default())
@@ -567,11 +571,10 @@ fn a_player_lands_on_a_block_a_piston_is_moving() {
 #[test]
 #[ignore = "daily"]
 fn a_lava_cauldron_burns_the_player_inside_it() {
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some((v, mut scene)) = vanilla_scene(1) else {
         return;
     };
-    let (assets, render, resources) = (&v.assets, &v.render, &v.motion);
-    let mut scene = World::test_scene(assets, render, 1).unwrap();
+    let (assets, resources) = (&v.assets, &v.motion);
     let cauldron = assets
         .registry
         .default_state("minecraft:lava_cauldron")
@@ -621,11 +624,10 @@ fn a_lava_cauldron_burns_the_player_inside_it() {
 #[test]
 #[ignore = "daily"]
 fn a_water_cauldron_puts_out_a_burning_player() {
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some((v, mut scene)) = vanilla_scene(1) else {
         return;
     };
-    let (assets, render, resources) = (&v.assets, &v.render, &v.motion);
-    let mut scene = World::test_scene(assets, render, 1).unwrap();
+    let (assets, resources) = (&v.assets, &v.motion);
     let water = assets
         .registry
         .resolve(&horizon_world::chunk::BlockState {
@@ -664,18 +666,17 @@ fn a_water_cauldron_puts_out_a_burning_player() {
 #[test]
 #[ignore = "daily"]
 fn a_burning_player_melts_powder_snow() {
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some((v, mut scene)) = vanilla_scene(1) else {
         return;
     };
-    let (assets, render, resources) = (&v.assets, &v.render, &v.motion);
-    let mut scene = World::test_scene(assets, render, 1).unwrap();
+    let assets = &v.assets;
     let snow = assets
         .registry
         .default_state("minecraft:powder_snow")
         .unwrap();
     scene.set(20, 4, 20, snow).unwrap();
     let mut run = |fire: i32| {
-        let mut player = PlayerMotion::new(resources, Vec3::new(20.5, 4.0, 20.5)).unwrap();
+        let mut player = PlayerMotion::new(&v.motion, Vec3::new(20.5, 4.0, 20.5)).unwrap();
         player.fire_ticks = fire;
         motion_world(v, &mut player, &mut scene)
             .controlled_simulation_tick(Default::default())
@@ -698,6 +699,156 @@ fn a_burning_player_melts_powder_snow() {
     );
 }
 
+fn snow_context(answer: &str, side: horizon_world::native_load_context::LoopSide) -> LoopContext {
+    let settings = std::env::temp_dir().join(format!(
+        "horizon-powder-snow-hook-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let file = settings.join("rules_mod/snow");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let inputs = std::sync::Arc::new(horizon_world::native_load_context::LoadInputs::new(
+        Default::default(),
+        settings.clone(),
+    ));
+    let load = horizon_world::native_load_context::LoadContext::new(
+        horizon_world::native_load_context::DataLoadOrigin::ServerDataLoad,
+        inputs,
+        [],
+    );
+    std::fs::write(&file, answer).unwrap();
+    let mut context = load.loop_context(side, ["rules_mod"]);
+    let _ = std::fs::remove_dir_all(settings);
+    context.prediction_epoch = Some(1);
+    context
+}
+
+#[test]
+fn powder_snow_prediction_requires_matching_mods_and_preserves_signed_ids() {
+    use horizon_world::native_load_context::LoopSide;
+    crate::native_client_hooks::test_hooks::install();
+    for side in [LoopSide::Server, LoopSide::Client] {
+        let mut context = snow_context("edge", side);
+        let mut walk = false;
+        super::powder_snow_walkable(
+            &context,
+            (-1i32) as u32,
+            BlockPos::new(20, 4, 20),
+            &mut walk,
+        );
+        assert!(walk);
+        context.prediction_epoch = None;
+        let mut vanilla = false;
+        super::powder_snow_walkable(
+            &context,
+            (-1i32) as u32,
+            BlockPos::new(20, 4, 20),
+            &mut vanilla,
+        );
+        assert!(!vanilla);
+    }
+}
+
+/// `powder_snow_walkable` can hold a bare entity on powder snow or let a
+/// booted one sink, and its answer is the collision shape's walkability.
+#[test]
+#[ignore = "daily"]
+fn the_powder_snow_walkable_hook_changes_collision() {
+    let Some(v) = vanilla() else {
+        return;
+    };
+    crate::native_client_hooks::test_hooks::install();
+    let (assets, collision, resources) = (&v.assets, &v.collision, &v.motion);
+    let mut world = motion_scene(v, 1);
+    let snow = assets
+        .registry
+        .default_state("minecraft:powder_snow")
+        .unwrap();
+    world.set(20, 4, 20, snow).unwrap();
+    let shape = |context: &LoopContext, boots: bool| {
+        let mut player = PlayerMotion::new(resources, Vec3::new(20.5, 5.0, 20.5)).unwrap();
+        player.leather_boots = boots;
+        let subject =
+            player
+                .powder_snow_subject()
+                .with_walkable(context, 1, super::powder_snow_walkable);
+        let collision_context = SceneCollisions::subject_context(Some(subject), 5.0);
+        let mut scene = SceneCollisions {
+            world: &world,
+            binding: collision,
+            subject: Some(subject),
+        };
+        collision
+            .collision_shape_with_context(
+                &mut scene,
+                snow,
+                BlockPos::new(20, 4, 20),
+                &collision_context,
+            )
+            .unwrap()
+    };
+    let walk = snow_context("walk", horizon_world::native_load_context::LoopSide::Server);
+    assert_eq!(
+        shape(&walk, false).boxes(),
+        VoxelShape::block().boxes(),
+        "the hook holds a bare entity on powder snow"
+    );
+    let sink = snow_context("sink", horizon_world::native_load_context::LoopSide::Server);
+    assert!(
+        shape(&sink, true).is_empty(),
+        "the hook lets a booted entity sink into powder snow"
+    );
+    // A booted stand has the same answer when it moves as when a mod clips against it.
+    let mut stand = crate::entities::ArmorStand::new(2, Vec3::new(20.5, 5.0, 20.5), 0.0);
+    stand.equipment[horizon_items::equipment::FEET] =
+        Some(crate::items::ItemStack::new("minecraft:leather_boots", 1));
+    stand.velocity.y = -0.25;
+    let subject = stand.powder_snow_subject(&sink);
+    let mut scene = SceneCollisions {
+        world: &world,
+        binding: collision,
+        subject: Some(subject),
+    };
+    let clip = SceneCollisions::subject_context(Some(subject), 5.0);
+    assert!(
+        collision
+            .collision_shape_with_context(&mut scene, snow, BlockPos::new(20, 4, 20), &clip)
+            .unwrap()
+            .is_empty()
+    );
+    scene.subject = None;
+    stand
+        .tick_move(
+            &mut scene,
+            &v.facts,
+            &resources.climbing,
+            crate::entities::StandMedium::Air,
+            None,
+            &[],
+            &sink,
+        )
+        .unwrap();
+    assert!(
+        stand.position.y < 5.0,
+        "a booted stand denied walkability sinks"
+    );
+
+    let edge = snow_context("edge", horizon_world::native_load_context::LoopSide::Client);
+    let mut player = PlayerMotion::new(resources, Vec3::new(20.5, 4.0, 20.5)).unwrap();
+    player.entity_id = -1;
+    let mut motion = motion_world(v, &mut player, &mut world);
+    motion.loop_context = &edge;
+    motion
+        .controlled_simulation_tick(Default::default())
+        .unwrap();
+    assert!(motion.player.in_powder_snow);
+    motion.player.position.x = 21.1;
+    assert!(
+        motion.can_walk_powder_snow().unwrap(),
+        "lift uses the contact, not the air after moving"
+    );
+}
+
 /// A server's player lands in a cobweb or a sweet berry bush after a long
 /// fall (#12382): `handleMovePlayer` moves it first, and the block's
 /// `makeStuckInBlock` forgets the fall before `doCheckFallDamage`, so it
@@ -708,11 +859,10 @@ fn a_burning_player_melts_powder_snow() {
 #[test]
 #[ignore = "daily"]
 fn a_server_player_landing_in_a_web_or_bush_takes_no_fall_damage() {
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some((v, mut scene)) = vanilla_scene(1) else {
         return;
     };
-    let (assets, render, resources) = (&v.assets, &v.render, &v.motion);
-    let mut scene = World::test_scene(assets, render, 1).unwrap();
+    let assets = &v.assets;
     let web = assets.registry.default_state("minecraft:cobweb").unwrap();
     let bush = assets
         .registry
@@ -722,7 +872,7 @@ fn a_server_player_landing_in_a_web_or_bush_takes_no_fall_damage() {
     scene.set(24, 4, 20, bush).unwrap();
     let land = |scene: &mut World, x: f64, flying: bool| {
         let at = Vec3::new(x, 4.0, 20.5);
-        let mut player = PlayerMotion::new(resources, at).unwrap();
+        let mut player = PlayerMotion::new(&v.motion, at).unwrap();
         player.fall_distance = 10.0;
         player.flying = flying;
         let from = at.add_vector(Vec3::new(0.0, 1.5, 0.0));
@@ -757,11 +907,11 @@ fn a_server_player_landing_in_a_web_or_bush_takes_no_fall_damage() {
 #[test]
 #[ignore = "daily"]
 fn a_player_landing_in_the_shallowest_water_in_one_tick_takes_no_fall_damage() {
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some(v) = vanilla() else {
         return;
     };
     let registry = v.assets.registry;
-    let mut scene = World::test_scene(&v.assets, &v.render, 1).unwrap();
+    let mut scene = motion_scene(v, 1);
     let mut shallow = registry
         .state(registry.default_state("minecraft:water").unwrap())
         .unwrap()
@@ -800,11 +950,10 @@ fn a_player_landing_in_the_shallowest_water_in_one_tick_takes_no_fall_damage() {
 #[test]
 #[ignore = "daily"]
 fn a_server_player_sinking_in_powder_snow_takes_no_fall_damage() {
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some((v, mut scene)) = vanilla_scene(1) else {
         return;
     };
-    let (assets, render, resources) = (&v.assets, &v.render, &v.motion);
-    let mut scene = World::test_scene(assets, render, 1).unwrap();
+    let assets = &v.assets;
     let snow = assets
         .registry
         .default_state("minecraft:powder_snow")
@@ -817,7 +966,7 @@ fn a_server_player_sinking_in_powder_snow_takes_no_fall_damage() {
     // The feet end on the stone, inside the column's bottom block.
     let sink = |scene: &mut World, x: f64| {
         let at = Vec3::new(x, 3.0, 20.5);
-        let mut player = PlayerMotion::new(resources, at).unwrap();
+        let mut player = PlayerMotion::new(&v.motion, at).unwrap();
         player.fall_distance = 10.0;
         let from = Vec3::new(x, 4.5, 20.5);
         let delta = at.subtract(from);
@@ -859,11 +1008,10 @@ fn a_server_player_sinking_in_powder_snow_takes_no_fall_damage() {
 #[ignore = "daily"]
 fn the_damage_pass_taking_the_early_passes_cells_ends_as_two_sweeps_do() {
     use super::SHARE_OFF;
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some((v, mut scene)) = vanilla_scene(2) else {
         return;
     };
-    let (assets, render, resources) = (&v.assets, &v.render, &v.motion);
-    let mut scene = World::test_scene(assets, render, 2).unwrap();
+    let assets = &v.assets;
     let state = |name: &str| assets.registry.default_state(name).unwrap();
     let stone = state("minecraft:stone");
     for (x, name) in [
@@ -884,7 +1032,7 @@ fn the_damage_pass_taking_the_early_passes_cells_ends_as_two_sweeps_do() {
         let result = {
             scene.random.set_seed(7);
             let at = Vec3::new(x, 4.0, 20.5);
-            let mut player = PlayerMotion::new(resources, at).unwrap();
+            let mut player = PlayerMotion::new(&v.motion, at).unwrap();
             player.fall_distance = 10.0;
             let from = at.add_vector(Vec3::new(0.0, 1.5, 0.0));
             let delta = at.subtract(from);
@@ -942,19 +1090,19 @@ fn the_damage_pass_taking_the_early_passes_cells_ends_as_two_sweeps_do() {
 #[test]
 #[ignore = "daily"]
 fn a_standing_players_block_sweeps_left_out_end_as_the_swept_ones_do() {
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some(v) = vanilla() else {
         return;
     };
-    let (assets, render, resources) = (&v.assets, &v.render, &v.motion);
+    let assets = &v.assets;
     let run = |off: bool| {
         super::QUIET_OFF.set(off);
         let result = {
-            let mut scene = World::test_scene(assets, render, 1).unwrap();
+            let mut scene = motion_scene(v, 1);
             let stone = assets.registry.default_state("minecraft:stone").unwrap();
             let cactus = assets.registry.default_state("minecraft:cactus").unwrap();
             scene.set(20, 3, 20, stone).unwrap();
             let at = Vec3::new(20.5, 4.0, 20.5);
-            let mut player = PlayerMotion::new(resources, at).unwrap();
+            let mut player = PlayerMotion::new(&v.motion, at).unwrap();
             super::QUIET_SKIPPED.set(0);
             let mut seen = Vec::new();
             for tick in 0..8_i64 {
@@ -1006,11 +1154,10 @@ fn a_standing_players_block_sweeps_left_out_end_as_the_swept_ones_do() {
 #[test]
 #[ignore = "daily"]
 fn standing_in_a_wither_rose_asks_for_its_effect() {
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some((v, mut scene)) = vanilla_scene(1) else {
         return;
     };
-    let (assets, render, resources) = (&v.assets, &v.render, &v.motion);
-    let mut scene = World::test_scene(assets, render, 1).unwrap();
+    let (assets, resources) = (&v.assets, &v.motion);
     let rose = assets
         .registry
         .default_state("minecraft:wither_rose")
@@ -1048,11 +1195,10 @@ fn standing_in_a_wither_rose_asks_for_its_effect() {
 #[test]
 #[ignore = "daily"]
 fn a_passenger_in_powder_snow_freezes_and_thaws() {
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some((v, mut scene)) = vanilla_scene(1) else {
         return;
     };
-    let (assets, render, resources) = (&v.assets, &v.render, &v.motion);
-    let mut scene = World::test_scene(assets, render, 1).unwrap();
+    let assets = &v.assets;
     let snow = assets
         .registry
         .default_state("minecraft:powder_snow")
@@ -1060,7 +1206,7 @@ fn a_passenger_in_powder_snow_freezes_and_thaws() {
     scene.set(20, 4, 20, snow).unwrap();
     let in_snow = Vec3::new(20.5, 4.0, 20.5);
     let clear = Vec3::new(30.5, 4.0, 30.5);
-    let mut player = PlayerMotion::new(resources, in_snow).unwrap();
+    let mut player = PlayerMotion::new(&v.motion, in_snow).unwrap();
     player.client_side = true;
     let tick = |player: &mut PlayerMotion, scene: &mut World| {
         let mut motion = motion_world(v, player, scene);
@@ -1130,11 +1276,10 @@ fn a_passenger_in_powder_snow_freezes_and_thaws() {
 #[test]
 #[ignore = "daily"]
 fn walking_through_powder_snow_asks_for_a_snowflake() {
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some((v, mut scene)) = vanilla_scene(1) else {
         return;
     };
-    let (assets, render, resources) = (&v.assets, &v.render, &v.motion);
-    let mut scene = World::test_scene(assets, render, 1).unwrap();
+    let assets = &v.assets;
     let snow = assets
         .registry
         .default_state("minecraft:powder_snow")
@@ -1149,7 +1294,7 @@ fn walking_through_powder_snow_asks_for_a_snowflake() {
             .filter(|e| matches!(e, MotionEvent::Snowflake { .. }))
             .count()
     };
-    let mut player = PlayerMotion::new(resources, at).unwrap();
+    let mut player = PlayerMotion::new(&v.motion, at).unwrap();
     let mut found = 0;
     for seed in 0..64 {
         scene.random.set_seed(seed);
@@ -1192,13 +1337,11 @@ fn walking_through_powder_snow_asks_for_a_snowflake() {
 #[test]
 #[ignore = "daily"]
 fn server_travel_moves_only_the_velocity() {
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some((v, mut scene)) = vanilla_scene(1) else {
         return;
     };
-    let (assets, render, resources) = (&v.assets, &v.render, &v.motion);
-    let mut scene = World::test_scene(assets, render, 1).unwrap();
     let at = Vec3::new(20.5, 4.0, 20.5);
-    let mut player = PlayerMotion::new(resources, at).unwrap();
+    let mut player = PlayerMotion::new(&v.motion, at).unwrap();
     let mut travel =
         |player: &mut PlayerMotion| motion_world(v, player, &mut scene).server_travel().unwrap();
     // A knockback on the ground (vanilla's server sends 0.21840 0.27516
@@ -1238,14 +1381,12 @@ fn server_travel_moves_only_the_velocity() {
 #[test]
 #[ignore = "daily"]
 fn a_flying_passenger_keeps_its_server_velocity_without_the_flying_keep() {
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some((v, mut scene)) = vanilla_scene(2) else {
         return;
     };
-    let (assets, render, resources) = (&v.assets, &v.render, &v.motion);
-    let mut scene = World::test_scene(assets, render, 2).unwrap();
     let at = Vec3::new(20.5, 20.0, 20.5);
     let mut run = |passenger: bool| {
-        let mut player = PlayerMotion::new(resources, at).unwrap();
+        let mut player = PlayerMotion::new(&v.motion, at).unwrap();
         player.flying = true;
         player.is_passenger = passenger;
         player.velocity = Vec3::new(0.0, 0.5, 0.0);
@@ -1272,11 +1413,10 @@ fn a_flying_passenger_keeps_its_server_velocity_without_the_flying_keep() {
 #[test]
 #[ignore = "daily"]
 fn a_glide_into_a_wall_hurts_by_the_speed_it_lost() {
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some((v, mut scene)) = vanilla_scene(1) else {
         return;
     };
-    let (assets, render, resources) = (&v.assets, &v.render, &v.motion);
-    let mut scene = World::test_scene(assets, render, 1).unwrap();
+    let assets = &v.assets;
     // A wall in the way of a glide along +x, at feet height.
     let stone = assets.registry.default_state("minecraft:stone").unwrap();
     for y in 4..=5 {
@@ -1284,7 +1424,7 @@ fn a_glide_into_a_wall_hurts_by_the_speed_it_lost() {
             scene.set(23, y, z, stone).unwrap();
         }
     }
-    let mut player = PlayerMotion::new(resources, Vec3::new(22.0, 4.0, 20.5)).unwrap();
+    let mut player = PlayerMotion::new(&v.motion, Vec3::new(22.0, 4.0, 20.5)).unwrap();
     player.fall_flying = true;
     // Looking along +x (the `getLookAngle` of a flat -90 yaw) keeps the
     // glide on its course through `updateFallFlyingMovement`'s pull.
@@ -1294,6 +1434,14 @@ fn a_glide_into_a_wall_hurts_by_the_speed_it_lost() {
     motion_world(v, &mut player, &mut scene)
         .server_travel()
         .unwrap();
+    assert!(
+        player.events.iter().any(|e| matches!(
+            e,
+            MotionEvent::Fall(crate::landing::FallEvent::Sound { .. })
+        )),
+        "{:?}",
+        player.events
+    );
     assert!(
         player
             .hurt_log
@@ -1305,17 +1453,17 @@ fn a_glide_into_a_wall_hurts_by_the_speed_it_lost() {
     assert!(player.health.health() < 20.0, "{}", player.health.health());
 }
 
-/// A client's own glide into a wall plays its fall sound but never hurts
-/// it (`handleFallFlyingCollisions`' playSound runs on both sides, the
-/// hurt is the server's alone), so the glider hears it.
+/// `LivingEntity.travelFallFlying` guards `handleFallFlyingCollisions` with
+/// `!this.level().isClientSide()`: a client's own glide into a wall neither
+/// emits a local fall-damage sound (even when a firework keeps pushing it
+/// against the wall every tick) nor hurts it.
 #[test]
 #[ignore = "daily"]
-fn a_clients_own_glide_into_a_wall_plays_the_fall_sound_and_does_not_hurt_it() {
-    let Some(v) = crate::test_fixtures::vanilla() else {
+fn a_clients_own_glide_into_a_wall_does_not_play_fall_sound_or_hurt() {
+    let Some((v, mut scene)) = vanilla_scene(1) else {
         return;
     };
-    let (assets, render, binding, resources) = (&v.assets, &v.render, &v.collision, &v.motion);
-    let mut scene = World::test_scene(assets, render, 1).unwrap();
+    let (assets, binding, resources) = (&v.assets, &v.collision, &v.motion);
     // A wall in the way of a glide along +x, at feet height.
     let stone = assets.registry.default_state("minecraft:stone").unwrap();
     for y in 4..=5 {
@@ -1346,16 +1494,16 @@ fn a_clients_own_glide_into_a_wall_plays_the_fall_sound_and_does_not_hurt_it() {
         health: &resources.health,
     };
     w.travel_fall_flying(&mut MoveGate::new()).unwrap();
+    // Simulate a firework boost re-accelerating the player into the wall on the next tick.
+    w.player.velocity = Vec3::new(0.85, 0.0, 0.0);
+    w.travel_fall_flying(&mut MoveGate::new()).unwrap();
     let is_fall = |e: &_| {
         matches!(
             e,
             MotionEvent::Fall(crate::landing::FallEvent::Sound { .. })
         )
     };
-    assert_eq!(w.player.events.iter().filter(|e| is_fall(e)).count(), 1);
-    // The sound must play only once on impact, not repeat on subsequent ticks (#12304):
-    w.travel_fall_flying(&mut MoveGate::new()).unwrap();
-    assert_eq!(w.player.events.iter().filter(|e| is_fall(e)).count(), 1);
+    assert_eq!(w.player.events.iter().filter(|e| is_fall(e)).count(), 0);
     assert!(
         !w.player
             .hurt_log
@@ -1370,14 +1518,13 @@ fn a_clients_own_glide_into_a_wall_plays_the_fall_sound_and_does_not_hurt_it() {
 #[test]
 #[ignore = "daily"]
 fn spectator_scroll_speed_controls_horizontal_and_vertical_flight() {
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some(v) = vanilla() else {
         return;
     };
-    let (assets, render, resources) = (&v.assets, &v.render, &v.motion);
     let run = |steps| {
-        let mut scene = World::test_scene(assets, render, 2).unwrap();
+        let mut scene = motion_scene(v, 2);
         let start = Vec3::new(20.5, 12.0, 20.5);
-        let mut player = PlayerMotion::new(resources, start).unwrap();
+        let mut player = PlayerMotion::new(&v.motion, start).unwrap();
         player.spectator = true;
         player.flying_speed = crate::mouse::spectator_flying_speed(player.flying_speed, steps);
         motion_world(v, &mut player, &mut scene)
@@ -1401,12 +1548,12 @@ fn spectator_scroll_speed_controls_horizontal_and_vertical_flight() {
 #[test]
 #[ignore = "daily"]
 fn resident_spectator_flight_ignores_solid_and_climbable_blocks() {
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some(v) = vanilla() else {
         return;
     };
-    let (assets, render, resources) = (&v.assets, &v.render, &v.motion);
+    let assets = &v.assets;
     let run = |name: &str, spectator: bool| {
-        let mut scene = World::test_scene(assets, render, 2).unwrap();
+        let mut scene = motion_scene(v, 2);
         let state = assets.registry.default_state(name).unwrap();
         for x in 19..=23 {
             for y in 10..=17 {
@@ -1415,7 +1562,7 @@ fn resident_spectator_flight_ignores_solid_and_climbable_blocks() {
                 }
             }
         }
-        let mut player = PlayerMotion::new(resources, Vec3::new(20.5, 12.0, 20.5)).unwrap();
+        let mut player = PlayerMotion::new(&v.motion, Vec3::new(20.5, 12.0, 20.5)).unwrap();
         player.spectator = spectator;
         player.flying = spectator;
         player.velocity = Vec3::new(0.4, 0.1, 0.4);
@@ -1453,7 +1600,7 @@ fn resident_spectator_flight_ignores_solid_and_climbable_blocks() {
 fn creative_and_spectator_preserve_hunger_when_switching_from_survival() {
     let mut test_level = crate::health::TestLevel::new(0);
     let level = &mut test_level.level();
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some(v) = vanilla() else {
         eprintln!("skipped hunger regression: prepared resources unavailable");
         return;
     };
@@ -1539,7 +1686,7 @@ fn creative_and_spectator_preserve_hunger_when_switching_from_survival() {
 fn player_fire_damage_queues_hurt_sound_only_for_fresh_hits() {
     let mut test_level = crate::health::TestLevel::new(0);
     let level = &mut test_level.level();
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some(v) = vanilla() else {
         eprintln!("skipped damage regression: prepared resources unavailable");
         return;
     };
@@ -1740,10 +1887,9 @@ fn player_fire_damage_queues_hurt_sound_only_for_fresh_hits() {
 #[test]
 #[ignore = "daily"]
 fn a_glide_tick_matches_vanilla_to_the_bit() {
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some(v) = vanilla() else {
         return;
     };
-    let (assets, render, resources) = (&v.assets, &v.render, &v.motion);
     // LivingEntity.updateFallFlyingMovement from (0.4, -0.3, 1.1), a climb (Mth.sin in the
     // pull-up) and a dive, worked out with 26.4.1's Mth.sin and Mth.cos, which round to the
     // nearest table entry. With 26.3's the same arithmetic gives what its JVM gave.
@@ -1768,8 +1914,8 @@ fn a_glide_tick_matches_vanilla_to_the_bit() {
         ),
     ];
     for (pitch, yaw, want) in cases {
-        let mut scene = World::test_scene(assets, render, 2).unwrap();
-        let mut player = PlayerMotion::new(resources, Vec3::new(20.5, 40.0, 20.5)).unwrap();
+        let mut scene = motion_scene(v, 2);
+        let mut player = PlayerMotion::new(&v.motion, Vec3::new(20.5, 40.0, 20.5)).unwrap();
         player.glider = true;
         player.fall_flying = true;
         player.pitch = pitch;
@@ -1789,14 +1935,13 @@ fn a_glide_tick_matches_vanilla_to_the_bit() {
 #[test]
 #[ignore = "daily"]
 fn a_glide_that_is_not_diving_keeps_the_fall_distance_at_one() {
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some(v) = vanilla() else {
         return;
     };
-    let (assets, render, resources) = (&v.assets, &v.render, &v.motion);
     // Entity.checkFallDistanceAccumulation: capped above -0.5 a tick, not below.
     for (dy, capped) in [(-0.3, true), (-0.49, true), (-0.8, false)] {
-        let mut scene = World::test_scene(assets, render, 2).unwrap();
-        let mut player = PlayerMotion::new(resources, Vec3::new(20.5, 20.0, 20.5)).unwrap();
+        let mut scene = motion_scene(v, 2);
+        let mut player = PlayerMotion::new(&v.motion, Vec3::new(20.5, 20.0, 20.5)).unwrap();
         player.glider = true;
         player.fall_flying = true;
         player.velocity = Vec3::new(0.0, dy, 0.6);
@@ -1823,7 +1968,7 @@ fn a_glide_that_is_not_diving_keeps_the_fall_distance_at_one() {
 #[ignore = "daily"]
 fn a_flying_passenger_keeps_its_fall_distance_a_flying_player_resets_it() {
     let oracle = std::env::var_os("HORIZON_FLIGHT_FALL_ORACLE");
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some(v) = vanilla() else {
         assert!(
             oracle.is_none(),
             "flight-reset oracle supplied but no prepared resources"
@@ -1851,10 +1996,10 @@ fn a_flying_passenger_keeps_its_fall_distance_a_flying_player_resets_it() {
         let bits = u64::from_str_radix(parts.next().unwrap(), 16).unwrap();
         Some((reset, f64::from_bits(bits)))
     };
-    let (assets, render, binding, resources) = (&v.assets, &v.render, &v.collision, &v.motion);
+    let (assets, binding, resources) = (&v.assets, &v.collision, &v.motion);
     // `Player.aiStep`: the flying reset is `flying && !isPassenger()`.
     for passenger in [true, false] {
-        let mut scene = World::test_scene(assets, render, 2).unwrap();
+        let mut scene = motion_scene(v, 2);
         let mut player = PlayerMotion::new(resources, Vec3::new(20.5, 20.0, 20.5)).unwrap();
         player.may_fly = true;
         player.flying = true;
@@ -1905,12 +2050,12 @@ fn a_flying_passenger_keeps_its_fall_distance_a_flying_player_resets_it() {
 #[test]
 #[ignore = "daily"]
 fn resident_water_landing_cancels_a_preset_fall() {
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some(v) = vanilla() else {
         return;
     };
-    let (assets, render, resources) = (&v.assets, &v.render, &v.motion);
+    let assets = &v.assets;
     for wet in [false, true] {
-        let mut scene = World::test_scene(assets, render, 2).unwrap();
+        let mut scene = motion_scene(v, 2);
         if wet {
             let water = assets.registry.default_state("minecraft:water").unwrap();
             for x in 19..=21 {
@@ -1919,7 +2064,7 @@ fn resident_water_landing_cancels_a_preset_fall() {
                 }
             }
         }
-        let mut player = PlayerMotion::new(resources, Vec3::new(20.5, 20.0, 20.5)).unwrap();
+        let mut player = PlayerMotion::new(&v.motion, Vec3::new(20.5, 20.0, 20.5)).unwrap();
         player.fall_distance = 30.0;
         let mut w = motion_world(v, &mut player, &mut scene);
         w.move_self(&mut MoveGate::new(), Vec3::new(0.0, -30.0, 0.0))
@@ -1940,13 +2085,12 @@ fn resident_water_landing_cancels_a_preset_fall() {
 #[test]
 #[ignore = "daily"]
 fn a_spectator_entering_water_makes_no_splash() {
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some(v) = vanilla() else {
         return;
     };
-    let (assets, render, resources) = (&v.assets, &v.render, &v.motion);
     for spectator in [false, true] {
-        let mut scene = World::test_scene(assets, render, 2).unwrap();
-        let mut player = PlayerMotion::new(resources, Vec3::new(20.5, 20.0, 20.5)).unwrap();
+        let mut scene = motion_scene(v, 2);
+        let mut player = PlayerMotion::new(&v.motion, Vec3::new(20.5, 20.0, 20.5)).unwrap();
         player.spectator = spectator;
         let mut w = motion_world(v, &mut player, &mut scene);
         horizon_world::entity_fluid_tick::EntityFluidTickWorld::water_splash(&mut w, None).unwrap();
@@ -1958,10 +2102,9 @@ fn a_spectator_entering_water_makes_no_splash() {
 #[test]
 #[ignore = "daily"]
 fn a_splash_and_wet_step_leave_the_level_draw_for_playback() {
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some((v, mut scene)) = vanilla_scene(2) else {
         return;
     };
-    let mut scene = World::test_scene(&v.assets, &v.render, 2).unwrap();
     scene.random.set_seed(42);
     let next_seed = scene.random.clone().next_long();
     let mut player = PlayerMotion::new(&v.motion, Vec3::new(20.5, 4.0, 20.5)).unwrap();
@@ -2018,13 +2161,12 @@ fn a_splash_and_wet_step_leave_the_level_draw_for_playback() {
 #[test]
 #[ignore = "daily"]
 fn a_clients_own_fall_does_not_hurt_it() {
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some(v) = vanilla() else {
         return;
     };
-    let (assets, render, resources) = (&v.assets, &v.render, &v.motion);
     for client_side in [false, true] {
-        let mut scene = World::test_scene(assets, render, 2).unwrap();
-        let mut player = PlayerMotion::new(resources, Vec3::new(20.5, 20.0, 20.5)).unwrap();
+        let mut scene = motion_scene(v, 2);
+        let mut player = PlayerMotion::new(&v.motion, Vec3::new(20.5, 20.0, 20.5)).unwrap();
         player.client_side = client_side;
         player.fall_distance = 30.0;
         let mut w = motion_world(v, &mut player, &mut scene);
@@ -2065,12 +2207,10 @@ fn a_clients_own_fall_does_not_hurt_it() {
 #[test]
 #[ignore = "daily"]
 fn a_wind_charge_burst_at_jump_touchdown_spares_the_landing() {
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some((v, mut scene)) = vanilla_scene(2) else {
         return;
     };
-    let (assets, render, resources) = (&v.assets, &v.render, &v.motion);
-    let mut scene = World::test_scene(assets, render, 2).unwrap();
-    let mut player = PlayerMotion::new(resources, Vec3::new(20.5, 4.0, 20.5)).unwrap();
+    let mut player = PlayerMotion::new(&v.motion, Vec3::new(20.5, 4.0, 20.5)).unwrap();
     player.velocity = Vec3::new(0.0, -1.0, 0.0);
     player.fall_distance = 6.5;
     player
@@ -2090,13 +2230,12 @@ fn a_wind_charge_burst_at_jump_touchdown_spares_the_landing() {
 #[test]
 #[ignore = "daily"]
 fn slow_falling_clears_the_fall_distance_so_landing_does_not_hurt() {
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some(v) = vanilla() else {
         return;
     };
-    let (assets, render, resources) = (&v.assets, &v.render, &v.motion);
     for slow_falling in [false, true] {
-        let mut scene = World::test_scene(assets, render, 2).unwrap();
-        let mut player = PlayerMotion::new(resources, Vec3::new(20.5, 9.0, 20.5)).unwrap();
+        let mut scene = motion_scene(v, 2);
+        let mut player = PlayerMotion::new(&v.motion, Vec3::new(20.5, 9.0, 20.5)).unwrap();
         player.fall_distance = 30.0;
         player.status.slow_falling = slow_falling;
         let mut w = motion_world(v, &mut player, &mut scene);
@@ -2118,12 +2257,10 @@ fn slow_falling_clears_the_fall_distance_so_landing_does_not_hurt() {
 #[test]
 #[ignore = "daily"]
 fn a_server_copy_of_a_riptide_spin_counts_down_and_stands_again() {
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some((v, mut scene)) = vanilla_scene(2) else {
         return;
     };
-    let (assets, render, resources) = (&v.assets, &v.render, &v.motion);
-    let mut scene = World::test_scene(assets, render, 2).unwrap();
-    let mut player = PlayerMotion::new(resources, Vec3::new(20.5, 10.0, 20.5)).unwrap();
+    let mut player = PlayerMotion::new(&v.motion, Vec3::new(20.5, 10.0, 20.5)).unwrap();
     player.auto_spin_attack_ticks = 2;
     player.auto_spin_attack_dmg = 8.0;
     let mut w = motion_world(v, &mut player, &mut scene);
@@ -2147,12 +2284,10 @@ fn a_server_copy_of_a_riptide_spin_counts_down_and_stands_again() {
 #[test]
 #[ignore = "daily"]
 fn a_held_pose_survives_update_player_pose() {
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some((v, mut scene)) = vanilla_scene(2) else {
         return;
     };
-    let (assets, render, resources) = (&v.assets, &v.render, &v.motion);
-    let mut scene = World::test_scene(assets, render, 2).unwrap();
-    let mut player = PlayerMotion::new(resources, Vec3::new(20.5, 10.0, 20.5)).unwrap();
+    let mut player = PlayerMotion::new(&v.motion, Vec3::new(20.5, 10.0, 20.5)).unwrap();
     let mut w = motion_world(v, &mut player, &mut scene);
     w.player
         .set_held_pose(crate::pose::Pose::Swimming, true)
@@ -2179,12 +2314,10 @@ fn a_held_pose_survives_update_player_pose() {
 #[test]
 #[ignore = "daily"]
 fn a_server_copy_takes_its_new_scale_box_the_next_tick() {
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some((v, mut scene)) = vanilla_scene(2) else {
         return;
     };
-    let (assets, render, resources) = (&v.assets, &v.render, &v.motion);
-    let mut scene = World::test_scene(assets, render, 2).unwrap();
-    let mut player = PlayerMotion::new(resources, Vec3::new(20.5, 10.0, 20.5)).unwrap();
+    let mut player = PlayerMotion::new(&v.motion, Vec3::new(20.5, 10.0, 20.5)).unwrap();
     let mut w = motion_world(v, &mut player, &mut scene);
     w.server_player_pose_tick().unwrap();
     assert_eq!(w.player.dimensions.width, 0.6);
@@ -2216,11 +2349,10 @@ fn a_server_copy_takes_its_new_scale_box_the_next_tick() {
 #[test]
 #[ignore = "daily"]
 fn a_size_answer_does_not_decide_whether_a_pose_fits() {
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some((v, mut scene)) = vanilla_scene(2) else {
         return;
     };
-    let (assets, render, resources) = (&v.assets, &v.render, &v.motion);
-    let mut scene = World::test_scene(assets, render, 2).unwrap();
+    let assets = &v.assets;
     // A wall whose east face is at x = 20, beside a player standing on the floor (top y = 4)
     // with his feet at x = 20.5: his vanilla box (0.6 wide) clears it by 0.2.
     let stone = assets.registry.default_state("minecraft:stone").unwrap();
@@ -2229,7 +2361,7 @@ fn a_size_answer_does_not_decide_whether_a_pose_fits() {
             scene.set(19, y, z, stone).unwrap();
         }
     }
-    let mut player = PlayerMotion::new(resources, Vec3::new(20.5, 4.0, 20.5)).unwrap();
+    let mut player = PlayerMotion::new(&v.motion, Vec3::new(20.5, 4.0, 20.5)).unwrap();
     // A listener asked for standing at scale 1 answered 1.8 wide, 0.6 high, eyes at 0.3:
     // that box reaches x = 19.6, into the wall.
     player.size_answer = Some(crate::pose::SizeAnswer {
@@ -2252,12 +2384,10 @@ fn a_size_answer_does_not_decide_whether_a_pose_fits() {
 #[test]
 #[ignore = "daily"]
 fn a_passenger_stops_swimming_and_stands() {
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some((v, mut scene)) = vanilla_scene(2) else {
         return;
     };
-    let (assets, render, resources) = (&v.assets, &v.render, &v.motion);
-    let mut scene = World::test_scene(assets, render, 2).unwrap();
-    let mut player = PlayerMotion::new(resources, Vec3::new(20.5, 10.0, 20.5)).unwrap();
+    let mut player = PlayerMotion::new(&v.motion, Vec3::new(20.5, 10.0, 20.5)).unwrap();
     player.sprinting = true;
     player.swimming = true;
     player.set_pose(crate::pose::Pose::Swimming).unwrap();
@@ -2273,14 +2403,12 @@ fn a_passenger_stops_swimming_and_stands() {
 #[test]
 #[ignore = "daily"]
 fn a_swimming_passenger_sits_up_even_when_standing_does_not_fit() {
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some((v, mut scene)) = vanilla_scene(2) else {
         return;
     };
-    let (assets, render, resources) = (&v.assets, &v.render, &v.motion);
-    let mut scene = World::test_scene(assets, render, 2).unwrap();
     // Feet inside the floor block, as on a cushion seat (y - 0.35): away
     // from the pyramid the scene's floor tops out at y = 4.
-    let mut player = PlayerMotion::new(resources, Vec3::new(20.5, 3.65, 20.5)).unwrap();
+    let mut player = PlayerMotion::new(&v.motion, Vec3::new(20.5, 3.65, 20.5)).unwrap();
     player.swimming = true;
     // A real cushion rider is a passenger: the guest turn sets this from
     // its vehicle and `begin_passenger_tick` sets it for the local rider.
@@ -2299,11 +2427,10 @@ fn a_swimming_passenger_sits_up_even_when_standing_does_not_fit() {
 #[test]
 #[ignore = "daily"]
 fn a_passenger_takes_the_desired_pose_even_when_only_crouching_fits() {
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some((v, mut scene)) = vanilla_scene(2) else {
         return;
     };
-    let (assets, render, resources) = (&v.assets, &v.render, &v.motion);
-    let mut scene = World::test_scene(assets, render, 2).unwrap();
+    let assets = &v.assets;
     let slab = assets
         .registry
         .id_by_properties(
@@ -2312,7 +2439,7 @@ fn a_passenger_takes_the_desired_pose_even_when_only_crouching_fits() {
         )
         .unwrap();
     scene.set(20, 5, 20, slab).unwrap();
-    let mut player = PlayerMotion::new(resources, Vec3::new(20.5, 4.0, 20.5)).unwrap();
+    let mut player = PlayerMotion::new(&v.motion, Vec3::new(20.5, 4.0, 20.5)).unwrap();
     let mut w = motion_world(v, &mut player, &mut scene);
     assert!(!w.can_fit_pose(crate::pose::Pose::Standing).unwrap());
     assert!(w.can_fit_pose(crate::pose::Pose::Crouching).unwrap());
@@ -2324,7 +2451,7 @@ fn a_passenger_takes_the_desired_pose_even_when_only_crouching_fits() {
 #[test]
 #[ignore = "daily"]
 fn a_copied_player_moves_on_its_own() {
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some(v) = vanilla() else {
         return;
     };
     let resources = &v.motion;
@@ -2362,16 +2489,15 @@ fn a_riding_guest_keeps_no_swim_in_the_fluid_phase() {
     // swim's eye is the one at the waterline. Nothing here needs assets.
     assert_eq!(crate::pose::Pose::Swimming.dimensions(1.0).eye_height, 0.4);
     assert_eq!(crate::pose::Pose::Standing.dimensions(1.0).eye_height, 1.62);
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some((v, mut scene)) = vanilla_scene(3) else {
         return;
     };
-    let (assets, render, resources) = (&v.assets, &v.render, &v.motion);
-    let mut scene = World::test_scene(assets, render, 3).unwrap();
+    let assets = &v.assets;
     let water = assets.registry.default_state("minecraft:water").unwrap();
     for y in 4..=6 {
         scene.set(20, y, 20, water).unwrap();
     }
-    let mut player = PlayerMotion::new(resources, Vec3::new(20.5, 4.0, 20.5)).unwrap();
+    let mut player = PlayerMotion::new(&v.motion, Vec3::new(20.5, 4.0, 20.5)).unwrap();
     let mut w = motion_world(v, &mut player, &mut scene);
     // `fluid_base_tick` samples `was_eye_in_water` before it updates the
     // fluids (`motion/fluids.rs:222`), so a fresh body needs one tick
@@ -2396,14 +2522,12 @@ fn a_riding_guest_keeps_no_swim_in_the_fluid_phase() {
 #[test]
 #[ignore = "daily"]
 fn a_riptide_spin_lies_flat_and_ends_on_the_first_entity_it_touches() {
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some((v, mut scene)) = vanilla_scene(2) else {
         return;
     };
-    let (assets, render, resources) = (&v.assets, &v.render, &v.motion);
-    let mut scene = World::test_scene(assets, render, 2).unwrap();
     let ahead = Aabb::new(Vec3::new(20.2, 9.0, 21.5), Vec3::new(20.8, 11.0, 22.1));
     for target in [None, Some(ahead)] {
-        let mut player = PlayerMotion::new(resources, Vec3::new(20.5, 10.0, 20.5)).unwrap();
+        let mut player = PlayerMotion::new(&v.motion, Vec3::new(20.5, 10.0, 20.5)).unwrap();
         player.auto_spin_attack_ticks = 20;
         player.auto_spin_attack_dmg = 8.0;
         player.velocity = Vec3::new(0.0, 0.0, 1.0);
@@ -2427,12 +2551,10 @@ fn a_riptide_spin_lies_flat_and_ends_on_the_first_entity_it_touches() {
 #[test]
 #[ignore = "daily"]
 fn a_landing_glide_lasts_a_tick_so_a_jump_keeps_its_speed() {
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some((v, mut scene)) = vanilla_scene(2) else {
         return;
     };
-    let (assets, render, resources) = (&v.assets, &v.render, &v.motion);
-    let mut scene = World::test_scene(assets, render, 2).unwrap();
-    let mut player = PlayerMotion::new(resources, Vec3::new(20.5, 4.2, 20.5)).unwrap();
+    let mut player = PlayerMotion::new(&v.motion, Vec3::new(20.5, 4.2, 20.5)).unwrap();
     let mut w = motion_world(v, &mut player, &mut scene);
     w.move_self(&mut MoveGate::new(), Vec3::new(0.0, -1.0, 0.0))
         .unwrap();
@@ -2464,12 +2586,10 @@ fn a_landing_glide_lasts_a_tick_so_a_jump_keeps_its_speed() {
 #[test]
 #[ignore = "daily"]
 fn a_server_client_glides_until_the_servers_flag_clears() {
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some((v, mut scene)) = vanilla_scene(2) else {
         return;
     };
-    let (assets, render, resources) = (&v.assets, &v.render, &v.motion);
-    let mut scene = World::test_scene(assets, render, 2).unwrap();
-    let mut player = PlayerMotion::new(resources, Vec3::new(20.5, 4.2, 20.5)).unwrap();
+    let mut player = PlayerMotion::new(&v.motion, Vec3::new(20.5, 4.2, 20.5)).unwrap();
     let mut w = motion_world(v, &mut player, &mut scene);
     w.move_self(&mut MoveGate::new(), Vec3::new(0.0, -1.0, 0.0))
         .unwrap();
@@ -2512,12 +2632,12 @@ fn a_server_client_glides_until_the_servers_flag_clears() {
 #[test]
 #[ignore = "daily"]
 fn resident_water_and_lava_are_not_treated_as_air() {
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some(v) = vanilla() else {
         eprintln!("skipping resident water/lava test: prepared resources unavailable");
         return;
     };
-    let (assets, render, resources) = (&v.assets, &v.render, &v.motion);
-    let mut scene = World::test_scene(assets, render, 3).unwrap();
+    let (assets, resources) = (&v.assets, &v.motion);
+    let mut scene = motion_scene(v, 3);
     let mut player = PlayerMotion::new(resources, Vec3::new(20.5, 4.0, 20.5)).unwrap();
     let water = assets.registry.default_state("minecraft:water").unwrap();
     for x in 19..=21 {
@@ -2758,16 +2878,15 @@ fn resident_water_and_lava_are_not_treated_as_air() {
 #[test]
 #[ignore = "daily"]
 fn resident_swimming_uses_previous_eyes_and_requires_water_at_the_feet() {
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some((v, mut scene)) = vanilla_scene(3) else {
         return;
     };
-    let (assets, render, resources) = (&v.assets, &v.render, &v.motion);
-    let mut scene = World::test_scene(assets, render, 3).unwrap();
+    let assets = &v.assets;
     let water = assets.registry.default_state("minecraft:water").unwrap();
     for y in 4..=6 {
         scene.set(20, y, 20, water).unwrap();
     }
-    let mut player = PlayerMotion::new(resources, Vec3::new(20.5, 4.0, 20.5)).unwrap();
+    let mut player = PlayerMotion::new(&v.motion, Vec3::new(20.5, 4.0, 20.5)).unwrap();
     let mut w = motion_world(v, &mut player, &mut scene);
     w.player.local_crouching = true;
     let sprint = crate::sprint::Keys {
@@ -2821,15 +2940,15 @@ fn resident_swimming_uses_previous_eyes_and_requires_water_at_the_feet() {
 #[test]
 #[ignore = "daily"]
 fn resident_fire_precedes_first_tick_lava_and_water_extinguishing() {
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some(v) = vanilla() else {
         return;
     };
-    let (assets, render, resources) = (&v.assets, &v.render, &v.motion);
+    let assets = &v.assets;
     for name in ["minecraft:lava", "minecraft:water"] {
-        let mut scene = World::test_scene(assets, render, 3).unwrap();
+        let mut scene = motion_scene(v, 3);
         let fluid = assets.registry.default_state(name).unwrap();
         scene.set(20, 4, 20, fluid).unwrap();
-        let mut player = PlayerMotion::new(resources, Vec3::new(20.5, 4.0, 20.5)).unwrap();
+        let mut player = PlayerMotion::new(&v.motion, Vec3::new(20.5, 4.0, 20.5)).unwrap();
         player.fire_ticks = 160;
         player.fall_distance = 8.0;
         let mut w = motion_world(v, &mut player, &mut scene);
@@ -2863,15 +2982,14 @@ fn resident_fire_precedes_first_tick_lava_and_water_extinguishing() {
 #[test]
 #[ignore = "daily"]
 fn resident_bubble_columns_and_nautilus_preserve_their_air_rules() {
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some((v, mut scene)) = vanilla_scene(3) else {
         return;
     };
-    let (assets, render, resources) = (&v.assets, &v.render, &v.motion);
-    let mut scene = World::test_scene(assets, render, 3).unwrap();
+    let assets = &v.assets;
     let water = assets.registry.default_state("minecraft:water").unwrap();
     scene.set(20, 4, 20, water).unwrap();
     scene.set(20, 5, 20, water).unwrap();
-    let mut player = PlayerMotion::new(resources, Vec3::new(20.5, 4.0, 20.5)).unwrap();
+    let mut player = PlayerMotion::new(&v.motion, Vec3::new(20.5, 4.0, 20.5)).unwrap();
     let mut w = motion_world(v, &mut player, &mut scene);
     for (extra_effect, expected_air) in [
         (None, -19),
@@ -2931,12 +3049,12 @@ fn resident_bubble_columns_and_nautilus_preserve_their_air_rules() {
 #[test]
 #[ignore = "daily"]
 fn resident_mixed_fluids_use_lava_height_for_ground_jumps() {
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some(v) = vanilla() else {
         return;
     };
-    let (assets, render, resources) = (&v.assets, &v.render, &v.motion);
+    let assets = &v.assets;
     for (water_level, lava_level, ground_jump) in [(0, 6, true), (6, 0, false)] {
-        let mut scene = World::test_scene(assets, render, 3).unwrap();
+        let mut scene = motion_scene(v, 3);
         for (name, level, x) in [
             ("minecraft:water", water_level, 20),
             ("minecraft:lava", lava_level, 21),
@@ -2951,7 +3069,7 @@ fn resident_mixed_fluids_use_lava_height_for_ground_jumps() {
                 .set(x, 4, 20, assets.registry.id(&state).unwrap())
                 .unwrap();
         }
-        let mut player = PlayerMotion::new(resources, Vec3::new(21.0, 4.0, 20.5)).unwrap();
+        let mut player = PlayerMotion::new(&v.motion, Vec3::new(21.0, 4.0, 20.5)).unwrap();
         player.ground.on_ground = true;
         let mut w = motion_world(v, &mut player, &mut scene);
         w.fluid_base_tick().unwrap();
@@ -2974,12 +3092,12 @@ fn resident_mixed_fluids_use_lava_height_for_ground_jumps() {
 #[test]
 #[ignore = "daily"]
 fn resident_fluid_heights_are_measured_from_the_feet() {
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some(v) = vanilla() else {
         eprintln!("Prepared resources unavailable; the player fluid heights did not run");
         return;
     };
-    let (assets, render, resources) = (&v.assets, &v.render, &v.motion);
-    let mut scene = World::test_scene(assets, render, 3).unwrap();
+    let assets = &v.assets;
+    let mut scene = motion_scene(v, 3);
     for (name, x) in [("minecraft:lava", 20), ("minecraft:water", 21)] {
         let source = assets.registry.default_state(name).unwrap();
         for y in 4..=5 {
@@ -2995,7 +3113,7 @@ fn resident_fluid_heights_are_measured_from_the_feet() {
         (21.0, depth, depth),
         (25.5, 0.0, 0.0),
     ] {
-        let mut player = PlayerMotion::new(resources, Vec3::new(x, 4.0, 20.5)).unwrap();
+        let mut player = PlayerMotion::new(&v.motion, Vec3::new(x, 4.0, 20.5)).unwrap();
         player.ground.on_ground = true;
         let mut w = motion_world(v, &mut player, &mut scene);
         w.fluid_base_tick().unwrap();
@@ -3012,11 +3130,9 @@ fn resident_fluid_heights_are_measured_from_the_feet() {
 #[test]
 #[ignore = "daily"]
 fn footsteps_follow_the_walked_distance_not_the_tick() {
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some((v, mut scene)) = vanilla_scene(3) else {
         return;
     };
-    let (assets, render) = (&v.assets, &v.render);
-    let mut scene = World::test_scene(assets, render, 3).unwrap();
     let resources = &v.motion;
     let mut player = PlayerMotion::new(resources, Vec3::new(20.5, 4.0, 20.5)).unwrap();
     let mut steps = |player: &mut PlayerMotion, keys: crate::sprint::Keys, ticks: usize| {
@@ -3055,10 +3171,10 @@ fn footsteps_follow_the_walked_distance_not_the_tick() {
 #[test]
 #[ignore = "daily"]
 fn a_sprint_survives_the_sprint_key_coming_up_while_swimming() {
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some(v) = vanilla() else {
         return;
     };
-    let (assets, render, resources) = (&v.assets, &v.render, &v.motion);
+    let assets = &v.assets;
     let water = assets.registry.default_state("minecraft:water").unwrap();
     let forward = crate::sprint::Keys {
         forward: true,
@@ -3072,7 +3188,7 @@ fn a_sprint_survives_the_sprint_key_coming_up_while_swimming() {
     // once the sprint has started: the speed must not change.
     let mut swims = Vec::new();
     for release in [false, true] {
-        let mut scene = World::test_scene(assets, render, 3).unwrap();
+        let mut scene = motion_scene(v, 3);
         for x in 19..=21 {
             for y in 4..=8 {
                 for z in 19..=31 {
@@ -3080,7 +3196,7 @@ fn a_sprint_survives_the_sprint_key_coming_up_while_swimming() {
                 }
             }
         }
-        let mut player = PlayerMotion::new(resources, Vec3::new(20.5, 4.0, 20.5)).unwrap();
+        let mut player = PlayerMotion::new(&v.motion, Vec3::new(20.5, 4.0, 20.5)).unwrap();
         let mut w = motion_world(v, &mut player, &mut scene);
         let mut speed = Vec::new();
         for tick in 0..12 {
@@ -3113,12 +3229,10 @@ fn a_sprint_survives_the_sprint_key_coming_up_while_swimming() {
 #[test]
 #[ignore = "daily"]
 fn a_sprint_jump_keeps_its_impulse_when_the_sprint_key_comes_up() {
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some((v, mut scene)) = vanilla_scene(3) else {
         return;
     };
-    let (assets, render, resources) = (&v.assets, &v.render, &v.motion);
-    let mut scene = World::test_scene(assets, render, 3).unwrap();
-    let mut player = PlayerMotion::new(resources, Vec3::new(20.5, 4.0, 20.5)).unwrap();
+    let mut player = PlayerMotion::new(&v.motion, Vec3::new(20.5, 4.0, 20.5)).unwrap();
     let mut w = motion_world(v, &mut player, &mut scene);
     let forward = crate::sprint::Keys {
         forward: true,
@@ -3158,12 +3272,10 @@ fn a_sprint_jump_keeps_its_impulse_when_the_sprint_key_comes_up() {
 #[test]
 #[ignore = "daily"]
 fn an_item_in_use_stops_a_sprint_from_starting_unless_it_allows_sprinting() {
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some((v, mut scene)) = vanilla_scene(3) else {
         return;
     };
-    let (assets, render, resources) = (&v.assets, &v.render, &v.motion);
-    let mut scene = World::test_scene(assets, render, 3).unwrap();
-    let mut player = PlayerMotion::new(resources, Vec3::new(20.5, 4.0, 20.5)).unwrap();
+    let mut player = PlayerMotion::new(&v.motion, Vec3::new(20.5, 4.0, 20.5)).unwrap();
     let mut w = motion_world(v, &mut player, &mut scene);
     let forward = crate::sprint::Keys {
         forward: true,
@@ -3197,12 +3309,10 @@ fn an_item_in_use_stops_a_sprint_from_starting_unless_it_allows_sprinting() {
 #[test]
 #[ignore = "daily"]
 fn blindness_stops_a_sprint_and_keeps_one_from_starting() {
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some((v, mut scene)) = vanilla_scene(3) else {
         return;
     };
-    let (assets, render, resources) = (&v.assets, &v.render, &v.motion);
-    let mut scene = World::test_scene(assets, render, 3).unwrap();
-    let mut player = PlayerMotion::new(resources, Vec3::new(20.5, 4.0, 20.5)).unwrap();
+    let mut player = PlayerMotion::new(&v.motion, Vec3::new(20.5, 4.0, 20.5)).unwrap();
     let mut w = motion_world(v, &mut player, &mut scene);
     let sprint_key = crate::sprint::Keys {
         forward: true,
@@ -3229,14 +3339,13 @@ fn blindness_stops_a_sprint_and_keeps_one_from_starting() {
 #[test]
 #[ignore = "daily"]
 fn server_forced_flight_survives_without_permission_to_toggle_it() {
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some(v) = vanilla() else {
         eprintln!("skipped forced flight: prepared resources unavailable");
         return;
     };
-    let (assets, render, resources) = (&v.assets, &v.render, &v.motion);
-    let mut scene = World::test_scene(assets, render, 3).unwrap();
+    let mut scene = motion_scene(v, 3);
     let start = Vec3::new(20.5, 20.0, 20.5);
-    let mut player = PlayerMotion::new(resources, start).unwrap();
+    let mut player = PlayerMotion::new(&v.motion, start).unwrap();
     player.may_fly = false;
     player.flying = true;
     player.flying_speed = 0.0;
@@ -3274,12 +3383,10 @@ fn server_forced_flight_survives_without_permission_to_toggle_it() {
 #[test]
 #[ignore = "daily"]
 fn the_flight_speed_follows_the_sprint_state_not_the_sprint_key() {
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some((v, mut scene)) = vanilla_scene(3) else {
         return;
     };
-    let (assets, render, resources) = (&v.assets, &v.render, &v.motion);
-    let mut scene = World::test_scene(assets, render, 3).unwrap();
-    let mut player = PlayerMotion::new(resources, Vec3::new(20.5, 10.0, 20.5)).unwrap();
+    let mut player = PlayerMotion::new(&v.motion, Vec3::new(20.5, 10.0, 20.5)).unwrap();
     let mut w = motion_world(v, &mut player, &mut scene);
     w.player.may_fly = true;
     w.player.flying = true;
@@ -3322,12 +3429,10 @@ fn the_flight_speed_follows_the_sprint_state_not_the_sprint_key() {
 #[test]
 #[ignore = "daily"]
 fn a_glider_wears_on_the_twentieth_glide_tick() {
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some((v, mut scene)) = vanilla_scene(2) else {
         return;
     };
-    let (assets, render, resources) = (&v.assets, &v.render, &v.motion);
-    let mut scene = World::test_scene(assets, render, 2).unwrap();
-    let mut player = PlayerMotion::new(resources, Vec3::new(20.5, 100.0, 20.5)).unwrap();
+    let mut player = PlayerMotion::new(&v.motion, Vec3::new(20.5, 100.0, 20.5)).unwrap();
     player.glider = true;
     player.fall_flying = true;
     let mut w = motion_world(v, &mut player, &mut scene);
@@ -3348,17 +3453,16 @@ fn a_glider_wears_on_the_twentieth_glide_tick() {
 #[test]
 #[ignore = "daily"]
 fn a_player_over_an_unloaded_chunk_falls_under_gravity() {
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some(v) = vanilla() else {
         return;
     };
-    let (assets, render, resources) = (&v.assets, &v.render, &v.motion);
     let want = -0.0784000015258789;
     for client_side in [true, false] {
-        let mut scene = World::test_scene(assets, render, 2).unwrap();
+        let mut scene = motion_scene(v, 2);
         // Far outside the test scene's chunks.
         let at = Vec3::new(10_000.5, 20.0, 10_000.5);
         assert!(!scene.chunks.contains_key(&(10_000 >> 4, 10_000 >> 4)));
-        let mut player = PlayerMotion::new(resources, at).unwrap();
+        let mut player = PlayerMotion::new(&v.motion, at).unwrap();
         player.client_side = client_side;
         motion_world(v, &mut player, &mut scene)
             .controlled_simulation_tick(Default::default())
@@ -3373,10 +3477,9 @@ fn a_player_over_an_unloaded_chunk_falls_under_gravity() {
 #[test]
 #[ignore = "daily"]
 fn a_flying_client_does_not_stop_sliding_down_a_ladder_by_sneaking() {
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some(v) = vanilla() else {
         return;
     };
-    let (assets, render, resources) = (&v.assets, &v.render, &v.motion);
     // (client_side, flying, sneaking, suppressing)
     for (client_side, flying, sneaking, want) in [
         (true, false, true, true),
@@ -3387,8 +3490,8 @@ fn a_flying_client_does_not_stop_sliding_down_a_ladder_by_sneaking() {
         (false, true, true, true),
         (false, true, false, false),
     ] {
-        let mut scene = World::test_scene(assets, render, 2).unwrap();
-        let mut player = PlayerMotion::new(resources, Vec3::new(0.5, 64.0, 0.5)).unwrap();
+        let mut scene = motion_scene(v, 2);
+        let mut player = PlayerMotion::new(&v.motion, Vec3::new(0.5, 64.0, 0.5)).unwrap();
         player.client_side = client_side;
         player.flying = flying;
         player.shift_key_down = sneaking;
@@ -3408,16 +3511,15 @@ fn a_flying_client_does_not_stop_sliding_down_a_ladder_by_sneaking() {
 #[test]
 #[ignore = "daily"]
 fn a_flying_or_gliding_player_is_not_slowed_by_soul_sand() {
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some((v, mut scene)) = vanilla_scene(2) else {
         return;
     };
-    let (assets, render, resources) = (&v.assets, &v.render, &v.motion);
-    let mut scene = World::test_scene(assets, render, 2).unwrap();
+    let assets = &v.assets;
     // How much of a 0.1 step east the move leaves in the velocity.
     let mut kept = |floor: &str, y: f64, flying: bool, gliding: bool| {
         let state = assets.registry.default_state(floor).unwrap();
         scene.set(20, -61, 20, state).unwrap();
-        let mut player = PlayerMotion::new(resources, Vec3::new(20.5, y, 20.5)).unwrap();
+        let mut player = PlayerMotion::new(&v.motion, Vec3::new(20.5, y, 20.5)).unwrap();
         (player.may_fly, player.flying) = (flying, flying);
         (player.glider, player.fall_flying) = (gliding, gliding);
         player.velocity = Vec3::new(0.1, 0.0, 0.0);
@@ -3437,12 +3539,12 @@ fn a_flying_or_gliding_player_is_not_slowed_by_soul_sand() {
 #[test]
 #[ignore = "daily"]
 fn stationary_replayed_tick_fast_path_matches_full_local_tick() {
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some(v) = vanilla() else {
         return;
     };
-    let (assets, render, resources) = (&v.assets, &v.render, &v.motion);
+    let assets = &v.assets;
     let build_scene = || {
-        let mut s = World::test_scene(assets, render, 2).unwrap();
+        let mut s = motion_scene(v, 2);
         let stone = assets.registry.default_state("minecraft:stone").unwrap();
         for x in 19..=21 {
             for z in 19..=21 {
@@ -3452,7 +3554,7 @@ fn stationary_replayed_tick_fast_path_matches_full_local_tick() {
         s
     };
     let mut scene = build_scene();
-    let mut seed = PlayerMotion::new(resources, Vec3::new(20.5, 64.0, 20.5)).unwrap();
+    let mut seed = PlayerMotion::new(&v.motion, Vec3::new(20.5, 64.0, 20.5)).unwrap();
     seed.client_side = true;
     for _ in 0..2 {
         motion_world(v, &mut seed, &mut scene)
@@ -3567,12 +3669,12 @@ fn stationary_replayed_tick_fast_path_matches_full_local_tick() {
 #[test]
 #[ignore = "daily"]
 fn stationary_server_travel_fast_path_matches_full_and_respects_bounciness() {
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some(v) = vanilla() else {
         return;
     };
-    let (assets, render, resources) = (&v.assets, &v.render, &v.motion);
+    let assets = &v.assets;
     let build_scene = || {
-        let mut s = World::test_scene(assets, render, 2).unwrap();
+        let mut s = motion_scene(v, 2);
         let stone = assets.registry.default_state("minecraft:stone").unwrap();
         for x in 19..=21 {
             for z in 19..=21 {
@@ -3582,7 +3684,7 @@ fn stationary_server_travel_fast_path_matches_full_and_respects_bounciness() {
         s
     };
     let mut scene = build_scene();
-    let mut seed = PlayerMotion::new(resources, Vec3::new(20.5, 64.0, 20.5)).unwrap();
+    let mut seed = PlayerMotion::new(&v.motion, Vec3::new(20.5, 64.0, 20.5)).unwrap();
     for _ in 0..2 {
         motion_world(v, &mut seed, &mut scene)
             .local_tick(crate::sprint::Keys::default(), false, |world, _, _| {
@@ -3673,12 +3775,11 @@ fn stationary_server_travel_fast_path_matches_full_and_respects_bounciness() {
 #[test]
 #[ignore = "daily"]
 fn dry_air_fluid_base_tick_fast_path_matches_full() {
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some((v, mut scene)) = vanilla_scene(2) else {
         return;
     };
-    let (assets, render, resources) = (&v.assets, &v.render, &v.motion);
-    let mut scene = World::test_scene(assets, render, 2).unwrap();
-    let mut seed = PlayerMotion::new(resources, Vec3::new(20.5, 64.0, 20.5)).unwrap();
+    let assets = &v.assets;
+    let mut seed = PlayerMotion::new(&v.motion, Vec3::new(20.5, 64.0, 20.5)).unwrap();
     let mut full = seed.clone();
     // First tick still runs full path because `fluids.first_tick` is true.
     let mut w_seed = motion_world(v, &mut seed, &mut scene);
@@ -3747,14 +3848,13 @@ fn native_living_jump_forwards_jump_velocity() {
 #[test]
 #[ignore = "daily"]
 fn move_player_displacement_error_rolls_back_player_and_queued_landing_writes() {
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some((v, mut scene)) = vanilla_scene(1) else {
         return;
     };
-    let (assets, render, resources) = (&v.assets, &v.render, &v.motion);
-    let mut scene = World::test_scene(assets, render, 1).unwrap();
+    let assets = &v.assets;
     let stone = assets.registry.default_state("minecraft:stone").unwrap();
     scene.set(10, 63, 10, stone).unwrap();
-    let mut player = PlayerMotion::new(resources, Vec3::new(10.5, 65.0, 10.5)).unwrap();
+    let mut player = PlayerMotion::new(&v.motion, Vec3::new(10.5, 65.0, 10.5)).unwrap();
     player.velocity = Vec3::new(0.0, -0.5, 0.0);
     player.fall_distance = 4.0;
     let before = player.clone();
@@ -3804,17 +3904,16 @@ fn move_player_displacement_error_rolls_back_player_and_queued_landing_writes() 
 #[test]
 #[ignore = "daily"]
 fn predict_player_displacement_off_platform_clears_ground_and_supporting_block() {
-    let Some(v) = crate::test_fixtures::vanilla() else {
+    let Some((v, mut scene)) = vanilla_scene(1) else {
         return;
     };
-    let (assets, render, resources) = (&v.assets, &v.render, &v.motion);
-    let mut scene = World::test_scene(assets, render, 1).unwrap();
+    let assets = &v.assets;
     let stone = assets.registry.default_state("minecraft:stone").unwrap();
     let platform = BlockPos::new(10, 63, 10);
     scene
         .set(platform.x, platform.y, platform.z, stone)
         .unwrap();
-    let mut player = PlayerMotion::new(resources, Vec3::new(10.5, 64.0, 10.5)).unwrap();
+    let mut player = PlayerMotion::new(&v.motion, Vec3::new(10.5, 64.0, 10.5)).unwrap();
     player.client_side = true;
     player.ground.on_ground = true;
     player.ground.supporting_block = Some(platform);

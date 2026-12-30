@@ -109,20 +109,20 @@ PatchedDataComponentMap.asPatch	skip:java		generic component map; Horizon sets t
 PatchedDataComponentMap.copy	skip:java		generic component map; Horizon sets typed StackData fields and ItemStack::tidy drops default-equal data
 PatchedDataComponentMap.equals	skip:java		generic component map; Horizon sets typed StackData fields and ItemStack::tidy drops default-equal data
 TypedDataComponent.encodeValue	port	crates/horizon-protocol/src/item/hash.rs::Component::code	the component's own codec form, hashed; one arm per component kind, with the kinds that have no persistent codec (map_post_processing, creative_slot_lock) as the None
-AttributeModifiersPredicate.matches	missing		`advancements.rs::item` reads `items`, `count`, the `potion_contents` and `damage` components and the `enchantments` and `damage` predicates; a `minecraft:attribute_modifiers` predicate is ignored, so the criterion matches too broadly; no shipped data uses one — only minecraft:enchantments, map_id and jukebox_playable appear as item predicates in the 1866 advancements and the 1447 loot tables
-AttributeModifiersPredicate.EntryPredicate.test	missing		same as `matches`: no entry of an `attribute_modifiers` predicate is tested; no shipped data uses one — only minecraft:enchantments, map_id and jukebox_playable appear as item predicates in the 1866 advancements and the 1447 loot tables
-BundlePredicate.matches	missing		ignored by `advancements.rs::item`, so a bundle contents criterion matches any bundle; no shipped data uses one — only minecraft:enchantments, map_id and jukebox_playable appear as item predicates in the 1866 advancements and the 1447 loot tables
-ContainerPredicate.matches	missing		ignored by `advancements.rs::item`, so a container contents criterion matches too broadly; no shipped data uses one — only minecraft:enchantments, map_id and jukebox_playable appear as item predicates in the 1866 advancements and the 1447 loot tables
-net/minecraft/core/component/predicates/DamagePredicate#matches	inline	crates/horizon-client/src/advancements.rs::item	gap: minor: only the damage range; the durability range (max damage minus damage) is not checked
+AttributeModifiersPredicate.matches	port	crates/horizon-world/src/item_predicate.rs::eval_sub_predicate	the commands, loot filters and `advancements.rs::item` test it
+AttributeModifiersPredicate.EntryPredicate.test	port	crates/horizon-world/src/item_predicate.rs::matches_attribute_entry_predicate	the commands, loot filters and `advancements.rs::item` test it
+BundlePredicate.matches	port	crates/horizon-world/src/item_predicate.rs::eval_sub_predicate	the commands, loot filters and `advancements.rs::item` test it
+ContainerPredicate.matches	port	crates/horizon-world/src/item_predicate.rs::eval_sub_predicate	the commands, loot filters and `advancements.rs::item` test it
+net/minecraft/core/component/predicates/DamagePredicate#matches	port	crates/horizon-world/src/item_predicate.rs::eval_sub_predicate	the commands, loot filters and advancements check damage and remaining durability
 DataComponentPredicate.Single.wrapCodec	skip:java		codec
 DataComponentPredicate.Type.unpackType	skip:java		codec helper
 EnchantmentsPredicate.matches	inline	crates/horizon-client/src/advancements.rs::item	the enchantments predicate inside item()
-FireworkExplosionPredicate.FireworkPredicate.test	missing		ignored by `advancements.rs::item`; no shipped data uses one — only minecraft:enchantments, map_id and jukebox_playable appear as item predicates in the 1866 advancements and the 1447 loot tables
-FireworksPredicate.matches	missing		ignored by `advancements.rs::item`, so a fireworks criterion matches any firework; no shipped data uses one — only minecraft:enchantments, map_id and jukebox_playable appear as item predicates in the 1866 advancements and the 1447 loot tables
-JukeboxPlayablePredicate.matches	missing		ignored by `advancements.rs::item`; the one item predicate shipped data does use besides enchantments and map_id, in adventure/play_jukebox_in_meadows, where it is the only test of that match_tool
+FireworkExplosionPredicate.FireworkPredicate.test	port	crates/horizon-world/src/item_predicate.rs::matches_firework_explosion_predicate	the commands, loot filters and `advancements.rs::item` test it
+FireworksPredicate.matches	port	crates/horizon-world/src/item_predicate.rs::eval_sub_predicate	the commands, loot filters and `advancements.rs::item` test it
+JukeboxPlayablePredicate.matches	port	crates/horizon-client/src/advancements.rs::jukebox_playable	advancements and predicates; the commands and loot filters test it in crates/horizon-world/src/item_predicate.rs::eval_sub_predicate
 PotionsPredicate.matches	port	crates/horizon-client/src/advancements.rs::potions
-WritableBookPredicate.matches	missing		ignored by `advancements.rs::item`; no shipped data uses one — only minecraft:enchantments, map_id and jukebox_playable appear as item predicates in the 1866 advancements and the 1447 loot tables
-WrittenBookPredicate.matches	missing		ignored by `advancements.rs::item`; no shipped data uses one — only minecraft:enchantments, map_id and jukebox_playable appear as item predicates in the 1866 advancements and the 1447 loot tables
+WritableBookPredicate.matches	port	crates/horizon-world/src/item_predicate.rs::eval_sub_predicate	the commands, loot filters and `advancements.rs::item` test it
+WrittenBookPredicate.matches	port	crates/horizon-world/src/item_predicate.rs::eval_sub_predicate	the commands, loot filters and `advancements.rs::item` test it
 BoatDispenseItemBehavior.execute	port	crates/horizon-client/src/game/blocks/dispenser.rs::Game::dispense_boat
 DefaultDispenseItemBehavior.dispense	port	crates/horizon-client/src/game/blocks/dispenser.rs::Game::dispense_default	the click and dispense events of dispense_default
 DefaultDispenseItemBehavior.addToInventoryOrDispense	port	crates/horizon-client/src/game/blocks/dispenser.rs::Game::consume_with_remainder

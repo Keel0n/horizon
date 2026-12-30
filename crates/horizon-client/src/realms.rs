@@ -115,7 +115,9 @@ const REALMS_CONTENT_CREATION: &str = "https://aka.ms/MinecraftRealmsContentCrea
 /// What a worker thread hands back.
 type Job<T> = Arc<Mutex<Option<T>>>;
 
-fn spawn<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Job<T> {
+fn try_spawn<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> std::io::Result<Job<T>> {
     let job = Arc::new(Mutex::new(None));
     let out = Arc::clone(&job);
     let started = thread::Builder::new().name("Realms".into()).spawn(move || {
@@ -124,10 +126,29 @@ fn spawn<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Job<T>
             *slot = Some(result);
         }
     });
-    if let Err(e) = started {
-        log::warn!("Horizon: could not start a Realms worker: {e}");
-    }
-    job
+    started.inspect_err(|e| log::warn!("Horizon: could not start a Realms worker: {e}"))?;
+    Ok(job)
+}
+
+fn spawn<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Job<T> {
+    try_spawn(work).unwrap_or_default()
+}
+
+fn spawn_request<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, RealmsError> + Send + 'static,
+) -> Job<Result<T, RealmsError>> {
+    request_job(try_spawn(work))
+}
+
+// Screens that block navigation until poll consumes a result need one even when
+// the OS refused to start the worker.
+fn request_job<T>(
+    started: std::io::Result<Job<Result<T, RealmsError>>>,
+) -> Job<Result<T, RealmsError>> {
+    started.unwrap_or_else(|e| {
+        let error = RealmsError::Connectivity(e.to_string());
+        Arc::new(Mutex::new(Some(Err(error))))
+    })
 }
 
 fn take<T>(job: &Job<T>) -> Option<T> {
@@ -3479,11 +3500,11 @@ impl Screen {
             self.back_to_backups(server, slot_id);
             return false;
         }
-        // `RealmsBackupScreen.onClose` / `RealmsBackupInfoScreen.onClose`.
-        if matches!(
-            self.subscreen,
-            SubScreen::Backups { .. } | SubScreen::BackupInfo { .. }
-        ) {
+        if matches!(self.subscreen, SubScreen::BackupInfo { .. }) {
+            self.close_backup_info();
+            return false;
+        }
+        if matches!(self.subscreen, SubScreen::Backups { .. }) {
             match &self.subscreen {
                 SubScreen::Backups {
                     restore_job: Some(task),
@@ -4120,7 +4141,7 @@ impl Screen {
         *selected = None;
         if let Some(client) = client() {
             let id = server.id;
-            *list_job = Some(spawn(move || client.invite_codes(id)));
+            *list_job = Some(spawn_request(move || client.invite_codes(id)));
         }
     }
 
@@ -4202,6 +4223,30 @@ impl Screen {
             selected: None,
             scroll: crate::ui::Scroll::default(),
         };
+    }
+
+    /// Return to the same selection and scroll position without fetching the list again.
+    fn close_backup_info(&mut self) {
+        if let SubScreen::BackupInfo {
+            server,
+            slot_id,
+            list,
+            selected,
+            list_scroll,
+            ..
+        } = &mut self.subscreen
+        {
+            self.subscreen = SubScreen::Backups {
+                server: server.clone(),
+                slot_id: *slot_id,
+                backups: Some(Ok(std::mem::take(list))),
+                list_job: None,
+                restore_job: None,
+                download_task: None,
+                selected: *selected,
+                scroll: *list_scroll,
+            };
+        }
     }
 
     /// `RealmsBackupScreen.onClose`: back to the Worlds tab.
@@ -4887,6 +4932,17 @@ impl Screen {
 
     pub fn click(&mut self, hit: Option<u8>, x: f32, y: f32, (w, h): (f32, f32)) -> Outcome {
         self.list_clicked = false;
+        // A running backup task replaces the list. Only Cancel belongs to it.
+        if let SubScreen::Backups {
+            restore_job,
+            download_task,
+            ..
+        } = &self.subscreen
+            && (restore_job.is_some() || download_task.is_some())
+            && hit != Some(193)
+        {
+            return Outcome::None;
+        }
         if hit.is_none()
             && let Some((outcome, action_clicked)) = self.press_players((x, y), (w, h))
         {
@@ -4987,7 +5043,7 @@ impl Screen {
                         Some(client) => {
                             let code = code.trim().to_owned();
                             *error = None;
-                            *job = Some(spawn(move || client.redeem_invite_code(&code)));
+                            *job = Some(spawn_request(move || client.redeem_invite_code(&code)));
                         }
                         None => *error = Some(crate::lang::get("horizon.realms.not_signed_in")),
                     }
@@ -5125,7 +5181,7 @@ impl Screen {
                 Outcome::None
             }
             // RealmsBackupScreen: a row's Changes (210 + 2i) and Restore (211 + 2i).
-            Some(btn @ 210..=249) => {
+            Some(btn @ 210..=255) => {
                 let picked = match &self.subscreen {
                     SubScreen::Backups {
                         server,
@@ -5252,35 +5308,7 @@ impl Screen {
                 Outcome::None
             }
             Some(191) => {
-                // `RealmsBackupInfoScreen.onClose`: `lastScreen` is the same list, with
-                // its rows, selection and scroll.
-                if let SubScreen::BackupInfo {
-                    server,
-                    slot_id,
-                    list,
-                    selected,
-                    list_scroll,
-                    ..
-                } = &self.subscreen
-                {
-                    let (server, slot_id, list, selected, list_scroll) = (
-                        server.clone(),
-                        *slot_id,
-                        list.clone(),
-                        *selected,
-                        *list_scroll,
-                    );
-                    self.subscreen = SubScreen::Backups {
-                        server,
-                        slot_id,
-                        backups: Some(Ok(list)),
-                        list_job: None,
-                        restore_job: None,
-                        download_task: None,
-                        selected,
-                        scroll: list_scroll,
-                    };
-                }
+                self.close_backup_info();
                 Outcome::None
             }
             // RealmsWorldsTab's reset/new-world button.
@@ -5712,17 +5740,17 @@ impl Screen {
                 if self.players_ready()
                     && let SubScreen::Configure { server, .. } = &self.subscreen
                 {
-                    let id = server.id;
                     let codes = SubScreen::InviteCodes {
                         server: server.clone(),
                         codes: None,
-                        list_job: client().map(|client| spawn(move || client.invite_codes(id))),
+                        list_job: None,
                         job: None,
                         error: None,
                         selected: None,
                     };
                     self.players_parent =
                         Some(Box::new(std::mem::replace(&mut self.subscreen, codes)));
+                    self.start_invite_codes();
                 }
                 Outcome::None
             }
@@ -5733,7 +5761,9 @@ impl Screen {
                     && let Some(client) = client()
                 {
                     let id = server.id;
-                    *job = Some(spawn(move || client.create_invite_code(id, true, None)));
+                    *job = Some(spawn_request(move || {
+                        client.create_invite_code(id, true, None)
+                    }));
                 }
                 Outcome::None
             }
@@ -5761,7 +5791,7 @@ impl Screen {
                     && let Some(client) = client()
                 {
                     let code = code.code.clone();
-                    *job = Some(spawn(move || client.delete_invite_code(&code)));
+                    *job = Some(spawn_request(move || client.delete_invite_code(&code)));
                 }
                 Outcome::None
             }
@@ -5805,7 +5835,7 @@ impl Screen {
                         != stored
                             .map(closest_expiration)
                             .unwrap_or(EXPIRATIONS.len() - 1);
-                    *job = Some(spawn(move || {
+                    *job = Some(spawn_request(move || {
                         // `resolveExpirationDate`: a changed choice becomes now + its
                         // duration (epoch millis, `Instant.toEpochMilli`); otherwise the
                         // code keeps the date it had.
@@ -5813,7 +5843,6 @@ impl Screen {
                             EXPIRATIONS[index.min(EXPIRATIONS.len() - 1)]
                                 .1
                                 .map(|seconds| {
-                                    use std::time::{SystemTime, UNIX_EPOCH};
                                     let now = SystemTime::now()
                                         .duration_since(UNIX_EPOCH)
                                         .map(|d| d.as_millis() as i64)
@@ -5942,7 +5971,7 @@ impl Screen {
                     && let Some(client) = client()
                 {
                     let code = code.code.clone();
-                    *job = Some(spawn(move || client.delete_invite_code(&code)));
+                    *job = Some(spawn_request(move || client.delete_invite_code(&code)));
                 }
                 Outcome::None
             }
@@ -6051,7 +6080,7 @@ impl Screen {
                             && job.is_none()
                             && let Some(client) = client()
                         {
-                            *job = Some(spawn(move || client.delete_invite_code(&code)));
+                            *job = Some(spawn_request(move || client.delete_invite_code(&code)));
                         }
                     }
                 }
@@ -8145,29 +8174,7 @@ impl Screen {
                 // and footer, with their separators. `RealmsJoinRealmWithCodeScreen`:
                 // header title, the gray "Join Code" label, a 200-wide field, then the
                 // Join Realm button 8 below it.
-                crate::ui::list_background(batch, atlas, 33.0, h - 33.0, false);
-                crate::ui::tiled_sized(
-                    batch,
-                    atlas,
-                    "gui/header_separator",
-                    0.0,
-                    31.0,
-                    w,
-                    2.0,
-                    [32.0, 2.0],
-                    u32::MAX,
-                );
-                crate::ui::tiled_sized(
-                    batch,
-                    atlas,
-                    "gui/footer_separator",
-                    0.0,
-                    h - 33.0,
-                    w,
-                    2.0,
-                    [32.0, 2.0],
-                    u32::MAX,
-                );
+                draw_list_panel(batch, atlas, w, 33.0, h - 33.0);
                 centered(
                     batch,
                     atlas,
@@ -8223,30 +8230,7 @@ impl Screen {
                 // `PendingInvitationSelectionList` fills the contents: y 33 to h - 33,
                 // its first entry at +2.
                 let (top, bottom) = (33.0, h - 33.0);
-                crate::ui::list_background(batch, atlas, top, bottom, false);
-                // `AbstractSelectionList.extractListSeparators`.
-                crate::ui::tiled_sized(
-                    batch,
-                    atlas,
-                    "gui/header_separator",
-                    0.0,
-                    top - 2.0,
-                    w,
-                    2.0,
-                    [32.0, 2.0],
-                    u32::MAX,
-                );
-                crate::ui::tiled_sized(
-                    batch,
-                    atlas,
-                    "gui/footer_separator",
-                    0.0,
-                    bottom,
-                    w,
-                    2.0,
-                    [32.0, 2.0],
-                    u32::MAX,
-                );
+                draw_list_panel(batch, atlas, w, top, bottom);
                 match invites {
                     None => {}
                     // `extractRenderState`: once the answer is done, an empty list — a
@@ -8417,29 +8401,7 @@ impl Screen {
                     u32::MAX,
                 );
                 let (top, bottom) = (33.0, h - 33.0);
-                crate::ui::list_background(batch, atlas, top, bottom, false);
-                crate::ui::tiled_sized(
-                    batch,
-                    atlas,
-                    "gui/header_separator",
-                    0.0,
-                    top - 2.0,
-                    w,
-                    2.0,
-                    [32.0, 2.0],
-                    u32::MAX,
-                );
-                crate::ui::tiled_sized(
-                    batch,
-                    atlas,
-                    "gui/footer_separator",
-                    0.0,
-                    bottom,
-                    w,
-                    2.0,
-                    [32.0, 2.0],
-                    u32::MAX,
-                );
+                draw_list_panel(batch, atlas, w, top, bottom);
                 match backups {
                     Some(Ok(list)) if list.is_empty() => {
                         // `noBackups`: centred in the list, white.
@@ -8523,7 +8485,7 @@ impl Screen {
                             // it (`iconXOffset` chains them from contentRight).
                             let mut right = rx + ROW_WIDTH - 2.0;
                             let mut row_rects = Vec::new();
-                            // A row's ids are 210 + 2i and 211 + 2i, so 22 rows fit a u8.
+                            // A row's ids are 210 + 2i and 211 + 2i, so 23 rows fit a u8.
                             if i <= 22 {
                                 if !server.expired {
                                     let x = right - restore_w - 8.0;
@@ -8684,29 +8646,7 @@ impl Screen {
                     u32::MAX,
                 );
                 let (top, bottom) = (33.0, h - 33.0);
-                crate::ui::list_background(batch, atlas, top, bottom, false);
-                crate::ui::tiled_sized(
-                    batch,
-                    atlas,
-                    "gui/header_separator",
-                    0.0,
-                    top - 2.0,
-                    w,
-                    2.0,
-                    [32.0, 2.0],
-                    u32::MAX,
-                );
-                crate::ui::tiled_sized(
-                    batch,
-                    atlas,
-                    "gui/footer_separator",
-                    0.0,
-                    bottom,
-                    w,
-                    2.0,
-                    [32.0, 2.0],
-                    u32::MAX,
-                );
+                draw_list_panel(batch, atlas, w, top, bottom);
                 let rx = ((w - 220.0) / 2.0).floor();
                 let entries: Vec<(&String, &String)> = backup.change_list.iter().collect();
                 let content = entries.len() as f32 * 36.0;
@@ -9426,29 +9366,7 @@ impl Screen {
                 // The list fills the contents (33..h-33), its first entry at +2.
                 let top = 33.0;
                 let bottom = h - 33.0;
-                crate::ui::list_background(batch, atlas, top, bottom, false);
-                crate::ui::tiled_sized(
-                    batch,
-                    atlas,
-                    "gui/header_separator",
-                    0.0,
-                    top - 2.0,
-                    w,
-                    2.0,
-                    [32.0, 2.0],
-                    u32::MAX,
-                );
-                crate::ui::tiled_sized(
-                    batch,
-                    atlas,
-                    "gui/footer_separator",
-                    0.0,
-                    bottom,
-                    w,
-                    2.0,
-                    [32.0, 2.0],
-                    u32::MAX,
-                );
+                draw_list_panel(batch, atlas, w, top, bottom);
                 let rows = region_rows(regions);
                 let left = ((w - 220.0) / 2.0).floor();
                 let content = rows.len() as f32 * 16.0;
@@ -9626,29 +9544,7 @@ impl Screen {
                 // `shouldRenderListBackgroundAndSeparators`: only while the list is still
                 // null (the loading state); a loaded list draws no band or separators.
                 if !loaded {
-                    crate::ui::list_background(batch, atlas, header_h, h - 64.0, false);
-                    crate::ui::tiled_sized(
-                        batch,
-                        atlas,
-                        "gui/header_separator",
-                        0.0,
-                        header_h - 2.0,
-                        w,
-                        2.0,
-                        [32.0, 2.0],
-                        u32::MAX,
-                    );
-                    crate::ui::tiled_sized(
-                        batch,
-                        atlas,
-                        "gui/footer_separator",
-                        0.0,
-                        h - 64.0,
-                        w,
-                        2.0,
-                        [32.0, 2.0],
-                        u32::MAX,
-                    );
+                    draw_list_panel(batch, atlas, w, header_h, h - 64.0);
                 }
                 let title = if loaded {
                     crate::lang::tr(
@@ -9747,29 +9643,7 @@ impl Screen {
                 // 64-tall footer, then the content stack at 63 — the code, its saved
                 // expiration line 4 under it, the Active cycle button a row below that
                 // and the 308-wide expiration slider under the top row.
-                crate::ui::list_background(batch, atlas, 33.0, h - 64.0, false);
-                crate::ui::tiled_sized(
-                    batch,
-                    atlas,
-                    "gui/header_separator",
-                    0.0,
-                    31.0,
-                    w,
-                    2.0,
-                    [32.0, 2.0],
-                    u32::MAX,
-                );
-                crate::ui::tiled_sized(
-                    batch,
-                    atlas,
-                    "gui/footer_separator",
-                    0.0,
-                    h - 64.0,
-                    w,
-                    2.0,
-                    [32.0, 2.0],
-                    u32::MAX,
-                );
+                draw_list_panel(batch, atlas, w, 33.0, h - 64.0);
                 centered(
                     batch,
                     atlas,
@@ -9902,29 +9776,7 @@ impl Screen {
                 let (list_top, bottom) = (44.0, h - 33.0);
                 let (top, bottom) = (46.0, bottom);
                 let rx = ((w - PDP_ROW_WIDTH) / 2.0).floor();
-                crate::ui::list_background(batch, atlas, list_top, bottom, false);
-                crate::ui::tiled_sized(
-                    batch,
-                    atlas,
-                    "gui/header_separator",
-                    0.0,
-                    list_top - 2.0,
-                    w,
-                    2.0,
-                    [32.0, 2.0],
-                    u32::MAX,
-                );
-                crate::ui::tiled_sized(
-                    batch,
-                    atlas,
-                    "gui/footer_separator",
-                    0.0,
-                    bottom,
-                    w,
-                    2.0,
-                    [32.0, 2.0],
-                    u32::MAX,
-                );
+                draw_list_panel(batch, atlas, w, list_top, bottom);
                 // `PdpFeatureEntry.entryHeight`: the picture's 45 or the text, plus 16.
                 let mut rows: Vec<(
                     Option<&'static str>,
@@ -10566,30 +10418,7 @@ impl Screen {
                         }
                     }
                     let bottom = h - 33.0;
-                    crate::ui::list_background(batch, atlas, top, bottom, false);
-                    // `ObjectSelectionList` separators at the list's edges.
-                    crate::ui::tiled_sized(
-                        batch,
-                        atlas,
-                        "gui/header_separator",
-                        0.0,
-                        top - 2.0,
-                        w,
-                        2.0,
-                        [32.0, 2.0],
-                        u32::MAX,
-                    );
-                    crate::ui::tiled_sized(
-                        batch,
-                        atlas,
-                        "gui/footer_separator",
-                        0.0,
-                        bottom,
-                        w,
-                        2.0,
-                        [32.0, 2.0],
-                        u32::MAX,
-                    );
+                    draw_list_panel(batch, atlas, w, top, bottom);
                     let rx = ((w - ROW_WIDTH) / 2.0).floor();
                     let content = templates.len() as f32 * TEMPLATE_ROW;
                     let mut icons = icons.borrow_mut();
@@ -11154,31 +10983,7 @@ impl Screen {
         // `LoadingDotsWidget` or the empty-state content straight into the contents frame,
         // so no list band or separators.
         if self.layout_state() == LayoutState::List {
-            crate::ui::list_background(batch, atlas, top, bottom, false);
-            // `AbstractSelectionList.extractListSeparators`: the 2-tall lines over the
-            // list's top and bottom edges.
-            crate::ui::tiled_sized(
-                batch,
-                atlas,
-                "gui/header_separator",
-                0.0,
-                top - 2.0,
-                w,
-                2.0,
-                [32.0, 2.0],
-                u32::MAX,
-            );
-            crate::ui::tiled_sized(
-                batch,
-                atlas,
-                "gui/footer_separator",
-                0.0,
-                bottom,
-                w,
-                2.0,
-                [32.0, 2.0],
-                u32::MAX,
-            );
+            draw_list_panel(batch, atlas, w, top, bottom);
         }
         let rx = ((w - ROW_WIDTH) / 2.0).floor();
         let paragraph = |batch: &mut HudBatch, text: &str, color: u32| {
@@ -11701,6 +11506,17 @@ impl Screen {
             }
             break;
         }
+    }
+}
+
+// AbstractSelectionList draws the two tiled edges above and below the list.
+fn draw_list_panel(batch: &mut HudBatch, atlas: &HudAtlas, w: f32, top: f32, bottom: f32) {
+    crate::ui::list_background(batch, atlas, top, bottom, false);
+    for (sprite, y) in [
+        ("gui/header_separator", top - 2.0),
+        ("gui/footer_separator", bottom),
+    ] {
+        crate::ui::tiled_sized(batch, atlas, sprite, 0.0, y, w, 2.0, [32.0, 2.0], u32::MAX);
     }
 }
 

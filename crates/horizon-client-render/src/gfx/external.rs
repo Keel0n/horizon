@@ -14,7 +14,7 @@
 //! terrain seen from the light. Vanilla's path never asks, so it never computes shadow
 //! visibility.
 
-use super::prepass_tune::Key;
+use super::tune::Key;
 use glam::{Vec3, Vec4};
 use horizon_shader_api::stages::GROUP;
 
@@ -189,6 +189,11 @@ pub trait ExternalPipeline: Send + std::any::Any {
     /// frame is written in `run_output`, after it. The default does nothing, for pipelines whose
     /// `capabilities` are None.
     fn run_post(&mut self, _post: WorldPost<'_>) {}
+    /// After a `run_post` with `WorldPost::taa`: what its last pass drew at the world's size,
+    /// for TAA to read, and the picture TAA's resolve is copied onto (`Capabilities::chain_resolve`).
+    fn taa_source(&self) -> Option<(wgpu::TextureView, wgpu::TextureView)> {
+        None
+    }
     /// Its output, in the same frame after `run_post`: a pipeline whose `capabilities` are Some
     /// writes the frame to `output.screen` here, since the renderer then doesn't. The default
     /// writes nothing, for pipelines whose `capabilities` are None.
@@ -212,6 +217,8 @@ pub struct Refused {
 pub struct Capabilities {
     /// It draws a shadow map from the engine's shadow lists ([`ShadowView`]).
     pub shadow: bool,
+    /// Its shadow map can be reused between frames.
+    pub shadow_keepable: bool,
     /// Entities cast into that shadow map (`[shadow] entities_option`): they then draw no
     /// round shadow of vanilla's.
     pub entity_shadow: bool,
@@ -260,6 +267,11 @@ pub struct Capabilities {
     /// Its post passes read the motion guide (`[motion]`), which `WorldPost::motion` carries:
     /// the renderer tracks the entities for it and poses them on the CPU.
     pub motion: bool,
+    /// It has post passes and asks the player's TAA, and its upscaling, to resolve the picture
+    /// the last one draws (`[frame] antialiasing = "engine"`): on a frame TAA resolves, that pass draws
+    /// at the world's size and TAA's history becomes the picture (`ExternalPipeline::taa_source`).
+    /// `engine_upscale` is then set too, for the world's size; `engine_resolve` is not.
+    pub chain_resolve: bool,
 }
 
 /// What the renderer hands the pack's post stage (`ExternalPipeline::run_post`).
@@ -278,6 +290,9 @@ pub struct WorldPost<'a> {
     pub scene: Option<(&'a RayScene, glam::DVec3)>,
     /// The motion guide, of `size`, where `Capabilities::motion` asked for it.
     pub motion: Option<&'a wgpu::TextureView>,
+    /// Where TAA resolves the last pass's picture this frame (`Capabilities::chain_resolve`): the
+    /// size of its resolve, which the picture then has.
+    pub taa: Option<[u32; 2]>,
 }
 
 /// What the renderer hands the pack's output (`ExternalPipeline::run_output`).

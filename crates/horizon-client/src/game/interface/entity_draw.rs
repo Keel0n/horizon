@@ -2,7 +2,7 @@
 //! (the linked `EntityLookup`); `LevelRenderer.submitEntities` consumes that order
 //! before block entities. This is submission order, not a sort of the GPU batches.
 
-use super::{Game, Vertex, frames};
+use super::{Game, Vertex, frames, native_entity_renderers::GeneralBody};
 use horizon_client::join_seq::{JoinSeq, Joined};
 
 #[derive(Default)]
@@ -132,12 +132,31 @@ impl Game<'_> {
             // Mob setup also resets the visible counter on frames with no mobs.
             let mobs = self.mob_geometry(camera, alpha);
             let bobber = std::cell::LazyCell::new(|| self.fishing_geometry(camera, alpha));
+            // A declared body can be resident (including AddEntity) or paired by
+            // Horizon's general-entity payload. Neither stream is ordered by id.
+            let (resident, tracked) = if super::native_entity_renderers::any_general_renderer() {
+                (
+                    &self.resident_entities.general.rows[..],
+                    self.remote
+                        .as_ref()
+                        .map_or(&[][..], |r| r.general_entities.joined()),
+                )
+            } else {
+                (&[][..], &[][..])
+            };
+            let general = std::cell::LazyCell::new(|| self.general_entity_geometry(camera, alpha));
             let post = |out: &mut Vec<Vertex>| self.mod_entity_post(camera, out);
             let post =
                 super::native_thing_draw::post_listened().then_some(&post as &dyn Fn(&mut Vec<_>));
             self.submit_runs(
                 [
                     &mut family(post, &self.mobs, || mobs),
+                    &mut family(post, resident, || {
+                        |row, out| general(GeneralBody::Resident(row), out)
+                    }),
+                    &mut family(post, tracked, || {
+                        |row, out| general(GeneralBody::Tracked(row), out)
+                    }),
                     &mut family(post, self.player_model.as_slice(), || {
                         |_, out| self.own_geometry(camera, view, out)
                     }),
@@ -150,7 +169,8 @@ impl Game<'_> {
                     &mut family(post, &self.orbs, || {
                         let game = &*self;
                         let draw = game.orb_drawer(camera, view, true);
-                        move |o, out| {
+                        let draw = move |o: &horizon_client::entities::ExperienceOrb,
+                                         out: &mut Vec<Vertex>| {
                             game.mark_entity(out.len(), "minecraft:experience_orb");
                             let at = [
                                 o.previous.x + (o.position.x - o.previous.x) * alpha,
@@ -167,20 +187,31 @@ impl Game<'_> {
                                 },
                                 out,
                             );
-                        }
+                        };
+                        self.with_outline(|o| o.id, |_| false, |_| "minecraft:experience_orb", draw)
                     }),
-                    &mut family(post, &self.falling, || self.falling_drawer(camera, alpha)),
-                    &mut family(post, &self.tnts, || {
-                        self.lit("minecraft:tnt", self.tnt_drawer(camera, alpha))
-                    }),
-                    &mut family(post, &self.paintings, || {
-                        self.lit(
-                            "minecraft:painting",
-                            self.painting_geometry(camera, &mut scratch.painting),
+                    &mut family(post, &self.falling, || {
+                        self.with_outline(
+                            |f| f.id,
+                            |f| super::glowing::tagged_glowing(f.saved.as_deref().map(|(_, t)| t)),
+                            |_| "minecraft:falling_block",
+                            self.falling_drawer(camera, alpha),
                         )
                     }),
+                    &mut family(post, &self.tnts, || {
+                        let draw = self.lit("minecraft:tnt", self.tnt_drawer(camera, alpha));
+                        self.with_outline(|t| t.id, |_| false, |_| "minecraft:tnt", draw)
+                    }),
+                    &mut family(post, &self.paintings, || {
+                        let draw = self.lit(
+                            "minecraft:painting",
+                            self.painting_geometry(camera, &mut scratch.painting),
+                        );
+                        self.with_outline(|p| p.id, |_| false, |_| "minecraft:painting", draw)
+                    }),
                     &mut family(post, &self.item_frames, || {
-                        self.frame_geometry(camera, &mut scratch.frames)
+                        let draw = self.frame_geometry(camera, &mut scratch.frames);
+                        self.with_outline(|f| f.id, |_| false, |f| f.kind(), draw)
                     }),
                     &mut family(post, &self.armor_stands, || {
                         self.lit(
@@ -189,15 +220,19 @@ impl Game<'_> {
                         )
                     }),
                     &mut family(post, &self.cushions, || {
-                        self.lit(
+                        let draw = self.lit(
                             "minecraft:cushion",
                             self.cushion_geometry(camera, &mut scratch.cushion),
-                        )
+                        );
+                        self.with_outline(|c| c.id, |_| false, |_| "minecraft:cushion", draw)
                     }),
                     &mut family(post, &self.boats, || {
                         self.boat_geometry(camera, alpha, &mut scratch.boat)
                     }),
-                    &mut family(post, &self.carts, || self.cart_geometry(camera, alpha)),
+                    &mut family(post, &self.carts, || {
+                        let draw = self.cart_geometry(camera, alpha);
+                        self.with_outline(|c| c.id, |_| false, |c| c.kind.id(), draw)
+                    }),
                     &mut family(post, self.hook.as_slice(), || {
                         self.lit("minecraft:fishing_bobber", |_, out| bobber(None, out))
                     }),
@@ -207,9 +242,18 @@ impl Game<'_> {
                     &mut family(post, &self.tridents, || {
                         self.trident_geometry(camera, alpha)
                     }),
-                    &mut family(post, &self.rockets, || self.rocket_geometry(camera, alpha)),
+                    &mut family(post, &self.rockets, || {
+                        let draw = self.rocket_geometry(camera, alpha);
+                        self.with_outline(
+                            |r| r.id,
+                            |_| false,
+                            |_| "minecraft:firework_rocket",
+                            draw,
+                        )
+                    }),
                     &mut family(post, &self.potions.thrown, || {
-                        self.thrown_potion_geometry(camera, alpha)
+                        let draw = self.thrown_potion_geometry(camera, alpha);
+                        self.with_outline(|p| p.id, |_| false, |p| p.kind, draw)
                     }),
                     &mut family(post, &self.fangs.list, || {
                         self.lit(
@@ -218,7 +262,13 @@ impl Game<'_> {
                         )
                     }),
                     &mut family(post, &self.ominous_spawners, || {
-                        self.ominous_item_spawner_geometry(camera, alpha)
+                        let draw = self.ominous_item_spawner_geometry(camera, alpha);
+                        self.with_outline(
+                            |s| s.id,
+                            |s| super::glowing::tagged_glowing(s.raw.as_deref()),
+                            |_| "minecraft:ominous_item_spawner",
+                            draw,
+                        )
                     }),
                     &mut family(post, self.dragon.iter().as_slice(), || {
                         |d, out| {
@@ -280,7 +330,16 @@ impl Game<'_> {
             .as_ref()
             .filter(|_| self.pack_ids.is_none() && self.native_shaders.picked.is_empty());
         let tables = &self.pack.context.tables;
+        // Nor as instances when a mod hooks the draw or an entity's outline is drawn.
+        let instanced = self.instances_blocks()
+            && !super::native_thing_draw::pre_listened()
+            && !super::native_thing_draw::post_listened()
+            && !mod_api::__private::listened(mod_api::HookId::EntityOutline)
+            && !self.remote.as_ref().is_some_and(|r| !r.glowing.is_empty());
         let falling_forward = self.camera_orientation() * -glam::Vec3::Z;
+        // Blocks that fall together are mostly one state: keep the last one's tint instead of
+        // looking its model up for each.
+        let last_tint = std::cell::Cell::new(None);
         move |f, out| {
             let p = f.model_origin(alpha, |state, x, z| tables.offset(state, x, z)) - camera;
             let o = p.as_vec3();
@@ -318,11 +377,33 @@ impl Game<'_> {
             if !super::falling_block_visible(f.state, self.world.block(x, y, z)) {
                 return;
             }
-            let Some((_, tint)) = self.falling_block_face_sprite(f.state) else {
+            let tint = match last_tint.get() {
+                Some((state, tint)) if state == f.state => tint,
+                _ => {
+                    let tint = self
+                        .falling_block_face_sprite(f.state)
+                        .map(|(_, tint)| tint);
+                    last_tint.set(Some((f.state, tint)));
+                    tint
+                }
+            };
+            let Some(tint) = tint else {
                 return;
             };
             let light = self.world.light(x, y + 1, z);
             let packed = (u32::from(light >> 4) * 16) | ((u32::from(light & 15) * 16) << 8);
+            let tint = horizon_client::mobs::render::abgr(tint);
+            // An instance adds no vertices for an outline to copy.
+            let glows = || {
+                super::glowing::tagged_glowing(f.saved.as_deref().map(|(_, t)| t))
+                    || self.tracked_entity_glowing(f.id)
+            };
+            if instanced
+                && !glows()
+                && self.instance_falling_block(f.state, f.start_pos, tint, o, packed, out)
+            {
+                return;
+            }
             self.mark_motion(out.len(), Self::MOTION_OBJECT | u64::from(f.id));
             if !self.mod_entity_pre(camera, out, || {
                 super::native_thing_draw::Thing::new(
@@ -341,7 +422,6 @@ impl Game<'_> {
             let start = out.len();
             self.mark_entity(start, "minecraft:falling_block");
             self.falling_model_vertices(f.state, f.start_pos, o, packed, out);
-            let tint = horizon_client::mobs::render::abgr(tint);
             for vertex in &mut out[start..] {
                 vertex.color = horizon_client::hud_layout::multiply(vertex.color, tint);
             }

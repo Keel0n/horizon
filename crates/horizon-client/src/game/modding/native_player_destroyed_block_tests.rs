@@ -374,6 +374,33 @@ fn a_fakes_break_action_is_heard_before_the_drops_and_the_experience() {
 
 #[test]
 #[ignore = "daily"]
+fn a_break_of_a_block_a_listener_removed_still_uses_the_tool() {
+    use mod_api::PlayerAction;
+    let stone = [1, 63, 0];
+    let mut wear = None;
+    let seen = with_order_probe(
+        "minecraft:diamond_pickaxe",
+        Some("minecraft:air"),
+        None,
+        |game, player| {
+            game.player_perform_action(player, PlayerAction::BreakBlock { pos: stone })
+                .unwrap();
+            // Only the fake broke; the other guest holds an unused pickaxe.
+            let guests = &game.lan.as_ref().unwrap().hub.guests;
+            wear = guests
+                .iter()
+                .filter_map(|g| g.inventory[g.selected].as_ref())
+                .map(|stack| stack.damage)
+                .max();
+        },
+    );
+    // Nothing was removed by the break itself, so no `player_destroyed_block`.
+    assert_eq!(seen.len(), 0);
+    assert_eq!(wear, Some(1));
+}
+
+#[test]
+#[ignore = "daily"]
 fn a_listener_writes_the_level_where_the_block_stood() {
     use mod_api::PlayerAction;
     let stone = [1, 63, 0];

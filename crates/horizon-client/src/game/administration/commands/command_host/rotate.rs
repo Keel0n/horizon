@@ -16,6 +16,9 @@ impl RotateHost for Game<'_> {
     fn source_rotation(&self) -> [f32; 2] {
         Game::source_rotation(self)
     }
+    fn entity_rotation(&self, entity: EntityRef) -> [f32; 2] {
+        self.target_rotation(target_of(entity))
+    }
     fn source_anchored_eyes(&self) -> bool {
         self.command_source.is_some_and(|s| s.eyes)
     }

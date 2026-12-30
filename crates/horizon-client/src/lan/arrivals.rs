@@ -863,6 +863,7 @@ mod tests;
 /// The hub's side: the requests, the record and the freeze.
 #[cfg(test)]
 mod hub_tests {
+    use crate::items::ItemStack;
     use crate::lan::{
         Joined, Lan, NetConfig, Out, PlayerSender,
         chunks::ChunkEncoder,
@@ -871,6 +872,7 @@ mod hub_tests {
         hub::{Hub, HubConfig, TickCtx},
     };
     use horizon_protocol::ids::play::clientbound as id;
+    use horizon_protocol::packets::play::Serverbound;
     use std::sync::mpsc::{Receiver, channel};
     use std::time::{Duration, Instant};
 
@@ -1289,7 +1291,7 @@ mod hub_tests {
     /// coming), and nothing else it sends reaches the world.
     #[test]
     fn a_held_player_is_heard_only_when_it_acknowledges() {
-        use horizon_protocol::packets::play::{ChunkBatchReceived, MovePlayerPos, Serverbound};
+        use horizon_protocol::packets::play::{ChunkBatchReceived, MovePlayerPos};
         let mut hub = hub();
         let (newcomer, _mine) = guest(2, 2, "Newcomer");
         hub.guests.push(newcomer);
@@ -1689,7 +1691,6 @@ mod hub_tests {
 
     /// A guest standing at a known place with known values.
     fn exported_guest() -> (Hub, usize) {
-        use crate::items::ItemStack;
         let mut hub = hub();
         let (mut g, _rx) = guest(5, UUID_N, "Alex");
         g.placed = true;
@@ -1826,7 +1827,7 @@ mod hub_tests {
     /// nobody finishes is let go.
     #[test]
     fn a_frozen_player_is_inert_until_it_is_let_go() {
-        use horizon_protocol::packets::play::{ChunkBatchReceived, MovePlayerPos, Serverbound};
+        use horizon_protocol::packets::play::{ChunkBatchReceived, MovePlayerPos};
         let (mut hub, i) = exported_guest();
         let record = super::export_record(&mut hub, i, true, Default::default()).unwrap();
         let handover = hub.guests[i].handover.clone().unwrap();
@@ -1948,7 +1949,7 @@ mod hub_tests {
     /// a kick.
     #[test]
     fn a_frozen_player_keeps_acknowledging_chat() {
-        use horizon_protocol::packets::play::{Chat, ChatAck, LastSeenUpdate, Serverbound};
+        use horizon_protocol::packets::play::{Chat, ChatAck, LastSeenUpdate};
         let (mut hub, i) = exported_guest();
         super::export_record(&mut hub, i, true, Default::default()).unwrap();
         hub.guests.update(i, |g| {
@@ -2816,7 +2817,6 @@ mod hub_tests {
     /// record leaves empty is empty afterwards, not the target's old item.
     #[test]
     fn an_imported_inventory_replaces_the_one_the_target_loaded_for_the_player() {
-        use crate::items::ItemStack;
         let (record, mut hub, _seen, _mine) = held_in_a_second_hub();
         // What the target's file gave the held player: items in slots the record leaves empty,
         // in the armour and the off hand, and an ender chest item.
@@ -2866,7 +2866,6 @@ mod hub_tests {
     /// Parts that are not imported keep the target's own, items included.
     #[test]
     fn an_inventory_that_is_not_imported_keeps_the_targets_items() {
-        use crate::items::ItemStack;
         let (record, mut hub, _seen, _mine) = held_in_a_second_hub();
         hub.guests.update(1, |g| {
             g.inventory[5] = Some(ItemStack::new("minecraft:dirt", 3));

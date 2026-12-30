@@ -31,9 +31,9 @@ struct NonLivingLanding<'g, 'a> {
     id: u32,
     at: Vec3,
     bounds: Aabb,
-    /// The distance and modifier `causeFallDamage` was called with: a falling block hurts by it,
-    /// a minecart hands it to its riders.
-    fall_damage: Option<(f64, f32)>,
+    /// A falling block uses the distance. A minecart passes all three
+    /// arguments of `causeFallDamage` to its riders.
+    fall_damage: Option<(f64, f32, LandingDamage)>,
 }
 impl BlockPushWorld for NonLivingLanding<'_, '_> {
     type Error = String;
@@ -59,7 +59,7 @@ impl BlockPushWorld for NonLivingLanding<'_, '_> {
     }
 }
 impl BlockLandingWorld for NonLivingLanding<'_, '_> {
-    type DamageSource = ();
+    type DamageSource = LandingDamage;
     type Sound = Option<&'static str>;
     fn is_server_level(&self) -> bool {
         true
@@ -97,13 +97,22 @@ impl BlockLandingWorld for NonLivingLanding<'_, '_> {
     fn suppressing_bounce(&mut self) -> Result<bool, String> {
         Ok(false)
     }
-    fn damage_source(&mut self, _: DamageSourceOwner, _: LandingDamage) -> Result<(), String> {
-        Ok(())
+    fn damage_source(
+        &mut self,
+        _: DamageSourceOwner,
+        source: LandingDamage,
+    ) -> Result<LandingDamage, String> {
+        Ok(source)
     }
     // `Entity.causeFallDamage` is false for all of these; a falling block's
     // override hurts what it lands in and a minecart's reaches its riders (the caller does both).
-    fn cause_fall_damage(&mut self, distance: f64, modifier: f32, _: ()) -> Result<bool, String> {
-        self.fall_damage = Some((distance, modifier));
+    fn cause_fall_damage(
+        &mut self,
+        distance: f64,
+        modifier: f32,
+        source: LandingDamage,
+    ) -> Result<bool, String> {
+        self.fall_damage = Some((distance, modifier, source));
         Ok(false)
     }
     fn known_sound(&self, sound: LandingSound) -> Option<&'static str> {
@@ -168,9 +177,34 @@ impl BlockLandingWorld for NonLivingLanding<'_, '_> {
 }
 
 impl Game<'_> {
+    /// `Entity.applyEffectsFromBlocks` for a free rocket or an experience orb.
+    /// A resetting block forgets the old fall, then the recorded drop counts,
+    /// then `EntityFluidInteraction.getFallDistanceMultiplier` scales the sum.
+    pub(super) fn fall_after_move(
+        &self,
+        fall: f64,
+        movement: MovementRecord,
+        bounds_at: impl Fn(Vec3) -> Aabb,
+        in_water: bool,
+        in_lava: bool,
+    ) -> f64 {
+        let dy = movement.to.y - movement.from.y;
+        if in_water || (fall == 0.0 && dy >= 0.0) {
+            return 0.0;
+        }
+        let broken = self.fall_break(movement, bounds_at);
+        if broken.water {
+            return 0.0;
+        }
+        let mut fall = if broken.reset { 0.0 } else { fall };
+        if dy < 0.0 {
+            fall -= dy;
+        }
+        if in_lava { fall * 0.5 } else { fall }
+    }
     /// `Block.fallOn` for entity `id`, which isn't living, landing at `at`
     /// (its box `bounds`) after falling `fall`, at `getOnPosLegacy` in its
-    /// supporting column. Returns the distance and modifier it called
+    /// supporting column. Returns the arguments it called
     /// `causeFallDamage` with: none on powder snow, the fall plus 2.5 on a
     /// stalagmite's tip, half on a bed. A client runs none of it.
     pub(super) fn non_living_fall_on(
@@ -180,7 +214,7 @@ impl Game<'_> {
         bounds: Aabb,
         support: Option<BlockPos>,
         fall: f64,
-    ) -> Option<(f64, f32)> {
+    ) -> Option<(f64, f32, LandingDamage)> {
         if self.remote.is_some() || self.options.execution_role.is_client() {
             return None;
         }
@@ -210,6 +244,15 @@ impl Game<'_> {
         movement: MovementRecord,
         bounds_at: impl Fn(Vec3) -> Aabb,
     ) -> FallBreak {
+        self.fall_break_with(movement, bounds_at, |_| {})
+    }
+    /// Walk the same cells for a vehicle's additional block effects.
+    pub(super) fn fall_break_with(
+        &self,
+        movement: MovementRecord,
+        bounds_at: impl Fn(Vec3) -> Aabb,
+        mut on_block: impl FnMut(&str),
+    ) -> FallBreak {
         let resetting = &self.res.motion().fall_reset;
         FallBreak::along(movement, bounds_at, |at| {
             let name = &self
@@ -217,6 +260,7 @@ impl Game<'_> {
                 .facts()
                 .get(self.world.block(at.x, at.y, at.z))
                 .name;
+            on_block(name);
             FallCell {
                 resets: resetting.contains(&**name),
                 water: self
@@ -299,12 +343,11 @@ impl Game<'_> {
                     }
                 }
             }
-            // `this.random.nextFloat()`: the falling block's own (unseeded)
-            // random, not the level's. The wear asks `BlockTags.ANVIL`
-            // (`FallingBlockEntity.java:274`), the damage source the class.
+            // Wear asks `BlockTags.ANVIL`, the damage source the class.
+            // Only a damaging anvil advances the block's own stream.
             if self.res.behaviours().is_anvil_tag(block.state)
                 && impact.wear_chance > 0.0
-                && horizon_client::random_source::entity().next_float() < impact.wear_chance
+                && block.random.next_float() < impact.wear_chance
                 && let Some(mut state) = self.pack.assets.registry.state(block.state).cloned()
             {
                 if falling_block::wear_anvil(&mut state) {
@@ -319,6 +362,28 @@ impl Game<'_> {
                 }
             }
         }
+    }
+
+    /// `block_changed_by`: until the guard drops, block changes are the falling block's, its UUID
+    /// the one it was loaded with or the one the server gives its id. None while nobody asks.
+    pub(super) fn falling_block_cause(
+        &mut self,
+        block: &FallingBlock,
+    ) -> Option<horizon_world::level::change_cause::Entered> {
+        use horizon_world::level::change_cause::{ChangeCause, active, enter};
+        active().then(|| {
+            let words = match &block.saved {
+                Some(saved) => saved.0,
+                None => self.uuid_for(block.id),
+            };
+            let uuid = words
+                .iter()
+                .fold(0u128, |uuid, w| (uuid << 32) | u128::from(*w as u32));
+            enter(ChangeCause::Entity {
+                kind: "minecraft:falling_block".to_owned(),
+                uuid,
+            })
+        })
     }
 
     /// `FallingBlockEntity.tick`: finish a landing, including the placed block
@@ -366,23 +431,7 @@ impl Game<'_> {
             return;
         }
         let stuck_in_water = self.concrete_stuck_in_water(block.state, pos);
-        // `block_changed_by`: the landing is the falling block's change, its UUID the one it was
-        // loaded with or the one the server gives its id.
-        let _landing_cause = horizon_world::level::change_cause::active().then(|| {
-            let words = match &block.saved {
-                Some(saved) => saved.0,
-                None => self.uuid_for(block.id),
-            };
-            let uuid = words
-                .iter()
-                .fold(0u128, |uuid, w| (uuid << 32) | u128::from(*w as u32));
-            horizon_world::level::change_cause::enter(
-                horizon_world::level::change_cause::ChangeCause::Entity {
-                    kind: "minecraft:falling_block".to_owned(),
-                    uuid,
-                },
-            )
-        });
+        let _landing_cause = self.falling_block_cause(&block);
         let landing = self.with_level(|b, level, ticks| {
             b.falling_block_landed(
                 level,
@@ -398,9 +447,19 @@ impl Game<'_> {
             // LevelChunk.setBlockState creates the new block entity even when
             // the falling entity has no supplied data.
             let key = (pos[0], pos[1], pos[2]);
+            // `new_block_entity_for_state` builds a level view first; most falling blocks
+            // have no block entity to make in one.
             if !self.world.block_entities.stateful_entity(state.0)
-                && let Some(entity) = self.new_block_entity_for_state(state)
+                && let Some(mut entity) = self.new_block_entity(&name)
             {
+                entity.apply_state_mode(
+                    self.pack
+                        .assets
+                        .registry
+                        .state(state)
+                        .and_then(|s| s.properties.get("mode"))
+                        .map(String::as_str),
+                );
                 self.world.block_entities.insert(key, entity);
             }
             if let Some(entity) = self.world.block_entities.get(&key) {
@@ -526,6 +585,38 @@ mod tests {
     use horizon_client::chunk::Chunk;
     use horizon_core::position::BlockPos;
 
+    #[test]
+    #[ignore = "daily"]
+    fn only_damaging_hits_advance_the_anvils_wear_rolls() {
+        with_game(|game| {
+            game.options.dedicated = Some(Vec::new());
+            game.world
+                .chunks
+                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+            let registry = game.pack.assets.registry;
+            let anvil = registry.default_state("minecraft:anvil").unwrap();
+            let chipped = registry.default_state("minecraft:chipped_anvil").unwrap();
+            horizon_client::random_source::repeat_seeds(1, || {
+                assert!(game.spawn_falling_block(
+                    game.dim.id(),
+                    anvil,
+                    [4.5, 80.0, 4.5],
+                    [0.0; 3],
+                    mod_api::Falling::default()
+                ));
+                let mut block = game.falling.remove(0);
+                // After Mth.createInsecureUUID the first two 26.4.1 nextFloat
+                // values are 0.1145344 and 0.0390506. A 2-block fall wears
+                // at 0.10, so the first damaging hit misses and the next hits.
+                game.falling_block_impact(&mut block, 1.0);
+                game.falling_block_impact(&mut block, 2.0);
+                assert_eq!(block.state, anvil);
+                game.falling_block_impact(&mut block, 2.0);
+                assert_eq!(block.state, chipped);
+            });
+        });
+    }
+
     /// `AnvilBlock.onLand` / `onBrokenAfterFall` and
     /// `SpeleothemBlock.onBrokenAfterFall`: a silent falling block sends no
     /// land (1031) or break (1029, 1045) level event; a loud one does.
@@ -564,6 +655,7 @@ mod tests {
                     ..Default::default()
                 };
                 FallingBlock {
+                    random: FallingBlock::initial_random().0,
                     on_ground: true,
                     support: Default::default(),
                     attachment_lifetime: Default::default(),
@@ -640,6 +732,7 @@ mod tests {
             game.world.set(0, 62, 0, water).unwrap();
             let at = Vec3::new(0.5, 70.0, 0.5);
             game.falling.push(Box::new(FallingBlock {
+                random: FallingBlock::initial_random().0,
                 on_ground: false,
                 support: Default::default(),
                 attachment_lifetime: Default::default(),
@@ -712,6 +805,7 @@ mod tests {
                 // 60.96, past the pool's top block.
                 let at = Vec3::new(0.5, 64.0, 0.5);
                 game.falling.push(Box::new(FallingBlock {
+                    random: FallingBlock::initial_random().0,
                     on_ground: false,
                     support: Default::default(),
                     attachment_lifetime: Default::default(),

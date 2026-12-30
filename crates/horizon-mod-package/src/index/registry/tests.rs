@@ -168,7 +168,19 @@ fn builds_the_sample_index() {
     assert_eq!(built.revoked, sample.revoked);
     assert_eq!(built.generated, sample.generated);
     // What it writes reads back.
-    Index::parse(&serde_json::to_string_pretty(&built).unwrap()).unwrap();
+    assert_eq!(Index::parse(&encode(&built).unwrap()).unwrap(), built);
+}
+
+#[test]
+fn publication_checks_the_encoded_document_before_writing() {
+    let mut index = sample();
+    index.projects[0].description = "\"\\".repeat(16 << 10);
+    assert_eq!(Index::parse(&encode(&index).unwrap()).unwrap(), index);
+    index.projects[0].description.push('x');
+    assert!(encode(&index).unwrap_err().contains("64 KiB"));
+
+    index.generated = " ".repeat(super::super::record::MAX_INDEX as usize);
+    assert!(encode(&index).unwrap_err().contains("bytes"));
 }
 
 #[test]
@@ -271,6 +283,30 @@ fn an_entry_is_named_by_its_id_and_has_only_known_fields() {
     assert!(errors[0].contains("cozy.toml") && errors[0].contains("homepage"));
     assert!(errors[1].contains("must be mods/coords_hud.toml"));
     assert!(errors[2].contains("only <id>.toml"));
+}
+
+#[test]
+fn a_versions_hash_is_nothing_but_a_hash() {
+    let s = Scratch::new("hashes");
+    assert_eq!(load(&s.0.join("repo")).unwrap().0.len(), 3);
+    let long = format!("{HPACK}0");
+    for sha256 in [
+        "../../some/file",
+        "/etc/hostname",
+        "",
+        &HPACK.to_uppercase(),
+        &HPACK[1..],
+        &long,
+    ] {
+        s.write("mods/cozy.toml", &COZY.replace(HPACK, sha256));
+        let errors = load(&s.0.join("repo")).unwrap_err();
+        assert_eq!(
+            errors,
+            [format!(
+                "mods/cozy.toml: version 1.0.0: {sha256:?} is not a lowercase hex SHA-256"
+            )]
+        );
+    }
 }
 
 #[test]

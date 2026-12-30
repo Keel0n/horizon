@@ -4,11 +4,11 @@ use std::collections::HashSet;
 
 type Chunks = HashSet<(i32, i32)>;
 
-/// What queued jobs were ranked from (`Streaming::requeue`): the centre, the
-/// band, the extra areas, and the forced chunks.
+/// What queued jobs were ranked from (`Streaming::requeue`): the centre and
+/// radius, the band, the extra areas, and the forced chunks.
 #[derive(Default)]
 pub(super) struct Basis {
-    player: ((i32, i32), bool, Option<Band>),
+    player: ((i32, i32), i32, Option<Band>),
     extra: Vec<((i32, i32), i32)>,
     forced: Chunks,
 }
@@ -16,7 +16,7 @@ pub(super) struct Basis {
 /// Whether the queued jobs' ranking is out of date; it is brought up to date.
 pub(super) fn basis_changed(s: &mut Streaming) -> bool {
     let b = &mut s.queue_basis;
-    let player = (s.center, s.radius >= 0, s.band);
+    let player = (s.center, s.radius, s.band);
     let same = b.player == player && b.extra == s.extra && b.forced == s.forced;
     if !same {
         b.player = player;

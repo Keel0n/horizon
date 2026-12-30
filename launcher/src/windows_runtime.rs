@@ -2,7 +2,7 @@
 //! A slot belongs to one game home; its lock is held until the child exits.
 use sha2::{Digest, Sha256};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-use std::{fs, io, path::Path, process::Command};
+use std::{fs, io, io::Read, path::Path, process::Command};
 
 use crate::run_leases::SOURCE;
 pub(crate) const SLOT: &str = "HORIZON_WINDOWS_RUNTIME_SLOT";
@@ -100,6 +100,39 @@ fn still_running() -> io::Error {
     )
 }
 
+/// Rewriting the client can trigger a fresh Windows scan at process creation. Compare
+/// the actual bytes: a rebuild or a damaged slot can have the same size and timestamp.
+fn client_matches(mut source: &fs::File, path: &Path) -> io::Result<bool> {
+    // Even on a cache hit, require write access before changing anything in the slot.
+    // Windows refuses it while an orphaned game still executes this image.
+    let mut staged = match fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(1)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let mut left = source.metadata()?.len();
+    if staged.metadata()?.len() != left {
+        return Ok(false);
+    }
+    let mut a = vec![0; 256 * 1024];
+    let mut b = vec![0; a.len()];
+    while left != 0 {
+        let n = left.min(a.len() as u64) as usize;
+        source.read_exact(&mut a[..n])?;
+        staged.read_exact(&mut b[..n])?;
+        if a[..n] != b[..n] {
+            return Ok(false);
+        }
+        left -= n as u64;
+    }
+    Ok(true)
+}
+
 fn stage(source: &Path, slot: &Path) -> io::Result<Guard> {
     plain_directory(slot)?;
     let lock = fs::OpenOptions::new()
@@ -120,16 +153,14 @@ fn stage(source: &Path, slot: &Path) -> io::Result<Guard> {
         .open(source.join(crate::backend::CLIENT))?;
     let game = slot.join("game");
     plain_directory(&game)?;
-    // Windows refuses this write while an orphaned game still executes the old binary,
-    // even if its launcher (and thus the advisory lock) has already exited.
-    fs::copy(
-        source.join(crate::backend::CLIENT),
-        game.join(crate::backend::CLIENT),
-    )
-    .map_err(|error| match error.raw_os_error() {
+    let client = game.join(crate::backend::CLIENT);
+    let launch_error = |error: io::Error| match error.raw_os_error() {
         Some(ERROR_SHARING_VIOLATION) => still_running(),
         _ => error,
-    })?;
+    };
+    if !client_matches(&source_file, &client).map_err(launch_error)? {
+        fs::copy(source.join(crate::backend::CLIENT), client).map_err(launch_error)?;
+    }
     for entry in fs::read_dir(&game)? {
         let entry = entry?;
         if entry.file_name() == crate::backend::CLIENT {
@@ -149,17 +180,26 @@ fn stage(source: &Path, slot: &Path) -> io::Result<Guard> {
         // A lease registry stays in the launcher's data folder: the game reads the nearest one
         // above it, and a copy in the slot would hide the one the launcher registered it in.
         // Windows folder names ignore case, so `Run-Leases` is that folder too.
-        if name == crate::backend::CLIENT
-            || name == ".local"
-            || ["run-leases", "run-records"]
+        // The release also ships the preparer's inputs (xtask's ARCHIVED and exporters).
+        // Prepare reads them in the version folder. Never stage thousands of tools on Play.
+        if name.eq_ignore_ascii_case(crate::backend::CLIENT)
+            || [".local", "run-leases", "run-records", "tools", "exporters"]
                 .iter()
-                .any(|lease| name.eq_ignore_ascii_case(lease))
+                .any(|excluded| name.eq_ignore_ascii_case(excluded))
         {
             continue;
         }
         let to = game.join(&name);
         if entry.file_type()?.is_dir() {
-            crate::backend::copy_dir(&entry.path(), &to)?;
+            // Keep any other contents of these directories, including third-party mods.
+            let skip = if name.eq_ignore_ascii_case("mods") {
+                Some(entry.path().join("horizon/src/test/java"))
+            } else if name.eq_ignore_ascii_case("crates") {
+                Some(entry.path().join("horizon-prepare"))
+            } else {
+                None
+            };
+            crate::backend::copy_dir_except(&entry.path(), &to, skip.as_deref())?;
         } else {
             fs::copy(entry.path(), to)?;
         }
@@ -234,6 +274,79 @@ fn in_use_in(source: &Path, root: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Windows can hold the file of a program that has just ended a moment longer.
+    fn released(source: &Path, slots: &Path) -> bool {
+        (0..100).any(|_| {
+            let used = in_use_in(source, slots);
+            if used {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            !used
+        })
+    }
+
+    #[test]
+    fn play_leaves_preparation_inputs_in_the_version() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("version");
+        let slot = root.path().join("run");
+        let game = slot.join("game");
+        let inputs = [
+            "Tools/ci/check.py",
+            "exporters/client/Oracle.class",
+            "mods/horizon/src/test/java/Oracle.java",
+            "crates/horizon-prepare/src/lib.rs",
+        ];
+        let runtime = [
+            crate::backend::CLIENT,
+            "horizon-ctl.exe",
+            "horizon-wasm-std.wasm",
+            "horizon-native-mods/example.dll",
+            "mods/example/file",
+            "crates/other/file",
+        ];
+        for file in inputs.into_iter().chain(runtime) {
+            let path = source.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, file).unwrap();
+        }
+        fs::create_dir_all(game.join("tools")).unwrap();
+        fs::write(game.join("tools/old"), "old").unwrap();
+        let _guard = stage(&source, &slot).unwrap();
+        assert!(!game.join("tools").exists());
+        for file in inputs {
+            assert!(source.join(file).is_file() && !game.join(file).exists());
+        }
+        for file in runtime {
+            assert_eq!(fs::read_to_string(game.join(file)).unwrap(), file);
+        }
+    }
+
+    #[test]
+    fn play_reuses_an_identical_image_and_repairs_same_length_damage() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("version");
+        let slot = root.path().join("run");
+        let client = slot.join("game").join(crate::backend::CLIENT);
+        fs::create_dir(&source).unwrap();
+        let mut bytes = vec![1; 600_000];
+        fs::write(source.join(crate::backend::CLIENT), &bytes).unwrap();
+        drop(stage(&source, &slot).unwrap());
+        let old = std::time::SystemTime::UNIX_EPOCH;
+        fs::File::options()
+            .write(true)
+            .open(&client)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        drop(stage(&source, &slot).unwrap());
+        assert_eq!(fs::metadata(&client).unwrap().modified().unwrap(), old);
+        *bytes.last_mut().unwrap() = 0;
+        fs::write(&client, &bytes).unwrap();
+        drop(stage(&source, &slot).unwrap());
+        assert_eq!(fs::read(&client).unwrap(), vec![1; bytes.len()]);
+    }
 
     #[test]
     fn the_staged_game_finds_every_unit_it_leases_registered() {
@@ -345,7 +458,7 @@ mod tests {
         let _ = child.kill();
         child.wait().unwrap();
         assert!(running && protected);
-        assert!(!in_use_in(&version, &slots));
+        assert!(released(&version, &slots));
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -382,7 +495,7 @@ mod tests {
             replacement.err().unwrap().kind(),
             io::ErrorKind::ResourceBusy
         );
-        assert!(!in_use_in(&source, &root.join("run")));
+        assert!(released(&source, &root.join("run")));
         drop(prepare_in(&cmd, &root.join("run")).unwrap());
         fs::remove_dir_all(root).unwrap();
     }

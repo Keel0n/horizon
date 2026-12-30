@@ -19,7 +19,10 @@ use horizon_core::jmath;
 use horizon_protocol::{packets::configuration::ResourcePackPush, servers};
 use std::{
     path::{Path, PathBuf},
-    sync::mpsc::{Receiver, TryRecvError},
+    sync::{
+        Arc, Mutex,
+        mpsc::{Receiver, TryRecvError},
+    },
 };
 
 /// `ClientCommonPacketListenerImpl.PackConfirmScreen`: the packs it asks
@@ -162,6 +165,10 @@ pub(super) struct ServerPackState {
     user: (String, u128),
     /// The packs loaded on top of the player's own, bottom first.
     pub(super) active: Vec<packs::Pack>,
+    /// [`Self::active`] as it was before the reload in progress.
+    loaded: Vec<packs::Pack>,
+    /// Held by the worker of a reload: one given up may still be running when the next starts.
+    pub(super) staging: Arc<Mutex<()>>,
     /// The download batches' notifiers, oldest first.
     notifiers: Vec<PackNotifier>,
     /// `SystemToastId.PACK_LOAD_FAILURE`: the toast `Minecraft.clearResourcePacksOnError` adds.
@@ -350,11 +357,19 @@ fn save_server_pack_setting(
     setting: Option<bool>,
 ) {
     let _guard = servers::lock();
-    let (mut list, mut hidden) = servers::load_all(servers_file);
-    if let Some(accept) = setting {
-        save_pack_setting(&mut list, &mut hidden, server_name, address, Some(accept));
-    }
-    if let Err(e) = servers::save_all(servers_file, &list, &hidden) {
+    let result = servers::ServerList::load_for_update(servers_file).and_then(|mut list| {
+        if let Some(accept) = setting {
+            save_pack_setting(
+                &mut list.shown,
+                &mut list.hidden,
+                server_name,
+                address,
+                Some(accept),
+            );
+        }
+        list.save()
+    });
+    if let Err(e) = result {
         log::warn!("Horizon: could not save {}: {e}", servers_file.display());
     }
 }
@@ -557,6 +572,10 @@ impl Game<'_> {
             if !tick.download.is_empty() {
                 self.start_pack_downloads(tick.download);
             }
+            if tick.keep {
+                self.server_packs.active = std::mem::take(&mut self.server_packs.loaded);
+                self.give_up_pack_reload();
+            }
             if let Some(load) = tick.reload {
                 self.start_pack_reload(&load);
             }
@@ -616,7 +635,7 @@ impl Game<'_> {
             self.finish_pack_reload(false);
             return;
         };
-        self.server_packs.active = server;
+        self.server_packs.loaded = std::mem::replace(&mut self.server_packs.active, server);
         if let Err(e) = self.spawn_pack_reload(ReloadKind::Server) {
             log::error!("Horizon: could not start the pack reload worker: {e}");
             self.finish_pack_reload(false);
@@ -914,6 +933,17 @@ mod tests {
         assert_eq!(shown[0].accept_textures, Some(false));
         assert_eq!(shown[1].accept_textures, Some(true));
         assert_eq!(shown[2].accept_textures, Some(false));
+    }
+
+    #[test]
+    fn server_list_corruption_survives_pack_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("servers.dat");
+        std::fs::write(&file, b"not nbt").unwrap();
+        for setting in [None, Some(true), Some(false)] {
+            save_server_pack_setting(&file, None, "example.org", setting);
+            assert_eq!(std::fs::read(&file).unwrap(), b"not nbt");
+        }
     }
 
     #[test]

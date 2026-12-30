@@ -33,7 +33,7 @@ AbstractHorse.positionRider	port	crates/horizon-client/src/game/mobs/mounts.rs::
 AbstractHorse.generateMaxHealth	port	crates/horizon-client/src/mobs/finalize.rs::Ctx::horse_health
 AbstractHorse.generateJumpStrength	port	crates/horizon-client/src/mobs/finalize.rs::Ctx::horse_jump
 AbstractHorse.generateSpeed	port	crates/horizon-client/src/mobs/finalize.rs::Ctx::horse_speed
-AbstractHorse.getSlot	missing		minor: /item cannot reach the mount slots horse.0 to horse.14
+AbstractHorse.getSlot	port	crates/horizon-client/src/game/administration/commands/items.rs::mount_slots
 AbstractHorse.getControllingPassenger	port	crates/horizon-client/src/mobs/equine.rs::controlled	a horse is controlled only while saddled, a tamed skeleton horse included (SkeletonHorse does not override isSaddled)
 AbstractHorse.getDismountLocationInDirection	inline	crates/horizon-client/src/game/mobs/mounts.rs::Game::dismount_mount	gap: minor: no climb up to 0.75 above the mount and no pose boxes, only block checks beside the mount
 AbstractHorse.getDismountLocationForPassenger	port	crates/horizon-client/src/game/mobs/mounts.rs::Game::dismount_mount	gap: minor: tries both sides by the mount's yaw then on top, not by the rider's main arm
@@ -46,7 +46,7 @@ Horse.setVariant	port	crates/horizon-client/src/entity_nbt.rs::apply_item_compon
 Horse.get	port	crates/horizon-client/src/mobs/finalize.rs::species_variant_component	horse/variant component
 Horse.applyImplicitComponent	port	crates/horizon-client/src/entity_nbt.rs::apply_item_components	the `minecraft:horse/variant` name of an egg or item sets the coat colour and leaves the markings
 Horse.playGallopSound	port	crates/horizon-client/src/mobs/equine.rs::play_step
-Horse.mobInteract	inline	crates/horizon-client/src/game/mobs/mounts.rs::Game::interact_mount	gap: player: an untamed horse with a non-food item in hand is mounted instead of rearing angrily, a full health tame horse with food in hand is mounted instead of ignoring the click, and a golden dandelion on a foal does nothing
+Horse.mobInteract	inline	crates/horizon-client/src/game/mobs/mounts.rs::Game::interact_mount	gap: player: an untamed horse with a non-food item in hand is mounted instead of rearing angrily, and a golden dandelion on a foal does nothing
 Horse.canMate	inline	crates/horizon-client/src/mobs/goals.rs::Breed::can_use	horse or donkey partner, both tame, adult, not ridden and at full health
 Horse.hurtArmor	port	crates/horizon-client/src/mobs.rs::Mob::damage_with	a hit that lands on a body-armour mob reports the wear (MobEvent::ArmorHurt); game/mobs/creatures/mod.rs::Game::hurt_mob_armor takes max(1, damage / 4) off it, Unbreaking and the fire-resistant spare applied
 Horse.finalizeSpawn	port	crates/horizon-client/src/mobs/finalize.rs::Ctx::finalize	random coat and markings, the herd shares the coat
@@ -84,7 +84,7 @@ ZombieHorse.randomizeAttributes	port	crates/horizon-client/src/mobs/finalize.rs:
 ZombieHorse.generateZombieHorseJumpStrength	inline	crates/horizon-client/src/mobs/finalize.rs::Ctx::horse	0.5 plus three draws of 0.0667
 ZombieHorse.generateZombieHorseSpeed	inline	crates/horizon-client/src/mobs/finalize.rs::Ctx::horse	(9 plus three draws) over 42.16
 ZombieHorse.addBehaviourGoals	inline	crates/horizon-client/src/mobs/equine.rs::register	float and tempt with the zombie horse food, no mount panic
-ZombieHorse.mobInteract	inline	crates/horizon-client/src/game/mobs/mounts.rs::Game::interact_mount	gap: player: an untamed zombie horse with a non-food item in hand is mounted instead of rearing angrily, and food that is not eaten still mounts it
+ZombieHorse.mobInteract	inline	crates/horizon-client/src/game/mobs/mounts.rs::Game::interact_mount	gap: player: an untamed zombie horse with a non-food item in hand is mounted instead of rearing angrily
 Cat.getSoundSet	port	crates/horizon-client/src/mobs/finalize.rs::variant_sound
 Cat.defineSynchedData	port	crates/horizon-client/src/game/network/lan/mod.rs::mob_meta	gap: minor: variant, lying, relax and collar are sent, the sound variant entry is not
 Cat.addAdditionalSaveData	port	crates/horizon-client/src/entity_nbt.rs::mob_to_nbt	variant, sound_variant and CollarColor
@@ -143,7 +143,7 @@ TropicalFish.readAdditionalSaveData	port	crates/horizon-client/src/entity_nbt.rs
 TropicalFish.setPattern	inline	crates/horizon-client/src/entity_nbt.rs::apply_item_components	only reached from the bucket's pattern component
 TropicalFish.setBaseColor	inline	crates/horizon-client/src/entity_nbt.rs::apply_item_components	only reached from the bucket's base colour component
 TropicalFish.setPatternColor	inline	crates/horizon-client/src/entity_nbt.rs::apply_item_components	only reached from the bucket's pattern colour component
-TropicalFish.get	inline	crates/horizon-client/src/entity_nbt.rs::bucket_components	pattern and both colours go onto the bucket
+TropicalFish.get	port	crates/horizon-client/src/mobs/entity_components.rs::reported	the pattern and both colours, for entity predicates; a bucket takes them in entity_nbt.rs::bucket_components
 TropicalFish.applyImplicitComponents	port	crates/horizon-client/src/entity_nbt.rs::apply_item_components	pattern and both colours from the bucket
 TropicalFish.finalizeSpawn	port	crates/horizon-client/src/mobs/finalize.rs::Ctx::finalize	one in ten is a lone random fish, else a shared common variant
 TropicalFish.checkTropicalFishSpawnRules	port	crates/horizon-client/src/mobs/spawn_rules.rs::check_spawn_rules	water below and above, and any height biomes or the surface rule

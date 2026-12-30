@@ -1,0 +1,2 @@
+# The Johnny targeting test requires the extracted vanilla mob registry and MobWorld.
+horizon-client-lib mobs::illager::tests::johnny_target_goal_respects_illager_allies_and_teams lib daily resources

@@ -164,7 +164,8 @@ impl Game<'_> {
     /// worn or held stack granted, its base and each modifier exactly once,
     /// as the map holds them — plus movement speed (its first `aiStep` reads
     /// it, `LivingEntity.removeFrost`, and no stack granted one), the baby
-    /// speed modifier and its effects' modifiers, which no map holds.
+    /// speed modifier and its effects' modifiers on the attributes `finalize`
+    /// does not model, which no map holds.
     pub(super) fn mob_attributes(
         &self,
         m: &Mob,
@@ -274,6 +275,12 @@ impl Game<'_> {
         for effect in &m.extra.effects {
             let (effect, amplifier) = (effect.id, effect.amplifier);
             for (attribute, id, amount, op) in effects::effect_modifiers(effect) {
+                // The live map has these (`finalize::add_effect_modifiers`).
+                if (Attr::ALL.into_iter().find(|a| a.id() == attribute))
+                    .is_some_and(|a| finalize::takes_effect_modifier(m, a))
+                {
+                    continue;
+                }
                 let Some(a) = self.synced_attribute(kind, attribute) else {
                     continue;
                 };

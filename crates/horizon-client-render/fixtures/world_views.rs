@@ -964,6 +964,7 @@ fn fixture_frame(hud: &HudBatch) -> Frame<'_> {
         static_block_entities: &[],
         visible_static_block_entity_sections: &[],
         static_block_entity_stats: Default::default(),
+        still_skulls: None,
         entity_motion: &[],
         entity_motion_posed: &[],
         entity_spans: &[],

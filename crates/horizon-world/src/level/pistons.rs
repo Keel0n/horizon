@@ -1055,11 +1055,13 @@ impl Behaviours {
     /// these events at ServerLevel.java:409, between :360 and :412.
     pub fn run_block_events<L: LevelAccess + ?Sized>(&self, level: &mut L, ticks: &mut Ticks) {
         let mut reschedule = Vec::new();
-        while let Some(event) = ticks.pop_block_event() {
+        while let Some(mut event) = ticks.pop_block_event() {
             if !level.should_tick_blocks_at(event.pos.chunk()) {
                 reschedule.push(event);
                 continue;
             }
+            // Queued at its stored position, run where the players see it, as a due tick is.
+            event.pos = ticks.in_view(event.pos);
             let mut sim = self.sim(level, ticks);
             let state = sim.state(event.pos);
             let cause = super::change_cause::active().then(|| sim.tick_cause(state));

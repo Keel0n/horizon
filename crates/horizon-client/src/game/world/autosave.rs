@@ -320,7 +320,7 @@ impl Game<'_> {
         // so regions can save in parallel with metadata/players.
         let region_round = if self.has_active_resident_regions() {
             let round = self.ask_regions_to_save(wait);
-            self.dispatch_region_save_ask(false);
+            self.dispatch_region_save_ask(false, !wait);
             Some(round)
         } else {
             None
@@ -344,11 +344,12 @@ impl Game<'_> {
                 }
                 (players, _) => players?,
             };
+            let mut region_flush = Ok(());
             if let Some(round) = region_round {
                 startup::quiet_time("save.region_wait", || self.wait_for_region_saves(round));
                 for save in self.level_saves() {
-                    // What fails shows in `finish_arrivals_save` and in the checks below.
-                    let _ = save.flush();
+                    // Drain every level even after an error, keeping the first failure.
+                    region_flush = region_flush.and(save.flush());
                 }
                 // An entity may have landed in a region between that region's save and the file above.
                 self.finish_arrivals_save();
@@ -357,6 +358,12 @@ impl Game<'_> {
             if players_finished {
                 let pending = std::mem::take(&mut self.pending_provenance_saves);
                 self.publish_provenance_census(horizon_core::provenance::Pass::Save, &pending);
+            }
+            if let Err(error) = region_flush {
+                if let Some(partial) = limbo_error {
+                    log::error!("the save also failed in part: {partial}");
+                }
+                return Err(error);
             }
             self.save.check_storage()?;
             self.check_player_saves()?;
@@ -432,9 +439,9 @@ impl Game<'_> {
         }
         match self.save_game_inner(wait, terminal_shutdown) {
             Err(error) if error.is::<horizon_client::save::StorageFailed>() => Ok(false),
-            // One level's tickets don't stop a running server: they stay in memory for the
-            // next save, and only a shutdown fails with them.
-            Err(error) if !terminal_shutdown && error.is::<super::persist::TicketSaveError>() => {
+            // A running server keeps unsaved tickets and attachments in memory for the
+            // next save. A shutdown must report the incomplete save.
+            Err(error) if !terminal_shutdown && super::persist::is_partial_save(error.as_ref()) => {
                 log::error!("{error}; the next save tries again");
                 Ok(false)
             }
@@ -575,6 +582,34 @@ mod tests {
                 .unwrap()
                 .push(format!("world_saved:{}", event.wait));
         }
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn pending_save_retries_mod_attachments_after_storage_recovers() {
+        let dir = tempfile::tempdir().unwrap();
+        visibility_unwind_tests::with_save_game(dir.path(), |game| {
+            use horizon_core::nbt::{Compound, Tag};
+            game.world.attachments = horizon_mod_runtime::attachments::Attachments::from_nbt(
+                Compound::from_iter([("example:count".into(), Tag::Int(7))]),
+            );
+            let expected = game.world.attachments.to_nbt();
+            let (reply, _rx) = std::sync::mpsc::channel();
+            game.begin_control_save(false, reply).unwrap();
+            let blocker = game.save.root.join("data/horizon/attachments.dat_new");
+            std::fs::create_dir_all(&blocker).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while game.poll_closing_save().is_ok() {
+                assert!(game.pending_save.is_some() && Instant::now() < deadline);
+            }
+            assert!(game.pending_save.is_some());
+            std::fs::remove_dir_all(&blocker).unwrap();
+            while game.pending_save.is_some() {
+                assert!(Instant::now() < deadline);
+                game.poll_closing_save().unwrap();
+            }
+            assert_eq!(game.save.load_attachments().to_nbt(), expected);
+        });
     }
 
     #[test]

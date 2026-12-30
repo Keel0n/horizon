@@ -133,6 +133,10 @@ impl Replay {
     pub(super) fn playing(&self) -> bool {
         self.driver.is_some()
     }
+    /// A replay on its own synthetic connection, until that session is replaced.
+    pub(super) fn owns_session(&self) -> bool {
+        self.standalone && self.playing() && self.connection == self.connections
+    }
     /// How far the replay's player is between its last two ticks, while a replay plays: it
     /// moves on the replay's clock, not the game's.
     pub(super) fn player_alpha(&self) -> Option<f64> {
@@ -564,6 +568,8 @@ impl Game<'_> {
     /// `init_remote_for_replay` makes anew), back as a fresh open has it, so the world rebuilt
     /// from the start shows only what the packets replayed set.
     fn reset_replay_world_extras(&mut self) {
+        // A swing that starts after the seek target must not survive the rebuild.
+        self.swing = Default::default();
         // A new LocalPlayer holds nothing (vanilla's handleLogin): the snapshot sends only the
         // slots that were full, so an item the replaced session held must not stay in an empty
         // slot.

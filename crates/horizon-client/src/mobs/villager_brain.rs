@@ -155,7 +155,7 @@ impl Tracker {
     }
 }
 fn block_of(p: Vec3) -> [i32; 3] {
-    [p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32]
+    super::brain::block_of(p)
 }
 /// `WalkTarget`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -346,6 +346,10 @@ pub struct Brain {
     default_activity: Act,
     last_schedule_update: i64,
     list: Vec<Entry>,
+    /// The activity of each behaviour in `list` and whether it runs, side by side: a tick asks
+    /// every behaviour for both, and a hall's villagers keep far more of them than fit in the
+    /// caches near the core.
+    marks: Marks,
     pub shuffle_seed: i64,
     baby: bool,
     /// Whether the nearest-bed sensor's batch cache is used (`NearestBedSensor`).
@@ -367,13 +371,34 @@ struct Entry {
     act: Act,
     b: B,
 }
+/// [`Brain::marks`]. A copied brain starts without them, as a copied mod behaviour stops running:
+/// its next tick makes them again.
+#[derive(Debug, Default)]
+struct Marks(Vec<(Act, bool)>);
+impl Clone for Marks {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+impl Marks {
+    fn set(&mut self, list: &[Entry]) {
+        self.0.clear();
+        self.0.extend(list.iter().map(Entry::mark));
+    }
+}
+impl Entry {
+    /// Its activity and whether it runs, as [`Brain::marks`] keeps them.
+    fn mark(&self) -> (Act, bool) {
+        (self.act, self.b.running())
+    }
+}
 
 fn brain(m: &Mob) -> Option<&Brain> {
     super::villager::ext(m).and_then(|e| e.brain.as_deref())
 }
 fn brain_mut(m: &mut Mob) -> &mut Brain {
-    let (baby, farmer) = (m.is_baby(), super::villager::is_farmer(m));
     if brain(m).is_none() {
+        let (baby, farmer) = (m.is_baby(), super::villager::is_farmer(m));
         let id = m.kind.id.clone();
         super::villager::ext_mut(m).brain = Some(Box::new(Brain::new(&id, baby, 0, farmer)));
     }
@@ -398,7 +423,8 @@ impl Brain {
             activity: Act::Idle,
             default_activity: Act::Idle,
             last_schedule_update: -9999,
-            list: Vec::new(),
+            list: packages(baby, shuffle_seed, farmer),
+            marks: Marks::default(),
             shuffle_seed,
             baby,
             bed_cache: Vec::new(),
@@ -407,7 +433,6 @@ impl Brain {
             golem_detected_at: None,
             panic_next_check: i64::MIN,
         };
-        b.list = packages(baby, shuffle_seed, farmer);
         // The parts' behaviors join before the sort, so each lands after
         // vanilla's of its priority and activity (arismoko/horizon#824). Nothing joins a
         // type no part attached to, and nothing is asked or built then.
@@ -532,6 +557,10 @@ pub fn tick(m: &mut Mob, w: &MobWorld, level: &mut DamageLevel<'_>, events: &mut
     mem(m).tick_memories(delta, golem_delta);
     tick_sensors(m, w, level.random(), events, delta);
     let mut list = std::mem::take(&mut brain_mut(m).list);
+    let mut marks = std::mem::take(&mut brain_mut(m).marks);
+    if marks.0.len() != list.len() {
+        marks.set(&list);
+    }
     let mut cx = Bx {
         w,
         level,
@@ -545,27 +574,33 @@ pub fn tick(m: &mut Mob, w: &MobWorld, level: &mut DamageLevel<'_>, events: &mut
     let mut old_activity: Option<Act> = None;
     let mut refreshed = false;
     for i in 0..list.len() {
+        let (act, running) = marks.0[i];
+        debug_assert_eq!((act, running), list[i].mark());
         let active = match old_activity {
-            Some(a) => list[i].act == Act::Core || list[i].act == a,
-            None => brain_mut(m).is_active(list[i].act),
+            Some(a) => act == Act::Core || act == a,
+            None => brain_mut(m).is_active(act),
         };
-        if active && !list[i].b.running() {
+        if active && !running {
             list[i].b.try_start(m, &mut cx);
+            marks.0[i] = list[i].mark();
             if cx.refresh {
                 cx.refresh = false;
                 old_activity = Some(brain_mut(m).activity);
                 refresh(m, &mut list, i, &mut cx);
+                marks.set(&list);
                 refreshed = true;
             }
         }
     }
-    for e in list.iter_mut() {
-        if e.b.running() {
+    for (e, mark) in list.iter_mut().zip(&mut marks.0) {
+        if mark.1 {
             e.b.tick_or_stop(m, &mut cx);
+            *mark = e.mark();
         }
     }
     if !refreshed {
-        brain_mut(m).list = list;
+        let b = brain_mut(m);
+        (b.list, b.marks) = (list, marks);
     }
     sync(m, w.game_time);
 }
@@ -713,11 +748,7 @@ fn sense_living(m: &mut Mob, w: &MobWorld) {
     mobs_buf.clear();
     mobs_buf.extend_from_slice(&visible.list);
     let mm = mem(m);
-    if mobs_buf.is_empty() {
-        mm.mobs.clear();
-    } else {
-        mm.mobs.set(mobs_buf);
-    }
+    mm.mobs.set_list(mobs_buf);
     mm.visible_mobs.set(visible);
 }
 /// The visible-entities memory's line-of-sight test, cached per memory.
@@ -1198,7 +1229,7 @@ pub(super) fn closer_to_center(p: [i32; 3], at: Vec3, d: f64) -> bool {
     c.distance_squared(at) < d * d
 }
 fn manhattan(a: [i32; 3], b: [i32; 3]) -> i32 {
-    (a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()
+    super::brain::manhattan(a, b)
 }
 /// The village sections: sections holding a taken village POI.
 pub(super) fn village_sections(m: &Mob, w: &MobWorld) -> super::village_index::Villages {
@@ -3425,19 +3456,10 @@ fn crossed_period(t: i64, delta: i64, period: i64) -> bool {
     t.div_euclid(period) != t.saturating_sub(delta).div_euclid(period)
 }
 fn manhattan_sq(a: [i32; 3], b: [i32; 3]) -> i64 {
-    let d = [
-        i64::from(a[0] - b[0]),
-        i64::from(a[1] - b[1]),
-        i64::from(a[2] - b[2]),
-    ];
-    d[0] * d[0] + d[1] * d[1] + d[2] * d[2]
+    super::brain::dist_sqr(a, b)
 }
 fn same_path(a: Option<&Path>, b: Option<&Path>) -> bool {
-    match (a, b) {
-        (None, None) => true,
-        (Some(a), Some(b)) => a.nodes == b.nodes && a.target == b.target,
-        _ => false,
-    }
+    super::brain::same_path(a, b)
 }
 /// `Swim`: deeper than the jump threshold, or in lava.
 fn swim_condition(m: &Mob) -> bool {
@@ -3672,7 +3694,7 @@ fn harvest_tick(
         {
             e.inventory[slot].count -= 1;
             if e.inventory[slot].count == 0 {
-                e.inventory.remove(slot);
+                super::villager::put_container_slot(&mut e.inventory, slot, None);
             }
             cx.events.push(MobEvent::SetBlock {
                 pos: p,
@@ -3951,9 +3973,7 @@ fn interact_with_doors(m: &mut Mob, cx: &mut Bx, from: PathNode, to: PathNode) {
 /// Whether the block at `p` is a door mobs open (`MOB_INTERACTABLE_DOORS`), and
 /// then whether it is open.
 fn door_open(w: &MobWorld, p: [i32; 3]) -> Option<bool> {
-    let name = w.block_name(p[0], p[1], p[2]);
-    (name.ends_with("_door") && w.has_tag("minecraft:mob_interactable_doors", name))
-        .then(|| w.prop(p[0], p[1], p[2], "open") == Some("true"))
+    super::brain::door_open(w, p)
 }
 fn remember_door(m: &mut Mob, p: [i32; 3]) {
     let doors = &mut mem(m).doors_to_close;
@@ -4568,23 +4588,16 @@ pub fn entry_keys(m: &Mob) -> Option<Vec<(i32, Act, bool)>> {
 // ---- The probe's view ---------------------------------------------------
 
 fn who(w: Who) -> String {
-    match w {
-        Who::Player => "player".into(),
-        Who::Mob(id) => format!("e{id}"),
-    }
+    super::brain::who(w)
 }
 fn pos(p: [i32; 3]) -> String {
-    format!("{},{},{}", p[0], p[1], p[2])
+    super::brain::pos(p)
 }
 fn tracker(t: Tracker) -> String {
     match t {
         Tracker::Entity(e, _) => who(e),
         Tracker::Block(p) => pos(p),
-        Tracker::Point(v) => pos([
-            v[0].floor() as i32,
-            v[1].floor() as i32,
-            v[2].floor() as i32,
-        ]),
+        Tracker::Point(v) => pos(v.map(|c| c.floor() as i32)),
     }
 }
 /// The active activities and the memories with values, as the oracle

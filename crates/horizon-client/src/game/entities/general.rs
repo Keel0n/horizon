@@ -35,6 +35,8 @@ pub struct GeneralEntityRecord {
     pub velocity: [f64; 3],
     /// The entity's yaw and pitch in degrees.
     pub rotation: [f32; 2],
+    /// The ground flag after its last movement or command teleport.
+    pub on_ground: bool,
     /// The entity's UUID, the identity a reload continues.
     pub uuid: [i32; 4],
     /// The entity's custom name (`CustomName`), if set.
@@ -215,6 +217,7 @@ mod format {
     pub const VELOCITY: &str = "Motion";
     /// `Rotation`: two floats (yaw, pitch).
     pub const ROTATION: &str = "Rotation";
+    pub const ON_GROUND: &str = "OnGround";
     /// `UUID`: four ints.
     pub const UUID: &str = "UUID";
     /// `CustomName`: optional text component.
@@ -230,7 +233,7 @@ mod format {
     /// `HorizonMobPassengers`: mob entities riding this general entity, as their
     /// own save tags. Mobs save as compounds, not general records, so a mixed
     /// rider tree stores them beside Passengers under their root's tag.
-    pub const MOB_PASSENGERS: &str = "HorizonMobPassengers";
+    pub const MOB_PASSENGERS: &str = horizon_client::entity_nbt::MOB_PASSENGERS;
     /// `Fire`: remaining fire ticks, a short.
     pub const FIRE: &str = "Fire";
     /// `Silent`: whether the entity is silent, a byte.
@@ -288,6 +291,9 @@ impl GeneralEntityRecord {
             ),
         );
         map.insert(format::UUID.into(), Tag::IntArray(self.uuid.to_vec()));
+        if self.on_ground {
+            map.insert(format::ON_GROUND.into(), Tag::Byte(1));
+        }
         if let Some(name) = &self.custom_name {
             map.insert(
                 format::CUSTOM_NAME.into(),
@@ -406,6 +412,13 @@ pub(super) fn nbt_size(tag: &Tag) -> u64 {
     }
 }
 
+fn record_uuid(tag: &Tag) -> Option<[i32; 4]> {
+    let Tag::IntArray(words) = tag.get(format::UUID)? else {
+        return None;
+    };
+    words.as_slice().try_into().ok()
+}
+
 /// One record compound as the save format reads it: the common fields (their
 /// vanilla defaults when absent), the type envelope and the passenger tree.
 /// The record's own data must nest no deeper than [`limits::MAX_NESTING`];
@@ -445,18 +458,9 @@ fn record_from_compound(tag: &Tag) -> Result<GeneralEntityRecord, GeneralRecordE
             });
         }
     };
-    let uuid = match tag.get(format::UUID) {
-        Some(Tag::IntArray(ints)) if ints.len() == 4 => {
-            let mut out = [0i32; 4];
-            out.copy_from_slice(ints);
-            out
-        }
-        _ => {
-            return Err(GeneralRecordError::InvalidEnvelope {
-                field: format::UUID,
-            });
-        }
-    };
+    let uuid = record_uuid(tag).ok_or(GeneralRecordError::InvalidEnvelope {
+        field: format::UUID,
+    })?;
     let custom_name = tag
         .get(format::CUSTOM_NAME)
         .map(horizon_client::entity_nbt::name_text);
@@ -507,6 +511,7 @@ fn record_from_compound(tag: &Tag) -> Result<GeneralEntityRecord, GeneralRecordE
         position,
         velocity,
         rotation,
+        on_ground: flag(format::ON_GROUND),
         uuid,
         custom_name,
         custom_name_visible,
@@ -717,6 +722,8 @@ pub struct GeneralRow {
     pub rotation: [f32; 2],
     /// The yaw and pitch when the last tick began, for frame interpolation.
     pub previous_rotation: [f32; 2],
+    /// Last ground contact, including a teleport command's landing.
+    pub on_ground: bool,
     /// Ticks lived, for `EntityRenderState::age`.
     pub age: u32,
     /// Optional per-instance `(width, height)` override, in blocks; `None` uses the type's declared dimensions.
@@ -942,7 +949,7 @@ impl Game<'_> {
             next = index.next_sibling[place];
             Some(&store.rows[place])
         })
-        .filter(|row| !self.persist.removals.contains(&Target::General(row.id)))
+        .filter(|row| !self.target_removed(&Target::General(row.id)))
     }
 
     /// `Entity.saveWithoutId`: a general passenger of a vanilla vehicle
@@ -980,13 +987,9 @@ impl Game<'_> {
             return;
         };
         for rider in riders.iter_mut() {
-            let Some(Tag::IntArray(words)) = rider.get(format::UUID) else {
+            let Some(uuid) = record_uuid(rider) else {
                 continue;
             };
-            if words.len() != 4 {
-                continue;
-            }
-            let uuid = [words[0], words[1], words[2], words[3]];
             let Some(rider_id) = self
                 .general_riders(vehicle)
                 .find(|row| row.uuid == uuid)
@@ -1010,13 +1013,18 @@ impl Game<'_> {
         let row = self.general_row(id)?;
         let no_save =
             general_type_catalog().save_policy(row.type_slot) == mod_api::GeneralSavePolicy::NoSave;
-        if no_save || self.persist.unsaved.contains(&row.id) || !visited.insert(row.id) {
+        if no_save
+            || self.target_removed(&Target::General(id))
+            || self.persist.unsaved.contains(&row.id)
+            || !visited.insert(row.id)
+        {
             return None;
         }
         let mut record = GeneralEntityRecord {
             position: [row.position.x, row.position.y, row.position.z],
             velocity: [row.velocity.x, row.velocity.y, row.velocity.z],
             rotation: row.rotation,
+            on_ground: row.on_ground,
             uuid: row.uuid,
             custom_name: row.custom_name.clone(),
             custom_name_visible: row.custom_name_visible,
@@ -1044,13 +1052,9 @@ impl Game<'_> {
             return;
         };
         for rider in riders.iter_mut() {
-            let Some(Tag::IntArray(words)) = rider.get(format::UUID) else {
+            let Some(uuid) = record_uuid(rider) else {
                 continue;
             };
-            if words.len() != 4 {
-                continue;
-            }
-            let uuid = [words[0], words[1], words[2], words[3]];
             let Some(row) = self.general_riders(root).find(|row| row.uuid == uuid) else {
                 continue;
             };
@@ -1175,7 +1179,28 @@ impl Game<'_> {
         let mut tree = vec![root];
         let mut cursor = 0;
         while cursor < tree.len() {
+            use super::persist::PassengerSlot;
+
             let vehicle = rows[tree[cursor]].id;
+            // Extraction transfers only general rows. Never split a mixed
+            // tree or resurrect a passenger awaiting its removal sweep.
+            // Stands and retained compounds live in the saved slots, outside
+            // the seat list that accounts for players and mobs.
+            if self.target_removed(&Target::General(vehicle))
+                || self.seat_counts(vehicle).0 != self.general_riders(vehicle).count()
+                || self
+                    .persist
+                    .passenger_slots
+                    .get(&vehicle)
+                    .is_some_and(|slots| {
+                        slots.iter().any(|slot| match slot {
+                            PassengerSlot::Saved(_) => true,
+                            PassengerSlot::Live(id) => self.general_row(*id).is_none(),
+                        })
+                    })
+            {
+                return Err("cannot transfer a mixed or removing general entity tree".into());
+            }
             for (index, row) in rows.iter().enumerate() {
                 if row.mount == Some(vehicle) && !tree.contains(&index) {
                     tree.push(index);
@@ -1240,7 +1265,7 @@ impl Game<'_> {
     pub(in crate::game) fn load_general_tree(
         &mut self,
         tag: Tag,
-        transferred: Option<TransferredEntityState>,
+        transferred: &mut Option<TransferredEntityState>,
     ) -> Result<(), Tag> {
         let record = match record_from_compound(&tag) {
             Ok(record) => record,
@@ -1274,7 +1299,7 @@ impl Game<'_> {
             );
             return Ok(());
         }
-        self.insert_general_record(record, &tag, None, transferred);
+        self.insert_general_record(record, &tag, None, transferred.take());
         Ok(())
     }
 
@@ -1312,6 +1337,7 @@ impl Game<'_> {
             velocity: Vec3::new(velocity[0], velocity[1], velocity[2]),
             rotation: [rotation[0], super::commands::entity_pitch(rotation[1])],
             previous_rotation: [rotation[0], super::commands::entity_pitch(rotation[1])],
+            on_ground: false,
             age: 0,
             dimensions_override: None,
             render_bounds_override: None,
@@ -1364,6 +1390,7 @@ impl Game<'_> {
             velocity: Vec3::new(record.velocity[0], record.velocity[1], record.velocity[2]),
             rotation: record.rotation,
             previous_rotation: record.rotation,
+            on_ground: record.on_ground,
             age: 0,
             dimensions_override: None,
             render_bounds_override: None,
@@ -1450,14 +1477,22 @@ impl Entity for GeneralRow {
     fn velocity_mut(&mut self) -> &mut Vec3 {
         &mut self.velocity
     }
+    fn on_ground(&self) -> bool {
+        self.on_ground
+    }
+    fn set_on_ground(&mut self, on_ground: bool) {
+        self.on_ground = on_ground;
+    }
+    fn set_piston_on_ground(&mut self, on_ground: bool) {
+        self.on_ground = on_ground;
+    }
     fn current_fall_distance(&self) -> f64 {
         self.fall_distance
     }
     fn reset_fall_distance(&mut self) {
         self.fall_distance = 0.0;
     }
-    /// A stage 2 row never joins a world, so only a push reaches it, and it
-    /// carries no physics of its own: the move is a plain displacement.
+    /// The caller has already resolved the displacement against collisions.
     fn move_entity(&mut self, gate: &mut MoveGate, movement: Vec3) {
         if gate.skipped() {
             return;
@@ -1484,7 +1519,7 @@ impl Entity for GeneralRow {
         Some(Target::General(self.id))
     }
     fn native_type(&self) -> Cow<'static, str> {
-        Cow::Owned(general_type_catalog().key(self.type_slot).to_owned())
+        Cow::Borrowed(general_type_catalog().key(self.type_slot))
     }
     fn get_piston_push_reaction(&self) -> horizon_world::level::data::PushReaction {
         crate::game::api_values::push_reaction(
@@ -1505,7 +1540,7 @@ impl Entity for GeneralRow {
         }
         // A rider saves inside its root's record, never as its own — unless its
         // mount entity is gone (e.g. a vetoed dismount after vehicle removal).
-        if row.mount.is_some_and(|v| game.passenger_object_present(v)) {
+        if game.save_vehicle_of(row.id).is_some() {
             return None;
         }
         // Saved with its stored chunk, as the unload sweep removes it by that chunk.
@@ -1533,7 +1568,7 @@ impl Entity for GeneralRow {
         if general_type_catalog().slot(kind).is_none() {
             return Err(tag);
         }
-        game.load_general_tree(tag, transferred.take())
+        game.load_general_tree(tag, transferred)
     }
 }
 
@@ -1544,6 +1579,10 @@ fn chunk_of(at: Vec3) -> ChunkKey {
 
 #[path = "general/tick.rs"]
 mod tick;
+
+#[cfg(test)]
+#[path = "general/action_tests.rs"]
+mod action_tests;
 
 #[cfg(test)]
 #[path = "general/category_tests.rs"]
@@ -1570,6 +1609,7 @@ mod tests {
             position: [0.0, 64.0, 0.0],
             velocity: [0.0, 0.0, 0.0],
             rotation: [0.0, 0.0],
+            on_ground: false,
             uuid,
             custom_name: None,
             custom_name_visible: false,
@@ -1579,6 +1619,34 @@ mod tests {
                 payload_bytes: Vec::new(),
             },
             passengers: Vec::new(),
+            base: Default::default(),
+        }
+    }
+    fn unjoined_row(id: u32, uuid: [i32; 4], position: Vec3) -> GeneralRow {
+        GeneralRow {
+            id,
+            uuid,
+            join: horizon_client::join_seq::JoinSeq::UNJOINED,
+            type_slot: 0,
+            position,
+            previous: position,
+            velocity: Vec3::ZERO,
+            rotation: [0.0, 0.0],
+            previous_rotation: [0.0, 0.0],
+            on_ground: false,
+            age: 0,
+            dimensions_override: None,
+            render_bounds_override: None,
+            pickable_override: None,
+            fall_distance: 0.0,
+            payload_version: 1,
+            payload_bytes: Vec::new(),
+            custom_name: None,
+            custom_name_visible: false,
+            mount: None,
+            vehicle_order: 0,
+            boarding_cooldown: 0,
+            attachment_lifetime: Default::default(),
             base: Default::default(),
         }
     }
@@ -1829,31 +1897,7 @@ mod tests {
             kind: Kind::General,
         };
         rows.bind_residency(&journal, owner, |row| (row.id, row.join));
-        rows.push(GeneralRow {
-            id: 42,
-            uuid: [1, 2, 3, 4],
-            join: horizon_client::join_seq::JoinSeq::UNJOINED,
-            type_slot: 0,
-            position: Vec3::new(0.5, 64.0, 0.5),
-            previous: Vec3::new(0.5, 64.0, 0.5),
-            velocity: Vec3::ZERO,
-            rotation: [0.0, 0.0],
-            previous_rotation: [0.0, 0.0],
-            age: 0,
-            dimensions_override: None,
-            render_bounds_override: None,
-            pickable_override: None,
-            fall_distance: 0.0,
-            payload_version: 1,
-            payload_bytes: Vec::new(),
-            custom_name: None,
-            custom_name_visible: false,
-            mount: None,
-            vehicle_order: 0,
-            boarding_cooldown: 0,
-            attachment_lifetime: Default::default(),
-            base: Default::default(),
-        });
+        rows.push(unjoined_row(42, [1, 2, 3, 4], Vec3::new(0.5, 64.0, 0.5)));
         let mut table = EntityTable::new(journal);
         let EntityLookup::Found { location, .. } =
             table.entity_lookup(&DimensionKey::OVERWORLD, 42, |at| {
@@ -2124,29 +2168,8 @@ mod tests {
     #[test]
     fn general_row_dimensions_and_render_bounds_overrides_take_precedence() {
         let mut row = GeneralRow {
-            id: 77,
-            uuid: [9, 8, 7, 6],
-            join: horizon_client::join_seq::JoinSeq::UNJOINED,
-            type_slot: 0,
-            position: Vec3::new(10.0, 64.0, -4.0),
-            previous: Vec3::new(10.0, 64.0, -4.0),
-            velocity: Vec3::ZERO,
-            rotation: [0.0, 0.0],
-            previous_rotation: [0.0, 0.0],
-            age: 0,
             dimensions_override: Some((2.0, 3.0)),
-            render_bounds_override: None,
-            pickable_override: None,
-            fall_distance: 0.0,
-            payload_version: 1,
-            payload_bytes: Vec::new(),
-            custom_name: None,
-            custom_name_visible: false,
-            mount: None,
-            vehicle_order: 0,
-            boarding_cooldown: 0,
-            attachment_lifetime: Default::default(),
-            base: Default::default(),
+            ..unjoined_row(77, [9, 8, 7, 6], Vec3::new(10.0, 64.0, -4.0))
         };
         assert_eq!(row.effective_dimensions(), (2.0, 3.0));
         let box_from_dims = row.bounds();
@@ -2173,29 +2196,8 @@ mod tests {
             assert!(!catalog.pickable(ghost_slot));
 
             let mut row = GeneralRow {
-                id: 78,
-                uuid: [1, 2, 3, 4],
-                join: horizon_client::join_seq::JoinSeq::UNJOINED,
                 type_slot: ghost_slot,
-                position: Vec3::ZERO,
-                previous: Vec3::ZERO,
-                velocity: Vec3::ZERO,
-                rotation: [0.0, 0.0],
-                previous_rotation: [0.0, 0.0],
-                age: 0,
-                dimensions_override: None,
-                render_bounds_override: None,
-                pickable_override: None,
-                fall_distance: 0.0,
-                payload_version: 1,
-                payload_bytes: Vec::new(),
-                custom_name: None,
-                custom_name_visible: false,
-                mount: None,
-                vehicle_order: 0,
-                boarding_cooldown: 0,
-                attachment_lifetime: Default::default(),
-                base: Default::default(),
+                ..unjoined_row(78, [1, 2, 3, 4], Vec3::ZERO)
             };
             assert!(!row.is_pickable());
             row.pickable_override = Some(true);

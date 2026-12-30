@@ -123,8 +123,23 @@ impl Fields {
     }
 
     fn field(&mut self, value: &Value, field: &str, registry: Registry, path: &str) {
-        if let Some(child) = value.get(field) {
-            self.holder(child, registry, &format!("{path}.{field}"));
+        let Some(child) = value.get(field) else {
+            return;
+        };
+        let path = format!("{path}.{field}");
+        // `LootItemFunctions.DIRECT_CODEC` also reads `SequenceFunction.INLINE_CODEC`, and
+        // `SlotSources.DIRECT_CODEC` a group's: a tag where one modifier or source goes.
+        let inline = match registry {
+            Registry::Modifier => Some("functions"),
+            Registry::Slots => Some("terms"),
+            _ => None,
+        };
+        if let Some(list) = inline
+            && child.as_str().is_some_and(|s| s.starts_with('#'))
+        {
+            self.set(child, registry, &format!("{path}.{list}"));
+        } else {
+            self.holder(child, registry, &path);
         }
     }
 
@@ -251,11 +266,24 @@ impl Fields {
             "enchantment_active_check" => &["active"],
             // A mod's own kind, or a missing type, which already refuses.
             _ if kind.is_empty() || kind.contains(':') => &[],
-            "all_of" | "any_of" | "inverted" | "random_chance"
-            | "random_chance_with_enchanted_bonus" | "entity_properties" | "entity_scores"
-            | "killed_by_player" | "match_block" | "match_tool" | "table_bonus"
-            | "survives_explosion" | "damage_source_properties" | "location_check"
-            | "weather_check" | "time_check" | "int_value_check" | "float_value_check" => &[],
+            "all_of"
+            | "any_of"
+            | "inverted"
+            | "random_chance"
+            | "random_chance_with_enchanted_bonus"
+            | "entity_properties"
+            | "entity_scores"
+            | "killed_by_player"
+            | "match_block"
+            | "match_tool"
+            | "table_bonus"
+            | "survives_explosion"
+            | "damage_source_properties"
+            | "location_check"
+            | "weather_check"
+            | "time_check"
+            | "int_value_check"
+            | "float_value_check" => &[],
             _ => {
                 let problem = format!("Unknown loot condition type {kind}");
                 self.warnings.push((path.to_owned(), problem));
@@ -363,6 +391,14 @@ impl Fields {
                 for (field, registry) in [("floats", Registry::Float), ("colors", Registry::Int)] {
                     if let Some(entries) = value[field]["values"].as_array() {
                         for (index, entry) in entries.iter().enumerate() {
+                            // COLOR_PROVIDER_CODEC also accepts a literal RGB vector.
+                            if field == "colors"
+                                && let Some(rgb) = entry.as_array()
+                                && rgb.len() == 3
+                                && rgb.iter().all(Value::is_number)
+                            {
+                                continue;
+                            }
                             self.holder(
                                 entry,
                                 registry,

@@ -644,6 +644,16 @@ struct Server {
     config: Config,
 }
 
+impl Server {
+    fn record_change(&mut self, tick: u64, change: Change, sent: &mut VecDeque<(u64, Change)>) {
+        self.record.changed(tick, change);
+        if let Some(worn) = carried(change, &self.body) {
+            self.record.wore(worn);
+        }
+        sent.push_back((tick, change));
+    }
+}
+
 /// One client's flight.
 #[derive(Clone, Copy)]
 pub(super) struct Flight {
@@ -856,11 +866,7 @@ pub(super) fn fly(sim: &mut Sim<'_>, rng: &mut Rng, flight: &Flight) -> Flown {
             };
             [Change::Sprinting(sprint), sprint_modifier]
         }) {
-            server.record.changed(tick, change);
-            if let Some(worn) = carried(change, &server.body) {
-                server.record.wore(worn);
-            }
-            sent.push_back((tick, change));
+            server.record_change(tick, change, &mut sent);
         }
         match event {
             Some(Event::Push(v)) => {
@@ -886,11 +892,7 @@ pub(super) fn fly(sim: &mut Sim<'_>, rng: &mut Rng, flight: &Flight) -> Flown {
                     });
                 }
                 for change in changes {
-                    server.record.changed(tick, change);
-                    if let Some(worn) = carried(change, &server.body) {
-                        server.record.wore(worn);
-                    }
-                    sent.push_back((tick, change));
+                    server.record_change(tick, change, &mut sent);
                 }
             }
             Some(Event::SprintStopped) => {
@@ -901,11 +903,7 @@ pub(super) fn fly(sim: &mut Sim<'_>, rng: &mut Rng, flight: &Flight) -> Flown {
                         sprint: Some(false),
                     },
                 ] {
-                    server.record.changed(tick, change);
-                    if let Some(worn) = carried(change, &server.body) {
-                        server.record.wore(worn);
-                    }
-                    sent.push_back((tick, change));
+                    server.record_change(tick, change, &mut sent);
                 }
             }
             Some(Event::Teleport) if teleport.is_none() && ride == 0 && !dismounting => {
@@ -1099,14 +1097,15 @@ pub(super) fn fly(sim: &mut Sim<'_>, rng: &mut Rng, flight: &Flight) -> Flown {
         let honest = client.position;
         dump(i, honest, 0.0);
         if i >= 20 && teleport.is_none() {
+            let fly = |speed| {
+                let height = if grounded { before.y + 0.5 } else { before.y };
+                Some(Vec3::new(before.x, height, before.z + heading * speed))
+            };
             let lie = match cheat {
                 Some(Cheat::Speed(speed)) if grounded && client.ground.on_ground => {
                     Some(Vec3::new(honest.x, honest.y, before.z + heading * speed))
                 }
-                Some(Cheat::Fly(speed)) => {
-                    let height = if grounded { before.y + 0.5 } else { before.y };
-                    Some(Vec3::new(before.x, height, before.z + heading * speed))
-                }
+                Some(Cheat::Fly(speed)) => fly(speed),
                 Some(Cheat::Rise(speed)) => Some(Vec3::new(honest.x, before.y + speed, honest.z)),
                 Some(Cheat::Boost(times, _)) => Some(Vec3::new(
                     before.x + (honest.x - before.x) * times,
@@ -1116,10 +1115,7 @@ pub(super) fn fly(sim: &mut Sim<'_>, rng: &mut Rng, flight: &Flight) -> Flown {
                 Some(Cheat::Light(less)) if !client.ground.on_ground => {
                     Some(Vec3::new(honest.x, honest.y + less, honest.z))
                 }
-                Some(Cheat::Bursts(speed, on, off)) if (i - 20) % (on + off) < on => {
-                    let height = if grounded { before.y + 0.5 } else { before.y };
-                    Some(Vec3::new(before.x, height, before.z + heading * speed))
-                }
+                Some(Cheat::Bursts(speed, on, off)) if (i - 20) % (on + off) < on => fly(speed),
                 _ => None,
             };
             // A lie that would leave the scene is not told.

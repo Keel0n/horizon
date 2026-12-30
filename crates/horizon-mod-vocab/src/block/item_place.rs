@@ -383,7 +383,9 @@ impl<T: ?Sized + 'static> ItemCapabilityKey<T> {
     /// `ItemCapability` registration is by item. It answers for the type: a provider may still
     /// give nothing for one stack. A game default that reads the stack itself ([`ITEM_ITEMS`]'s
     /// bundle contents) is not counted. Vanilla shulker box items are counted by type, as
-    /// buckets are for [`ITEM_FLUIDS`](crate::ITEM_FLUIDS). An item energy key counts its 32-bit
+    /// buckets are for [`ITEM_FLUIDS`](crate::ITEM_FLUIDS), and a declared `item_container`
+    /// by its registration, without evaluating its slot callback. [`ITEM_STORAGE`](crate::ITEM_STORAGE)
+    /// counts [`ITEM_ITEMS`]' coverage too, as its default wraps those slots. An item energy key counts its 32-bit
     /// or 64-bit twin's coverage too, as its lookup falls back to the twin.
     pub fn covers(&self, host: &dyn crate::Host, item: crate::ItemKey) -> bool {
         item_capability_covers(host, self.name, item)
@@ -399,7 +401,21 @@ fn item_capability_covers(host: &dyn crate::Host, name: &str, item: crate::ItemK
         .is_some()
         || crate::content::registry_keys::item_id(item).is_some_and(|id| {
             crate::parts::installation::builtin_item_capability_registered(name, id)
+                // A declared `item_container` answers ITEM_ITEMS by type, and so
+                // ITEM_STORAGE through its default; its dynamic slot callback is
+                // not evaluated to ask.
+                || ((name == ITEM_ITEMS.name || name == crate::ITEM_STORAGE.name)
+                    && crate::parts::DefaultCapabilitiesCapabilityProviders::item_container_provider(
+                        host.capability_providers(),
+                        id,
+                        &mut 0,
+                    )
+                    .is_some())
         })
+        // ITEM_STORAGE's default wraps ITEM_ITEMS, so a slot-only provider answers
+        // by kind too.
+        || crate::item::storage::item_default_source(name)
+            .is_some_and(|source| item_capability_covers(host, source, item))
 }
 
 /// Items held by an item, as NeoForge 26.3's `Capabilities.Item.ITEM`: a handler for the item at

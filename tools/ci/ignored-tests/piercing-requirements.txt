@@ -1,0 +1,2 @@
+horizon-client game::crossbow::tests::a_crossbows_piercing_requirement_sees_the_loaded_arrow lib daily resources
+horizon-client game::use_hand::bow_enchantment_tests::a_bows_piercing_requirement_sees_the_drawn_arrow lib daily resources

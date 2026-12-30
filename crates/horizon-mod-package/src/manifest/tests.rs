@@ -279,6 +279,25 @@ fn dependencies_and_pair_rules_refuse_positional_arrays() {
 }
 
 #[test]
+fn directory_files_rechecks_the_manifest_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(MANIFEST);
+    std::fs::write(&path, EXAMPLE).unwrap();
+    let package = Package::read(dir.path()).unwrap();
+    std::fs::File::create(path)
+        .unwrap()
+        .set_len(MAX_MANIFEST + 1)
+        .unwrap();
+    let Err(error) = package.directory_files(dir.path()) else {
+        panic!("accepted an oversized manifest");
+    };
+    assert!(
+        error.contains(MANIFEST) && error.contains("over"),
+        "{error}"
+    );
+}
+
+#[test]
 fn manifest_read_file_checks_byte_size_before_utf8() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(MANIFEST);
@@ -719,6 +738,31 @@ fn wasm_packages_refuse_unknown_native_fields() {
             "{error}"
         );
     }
+}
+
+#[test]
+fn large_folder_checks_every_header_and_reports_the_first_refusal_in_walk_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("ok"), b"data").unwrap();
+    std::fs::write(root.join("first"), b"MZ..").unwrap();
+    std::fs::write(root.join("last"), b"\0asm").unwrap();
+    // Supply the walk order directly: directory enumeration order varies by filesystem.
+    let mut files = vec![("ok".to_owned(), 4); 512];
+    files[511].0 = "last".into();
+    files[510].0 = "first".into();
+    let error = check_folder_parallel(root, &files, 4).unwrap_err();
+    assert!(
+        error.starts_with("first: unsupported executable"),
+        "{error}"
+    );
+    std::fs::write(root.join("first"), b"data").unwrap();
+    let error = check_folder_parallel(root, &files, 4).unwrap_err();
+    assert!(error.starts_with("last: unsupported executable"), "{error}");
+    // No spawned workers: the caller must still reach the last file.
+    assert_eq!(check_folder_parallel(root, &files, 1).unwrap_err(), error);
+    std::fs::write(root.join("last"), b"data").unwrap();
+    check_folder_parallel(root, &files, 4).unwrap();
 }
 
 #[test]

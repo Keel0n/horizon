@@ -12,6 +12,7 @@ use crate::lan::prediction::window::{self, Again, Verdict, Window, codec};
 use crate::lan::recorder::{Level, Recorder, play_turn};
 use crate::motion::closest_space::closest_space_nudge;
 use horizon_anticheat::RecorderConfig;
+use horizon_core::geometry::Aabb;
 
 const DIM: &str = "minecraft:overworld";
 /// The level a player changes to ([`Event::ChangeLevelAfterTurn`]): the same blocks, by another name.
@@ -43,7 +44,7 @@ fn recorder_config() -> RecorderConfig {
 /// `Game::lan_recorder_tick` do it: the turn through the recorder, the excuse by the game's rules
 /// (the scene has no entities, and no firework), the flags, the ping, and the windows due. Returns
 /// the turn's ticks that counted.
-fn turn(bench: &mut Bench) -> Option<Over> {
+fn turn(bench: &mut Bench, mod_boxes: &[Aabb]) -> Option<Over> {
     let fixture = bench.f;
     let tick = bench.hub.ticks;
     let mut recorder = bench
@@ -64,13 +65,12 @@ fn turn(bench: &mut Bench) -> Option<Over> {
             blatant_speed: 0.25,
         };
         let run = |body: &mut PlayerMotion, keys, sprinting| {
-            // Game::guest_replay's push out of a wall, read from the blocks before the tick.
-            body.nudge = closest_space_nudge(body, &*world, &fixture.suffocation);
+            body.nudge = closest_space_nudge(body, &*world, &fixture.suffocation, mod_boxes);
             if body.nudge != [None; 2] {
                 NUDGED.set(NUDGED.get() + 1);
             }
             MotionWorld {
-                entities: &[],
+                entities: mod_boxes,
                 player: body,
                 scene: &mut *world,
                 assets: &fixture.assets,
@@ -84,7 +84,15 @@ fn turn(bench: &mut Bench) -> Option<Over> {
             }
             .replayed_tick(keys, sprinting)
         };
-        play_turn(g, recorder.as_deref_mut(), LEVEL.get(), inputs, tick, run)
+        play_turn(
+            g,
+            recorder.as_deref_mut(),
+            LEVEL.get(),
+            inputs,
+            tick,
+            mod_boxes,
+            run,
+        )
     });
     if let Some(ac) = bench.hub.anticheat.as_deref_mut() {
         ac.recorder = recorder;
@@ -102,8 +110,9 @@ fn turn(bench: &mut Bench) -> Option<Over> {
         world: &*bench.world,
         entities: &[],
         guests: &bench.hub.guests,
+        disguised: &Default::default(),
     };
-    let (excused, seen) = excuse::judge(over.as_ref(), &live, false, recording);
+    let (judged, seen) = excuse::judge(over.as_ref(), &live, Default::default(), recording);
     if let Some(seen) = seen
         && let Some(r) = bench
             .hub
@@ -114,12 +123,15 @@ fn turn(bench: &mut Bench) -> Option<Over> {
         r.excuse(conn, tick, &seen);
     }
     if let Some(over) = over {
-        if excused {
+        if judged != excuse::Judged::Counted {
             bench
                 .hub
                 .guests
                 .update(0, |g| g.replay.as_deref_mut().unwrap().excuse());
-        } else {
+        }
+        if judged == excuse::Judged::Glide {
+            bench.hub.anticheat_glide(conn, &over, LEVEL.get(), "none");
+        } else if judged == excuse::Judged::Counted {
             let replay = bench.hub.guests[0].replay.as_deref().unwrap();
             let (agreed, boundary) = (replay.agreed(), replay.blatant_boundary());
             let _ =
@@ -199,6 +211,8 @@ enum Event {
     Reload,
     /// Stone where its body is, at its feet: it is pushed out sideways.
     Bury,
+    /// A mod puts a solid box through the player for this turn only.
+    ModBox,
     /// It goes this far faster (a speed cheat) or up (a fly) than its keys take it.
     Speed(f64),
     Fly(f64),
@@ -278,6 +292,15 @@ enum Kept<'a> {
     Channel,
     /// Through the recorder's writer thread, to files in this folder.
     Files(&'a std::path::Path),
+}
+
+fn mark(bench: &mut Bench) {
+    let conn = bench.hub.guests[0].conn;
+    let tick = bench.hub.ticks;
+    let ac = bench.hub.anticheat.as_deref_mut().unwrap();
+    if let Some(r) = ac.recorder.as_deref_mut() {
+        r.flag(conn, "mark", 0.0, 0.0, false, false, tick, false);
+    }
 }
 
 /// Plays `run`, its windows kept as `kept` says.
@@ -463,34 +486,23 @@ fn record(f: &'static Vanilla, run: &Run, kept: Kept) -> Recorded {
                     chunk.set(x & 15, y + 2, z & 15, stone.0);
                     bench.world.chunks.insert(key, std::sync::Arc::new(chunk));
                 }
-                Event::Mark => {
-                    let conn = bench.hub.guests[0].conn;
-                    let tick = bench.hub.ticks;
-                    let ac = bench.hub.anticheat.as_deref_mut().unwrap();
-                    if let Some(r) = ac.recorder.as_deref_mut() {
-                        r.flag(conn, "mark", 0.0, 0.0, false, false, tick, false);
-                    }
-                }
+                Event::Mark => mark(&mut bench),
                 _ => {}
             }
         }
         turns += 1;
         let began = std::time::Instant::now();
-        let over = turn(&mut bench);
+        let solid = events
+            .contains(&Event::ModBox)
+            .then(|| bench.client.bounds());
+        let over = turn(&mut bench, solid.as_slice());
         spent += began.elapsed();
         worst = worst.max(began.elapsed());
         for event in &events {
             match *event {
                 Event::TeleportAfterTurn(to) => bench.hub.teleport(0, Some(to)),
                 Event::RespawnAfterTurn(to) => respawn(&mut bench, to),
-                Event::MarkAfterTurn => {
-                    let conn = bench.hub.guests[0].conn;
-                    let tick = bench.hub.ticks;
-                    let ac = bench.hub.anticheat.as_deref_mut().unwrap();
-                    if let Some(r) = ac.recorder.as_deref_mut() {
-                        r.flag(conn, "mark", 0.0, 0.0, false, false, tick, false);
-                    }
-                }
+                Event::MarkAfterTurn => mark(&mut bench),
                 Event::Unload(x, z) => {
                     bench.world.chunks.remove(&(x, z));
                 }
@@ -718,6 +730,37 @@ fn describe(a: &Again) -> String {
     )
 }
 
+#[track_caller]
+fn assert_same_turns(differ: &[String]) {
+    assert!(
+        differ.is_empty(),
+        "{} turns played differently\n{}",
+        differ.len(),
+        differ[..differ.len().min(8)].join("\n")
+    );
+}
+
+#[track_caller]
+fn assert_replays(f: &'static Vanilla, windows: &[Window]) {
+    let mut differ = Vec::new();
+    for w in windows {
+        assert!(w.blocks.complete);
+        differ.extend(again(f, w).iter().filter(|a| !a.same()).map(describe));
+    }
+    assert_same_turns(&differ);
+}
+
+#[track_caller]
+fn assert_complete_replay(f: &'static Vanilla, w: &Window) {
+    assert!(w.blocks.complete, "the window is incomplete");
+    let differ: Vec<_> = again(f, w)
+        .iter()
+        .filter(|a| !a.same())
+        .map(describe)
+        .collect();
+    assert!(differ.is_empty(), "{}", differ.join("\n"));
+}
+
 fn runs() -> Vec<Run> {
     use Event::*;
     let mut runs = Vec::new();
@@ -929,12 +972,29 @@ fn a_buried_player_is_pushed_out_alike() {
         }
     }
     assert!(turns > 0);
-    assert!(
-        differ.is_empty(),
-        "{} turns played differently\n{}",
-        differ.len(),
-        differ[..differ.len().min(8)].join("\n")
-    );
+    assert_same_turns(&differ);
+}
+
+#[test]
+fn a_transient_mod_box_pushes_the_same_in_a_saved_window() {
+    let Some(f) = fixture() else {
+        return;
+    };
+    let run = Run {
+        yard: Yard::Bare,
+        seed: 53,
+        ticks: 64,
+        events: vec![
+            (0..64, Event::Keys(0)),
+            (20..21, Event::ModBox),
+            (25..26, Event::Mark),
+        ],
+    };
+    let before = NUDGED.get();
+    let written = record(f, &run, Kept::Channel);
+    assert!(NUDGED.get() > before);
+    assert!(!written.windows.is_empty());
+    assert_replays(f, &written.windows);
 }
 
 /// A client takes a teleport sent after its turn (as a setback is) and says it went elsewhere, in a
@@ -971,17 +1031,7 @@ fn a_teleport_taken_with_a_lie_has_the_blocks_where_the_body_went() {
             .any(|w| w.blocks.start.iter().any(|s| s.0 == under)),
         "no window has the floor where the teleport put the player"
     );
-    let mut differ = Vec::new();
-    for w in &written.windows {
-        assert!(w.blocks.complete);
-        differ.extend(again(f, w).iter().filter(|a| !a.same()).map(describe));
-    }
-    assert!(
-        differ.is_empty(),
-        "{} turns played differently\n{}",
-        differ.len(),
-        differ[..differ.len().min(8)].join("\n")
-    );
+    assert_replays(f, &written.windows);
 }
 
 /// A blast pushes a player across a wall faster than a block a tick: the collision of the move along
@@ -1018,17 +1068,7 @@ fn a_fast_move_stopped_by_a_wall_has_the_wall_its_collision_read() {
             .any(|w| w.blocks.start.iter().any(|s| s.0 == wall)),
         "no window has the wall at {wall:?}"
     );
-    let mut differ = Vec::new();
-    for w in &written.windows {
-        assert!(w.blocks.complete);
-        differ.extend(again(f, w).iter().filter(|a| !a.same()).map(describe));
-    }
-    assert!(
-        differ.is_empty(),
-        "{} turns played differently\n{}",
-        differ.len(),
-        differ[..differ.len().min(8)].join("\n")
-    );
+    assert_replays(f, &written.windows);
 }
 
 /// The recorder changes nothing of what the replay makes of a player: the same runs with it on
@@ -1261,6 +1301,20 @@ fn a_window_from_a_keyframe_in_a_spin_plays_again_alike() {
                 w.keyframe.tick
             );
         }
+        // A format 10 turn without mod boxes has the same bytes as this one,
+        // including the launch strength. Reading it as a level shifts the whole stream.
+        if at == keyframe + 1 {
+            use std::io::{Read, Write};
+            let file = w.to_bytes().unwrap();
+            let mut plain = Vec::new();
+            flate2::read::GzDecoder::new(file.as_slice())
+                .read_to_end(&mut plain)
+                .unwrap();
+            plain[8..12].copy_from_slice(&10_u32.to_le_bytes());
+            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            gz.write_all(&plain).unwrap();
+            assert_complete_replay(f, &Window::from_bytes(&gz.finish().unwrap()).unwrap());
+        }
         for a in again(f, w) {
             turns += 1;
             if !a.same() {
@@ -1277,16 +1331,10 @@ fn a_window_from_a_keyframe_in_a_spin_plays_again_alike() {
         differ.len()
     );
     assert!(lifted > 0 && swum > 0, "{lifted} lifted, {swum} not");
-    assert!(
-        differ.is_empty(),
-        "{} turns played differently\n{}",
-        differ.len(),
-        differ[..differ.len().min(8)].join("\n")
-    );
+    assert_same_turns(&differ);
 }
 
-/// [`Event::RespawnAfterTurn`].
-fn respawn(bench: &mut Bench, to: [f64; 3]) {
+fn with_transition(bench: &mut Bench, run: impl FnOnce(&mut Hub, &TickCtx<'_>)) {
     let (mut next_entity, border) = (2, crate::worldborder::WorldBorder::default());
     let ctx = TickCtx {
         sea_level: 63,
@@ -1306,7 +1354,12 @@ fn respawn(bench: &mut Bench, to: [f64; 3]) {
         border: &border,
         streaming: None,
     };
-    bench.hub.respawn(0, to, None, &ctx);
+    run(&mut bench.hub, &ctx);
+}
+
+/// [`Event::RespawnAfterTurn`].
+fn respawn(bench: &mut Bench, to: [f64; 3]) {
+    with_transition(bench, |hub, ctx| hub.respawn(0, to, None, ctx));
 }
 
 /// A respawn in the level the player is in, taken at once: the client accepts the teleport that
@@ -1342,12 +1395,7 @@ fn a_respawn_in_the_same_level_plays_again_alike() {
         differ.len()
     );
     assert!(turns > 0, "no window was played again");
-    assert!(
-        differ.is_empty(),
-        "{} turns played differently\n{}",
-        differ.len(),
-        differ[..differ.len().min(8)].join("\n")
-    );
+    assert_same_turns(&differ);
 }
 
 /// A flag before a respawn in the level the player is in, and two after it: one in the respawn's
@@ -1393,12 +1441,7 @@ fn flags_on_each_side_of_a_respawn_open_their_own_windows() {
     for w in &written.windows {
         differ.extend(again(f, w).iter().filter(|a| !a.same()).map(describe));
     }
-    assert!(
-        differ.is_empty(),
-        "{} turns played differently\n{}",
-        differ.len(),
-        differ[..differ.len().min(8)].join("\n")
-    );
+    assert_same_turns(&differ);
 }
 
 /// A player stands still beside a chunk's edge, and respawns far off when the chunks across that
@@ -1438,37 +1481,14 @@ fn a_support_kept_beside_a_chunk_gone_leaves_its_window_complete() {
         w.blocks.start.iter().any(|s| s.0 == [16, FLOOR - 1, 16]),
         "the window has no support"
     );
-    assert!(w.blocks.complete, "the window is incomplete");
-    let differ: Vec<_> = again(f, w)
-        .iter()
-        .filter(|a| !a.same())
-        .map(describe)
-        .collect();
-    assert!(differ.is_empty(), "{}", differ.join("\n"));
+    assert_complete_replay(f, w);
 }
 
 /// [`Event::ChangeLevelAfterTurn`].
 fn change_level(bench: &mut Bench, to: [f64; 3]) {
-    let (mut next_entity, border) = (2, crate::worldborder::WorldBorder::default());
-    let ctx = TickCtx {
-        sea_level: 63,
-        world: &mut *bench.world,
-        entities: &[],
-        next_entity: &mut next_entity,
-        spawn: [0.5, 64.0, 0.5],
-        spawn_angle: [0.0; 2],
-        spawn_dimension: DIM,
-        difficulty: 2,
-        difficulty_locked: false,
-        clock_rate: 1.0,
-        tick_rate: 20.0,
-        tick_frozen: false,
-        tick_steps: Default::default(),
-        collision: Some(&bench.f.collision),
-        border: &border,
-        streaming: None,
-    };
-    bench.hub.change_level(0, to, 0.0, None, false, 0, &ctx);
+    with_transition(bench, |hub, ctx| {
+        hub.change_level(0, to, 0.0, None, false, 0, ctx)
+    });
     LEVEL.set(NETHER);
 }
 
@@ -1518,6 +1538,7 @@ fn other_turn(bench: &mut Bench, other: &mut crate::lan::guest::Guest) {
         DIM,
         inputs,
         tick,
+        &[],
         |_, _, _| Ok(()),
     );
 }
@@ -1554,11 +1575,5 @@ fn a_flag_before_the_first_turn_in_a_new_level_stays_there() {
         (NETHER, changed + 1),
         "the window's level and keyframe"
     );
-    assert!(w.blocks.complete, "the window is incomplete");
-    let differ: Vec<_> = again(f, w)
-        .iter()
-        .filter(|a| !a.same())
-        .map(describe)
-        .collect();
-    assert!(differ.is_empty(), "{}", differ.join("\n"));
+    assert_complete_replay(f, w);
 }

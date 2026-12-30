@@ -58,12 +58,21 @@ pub enum Start {
     Snap(PosRot),
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Pace {
+    #[default]
+    Weighted,
+    Eased,
+    Linear,
+}
+
 /// `SteppedInterpolationHandler` and its `InterpolationData`.
 #[derive(Clone, Debug)]
 pub struct SteppedInterpolation {
     /// `AbstractInterpolationHandler.interpolationSteps`: the type's
     /// `updateInterval`.
     steps: i32,
+    update_interval: i32,
     /// The data's own position and rotation: where the last packet said.
     target: PosRot,
     /// `currentStepPosRot`: the point reached after the last advance.
@@ -71,6 +80,9 @@ pub struct SteppedInterpolation {
     remaining: VecDeque<(PosRot, f32)>,
     total_weight: f32,
     remaining_ticks: f32,
+    pace: Pace,
+    step_ticks: f32,
+    speed: f32,
 }
 
 /// `Mth.wrapDegrees(float)`.
@@ -98,18 +110,34 @@ fn rot_lerp(a: f32, from: f32, to: f32) -> f32 {
 impl SteppedInterpolation {
     /// The handler of an entity type whose update interval is `steps` ticks.
     pub fn new(steps: i32) -> Self {
+        Self::paced(steps, Pace::Weighted)
+    }
+    pub fn paced(steps: i32, pace: Pace) -> Self {
         Self {
-            steps,
+            steps: if pace == Pace::Linear { 3 } else { steps },
+            update_interval: steps,
             target: PosRot::default(),
             last: PosRot::default(),
             remaining: VecDeque::new(),
             total_weight: 0.0,
             remaining_ticks: 0.0,
+            pace,
+            step_ticks: 0.0,
+            speed: 1.0,
         }
+    }
+    pub fn over(mut self, steps: i32) -> Self {
+        if self.pace == Pace::Weighted {
+            self.steps = steps;
+        }
+        self
     }
     /// `hasActiveInterpolation`.
     pub fn active(&self) -> bool {
-        self.remaining_ticks > 0.0
+        match self.pace {
+            Pace::Eased => !self.remaining.is_empty(),
+            Pace::Weighted | Pace::Linear => self.remaining_ticks > 0.0,
+        }
     }
     /// Where the entity is headed: the last packet's position and rotation
     /// while interpolating (`AbstractInterpolationHandler.interpolateTo`'s
@@ -148,15 +176,18 @@ impl SteppedInterpolation {
         }
         if !self.active() {
             self.last = entity;
+            self.step_ticks = 1.0;
         }
-        if same_position(end, self.target.position) {
+        if self.pace == Pace::Linear {
+            self.last = entity;
+        } else if same_position(end, self.target.position) {
             self.add_step(
                 PosRot {
                     position: end,
                     yaw,
                     pitch,
                 },
-                self.steps,
+                self.update_interval,
             );
         } else {
             self.add_steps(&path, yaw, pitch);
@@ -166,7 +197,9 @@ impl SteppedInterpolation {
             yaw,
             pitch,
         };
-        self.remaining_ticks = self.steps as f32;
+        if self.pace != Pace::Eased {
+            self.remaining_ticks = self.steps as f32;
+        }
         Start::Interpolating
     }
     /// `cancel` (`InterpolationData.reset`).
@@ -174,6 +207,7 @@ impl SteppedInterpolation {
         self.remaining.clear();
         self.remaining_ticks = 0.0;
         self.total_weight = 0.0;
+        self.speed = 1.0;
     }
     /// `SteppedInterpolationHandler.InterpolationData.addDelta` and `addRotation`:
     /// keep the entire path relative to the motion of the client-driven entity.
@@ -204,13 +238,29 @@ impl SteppedInterpolation {
         // doInterpolate: advance by the level's relative tick speed (1 at the
         // normal tick rate; a remote server ticking faster than 20 a second
         // speeds the walk up), then read the point reached.
-        self.advance(relative_tick_speed);
-        Some(self.last)
+        match self.pace {
+            Pace::Weighted => {
+                self.advance(relative_tick_speed);
+                Some(self.last)
+            }
+            Pace::Eased => {
+                let at = self.eased_position();
+                self.advance_eased(relative_tick_speed);
+                Some(at)
+            }
+            Pace::Linear => {
+                self.advance_linear();
+                Some(self.last)
+            }
+        }
     }
     /// `InterpolationData.addStep`.
     fn add_step(&mut self, step: PosRot, ticks: i32) {
         self.remaining.push_back((step, ticks as f32));
         self.total_weight += ticks as f32;
+        if self.pace == Pace::Eased {
+            self.remaining_ticks += ticks as f32;
+        }
     }
     /// `InterpolationData.addSteps`: a stepped path's steps take their own
     /// ticks, turning by the share of the path each one ends.
@@ -222,7 +272,7 @@ impl SteppedInterpolation {
                     yaw,
                     pitch,
                 },
-                self.steps,
+                self.update_interval,
             ),
             Path::Stepped(steps, _) => {
                 if yaw == self.target.yaw && pitch == self.target.pitch {
@@ -257,6 +307,52 @@ impl SteppedInterpolation {
                 }
             }
         }
+    }
+    fn eased_position(&mut self) -> PosRot {
+        while let Some(&(step, ticks)) = self.remaining.front() {
+            if self.step_ticks < ticks {
+                let a = self.step_ticks / ticks;
+                let (from, to) = (self.last.position, step.position);
+                return PosRot {
+                    position: [0, 1, 2].map(|i| from[i] + f64::from(a) * (to[i] - from[i])),
+                    yaw: rot_lerp(a, self.last.yaw, step.yaw),
+                    pitch: lerp(a, self.last.pitch, step.pitch),
+                };
+            }
+            self.step_ticks -= ticks;
+            self.last = step;
+            self.remaining.pop_front();
+        }
+        self.target
+    }
+    fn advance_eased(&mut self, mut ticks: f32) {
+        let steps = self.steps as f32;
+        self.speed = lerp(
+            1.0 / steps,
+            self.speed,
+            (self.remaining_ticks / steps).max(1.0),
+        );
+        if ticks * self.speed < self.remaining_ticks {
+            ticks *= self.speed;
+        } else {
+            ticks = self.remaining_ticks;
+            self.speed = 1.0;
+        }
+        self.step_ticks += ticks;
+        self.remaining_ticks -= ticks;
+    }
+    fn advance_linear(&mut self) {
+        let a = 1.0 / f64::from(self.remaining_ticks);
+        let (from, to) = (self.last, self.target);
+        let turn = f64::from(to.yaw) - f64::from(from.yaw);
+        let turn = (turn + 180.0).rem_euclid(360.0) - 180.0;
+        self.last = PosRot {
+            position: [0, 1, 2].map(|i| from.position[i] + a * (to.position[i] - from.position[i])),
+            yaw: (f64::from(from.yaw) + a * turn) as f32,
+            pitch: (f64::from(from.pitch) + a * (f64::from(to.pitch) - f64::from(from.pitch)))
+                as f32,
+        };
+        self.remaining_ticks -= 1.0;
     }
     /// Each packet gives the entire queued path another update interval.
     /// Advance by this tick's share of its remaining weight.
@@ -350,6 +446,50 @@ mod tests {
         assert_eq!(seen, [0.2, 0.3]);
         assert!(!h.active());
         assert_eq!(entity.position[0], 0.3);
+    }
+
+    fn walk(mut h: SteppedInterpolation, packets: &[Option<f64>]) -> Vec<f64> {
+        let mut entity = at(0.0);
+        packets
+            .iter()
+            .map(|packet| {
+                if let Some(x) = packet {
+                    let path = Path::Stepped(vec![([*x, 0.0, 0.0], 3)], false);
+                    h.interpolate_to(entity, Some(path), None);
+                }
+                if let Some(p) = h.interpolate(1.0) {
+                    entity = p;
+                }
+                (entity.position[0] * 1000.0).round() / 1000.0
+            })
+            .collect()
+    }
+
+    #[test]
+    fn older_versions_walk_a_step_at_their_own_pace() {
+        let packets = [Some(3.0), None, Some(6.0), None, None, None];
+        assert_eq!(
+            walk(SteppedInterpolation::new(2), &packets),
+            [1.5, 3.0, 4.5, 6.0, 6.0, 6.0]
+        );
+        assert_eq!(
+            walk(SteppedInterpolation::new(2).over(3), &packets),
+            [1.0, 2.0, 3.333, 4.667, 6.0, 6.0]
+        );
+        assert_eq!(
+            walk(
+                SteppedInterpolation::paced(2, Pace::Eased).over(3),
+                &packets
+            ),
+            [1.0, 2.25, 3.375, 4.844, 6.0, 6.0]
+        );
+        assert_eq!(
+            walk(
+                SteppedInterpolation::paced(2, Pace::Linear).over(3),
+                &packets
+            ),
+            [1.0, 2.0, 3.333, 4.667, 6.0, 6.0]
+        );
     }
 
     #[test]

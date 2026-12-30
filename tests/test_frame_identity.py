@@ -50,7 +50,7 @@ def picture(width, height, depth):
 
 class CompareTests(unittest.TestCase):
     def setUp(self):
-        self.dir = Path(tempfile.mkdtemp())
+        self.dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
 
     def test_the_same_pixels_filtered_differently_are_identical(self):
         for depth in (8, 16):
@@ -105,7 +105,7 @@ class SessionCheckTests(unittest.TestCase):
     """A session that didn't do its job would pass as identical in both builds: the harness says so instead."""
 
     def setUp(self):
-        self.dir = Path(tempfile.mkdtemp())
+        self.dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.rows = picture(4, 4, 8)
 
     def shot(self, name, rows=None):
@@ -302,7 +302,7 @@ class HdrGateTests(unittest.TestCase):
     """The HDR gates' arithmetic, against the standards and the shader's own checkpoints, and what they report."""
 
     def setUp(self):
-        self.dir = Path(tempfile.mkdtemp())
+        self.dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
 
     def test_pq_is_st_2084(self):
         # 🤖 Agent: SMPTE ST 2084's signal at 0, 100, 203 (ITU-R BT.2408's reference white, 58%), 1000 and 10 000 nits.
@@ -450,7 +450,7 @@ class HdrGateTests(unittest.TestCase):
 
 class ReliefPackTests(unittest.TestCase):
     def test_the_normal_maps_hold_the_heights_and_lean_down_their_slopes(self):
-        folder = Path(tempfile.mkdtemp()) / 'relief'
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'relief'
         identity.relief_pack(folder)
         width, height, bpp, raw, (depth, colour) = identity.read_png(
             folder / 'assets/minecraft/textures/block/stone_n.png')
@@ -471,7 +471,7 @@ class LookGateTests(unittest.TestCase):
     WIDTH, HEIGHT = 240, 64
 
     def setUp(self):
-        self.dir = Path(tempfile.mkdtemp())
+        self.dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
 
     def shots(self, changed=None, look=None):
         """Both sessions' shots of every scene, a flat grey; `changed` and `look` map (scene, kind) to the pack's and

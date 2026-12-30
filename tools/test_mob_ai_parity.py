@@ -30,12 +30,6 @@ except ImportError:
     import test_rust_parity as base
     import test_model_baking_parity as baking
 
-FLOOR = -60  # top of the flat preset's grass layer + 1
-
-
-def ring(x0, z0, size, state, y=FLOOR):
-    return [f'fill {x0 - size} {y} {z0 - size} {x0 + size} {y} {z0 + size} {state}']
-
 
 # Each scenario is (name, ticks, options, lines); positions are relative to the scenario origin
 # and translated by the generator so scenarios never share chunks.

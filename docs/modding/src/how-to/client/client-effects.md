@@ -247,7 +247,111 @@ counterpart.
 item's `camera_overlay`, such as the carved pumpkin's blur), `PowderSnow`, `Portal` and `Spyglass`. `texture` says what
 it draws. Change `alpha` (0 to 1) to fade it, or cancel the hook to leave it out. To draw your own in its place, use a
 HUD layer registered below `minecraft:crosshair`. The block, water and fire overlays are
-`extract_block_screen_effect`'s, and the nausea swirl is not asked about.
+`extract_block_screen_effect`'s, and the nausea swirl is `nausea_distortion_pre`'s.
+
+## Fading or cancelling Nausea's spin and swirl
+
+`nausea_distortion_pre` is asked about `NauseaDistortion::Spin` (the level turning and stretching) and
+`NauseaDistortion::Overlay` (the green swirl, at Distortion Effects below 100% and with no portal overlay showing).
+Lower `strength` (0 to 1) to fade a part, or cancel the hook to leave it out. The player's options and the status effect
+stay, and a nether portal still spins the view as strongly as the portal is.
+
+## Rebuilding a section overlay
+
+When the quads your `SectionGeometry` adds change without a block edit, first
+publish the new data for the meshing workers. Then, from a client hook with a
+mutable `ClientHost` such as `client_tick_post`, request just the affected meshes.
+The calls work on native and Wasm. A renderer's worker callback has no host.
+
+```rust,ignore
+// One section at block origin [-16, 64, 0]. Use true to include its neighbours.
+let marked = host.remesh_section([-1, 4, 0], false);
+
+// For a moving overlay, clear its old footprint and draw its new one.
+fn moved(host: &mut dyn ClientHost) -> Result<u64, LevelWriteError> {
+    let old = host.remesh_sections([-16, 64, 0], [-1, 79, 15])?;
+    let new = host.remesh_sections([0, 64, 0], [15, 79, 15])?;
+    Ok(old + new)
+}
+```
+
+A section coordinate is the block coordinate shifted right by four, including
+for negatives. Blocks -16 through -1 are in section -1. With neighbours, a
+loaded centre also marks the sections touching its faces, edges and corners.
+A missing centre marks nothing. A box includes both corners and skips missing
+chunks and heights outside the dimension. A minimum above its maximum on
+any axis marks nothing.
+
+Both calls return `Result<u64, LevelWriteError>`. The count is newly marked
+sections, so overlapping requests can return `Ok(0)`. Work follows normal
+render distance, lighting and worker limits. A change during a build gets a
+new pass. Neither call loads chunks, changes blocks or refreshes the global
+visibility and biome tables. Without a current client level or outside the
+world phase the answer is `Err(LevelWriteError::Unavailable)`. On a level with
+repeating terrain, all copies share a mesh and count once. A custom chunk alias
+can implement `ChunkAlias::intersects_chunk_box` for large boxes. Without this
+method, you can still request up to 4,096 chunk columns at once. The client
+also checks larger boxes when it can bound the work by the number of loaded
+columns or by a repeating pattern. Otherwise it returns the same error and
+leaves every section untouched.
+
+## Drawing a different block
+
+`ClientHost::client_set_block(pos, state)` draws `state` where the server has another block, for this
+client only (a ghost block), and `client_reset_block(pos)` draws the server's block again. Only the
+picture changes, unless the mod also asks for [targeting](#clicking-through-ghost-blocks):
+
+| Shows the ghost | Keeps the server's block |
+| --- | --- |
+| The terrain, with its neighbours' culled faces, ambient occlusion and connected textures, in every renderer (shader packs, their shadows and ray tracing too) | Collision, movement, raycasts, the crosshair and the block outline |
+| The model a chest, sign, bed, banner or head draws, without data: closed, blank, plain | Block reads by mods, predicted places and breaks, block entities and what they draw beside their block (a campfire's food, a beacon's beam) |
+| What is hidden behind blocks: caves, entities and particles | The world's light, rain, maps, far terrain and the terrain kept on disk |
+| | Particles, sounds, breaking cracks, entity shadows and the view from inside a block |
+
+A ghost changes nothing about the world's light: a ghost torch lights no blocks, though a shader pack or
+ray tracing that finds its own light sources finds it. One that lets light through where the server's
+block does not (air over stone) is drawn with the light around the hole falling in, so the faces it
+uncovers are not black.
+
+The server has the last word: its next update at the position ends the ghost, even one that repeats the
+block or a piston it moves there, and so do the player's own place or break there, the column being sent again or unloaded, and a
+login, respawn or change of level. Set it again from `client_block_changed` or `client_chunk_load` to
+keep it. Both calls return `false` when nothing was done: `client_set_block` without a server
+connection, for a position that is not loaded or a state the client does not know, `client_reset_block`
+where there is no ghost.
+
+### Clicking through ghost blocks
+
+`ClientHost::client_set_block_targeting(pos, true)` has the local player's crosshair read the ghost at
+`pos` in place of the server's block, so a mod can hide a block and let the player click what is behind
+it. `false` goes back. It is asked per ghost: a new ghost starts without it, and the mark ends with the
+ghost. Setting another state where a marked ghost is changes that ghost, which stays marked. An air
+ghost lets the look pass through; another state is picked by its own outline shape.
+
+| Reads a marked ghost | Reads the server's block |
+| --- | --- |
+| The crosshair and the block outline, so what attacking, using and pick block aim at | Movement and collision |
+| Which entities are in view: one behind a marked air ghost can be picked, attacked and used | Block reads and clips by mods, and the state the mod crosshair target reports |
+| | Buckets, bottles, boats, spawn eggs and a brush's strokes (they trace their own ray), the F3 targeted block |
+
+Only the pick changes. The click goes to the server's block at the picked position, with the usual
+packet and prediction, and the server checks reach as always. A marked ghost of another state (a button
+drawn over air) is picked, but the click acts on what the server has there; where that is air or a
+fluid, attacking it is a miss.
+
+A server answers a use of a block by sending that block and the one against the face used again. When a
+ghost stands against the face you clicked, that ends it, even if the server's block there has not
+changed (so `client_block_changed` stays silent). Set the ghost and the mark again to keep it; doing
+both every tick is enough:
+
+```rust,ignore
+// In `client_tick_post`, for each block the mod hides.
+if let Some(air) = host.block_state_id("minecraft:air")
+    && host.client_set_block(pos, air)
+{
+    host.client_set_block_targeting(pos, true);
+}
+```
 
 ## Skipping or changing the totem animation
 
@@ -277,3 +381,17 @@ fn item_activation(&self, _: &dyn ClientHost, event: &mut ItemActivationEvent<'_
 `ClientHost::sound_source_stop(source)` stops every sound of the source, paused ones included, as `/stopsound @s <source>` does. A delayed sound that hasn't started yet is left alone. Stopping `SoundSource::Music` skips the current track: the music manager waits its usual delay, 5 seconds with Music Frequency set to Constant, and starts the next one.
 
 Both calls take `&self`, so any client hook can make them. They apply at the next audio update (once a client tick), before the `play_local_sound` plays asked for in the same tick: a sound played right after a stop of its source keeps playing, and one played on a paused source starts paused or not at all, as above. They act on this client's sounds; in splitscreen that is the calling player's, and the music is the first player's. Both return `false` on a server.
+
+## The glowing outline's width
+
+`entity_outline_radius(radius)` is asked once a frame in which glowing outlines are drawn. `radius` comes in as 2, the
+`Radius` of vanilla's `entity_outline_box_blur`. Set it from 0 to 8: 1 is a thinner outline than
+vanilla's and 8 a wide one. At 0 the edge is not spread and is left so faint it can hardly be seen. Anything else keeps
+2. It applies to every outline on screen: which entities glow and their colours are `entity_outline`'s.
+A resource pack that replaces the `entity_outline` chain keeps the pack's own radius.
+
+```rust,ignore
+fn entity_outline_radius(&self, _: &dyn ClientHost, event: &mut EntityOutlineRadiusEvent) {
+    event.radius = 1.0; // thinner, for crowded rooms
+}
+```

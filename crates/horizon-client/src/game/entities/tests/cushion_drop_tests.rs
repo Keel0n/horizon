@@ -428,3 +428,110 @@ fn a_cushion_below_the_world_is_discarded_without_a_drop() {
     assert_eq!(events(), [], "no game event");
     assert!(game.dropped.is_empty(), "and no drop");
 }
+
+/// `ArmorStandItem.useOn` and `CushionItem.useOn` are FAIL where the item does not fit: nothing
+/// is placed and the click ends, so the off hand gets no turn. Another item passes.
+#[test]
+#[ignore = "daily"]
+fn an_unplaceable_stand_or_cushion_fails() {
+    let mut resources = None;
+    let mut game = game(&mut resources);
+    let used = |game: &mut Game<'_>, item: &str| {
+        let stack = ItemStack::new(item, 1);
+        game.use_failed = false;
+        let ended =
+            game.place_armor_stand(&top_hit(), &stack) || game.place_cushion(&top_hit(), &stack);
+        let placed = game.armor_stands.len() + game.cushions.len();
+        (ended, game.use_failed, placed)
+    };
+    assert!(game.run_command("setblock 4 200 4 stone"));
+    assert_eq!(used(&mut game, "minecraft:armor_stand"), (true, true, 0));
+    assert_eq!(used(&mut game, "minecraft:white_cushion"), (true, true, 0));
+    assert_eq!(used(&mut game, "minecraft:stick"), (false, false, 0));
+    assert!(game.run_command("setblock 4 200 4 air"));
+    assert_eq!(used(&mut game, "minecraft:white_cushion"), (true, false, 1));
+    // The cushion is in the way of a second one.
+    assert_eq!(used(&mut game, "minecraft:white_cushion"), (true, true, 1));
+}
+
+/// `ArmorStandItem.useOn` also asks `level.getEntities(null, box).isEmpty()`: any entity where
+/// the stand would be is its FAIL, a dropped item and the player placing it included, but no
+/// spectator.
+#[test]
+#[ignore = "daily"]
+fn an_entity_in_the_way_refuses_the_armor_stand() {
+    let mut resources = None;
+    let mut game = game(&mut resources);
+    let used = |game: &mut Game<'_>| {
+        game.use_failed = false;
+        let stack = ItemStack::new("minecraft:armor_stand", 1);
+        let ended = game.place_armor_stand(&top_hit(), &stack);
+        (ended, game.use_failed, game.armor_stands.len())
+    };
+    let at = Vec3::new(AT[0], AT[1], AT[2]);
+    let aside = Vec3::new(AT[0] + 3.0, AT[1], AT[2]);
+    let player = |game: &Game<'_>, at| {
+        Some(horizon_client::motion::PlayerMotion::new(game.motion, at).unwrap())
+    };
+    game.player = player(&game, aside);
+    let dirt = ItemStack::new("minecraft:dirt", 1);
+    game.dropped.push(horizon_client::entities::ItemEntity::new(
+        7,
+        dirt,
+        at,
+        Vec3::ZERO,
+        0.0,
+    ));
+    assert_eq!(used(&mut game), (true, true, 0), "a dropped item");
+    game.dropped.clear();
+    game.player = player(&game, at);
+    assert_eq!(used(&mut game), (true, true, 0), "the player");
+    game.player = player(&game, aside);
+    // A connected client's copy of another player is one of its mobs.
+    let kind = game.res.mob_types()["minecraft:zombie"].clone();
+    let mut other = horizon_client::mobs::Mob::new(8, kind, at, 0.0);
+    game.mobs.push(other.clone());
+    assert_eq!(used(&mut game), (true, true, 0), "another player");
+    other.extra.spectator = true;
+    game.mobs.clear();
+    game.mobs.push(other);
+    assert_eq!(used(&mut game), (true, false, 1), "only a spectator");
+}
+
+/// The same check for the kinds kept outside the entity lists: each is in the way while its
+/// box meets the stand's, and only then.
+#[test]
+#[ignore = "daily"]
+fn an_entity_outside_the_entity_lists_refuses_the_armor_stand() {
+    let mut resources = None;
+    let mut game = game(&mut resources);
+    let places = |game: &mut Game<'_>| {
+        game.use_failed = false;
+        let stack = ItemStack::new("minecraft:armor_stand", 1);
+        assert!(game.place_armor_stand(&top_hit(), &stack));
+        let placed = game.armor_stands.len();
+        game.armor_stands.clear();
+        assert_eq!(game.use_failed, placed == 0);
+        placed == 1
+    };
+    let summoned = [
+        ("evoker_fangs", "{}", 0.5),
+        ("ominous_item_spawner", "{item:{id:\"stone\"}}", 0.375),
+        // `AreaEffectCloud.getDimensions`: twice its radius wide.
+        ("area_effect_cloud", "{Radius:2.0f,Duration:600}", 2.25),
+        ("marker", "{}", 0.25),
+    ];
+    for (kind, tag, reach) in summoned {
+        for (off, free) in [(reach - 0.01, false), (reach + 0.01, true)] {
+            let x = AT[0] + off;
+            let summon = format!("summon {kind} {x} {} {} {tag}", AT[1] + 0.1, AT[2]);
+            assert!(game.run_command(&summon), "{summon}");
+            assert_eq!(places(&mut game), free, "{kind} {off} blocks away");
+            assert!(game.run_command(&format!("kill @e[type={kind}]")));
+            assert!(places(&mut game), "{kind} killed");
+        }
+    }
+    let cell = AT.map(|v| v.floor() as i32);
+    game.tie_knot(cell);
+    assert!(!places(&mut game), "a leash knot");
+}

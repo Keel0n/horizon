@@ -965,23 +965,30 @@ impl Fuzz {
         }
     }
 
-    /// A use of the hand's item on an armor stand or an item frame, which swaps the two or
-    /// turns what the frame shows.
-    fn interact(&mut self, game: &mut Game<'_>, conn: u32) {
+    fn choose_display(&mut self, game: &Game<'_>) -> Option<i32> {
         let stands = game.armor_stands.iter().map(|stand| stand.id);
         let targets: Vec<u32> = stands
             .chain(game.item_frames.iter().map(|frame| frame.id))
             .collect();
-        if targets.is_empty() {
-            return;
-        }
-        let id = targets[self.rng.below(targets.len())] as i32;
+        (!targets.is_empty()).then(|| targets[self.rng.below(targets.len())] as i32)
+    }
+
+    fn set_random_slot(&mut self, game: &mut Game<'_>, conn: u32) {
         let slot = self.rng.below(9) as _;
         self.packet(
             game,
             conn,
             play::Serverbound::SetCarriedItem(play::SetCarriedItem { slot }),
         );
+    }
+
+    /// A use of the hand's item on an armor stand or an item frame, which swaps the two or
+    /// turns what the frame shows.
+    fn interact(&mut self, game: &mut Game<'_>, conn: u32) {
+        let Some(id) = self.choose_display(game) else {
+            return;
+        };
+        self.set_random_slot(game, conn);
         let before = displayed(game);
         let held =
             (before.iter().flat_map(|(_, stack)| ids(stack))).any(|id| self.held.contains_key(&id));
@@ -1009,14 +1016,9 @@ impl Fuzz {
 
     /// A hit on an armor stand or an item frame, which knocks out what it shows.
     fn attack(&mut self, game: &mut Game<'_>, conn: u32) {
-        let stands = game.armor_stands.iter().map(|stand| stand.id);
-        let targets: Vec<u32> = stands
-            .chain(game.item_frames.iter().map(|frame| frame.id))
-            .collect();
-        if targets.is_empty() {
+        let Some(id) = self.choose_display(game) else {
             return;
-        }
-        let id = targets[self.rng.below(targets.len())] as i32;
+        };
         let before = displayed(game);
         let standing = game.armor_stands.len() + game.item_frames.len();
         // Two hits in a row break an armor stand.
@@ -1715,12 +1717,7 @@ impl Fuzz {
                 self.count("turn");
             }
             100..=105 => {
-                let slot = self.rng.below(9) as _;
-                self.packet(
-                    game,
-                    conn,
-                    play::Serverbound::SetCarriedItem(play::SetCarriedItem { slot }),
-                );
+                self.set_random_slot(game, conn);
                 self.sequence += 1;
                 let hand = self.rng.below(2) as _;
                 self.free = true;
@@ -1737,12 +1734,7 @@ impl Fuzz {
                 self.count("use_item");
             }
             106..=112 => {
-                let slot = self.rng.below(9) as _;
-                self.packet(
-                    game,
-                    conn,
-                    play::Serverbound::SetCarriedItem(play::SetCarriedItem { slot }),
-                );
+                self.set_random_slot(game, conn);
                 // Against the anchor a block is placed; a station or the placed box opens its
                 // menu.
                 self.free = true;

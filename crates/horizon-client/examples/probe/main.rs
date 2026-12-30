@@ -51,6 +51,7 @@ mod entity_components_probe;
 mod entity_death_loot_fixture;
 mod entity_particles_probe;
 mod entity_sound_packet_fixture;
+mod entity_type_facts_fixture;
 mod environment_attribute_modifier_fixture;
 mod environment_fixture;
 mod environment_system_fixture;
@@ -64,6 +65,7 @@ mod frame_limiter_probe;
 mod furnace_fixture;
 mod game_loop_probe;
 mod ghost_recipe_fixture;
+mod gui_atlas_probe;
 mod held_drop_fixture;
 mod held_item_stack_probe;
 mod hotbar_fixture;
@@ -86,6 +88,7 @@ mod mob_attribute_nbt_fixture;
 mod mob_attributes_fixture;
 mod music_fixture;
 mod natural_spawn_fixture;
+mod old_chunk_probe;
 mod options_probe;
 mod pack_resources_fixture;
 mod pack_screen_fixture;
@@ -103,6 +106,7 @@ mod recipe_book_render_fixture;
 mod recipe_book_view_fixture;
 mod recipe_fixture;
 mod remote_attack_probe;
+mod renderer_facts_fixture;
 mod scene_collision_probe;
 mod scene_motion_probe;
 mod scoreboard_fixture;
@@ -130,6 +134,7 @@ mod tab_list_fixture;
 mod team_rules_fixture;
 mod text_display_fixture;
 mod text_display_render_fixture;
+mod ticket_map_growth_probe;
 mod toggle_keys_probe;
 mod tooltip_display_fixture;
 mod trade_components_probe;
@@ -196,6 +201,7 @@ probes! {
     frame_limiter_probe,
     game_loop_probe,
     ghost_recipe_fixture,
+    gui_atlas_probe,
     held_drop_fixture,
     held_item_stack_probe,
     hotbar_fixture,
@@ -214,6 +220,7 @@ probes! {
     mob_attributes_fixture,
     music_fixture,
     natural_spawn_fixture,
+    old_chunk_probe,
     options_probe,
     pack_resources_fixture,
     pack_screen_fixture,
@@ -231,6 +238,7 @@ probes! {
     recipe_book_view_fixture,
     recipe_fixture,
     remote_attack_probe,
+    renderer_facts_fixture,
     scene_collision_probe,
     scene_motion_probe,
     scoreboard_fixture,
@@ -247,6 +255,7 @@ probes! {
     shulker_bullet_probe,
     allay_interaction_fixture,
     entity_sound_packet_fixture,
+    entity_type_facts_fixture,
     sound_engine_fixture,
     sound_event_fixture,
     spawn_chunk_order_fixture,
@@ -256,6 +265,7 @@ probes! {
     subtitle_fixture,
     tab_list_fixture,
     team_rules_fixture,
+    ticket_map_growth_probe,
     toggle_keys_probe,
     tooltip_display_fixture,
     text_display_fixture,

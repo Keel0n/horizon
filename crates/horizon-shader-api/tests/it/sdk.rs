@@ -27,6 +27,31 @@ fn the_example_pack_passes() {
     assert_eq!(labels, ["Warm horizon", "Glow", "Colour grade"]);
 }
 
+/// Every built-in pack is its folder's files and passes the check, and Clear View stays the cheap
+/// look it is for: one pass.
+#[test]
+fn the_built_in_packs_pass() {
+    for bundled in horizon_shader_api::bundled::BUNDLED {
+        let pack = bundled.pack().unwrap();
+        assert_eq!(pack.manifest.id, bundled.id);
+        let dir = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/packs")).join(bundled.id);
+        for (name, bytes) in &pack.files {
+            assert_eq!(&std::fs::read(dir.join(name)).unwrap(), bytes, "{name}");
+        }
+        check(&pack).unwrap();
+        assert!(pack.manifest.engine_antialiasing, "keeps the player's TAA");
+        let switch = pack
+            .manifest
+            .runs_while
+            .map(|i| &*pack.manifest.options[i].id);
+        assert_eq!(switch, Some("strength"));
+    }
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/packs/clear_view");
+    let report = check(&Pack::read(Path::new(dir)).unwrap()).unwrap();
+    let labels: Vec<_> = report.stages.iter().map(|s| s.label.as_str()).collect();
+    assert_eq!(labels, ["Grade"]);
+}
+
 /// Horizon's HDR look as a pack: its shared source is the look file, the one the renderer's own
 /// shaders start with (`horizon-client-render`'s `gfx/wgsl_prefix.rs` reads it from this folder).
 /// It reads the light sources' fields and the full-light lightmap, and `lit_tint` rather than the
@@ -120,6 +145,72 @@ fn every_template_makes_a_pack_that_passes() {
 
 #[test]
 #[ignore = "daily"]
+fn a_new_pack_keeps_the_name_it_was_given() {
+    let root = scratch("new-name");
+    for (n, name) in ["Day\\Night", "The \"Glow\"", "It's bright"]
+        .into_iter()
+        .enumerate()
+    {
+        let dir = root.join(format!("pack{n}"));
+        let dir_s = dir.to_str().unwrap();
+        let (ok, text) = run(&["new", dir_s, "--name", name]);
+        assert!(ok, "{text}");
+        assert_eq!(Pack::read(&dir).unwrap().manifest.name, name);
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+#[ignore = "daily"]
+fn check_reports_declared_storage_costs() {
+    let dir = scratch("costs");
+    let path = dir.to_str().unwrap();
+    std::fs::write(
+        dir.join("post.wgsl"),
+        "fn post(input: PostInput) -> vec4<f32> { return input.color; }",
+    )
+    .unwrap();
+    let manifest = r#"schema=1
+id="probe"
+name="Probe"
+version="1.0.0"
+api="0.2"
+[[post]]
+file="post.wgsl"
+"#;
+    let resources = r#"[[resource]]
+name="cells"
+buffer=64
+element="u32"
+keep="view"
+[[resource]]
+name="tex"
+format="rgba16float"
+size=[16,8]
+keep="view"
+"#;
+    for (extra, buffers, fixed) in [("", 0, 0), (resources, 64, 2048)] {
+        std::fs::write(
+            dir.join("horizon-shaders.toml"),
+            format!("{manifest}{extra}"),
+        )
+        .unwrap();
+        let (ok, json) = run(&["check", path, "--json"]);
+        assert!(ok, "{json}");
+        let report: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(report[0]["buffer_bytes"], buffers);
+        assert_eq!(report[0]["fixed_texture_bytes"], fixed);
+    }
+    let (ok, text) = run(&["check", path]);
+    assert!(
+        ok && text.contains("64 buffer bytes, 2048 fixed texture bytes"),
+        "{text}"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+#[ignore = "daily"]
 fn packs_and_checks_the_package() {
     let root = scratch("pack");
     let dir = root.join("glow");
@@ -141,6 +232,29 @@ fn packs_and_checks_the_package() {
     assert_eq!(report[0]["id"], "glow");
     assert_eq!(report[0]["sha256"], sha.as_str());
     assert_eq!(report[0]["stages"][0]["stage"], "post");
+
+    // A dynamic loop is advisory. The package must still load and check successfully.
+    std::fs::write(
+        dir.join("post.wgsl"),
+        "override saturation: f32 = 1.15;\n\
+         fn post(input: PostInput) -> vec4<f32> {\n\
+             var color = input.color;\n\
+             for (var i = 0; f32(i) < saturation; i++) { color *= 0.95; }\n\
+             return color;\n}\n",
+    )
+    .unwrap();
+    let path = root.join("dynamic.hshader");
+    let package = path.to_str().unwrap();
+    assert!(run(&["pack", dir_s, "--out", package]).0);
+    check(&Pack::read(&path).unwrap()).unwrap();
+    let (ok, text) = run(&["check", package]);
+    assert!(ok && text.contains("warning: post.wgsl:"), "{text}");
+    let (ok, json) = run(&["check", package, "--json"]);
+    assert!(ok, "{json}");
+    let report: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(report[0]["ok"], true);
+    assert_eq!(report[0]["problems"], serde_json::json!([]));
+    assert_eq!(report[0]["warnings"][0]["file"], "post.wgsl");
 
     std::fs::write(
         dir.join("post.wgsl"),

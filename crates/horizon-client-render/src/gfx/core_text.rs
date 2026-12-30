@@ -1,5 +1,5 @@
-//! A resource pack's `core/text` on world text, as vanilla 26.3's `TEXT_POLYGON_OFFSET` and
-//! `TEXT_SEE_THROUGH` draw text displays, name tags and their backgrounds.
+//! A resource pack's `core/text` on world text, as vanilla's `RenderPipelines.text` draws text
+//! displays, name tags and their backgrounds.
 
 use super::oit::Stage;
 use crate::core_shader::{CoreProgram, Glue};
@@ -12,13 +12,11 @@ pub(crate) mod uniforms;
 // would also light the pixels the pack discarded. Finish the live fragment instead.
 // `hdr_look.wgsl`: glow ink is the low tier, with an 8-bit mark and 1.6 peak gain.
 pub(crate) const WORLD_COLOR: crate::core_shader::FragmentGlue = crate::core_shader::FragmentGlue {
-    prelude: "layout(std140,set=0,binding=10) uniform HorizonTextFrame { vec4 hz_reserved[3]; vec4 hz_text; };
+    bottom_up: false,
+    prelude: concat!(
+        "layout(std140,set=0,binding=10) uniform HorizonTextFrame { vec4 hz_reserved[3]; vec4 hz_text; };
 vec4 hz_text_color(vec4 color) {
     vec3 rgb = max(color.rgb, vec3(0.0));
-    #ifdef OIT_ACCUMULATE
-    if (color.a <= 0.0) return color;
-    rgb /= color.a;
-    #endif
     if (hz_text.x != 0.0) {
         rgb = pow(rgb, vec3(2.2));
     } else if (hz_text.y != 0.0) {
@@ -36,13 +34,16 @@ vec4 hz_text_color(vec4 color) {
         }
         rgb = pow(light, vec3(1.0 / 2.2));
     }
-    #ifdef OIT_ACCUMULATE
-    rgb *= color.a;
-    #endif
     return vec4(min(rgb, vec3(65504.0)), color.a);
 }",
-    color: "hz_text_color(hz_color)",
+        include_str!("core_text/oit.glsl")
+    ),
+    color: "hz_text_stage(hz_color)",
 };
+
+/// What `oit.glsl` reads for each `Stage`.
+pub(crate) const STAGE_DEFINES: [&str; 3] =
+    ["HZ_OIT_BOUNDS", "HZ_OIT_TRANSMITTANCE", "HZ_OIT_ACCUMULATE"];
 
 /// The entity vertices' light bytes are sky then block; vanilla's `UV2` is block then sky.
 pub(crate) const WORLD_GLUE: Glue = Glue {
@@ -463,7 +464,7 @@ impl CoreText {
                         "Resource pack see-through grayscale text",
                         program,
                         depth(false, wgpu::CompareFunction::Always, Default::default()),
-                        None,
+                        alpha,
                     )
                 }),
         ];

@@ -29,6 +29,11 @@ import re
 import subprocess
 import sys
 
+if __package__:
+    from .ci import rust_tests
+else:
+    from ci import rust_tests
+
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = "tools/addresses.json"
 DOC = "docs/layers.md#built-in-addresses"
@@ -36,7 +41,7 @@ DOC = "docs/layers.md#built-in-addresses"
 # (`options.online`, `mco.info`), so the common words are left out.
 TLDS = "com|net|org|dev|gg|io|ms|me|app|xyz|co|za|uk|de|fr|tv|eu|ch|nl|ru|jp|au|br|ca|us|sh|cc|ai"
 HOST = r"(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+(?:" + TLDS + r")"
-URL = re.compile(r"\b(?:https?|wss?)://(?:[^/@\s\"]*@)?(\[[0-9a-f:]+\]|[a-z0-9.-]+)", re.I)
+URL = re.compile(r"\b(?:https?|wss?)://(?:[^/?#@\s\"]*@)?(\[[0-9a-f:]+\]|[a-z0-9.-]+)", re.I)
 WHOLE = re.compile(r"^(" + HOST + r"|(?:\d{1,3}\.){3}\d{1,3})(?::\d{1,5})?(?:/\S*)?$", re.I)
 # Files with neither a URL nor a whole-string host skip the tokenizer. Rust's hex/Unicode escapes and
 # line continuations can build or split an ASCII host while the raw source has no plain host and no
@@ -119,69 +124,74 @@ def _decode_rust_string(raw):
     return "".join(out)
 
 
+CHAR = re.compile(r"'(\\u\{[0-9a-fA-F_]+\}|\\x[0-9a-fA-F]{2}|\\.|[^\\'])'")
+
+
 def tokenize(text):
     """(literals, mask): each string literal as (offset, content), and the source with comments and string contents
     blanked (newlines kept), so braces and attributes can be matched on code only."""
-    out, mask = [], list(text)
-    i, n = 0, len(text)
+    out, mask = [], []
+    kept, i, n = 0, 0, len(text)
 
     def blank(a, b):
-        for k in range(a, b):
-            if mask[k] != "\n":
-                mask[k] = " "
+        nonlocal kept
+        mask.append(text[kept:a])
+        mask.append(rust_tests.spaces(text[a:b]))
+        kept = b
 
-    while i < n:
-        c = text[i]
-        if text.startswith("//", i):
+    while token := rust_tests.TOKEN.search(text, i):
+        i = token.start()
+        if token[0] == "//":
             j = text.find("\n", i)
             j = n if j < 0 else j
             blank(i, j)
             i = j
-        elif text.startswith("/*", i):
+        elif token[0] == "/*":
             depth, j = 1, i + 2
-            while j < n and depth:
-                if text.startswith("/*", j):
-                    depth, j = depth + 1, j + 2
-                elif text.startswith("*/", j):
-                    depth, j = depth - 1, j + 2
-                else:
-                    j += 1
+            while depth:
+                edge = rust_tests.COMMENT_EDGE.search(text, j)
+                if edge is None:
+                    j = n
+                    break
+                depth += 1 if edge[0] == "/*" else -1
+                j = edge.end()
             blank(i, j)
             i = j
-        elif c in "rb" and re.match(r'b?r#*"', text[i:i + 68]) and not (i and (text[i - 1].isalnum() or text[i - 1] == "_")):
-            m = re.match(r'b?r(#*)"', text[i:])
-            hashes = m.group(1)
-            start = i + len(m.group(0))
+        elif token[0] == '"' and (hashes := rust_tests.raw_hashes(text, i, "b")) is not None:
+            start = i + 1
             end = text.find('"' + hashes, start)
             end = n if end < 0 else end
             out.append((start, text[start:end]))
             blank(start, end)
             i = end + 1 + len(hashes)
-        elif c == '"':
-            j = i + 1
-            while j < n and text[j] != '"':
-                j += 2 if text[j] == "\\" else 1
+        elif token[0] == '"':
+            j = rust_tests.STRING_END.match(text, i + 1).end()
+            if text.startswith("\\", j):  # a backslash that ends the file
+                j = n
             # Keep the source offset (for #[cfg(test)] ranges) and the masked span (for brace
             # matching), but hand the scanner the literal's decoded value, not its spelling.
             out.append((i + 1, _decode_rust_string(text[i + 1:j])))
             blank(i + 1, j)
             i = j + 1
-        elif c == "'":
+        else:
             # A char literal ('"', '\'', 'a') or a lifetime ('a).
-            m = re.match(r"'(\\.[^']*|[^\\'])'", text[i:i + 12])
+            m = CHAR.match(text, i)
             if m:
-                blank(i, i + len(m.group(0)))
-                i += len(m.group(0))
+                blank(i, m.end())
+                i = m.end()
             else:
                 i += 1
-        else:
-            i += 1
+    mask.append(text[kept:])
     return out, "".join(mask)
 
 
 TEST_ATTR = re.compile(r"#\[cfg\((?:all\()?test\b[^\]]*\]")
 ATTR = re.compile(r"\s*#\[[^\]]*\]")
 PATH_ATTR = re.compile(r'#\[path\s*=\s*"([^"]+)"\]')
+
+
+MOD_FILE = re.compile(r"\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;")
+ITEM_EDGE = re.compile(r"[()\[\];{]")
 
 
 def test_items(text, mask):
@@ -196,28 +206,21 @@ def test_items(text, mask):
             p = PATH_ATTR.search(text[a.start():a.end()])
             path = p.group(1) if p else path
             j = a.end()
-        mod = re.match(r"\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;", mask[j:])
+        mod = MOD_FILE.match(mask, j)
         if mod:
             files.append(path or mod.group(1))
-            ranges.append((m.start(), j + mod.end()))
+            ranges.append((m.start(), mod.end()))
             continue
-        depth, k = 0, j
-        while k < len(mask):
-            ch = mask[k]
+        depth, k = 0, len(mask)
+        for edge in ITEM_EDGE.finditer(mask, j):
+            ch = edge[0]
             if ch in "([":
                 depth += 1
             elif ch in ")]":
                 depth -= 1
-            elif ch == ";" and depth == 0:
+            elif depth == 0:
+                k = edge.start() if ch == ";" else rust_tests.matching_brace(mask, edge.start())
                 break
-            elif ch == "{" and depth == 0:
-                braces = 1
-                k += 1
-                while k < len(mask) and braces:
-                    braces += {"{": 1, "}": -1}.get(mask[k], 0)
-                    k += 1
-                break
-            k += 1
         ranges.append((m.start(), k))
     return ranges, files
 
@@ -266,7 +269,7 @@ def hosts(content):
         host = host.lower().rstrip(".")
         if "." not in host and ":" not in host:
             continue
-        if PLACEHOLDER.search(host) or ".example." in host or ip_skipped(host):
+        if PLACEHOLDER.search(host) or ip_skipped(host):
             continue
         out.append(host)
     return out

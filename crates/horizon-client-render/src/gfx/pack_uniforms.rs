@@ -132,6 +132,8 @@ pub struct PackInputs {
     /// for a Horizon pack's `frame.held_item`; 0 where a hand is empty or no entry names its
     /// item.
     pub held_item: [u32; 2],
+    /// Native hand order, independent of classic pack IDs and oldHandLight.
+    pub native_held_light: [u32; 2],
     /// `lightningBoltPosition`: the last bolt drawn this frame, camera-relative,
     /// with `w` 1, or all zero when none was drawn (see [`lightning_bolt_position`]).
     pub lightning_bolt_position: [f32; 4],
@@ -1624,6 +1626,19 @@ pub(super) mod initial_history_tests {
     fn bits(u: &FrameUniforms, name: &str) -> [u32; 16] {
         float(u, name).map(f32::to_bits)
     }
+    fn sky_uniforms(f: &mut Frame<'_>, tilt: f32, sun: u32, moon: u32) -> FrameUniforms {
+        f.sky.sun_angle = f32::from_bits(sun);
+        f.sky.moon_angle = f32::from_bits(moon);
+        let mut u = FrameUniforms {
+            shadow: Shadow {
+                sun_path_rotation: tilt,
+                ..Shadow::default()
+            },
+            ..FrameUniforms::default()
+        };
+        u.update(f, &PackInputs::default(), [1280, 720]);
+        u
+    }
 
     /// `shadowProjection` and its inverse to the last bit, as a probe pack of ours read them
     /// back in Iris 1.11.7, for `shadowDistance`, `shadowNearPlane` and `shadowFarPlane` (none
@@ -1859,16 +1874,7 @@ pub(super) mod initial_history_tests {
         for (tilt, yaw, pitch, sun, moon, [sun_at, moon_at, up], day) in cases {
             f.yaw = yaw;
             f.pitch = pitch;
-            f.sky.sun_angle = f32::from_bits(sun);
-            f.sky.moon_angle = f32::from_bits(moon);
-            let mut u = FrameUniforms {
-                shadow: Shadow {
-                    sun_path_rotation: tilt,
-                    ..Shadow::default()
-                },
-                ..FrameUniforms::default()
-            };
-            u.update(&f, &PackInputs::default(), [1280, 720]);
+            let u = sky_uniforms(&mut f, tilt, sun, moon);
             let vector = |name: &str| -> [u32; 3] {
                 let v = bits(&u, name);
                 [v[0], v[1], v[2]]
@@ -1889,16 +1895,7 @@ pub(super) mod initial_history_tests {
         let hud = HudBatch::scratch([1280, 720]);
         let mut f = frame(&hud);
         f.camera = DVec3::new(-556.5, 75.0 + f64::from(1.62f32), 212.5);
-        f.sky.sun_angle = f32::from_bits(0x43107d5b);
-        f.sky.moon_angle = f32::from_bits(0x43a23eae);
-        let mut u = FrameUniforms {
-            shadow: Shadow {
-                sun_path_rotation: 30.0,
-                ..Shadow::default()
-            },
-            ..FrameUniforms::default()
-        };
-        u.update(&f, &PackInputs::default(), [1280, 720]);
+        let u = sky_uniforms(&mut f, 30.0, 0x43107d5b, 0x43a23eae);
         let (o, one) = (0, 0x3f800000);
         assert_eq!(
             bits(&u, "shadowModelView"),
@@ -1983,16 +1980,7 @@ pub(super) mod initial_history_tests {
             ),
         ];
         for (tilt, sun, moon, view, inverse) in cases {
-            f.sky.sun_angle = f32::from_bits(sun);
-            f.sky.moon_angle = f32::from_bits(moon);
-            let mut u = FrameUniforms {
-                shadow: Shadow {
-                    sun_path_rotation: tilt,
-                    ..Shadow::default()
-                },
-                ..FrameUniforms::default()
-            };
-            u.update(&f, &PackInputs::default(), [1280, 720]);
+            let u = sky_uniforms(&mut f, tilt, sun, moon);
             assert_eq!(bits(&u, "shadowModelView"), view, "{sun:x}");
             assert_eq!(bits(&u, "shadowModelViewInverse"), inverse, "{sun:x}");
         }
@@ -2645,7 +2633,6 @@ pub(super) mod initial_history_tests {
         let mut encoder = device.create_command_encoder(&Default::default());
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: None,
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
                     resolve_target: None,
@@ -3264,6 +3251,7 @@ pub(super) mod initial_history_tests {
             static_block_entities: &[],
             visible_static_block_entity_sections: &[],
             static_block_entity_stats: crate::block_entity_render::StaticCacheFrameStats::default(),
+            still_skulls: None,
             entity_motion: &[],
             entity_motion_posed: &[],
             colored_lights: &[],

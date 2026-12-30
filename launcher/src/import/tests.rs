@@ -46,7 +46,6 @@ fn maker(root: &Path) -> impl Fn(&str) -> Result<Instance, String> + '_ {
             icon: None,
             group: None,
             version: None,
-            channel: Default::default(),
             held: Default::default(),
             native_profile: crate::native_mods::Profile::Optimized,
             played: Duration::ZERO,
@@ -59,20 +58,9 @@ fn maker(root: &Path) -> impl Fn(&str) -> Result<Instance, String> + '_ {
 
 const NONE: &dyn Fn(&str, f32) = &|_, _| {};
 
-/// Bytes `build_import::is_game` accepts as a game build: this platform's
-/// executable magic followed by the mod API mark every Horizon program
-/// carries. Not a real program -- `what` only has to recognise one.
+/// A marked header recognized as a game build, not a real program.
 fn fake_program() -> Vec<u8> {
-    let magic: &[u8] = if cfg!(windows) {
-        b"MZ"
-    } else if cfg!(target_os = "macos") {
-        &[0xcf, 0xfa, 0xed, 0xfe]
-    } else {
-        b"ELF"
-    };
-    let mut bytes = magic.to_vec();
-    bytes.extend_from_slice(&horizon_platform::mod_package::game_identity::MARK);
-    bytes
+    crate::test_support::game_program::program(b"")
 }
 
 #[test]
@@ -390,7 +378,8 @@ fn a_zip_bomb_stops_at_the_limit_and_leaves_nothing() {
         ],
     );
     assert!(fs::metadata(&bomb).unwrap().len() < 4 << 10);
-    let refused = import_any(&bomb, NONE, &maker(&made), false, 16 << 10).unwrap_err();
+    let refused =
+        import_any(&bomb, NONE, &maker(&made), false, 16 << 10, download::fetch).unwrap_err();
     assert!(refused.contains("more than 16 KiB"), "{refused}");
     assert!(!made.join("bomb").exists(), "the half-made instance goes");
     // Under the limit, all of it comes in; the limit counts every file together.
@@ -402,7 +391,7 @@ fn a_zip_bomb_stops_at_the_limit_and_leaves_nothing() {
             ("servers.dat", &[2u8; 8 << 10]),
         ],
     );
-    let i = import_any(&two, NONE, &maker(&made), false, 16 << 10).unwrap();
+    let i = import_any(&two, NONE, &maker(&made), false, 16 << 10, download::fetch).unwrap();
     assert_eq!(fs::read(i.home.join("servers.dat")).unwrap().len(), 8 << 10);
     let three = dir.join("three.zip");
     zip_file(
@@ -412,7 +401,15 @@ fn a_zip_bomb_stops_at_the_limit_and_leaves_nothing() {
             ("servers.dat", &[2u8; 8 << 10 | 1]),
         ],
     );
-    assert!(import_any(&three, NONE, &maker(&made), false, 16 << 10).is_err());
+    assert!(import_any(
+        &three,
+        NONE,
+        &maker(&made),
+        false,
+        16 << 10,
+        download::fetch
+    )
+    .is_err());
     fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -432,10 +429,161 @@ fn a_mrpack_bomb_stops_at_the_limit_too() {
             ("overrides/kubejs/data.bin", &[0u8; 64 << 10]),
         ],
     );
-    let refused = import_any(&pack, NONE, &maker(&made), true, 16 << 10).unwrap_err();
+    let refused =
+        import_any(&pack, NONE, &maker(&made), true, 16 << 10, download::fetch).unwrap_err();
     assert!(refused.contains("more than 16 KiB"), "{refused}");
     assert!(!made.join("bomb").exists(), "the half-made instance goes");
     fs::remove_dir_all(&dir).unwrap();
+}
+
+fn serve_mrpack_sources(
+    responses: Vec<(&'static str, &'static str, &'static str)>,
+) -> (String, std::thread::JoinHandle<()>) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                for (path, status, body) in responses {
+                    tokio::time::timeout(Duration::from_secs(10), async {
+                        let (mut stream, _) = listener.accept().await.unwrap();
+                        let mut lines = BufReader::new(&mut stream).lines();
+                        let request = lines.next_line().await.unwrap().unwrap();
+                        assert_eq!(request.split_whitespace().nth(1), Some(path));
+                        while let Some(line) = lines.next_line().await.unwrap() {
+                            if line.is_empty() {
+                                break;
+                            }
+                        }
+                        let response = format!(
+                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len(),
+                        );
+                        stream.write_all(response.as_bytes()).await.unwrap();
+                    })
+                    .await
+                    .unwrap_or_else(|_| panic!("timed out serving {path}"));
+                }
+            });
+    });
+    (base, server)
+}
+
+fn pack_with_sources(pack: &Path, base: &str, paths: &[&str]) {
+    let index = serde_json::json!({
+        "formatVersion": 1,
+        "files": [{
+            "path": "resourcepacks/fixture.zip",
+            "fileSize": 3,
+            "hashes": { "sha512": concat!(
+                "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a",
+                "2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+            ) },
+            "downloads": paths.iter().map(|path| format!("{base}{path}")).collect::<Vec<_>>(),
+        }],
+    });
+    zip_file(
+        pack,
+        &[
+            (INDEX, &serde_json::to_vec(&index).unwrap()),
+            ("overrides/options.txt", b"difficulty:2\n"),
+        ],
+    );
+}
+
+fn fetch_loopback(
+    file: &FileRef,
+    folder: &Path,
+    progress: &dyn Fn(f32),
+) -> Result<PathBuf, String> {
+    download::fetch_from(file, folder, &crate::proxy::loopback, progress).map_err(String::from)
+}
+
+#[test]
+fn a_mrpack_tries_the_next_source_after_a_bad_download() {
+    let (base, server) =
+        serve_mrpack_sources(vec![("/bad", "200 OK", "bad"), ("/good", "200 OK", "abc")]);
+    let dir = tempfile::tempdir().unwrap();
+    let pack = dir.path().join("sources.mrpack");
+    pack_with_sources(&pack, &base, &["/bad", "/good"]);
+    let instance = import_any(
+        &pack,
+        NONE,
+        &maker(dir.path()),
+        false,
+        MAX_IMPORT,
+        fetch_loopback,
+    )
+    .unwrap();
+
+    let folder = instance.home.join("resourcepacks");
+    assert_eq!(fs::read(folder.join("fixture.zip")).unwrap(), b"abc");
+    assert_eq!(fs::read_dir(folder).unwrap().count(), 1);
+    server.join().unwrap();
+}
+
+#[test]
+fn a_mrpack_with_no_working_source_reports_the_last_failure_and_cleans_up() {
+    let (base, server) = serve_mrpack_sources(vec![
+        ("/gone", "404 Not Found", ""),
+        ("/busy", "503 Unavailable", ""),
+    ]);
+    let dir = tempfile::tempdir().unwrap();
+    let pack = dir.path().join("sources.mrpack");
+    let made = dir.path().join("instances");
+    pack_with_sources(&pack, &base, &["/gone", "/gone", "/busy"]);
+    let error = import_any(
+        &pack,
+        NONE,
+        &maker(&made),
+        false,
+        MAX_IMPORT,
+        fetch_loopback,
+    )
+    .unwrap_err();
+
+    assert_eq!(
+        error,
+        format!("resourcepacks/fixture.zip: {base}/busy answered 503.")
+    );
+    assert_eq!(fs::read_dir(made).unwrap().count(), 0);
+    server.join().unwrap();
+}
+
+#[test]
+fn a_mrpack_stops_after_five_distinct_sources() {
+    let (base, server) = serve_mrpack_sources(vec![
+        ("/1", "404 Not Found", ""),
+        ("/2", "404 Not Found", ""),
+        ("/3", "404 Not Found", ""),
+        ("/4", "404 Not Found", ""),
+        ("/5", "410 Gone", ""),
+    ]);
+    let dir = tempfile::tempdir().unwrap();
+    let pack = dir.path().join("sources.mrpack");
+    pack_with_sources(&pack, &base, &["/1", "/2", "/3", "/4", "/5", "/6"]);
+    let error = import_any(
+        &pack,
+        NONE,
+        &maker(dir.path()),
+        false,
+        MAX_IMPORT,
+        fetch_loopback,
+    )
+    .unwrap_err();
+
+    assert_eq!(
+        error,
+        format!("resourcepacks/fixture.zip: {base}/5 answered 410.")
+    );
+    server.join().unwrap();
 }
 
 /// A `.mrpack`'s listed files count against the same limit as its overrides, at the sizes their
@@ -481,12 +629,21 @@ fn a_mrpacks_listed_files_count_against_the_limit_before_any_download() {
         ],
         &[],
     );
-    let refused = import_any(&big, NONE, &maker(&made), false, 16 << 10).unwrap_err();
+    let refused =
+        import_any(&big, NONE, &maker(&made), false, 16 << 10, download::fetch).unwrap_err();
     assert!(refused.contains("more than 16 KiB"), "{refused}");
     assert!(!made.join("listed").exists(), "no instance is made");
     // A listed file giving no size counts as the most one download may take.
     let no_size = pack("Unsized", &[entry("resourcepacks/a.zip", None, false)], &[]);
-    let refused = import_any(&no_size, NONE, &maker(&made), false, 16 << 10).unwrap_err();
+    let refused = import_any(
+        &no_size,
+        NONE,
+        &maker(&made),
+        false,
+        16 << 10,
+        download::fetch,
+    )
+    .unwrap_err();
     assert!(refused.contains("more than 16 KiB"), "{refused}");
     assert!(!made.join("unsized").exists(), "no instance is made");
     // Listed files and overrides together: 10 KiB listed beside 8 KiB of overrides is over.
@@ -495,7 +652,15 @@ fn a_mrpacks_listed_files_count_against_the_limit_before_any_download() {
         &[entry("resourcepacks/a.zip", Some(10 << 10), false)],
         &[("overrides/options.txt", &[1u8; 8 << 10])],
     );
-    let refused = import_any(&mixed, NONE, &maker(&made), false, 16 << 10).unwrap_err();
+    let refused = import_any(
+        &mixed,
+        NONE,
+        &maker(&made),
+        false,
+        16 << 10,
+        download::fetch,
+    )
+    .unwrap_err();
     assert!(refused.contains("more than 16 KiB"), "{refused}");
     assert!(!made.join("mixed").exists(), "the half-made instance goes");
     // Under the limit, the files go on to the download -- and fail there, on the host check:
@@ -508,7 +673,15 @@ fn a_mrpacks_listed_files_count_against_the_limit_before_any_download() {
         ],
         &[],
     );
-    let refused = import_any(&small, NONE, &maker(&made), false, 16 << 10).unwrap_err();
+    let refused = import_any(
+        &small,
+        NONE,
+        &maker(&made),
+        false,
+        16 << 10,
+        download::fetch,
+    )
+    .unwrap_err();
     assert!(refused.contains("isn't on Modrinth's"), "{refused}");
     assert!(!refused.contains("more than"), "{refused}");
     assert!(!made.join("small").exists(), "the half-made instance goes");
@@ -522,7 +695,15 @@ fn a_mrpacks_listed_files_count_against_the_limit_before_any_download() {
         ],
         &[],
     );
-    let refused = import_any(&skipped, NONE, &maker(&made), false, 16 << 10).unwrap_err();
+    let refused = import_any(
+        &skipped,
+        NONE,
+        &maker(&made),
+        false,
+        16 << 10,
+        download::fetch,
+    )
+    .unwrap_err();
     assert!(refused.contains("isn't on Modrinth's"), "{refused}");
     assert!(!refused.contains("more than"), "{refused}");
     fs::remove_dir_all(&dir).unwrap();

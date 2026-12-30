@@ -268,7 +268,7 @@ pub const ROUTES: [Route; 32] = [
         path: "/api/v1/config",
         takes: "`{\"changes\": {\"world.difficulty\": \"hard\", ...}}`",
         answers: "`saved`, `applied` (taken by the running game at once), `restart` (from the next start), `running`",
-        what: "Change settings as `config set` does; not `engine.*`, `panel.*`, `api.*`, nor RCON, query or management keys",
+        what: "Change settings as `config set` does. Only the host can change `engine.*`, `panel.*`, `api.*`, `mod_http.*`, RCON, query and management keys",
     },
     Route {
         method: "POST",
@@ -755,11 +755,16 @@ pub fn same_token(a: &str, b: &str) -> bool {
 /// (`horizon_platform::server_files::private_file`), so an older, wider-readable file never keeps the token.
 pub use horizon_platform::server_files::private_file::write_private;
 
-/// Removes the endpoint file when the supervisor ends.
-pub struct Endpoint(PathBuf);
+/// Withdraw discovery before stopping the listener.
+#[must_use]
+pub struct Endpoint {
+    path: PathBuf,
+    _listener: http::Listener,
+}
+
 impl Drop for Endpoint {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 
@@ -858,7 +863,6 @@ pub fn start(shared: Arc<Shared>) -> Result<Endpoint, String> {
         endpoint["tls"] = json!(true);
         endpoint["fingerprint"] = json!(tls.fingerprint);
     }
-    write_private(&path, endpoint.to_string()).map_err(|e| format!("{}: {e}", path.display()))?;
     let failures = Mutex::new(VecDeque::new());
     let handle = move |request: &Request| {
         // A page in a browser can't send the token, and a rebound DNS name can't pass as this address.
@@ -890,12 +894,27 @@ pub fn start(shared: Arc<Shared>) -> Result<Endpoint, String> {
         }
         route(&shared, request)
     };
-    let served = match tls {
+    publish(path, endpoint, move || match tls {
         Some(tls) => http::serve_tls(listener, tls.config, handle),
         None => http::serve(listener, handle),
-    };
-    served.map_err(|e| e.to_string())?;
-    Ok(Endpoint(path))
+    })
+}
+
+fn publish(
+    path: PathBuf,
+    endpoint: Value,
+    serve: impl FnOnce() -> std::io::Result<http::Listener>,
+) -> Result<Endpoint, String> {
+    // A client with a fixed token and port must not dispatch before discovery succeeds.
+    write_private(&path, endpoint.to_string()).map_err(|e| format!("{}: {e}", path.display()))?;
+    let listener = serve().map_err(|e| {
+        let _ = std::fs::remove_file(&path);
+        e.to_string()
+    })?;
+    Ok(Endpoint {
+        path,
+        _listener: listener,
+    })
 }
 
 /// Counts a wrong token; false once [`panel::FAILURES_PER_MINUTE`] of them came in the last minute.
@@ -1084,57 +1103,37 @@ pub fn route(shared: &Arc<Shared>, request: &Request) -> Response {
         ("POST", "/api/v1/whitelist/remove") => {
             admin::act(shared, Action::WhitelistRemove, &request.body)
         }
-        ("DELETE", "/api/v1/backups") => {
+        ("DELETE", "/api/v1/backups") | ("GET", "/api/v1/backups/download") => {
             let name = request.param("name").unwrap_or_default();
             let config = match Config::load(&shared.dir) {
                 Ok(config) => config,
                 Err(e) => return Response::error(409, &e),
             };
+            let missing =
+                || Response::error(404, "no such backup (`GET /api/v1/backups` lists them)");
             let backups = match backup::checked_directory(&shared.dir, &config) {
                 Ok(Some(backups)) => backups,
-                Ok(None) => {
-                    return Response::error(
-                        404,
-                        "no such backup (`GET /api/v1/backups` lists them)",
-                    );
-                }
+                Ok(None) => return missing(),
                 Err(e) => return Response::error(409, &e),
             };
             if !backup::list_in(&backups).iter().any(|b| b.name == name) {
-                return Response::error(404, "no such backup (`GET /api/v1/backups` lists them)");
+                return missing();
             }
-            match std::fs::remove_file(backups.join(name)) {
-                Ok(()) => {
-                    crate::supervisor::note(
-                        shared,
-                        "INFO",
-                        &format!("Control API: deleted the backup {name}"),
-                    );
-                    Response::json(200, &json!({ "name": name }))
+            if request.method == "DELETE" {
+                match std::fs::remove_file(backups.join(name)) {
+                    Ok(()) => {
+                        crate::supervisor::note(
+                            shared,
+                            "INFO",
+                            &format!("Control API: deleted the backup {name}"),
+                        );
+                        Response::json(200, &json!({ "name": name }))
+                    }
+                    Err(e) => Response::error(409, &e.to_string()),
                 }
-                Err(e) => Response::error(409, &e.to_string()),
+            } else {
+                Response::file(backups.join(name), name)
             }
-        }
-        ("GET", "/api/v1/backups/download") => {
-            let name = request.param("name").unwrap_or_default();
-            let config = match Config::load(&shared.dir) {
-                Ok(config) => config,
-                Err(e) => return Response::error(409, &e),
-            };
-            let backups = match backup::checked_directory(&shared.dir, &config) {
-                Ok(Some(backups)) => backups,
-                Ok(None) => {
-                    return Response::error(
-                        404,
-                        "no such backup (`GET /api/v1/backups` lists them)",
-                    );
-                }
-                Err(e) => return Response::error(409, &e),
-            };
-            if !backup::list_in(&backups).iter().any(|b| b.name == name) {
-                return Response::error(404, "no such backup (`GET /api/v1/backups` lists them)");
-            }
-            Response::file(backups.join(name), name)
         }
         ("GET", "/api/v1/crash-reports") => {
             let list: Vec<Value> = crash_reports(&shared.dir)
@@ -1278,7 +1277,7 @@ pub struct Client {
 impl Client {
     /// The running server's API; `None` when no server runs in `dir`.
     pub fn open(dir: &Path) -> Result<Option<Self>, String> {
-        if crate::supervisor::lock(dir).is_ok() {
+        if crate::supervisor::lock_if_idle(dir)?.is_some() {
             return Ok(None);
         }
         // The supervisor writes the endpoint just after taking the lock: give it a moment.
@@ -2673,6 +2672,59 @@ mod tests {
             .map(|s| format!("\n[transfer]{s}"))
             .unwrap_or_default();
         std::fs::write(dir.join(config::FILE), format!("{toml}{rest}")).unwrap();
+    }
+
+    #[test]
+    fn failed_publication_releases_the_control_port() {
+        let dir = tls_test_dir("failed-publication");
+        let path = dir.join(ENDPOINT);
+        std::fs::create_dir_all(&path).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let result = publish(path, json!({"address": address}), move || {
+            drop(listener);
+            panic!("must not serve before publication succeeds")
+        });
+        assert!(result.is_err());
+        let _rebound = TcpListener::bind(address).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn dropping_the_endpoint_withdraws_discovery_without_waiting_for_streams() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpStream;
+
+        let dir = tls_test_dir("drop-live");
+        write_api_config(&dir, "[api]\nbind = \"127.0.0.1:0\"\n");
+        let _lock = crate::supervisor::lock(&dir).unwrap();
+        let endpoint = start(Shared::new(&dir)).unwrap();
+        let client = Client::open(&dir).unwrap().unwrap();
+        let address = client.address;
+        let mut stream = TcpStream::connect(address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        write!(
+            stream,
+            "GET /api/v1/events HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {}\r\nAccept: text/event-stream\r\n\r\n",
+            client.token
+        )
+        .unwrap();
+        let mut lines = BufReader::new(stream).lines();
+        assert!(lines.next().unwrap().unwrap().starts_with("HTTP/1.1 200"));
+        let (done, stopped) = std::sync::mpsc::channel();
+        let shutdown = std::thread::spawn(move || {
+            drop(endpoint);
+            done.send(()).unwrap();
+        });
+        stopped.recv_timeout(Duration::from_secs(3)).unwrap();
+        shutdown.join().unwrap();
+        assert!(!dir.join(ENDPOINT).exists());
+        assert!(TcpStream::connect_timeout(&address, Duration::from_secs(1)).is_err());
+        drop(lines);
+        drop(_lock);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -204,7 +204,6 @@ horizon-client game::client_reload::tests::custom_arm_pose_tests::registered_ang
 horizon-client game::client_reload::tests::custom_arm_pose_tests::suppressed_custom_offhand_never_calls_its_transformer lib daily resources
 horizon-client game::client_reload::tests::humanoid_arm_pose_mod_reads_mob_state_and_changes_the_model lib daily resources
 horizon-client game::client_reload::tests::initial_load_stages_and_applies_client_reload_listeners lib daily resources
-horizon-client game::client_reload::tests::only_the_first_local_client_is_the_client_start lib daily resources
 horizon-client game::client_reload::tests::refused_client_context_keeps_pack_and_listeners lib daily resources
 horizon-client game::client_reload::tests::the_lifecycle_moments_fire_once_each_in_order lib daily resources
 horizon-client game::client_reload::texture_atlases::tests::a_mod_atlas_sprite_is_stitched_into_the_gui_atlas_until_a_reload_drops_it lib daily resources
@@ -361,7 +360,7 @@ horizon-client game::core_tests::eager_saves_wait_for_an_open_world_and_for_ligh
 horizon-client game::remote_save_tests::eager_saves_write_a_claimed_pois_live_free_tickets lib daily resources
 horizon-client game::core_tests::fence_ties_without_a_lead_only_on_main_hand lib daily resources
 horizon-client game::core_tests::knot_command_view_tests::commands_see_the_knot_a_restored_fence_leash_ties lib daily resources
-horizon-client game::core_tests::pet_order_tests::the_collars_own_dye_leaves_a_wolf_as_it_was lib daily resources
+horizon-client game::core_tests::pet_order_tests::the_collars_own_dye_makes_a_wolf_sit_or_stand lib daily resources
 horizon-client game::core_tests::reload_resolves_parts_against_reloaded_tags lib daily resources
 horizon-client game::core_tests::right_click_block_controls_cauldron_use lib daily resources
 horizon-client game::core_tests::wind_charge_burst_tests::a_nether_charge_bursts_above_the_nethers_top lib daily resources
@@ -475,6 +474,7 @@ horizon-client game::creatures::revenge_home_tests::a_zombie_takes_revenge_only_
 horizon-client game::creatures::spawn_egg_mob_tests::a_mooshroom_egg_child_rolls_the_colour_flip lib daily resources
 horizon-client game::creatures::spawn_egg_mob_tests::an_egg_used_on_a_mob_posts_entity_interact lib daily resources
 horizon-client game::creatures::spectator_view_tests::a_spectator_sees_the_invisible_body lib daily resources
+horizon-client game::creatures::tests::a_drowned_freezing_into_a_zombie_gets_the_zombie_spawn_rolls lib daily resources
 horizon-client game::creatures::tests::conversion_transfers_tags_and_team lib daily resources
 horizon-client game::creatures::tests::ender_pearl_clears_impulse_before_next_fall lib daily resources
 horizon-client game::creatures::tests::wolf_owner_rejoining_receives_the_kill_statistic lib daily resources

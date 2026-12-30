@@ -2560,9 +2560,10 @@ mod datapack_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mobs::{Damage, Mob};
     #[test]
     fn a_hook_can_refuse_one_damage_type_and_allow_another() {
-        use crate::mobs::{Damage, DamageKind, Mob};
+        use crate::mobs::DamageKind;
         fn immune_to_generic(_: DamageLevel<'_>, hurting: Hurting<'_>, vanilla: bool) -> bool {
             match hurting {
                 Hurting::Mob(_, hit) if matches!(hit.kind, DamageKind::Generic) => true,
@@ -2884,7 +2885,6 @@ mod tests {
     /// Normal it stays 4, and a non-mob source is never scaled.
     #[test]
     fn hard_scales_a_mob_hit_by_one_and_a_half() {
-        use horizon_world::food::Difficulty;
         let Some((_assets, resources)) = motion_resources() else {
             return;
         };
@@ -3000,7 +3000,7 @@ mod tests {
         let (hooks, seen) = set_hook();
         let mut test_level = crate::health::TestLevel::with_hooks(0, hooks);
         let level = &mut test_level.level();
-        use crate::mobs::{Damage, DamageKind, Mob};
+        use crate::mobs::DamageKind;
         let mob = |id| {
             Mob::new(
                 id,
@@ -3133,7 +3133,6 @@ mod tests {
     /// gear's modifiers, which the game hands the mob as `gear_knockback_resistance`.
     #[test]
     fn a_mobs_gear_resists_knockback() {
-        use crate::mobs::{Damage, Mob};
         let mut test_level = crate::health::TestLevel::new(0);
         let level = &mut test_level.level();
         let hit = Damage::player([3.0, 0.0, 0.0]);
@@ -3168,7 +3167,6 @@ mod tests {
         let mut test_level = crate::health::TestLevel::with_hooks(0, hooks);
         let level = &mut test_level.level();
         use super::Knock;
-        use crate::mobs::{Damage, Mob};
         let mob = |id, resistance| {
             let mut m = Mob::new(
                 id,

@@ -53,6 +53,14 @@ impl<T: Copy> Workers<T> {
         self.held(&self.running(), pad, stop)
     }
 
+    /// A non-worker output must not race the old writer's final zero.
+    #[cfg(any(windows, test))]
+    pub(crate) fn stopping(&self, pad: T) -> bool {
+        self.running()
+            .iter()
+            .any(|(other, stopped)| stopped.load(Ordering::Relaxed) && (self.same_pad)(*other, pad))
+    }
+
     fn held(&self, running: &[(T, Arc<AtomicBool>)], pad: T, stop: &Arc<AtomicBool>) -> bool {
         !stop.load(Ordering::Relaxed)
             && running.iter().any(|(other, stopped)| {
@@ -106,3 +114,15 @@ impl<T: Copy> Drop for Worker<T> {
 
 /// How long a vibration waits to be played: not until a pad that hangs answers minutes later.
 pub(crate) const RUMBLE_WAIT: Duration = Duration::from_secs(2);
+
+#[cfg(test)]
+#[test]
+fn handoff_waits_for_the_same_pads_final_write_only() {
+    static OUTPUTS: Workers<u8> = Workers::new(|a, b| a == b);
+    let writer = OUTPUTS.add(1);
+    OUTPUTS.stop(&writer.stop);
+    assert!(OUTPUTS.stopping(1));
+    assert!(!OUTPUTS.stopping(2));
+    drop(writer);
+    assert!(!OUTPUTS.stopping(1));
+}

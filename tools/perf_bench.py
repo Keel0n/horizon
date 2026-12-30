@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fair Horizon vs vanilla 26.3 benchmark (methodology: docs/benchmark.md).
+"""Fair Horizon vs vanilla benchmark (methodology: docs/benchmark.md).
 
 Runs one game per render distance, each from a fresh world (seed 1234,
 creative), through the same steps: start to the title screen, create the
@@ -10,8 +10,7 @@ for every game. RSS is sampled from outside the process for every game too.
 
     python3 tools/perf_bench.py --game horizon --label horizon-m4
     python3 tools/perf_bench.py --game vanilla --label vanilla-m4
-    python3 tools/perf_bench.py --game vanilla-mods --label mods-m4
-    python3 tools/perf_bench.py --table horizon-m4 vanilla-m4 mods-m4
+    python3 tools/perf_bench.py --table horizon-m4 vanilla-m4
 
 A ported mod pack against the same mods on their own loader (docs/modpacks.md, "Measured"):
 
@@ -20,11 +19,11 @@ A ported mod pack against the same mods on their own loader (docs/modpacks.md, "
 
 Games:
   horizon       target/release/horizon-client, driven over its control socket
-  vanilla       your own 26.3 client.jar + Fabric Loader + a dev-only driver
+  vanilla       your own client.jar + Fabric Loader + a dev-only driver
                 mod (mods/horizon/src/bench), built here; nothing of the game
                 is redistributed
   vanilla-mods  the same + Sodium, Lithium, FerriteCore and ImmediatelyFast
-                (pinned in tools/benchmark-deps/mods.lock.json)
+                (tools/benchmark-deps/mods.lock.json must target the pinned game)
   neoforge      Minecraft 1.21.1 on NeoForge (dev-only, tools/neoforge_oracle.py
                 installs it under .local/neoforge-oracle) + a driver mod
                 (mods/horizon/src/neoforge-bench) + the jars of --mod-jars and
@@ -796,11 +795,10 @@ def build_bench_mod(jars):
     return output
 
 
-def perf_mod_jars():
-    """Sodium, Lithium, FerriteCore and ImmediatelyFast for 26.3 (downloaded from
+def perf_mod_jars(lock):
+    """Sodium, Lithium, FerriteCore and ImmediatelyFast (downloaded from
     Modrinth, checked against tools/benchmark-deps/mods.lock.json, never committed), plus
     Fabric API when one of them needs it."""
-    lock = json.loads((ROOT / "tools/benchmark-deps/mods.lock.json").read_text())
     jars, needs_api = [], False
     for name in PERF_MODS:
         project = lock["projects"][name]
@@ -830,7 +828,7 @@ def run_vanilla(args, distance):
     shutil.copy(mod, mods)
     loaded_mods = ["horizon-bench"]
     if args.game == "vanilla-mods":
-        for jar in perf_mod_jars():
+        for jar in perf_mod_jars(args.mod_lock):
             shutil.copy(jar, mods)
             loaded_mods.append(jar.name)
     natives = WORK / "natives"
@@ -1130,10 +1128,12 @@ def table(labels):
                    if label in runs and distance in runs[label]]
         if len(present) < 2:
             continue
-        for key in ("scenario", "seed", "simulation_distance", "window", "vsync", "fps_cap", "offscreen"):
-            # Only an absent fps_cap has a defined meaning (unlimited); null is unknown.
+        for key in ("scenario", "seed", "simulation_distance", "window", "vsync", "fps_cap", "offscreen",
+                    "server"):
+            # Only two absent conditions have a defined meaning: no fps_cap is unlimited, no server is the game's own
+            # (a run without --server). null is unknown.
             missing = [label for label, c in present
-                       if c.get(key) is None and (key != "fps_cap" or key in c)]
+                       if c.get(key) is None and (key not in ("fps_cap", "server") or key in c)]
             if missing:
                 raise ValueError(f"cannot compare RD {distance}: {key} missing in {', '.join(missing)}")
             baseline = present[0][1].get(key)
@@ -1231,6 +1231,12 @@ def main():
         except ValueError as error:
             p.error(str(error))
         return
+    if args.game in ("vanilla", "vanilla-mods"):
+        args.mod_lock = json.loads((ROOT / "tools/benchmark-deps/mods.lock.json").read_text())
+        target = args.mod_lock.get("minecraft") or "unknown"
+        if args.game == "vanilla-mods" and target != lab.VERSION:
+            p.error(f"mods.lock.json targets Minecraft {target}, but the client is {lab.VERSION}. "
+                    "Use --game vanilla or update the performance mods for this client.")
     args.label = args.label or f"{args.game}-{platform.node().split('.')[0]}"
     WORK.mkdir(parents=True, exist_ok=True)
     run = {"horizon": run_horizon, "neoforge": run_neoforge}.get(args.game, run_vanilla)
@@ -1275,7 +1281,7 @@ def app(args):
         jars = [j.name for f in filter(None, (args.mod_jars, args.deps)) for j in sorted(Path(f).glob("*.jar"))]
         return {"name": "minecraft", "version": "1.21.1",
                 "mods": [{"name": "neoforge", "version": neoforge_oracle.NEOFORGE}] + [{"name": j} for j in jars]}
-    lock = json.loads((ROOT / "tools/benchmark-deps/mods.lock.json").read_text())
+    lock = args.mod_lock
     mods = [{"name": "fabric-loader", "version": lock["fabric_loader"]}]
     if args.game == "vanilla-mods":
         mods += [{"name": n, "version": lock["projects"][n]["version"]} for n in PERF_MODS]

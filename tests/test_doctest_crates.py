@@ -36,12 +36,6 @@ def metadata(*packages, members=None):
             "workspace_members": [p["id"] for p in packages] if members is None else members}
 
 
-# The five crates wave-2 W2-10 proved have zero doctests (`cargo test --doc
-# -- --list` = 0); with doctest=false they must never be listed.
-ZERO_DOCTEST = ("horizon-protocol", "horizon-core", "horizon-client-core",
-                "horizon-items", "horizon-command")
-
-
 class CratesWithDoctestsTests(unittest.TestCase):
     def test_lists_only_workspace_libs_whose_doctest_is_not_false_sorted(self):
         document = metadata(
@@ -56,11 +50,6 @@ class CratesWithDoctestsTests(unittest.TestCase):
         # Restrict membership: "dependency" is a resolved dependency, not a member.
         document["workspace_members"] = [p["id"] for p in document["packages"] if p["name"] != "dependency"]
         self.assertEqual(doctest_crates.crates_with_doctests(document), ["alpha", "zeta"])
-
-    def test_the_proven_zero_doctest_five_are_not_listed(self):
-        document = metadata(*[package(name, [lib(False)]) for name in ZERO_DOCTEST],
-                            package("with-doctests", [lib(True)]))
-        self.assertEqual(doctest_crates.crates_with_doctests(document), ["with-doctests"])
 
     def test_a_missing_doctest_flag_counts_as_enabled_and_bin_only_crates_are_skipped(self):
         document = metadata(

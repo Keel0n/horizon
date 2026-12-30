@@ -16,6 +16,8 @@
 use super::native_entity::EntityRuns;
 use super::upload::Uploads;
 use crate::mesher::Vertex;
+mod creeper;
+pub use creeper::{CreeperPose, normal_rotation};
 
 /// A model vertex: position / 16, model UV, the face's normal as an axis (0..2
 /// = +x, +y, +z; 3..5 = -x, -y, -z), the part's index in its model.
@@ -28,26 +30,46 @@ pub struct SkinVertex {
     pub part: u32,
 }
 
-/// A drawn part: its geometry matrix and its normal matrix, by columns, the
-/// normal matrix's columns normalized when the part's scale is not uniform.
+/// A drawn part's affine transform and normal matrix, by columns. The transform's
+/// last row is always (0, 0, 0, 1), so only the three coordinates of each column
+/// cross to the GPU. The normal columns are normalized for non-uniform scales.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct SkinPart {
-    pub matrix: [f32; 16],
+    pub matrix: [f32; 12],
     pub normal: [f32; 9],
 }
 
 impl SkinPart {
+    #[inline]
+    pub fn new(matrix: glam::Mat4, normal: glam::Mat3) -> Self {
+        Self {
+            matrix: glam::Affine3A::from_mat4(matrix).to_cols_array(),
+            normal: normal.to_cols_array(),
+        }
+    }
+
+    #[inline]
+    pub fn transform(&self) -> glam::Mat4 {
+        glam::Affine3A::from_cols_array(&self.matrix).into()
+    }
+
+    /// Move a retained pose without rebuilding its matrix.
+    #[inline]
+    pub fn translated(mut self, by: glam::Vec3) -> Self {
+        self.matrix[9] += by.x;
+        self.matrix[10] += by.y;
+        self.matrix[11] += by.z;
+        self
+    }
+
     /// An item layer's part: its pose, and its quads' colours by axis.
     pub fn item(matrix: glam::Mat4, colors: [u32; 6]) -> Self {
-        let mut normal = [0.0; 9];
-        for (word, color) in normal.iter_mut().zip(colors) {
+        let mut part = Self::new(matrix, glam::Mat3::ZERO);
+        for (word, color) in part.normal.iter_mut().zip(colors) {
             *word = f32::from_bits(color);
         }
-        Self {
-            matrix: matrix.to_cols_array(),
-            normal,
-        }
+        part
     }
 }
 
@@ -65,10 +87,11 @@ pub struct SkinJob {
     pub color: u32,
     pub light: u32,
     pub overlay: u32,
-    /// 1 when the overlay is the armour glint: the model UV rides in `glint_uv`.
+    /// 1 for armour glint. For a standalone cutout this holds its handle
+    /// until [`SkinFrame::separate_cutouts`] takes it out before upload.
     pub glint: u32,
-    /// How the vertices are finished: [`SkinJob::MODEL`], [`SkinJob::ITEM`] or
-    /// [`SkinJob::FLAT`].
+    /// The low two bits select the finish (model, item, flat or flat model).
+    /// The remaining bits describe how to read the pose, including for outlines.
     pub mode: u32,
     /// 1 for a model whose render type culls back faces (`mobs::Polygon::cull_back`):
     /// the normal's w is `mesher::SHADED_CULL_W` instead of -127.
@@ -78,8 +101,27 @@ pub struct SkinJob {
 }
 
 impl SkinJob {
+    /// Frame bodies and cutout items have neither scroll, glint nor a model
+    /// cull flag. Reuse those three words for a copy's translation, so all
+    /// copies can point to the same axes and face colours.
+    const PLACED: u32 = 8;
+
+    pub fn placed(self, at: glam::Vec3) -> Self {
+        debug_assert!(matches!(self.mode, Self::MODEL | Self::ITEM));
+        debug_assert!(self.scroll == 0.0 && self.glint == 0 && self.cull == 0);
+        Self {
+            mode: self.mode | Self::PLACED,
+            scroll: at.x,
+            glint: at.y.to_bits(),
+            cull: at.z.to_bits(),
+            ..self
+        }
+    }
+
     /// A model's polygons: the face normal posed, the job's colour.
     pub const MODEL: u32 = 0;
+    /// A model whose six parts are posed by the workgroup. Also set on its outline.
+    pub const CREEPER: u32 = 4;
     /// An item model's quads (`item_render::WorldSink`): the colour by the face's
     /// axis rides in the part's first 6 normal words ([`SkinPart::item`]), shaded on
     /// the CPU, and the normal is `mesher::CULL_BACK`.
@@ -91,11 +133,12 @@ impl SkinJob {
     /// as [`SkinJob::MODEL`] does: the eyes render type's layers, which entity.wgsl
     /// leaves unshaded, and a model's glowing outline.
     pub const FLAT_MODEL: u32 = 3;
+    const FINISH_MASK: u32 = 3;
 }
 
 const _: () = assert!(std::mem::size_of::<Vertex>() == 44);
 const _: () = assert!(std::mem::size_of::<SkinVertex>() == 7 * 4);
-const _: () = assert!(std::mem::size_of::<SkinPart>() == 25 * 4);
+const _: () = assert!(std::mem::size_of::<SkinPart>() == 21 * 4);
 const _: () = assert!(std::mem::size_of::<SkinJob>() == 16 * 4);
 
 /// What the game hands the renderer for one frame.
@@ -119,6 +162,10 @@ pub struct SkinFrame {
     pub outline_jobs: Vec<SkinJob>,
     /// Vertices the outline jobs write.
     pub outline_vertices: u32,
+    /// Standalone skin texture and draw, placed after the outline vertices.
+    pub cutouts: Vec<(u32, SkinJob)>,
+    /// Whether the world draw has any standalone skins to separate.
+    pub has_cutouts: bool,
 }
 
 impl SkinFrame {
@@ -130,6 +177,8 @@ impl SkinFrame {
         self.vertices = 0;
         self.outline_jobs.clear();
         self.outline_vertices = 0;
+        self.cutouts.clear();
+        self.has_cutouts = false;
     }
 
     /// Copies the draws since job `first` into the glowing entities' outline
@@ -143,14 +192,14 @@ impl SkinFrame {
             if job.overlay & 0xffff == super::entity_batch::ARMOR_GLINT_ONLY_OVERLAY {
                 continue;
             }
+            let finish = match job.mode & SkinJob::FINISH_MASK {
+                SkinJob::MODEL | SkinJob::FLAT_MODEL => SkinJob::FLAT_MODEL,
+                _ => SkinJob::FLAT,
+            };
             self.outline_jobs.push(SkinJob {
                 dst: self.outline_vertices,
                 color,
-                mode: if matches!(job.mode, SkinJob::MODEL | SkinJob::FLAT_MODEL) {
-                    SkinJob::FLAT_MODEL
-                } else {
-                    SkinJob::FLAT
-                },
+                mode: (job.mode & !SkinJob::FINISH_MASK) | finish,
                 ..job
             });
             self.outline_vertices += job.count;
@@ -182,7 +231,51 @@ impl SkinFrame {
         self.reset
             || !self.new_model.is_empty()
             || !self.jobs.is_empty()
+            || !self.cutouts.is_empty()
             || !self.outline_jobs.is_empty()
+    }
+
+    /// A single workgroup sorts the body's faces. Leave split or oversized
+    /// models (e.g. hidden parts) to the CPU, which can sort across runs.
+    pub fn cutout_since(&mut self, first: usize, handle: u32) -> bool {
+        let job = match &mut self.jobs[first..] {
+            [] => return true,
+            [job] if job.count <= 72 * 4 && job.count.is_multiple_of(4) => job,
+            _ => return false,
+        };
+        self.has_cutouts = true;
+        job.overlay = (job.overlay & !0xffff) | super::DYNAMIC_OPAQUE_OVERLAY;
+        job.glint = handle;
+        true
+    }
+
+    /// After culling and pose retention, keep the atlas draws contiguous.
+    /// The standalone skins use the same compute pass but bind a texture
+    /// per run. Their destinations count from the end of the outlines.
+    pub fn separate_cutouts(&mut self) {
+        if !std::mem::take(&mut self.has_cutouts) {
+            return;
+        }
+        let mut removed = 0;
+        self.jobs.retain_mut(|job| {
+            if job.overlay & 0xffff == super::DYNAMIC_OPAQUE_OVERLAY {
+                let handle = std::mem::take(&mut job.glint);
+                job.dst = removed;
+                removed += job.count;
+                self.cutouts.push((handle, *job));
+                false
+            } else {
+                job.dst -= removed;
+                true
+            }
+        });
+        self.vertices -= removed;
+    }
+
+    pub(super) fn cutout_vertices(&self) -> u32 {
+        self.cutouts
+            .last()
+            .map_or(0, |(_, job)| job.dst + job.count)
     }
 }
 
@@ -262,7 +355,13 @@ impl EntitySkin {
             layout: None,
             module: &module,
             entry_point: Some("skin"),
-            compilation_options: Default::default(),
+            // The six lanes write every column before the barrier. A late wave
+            // must not clear another lane's pose (#27799), and ordinary models
+            // never use this memory.
+            compilation_options: wgpu::PipelineCompilationOptions {
+                zero_initialize_workgroup_memory: false,
+                ..Default::default()
+            },
             cache: None,
         });
         let layout = pipeline.get_bind_group_layout(0);
@@ -308,6 +407,17 @@ impl EntitySkin {
         self.quad_ids.shrink_to_fit();
     }
 
+    /// After a frame given up whose commands never ran (`Renderer::upload_again`): the next
+    /// `register` uploads the whole store again. `model` stays, so the game's store, which
+    /// counts that frame's models as handed over, is still in step with it.
+    pub(super) fn forget_uploads(&mut self) {
+        self.group = None;
+        self.model_buffer = None;
+        // Made in that frame, they may be what failed.
+        self.parts.buffer = None;
+        self.jobs.buffer = None;
+    }
+
     /// The model vertices stored (`SkinFrame::base` of the next frame).
     pub(super) fn stored(&self) -> u32 {
         self.model.len() as u32
@@ -330,8 +440,10 @@ impl EntitySkin {
             // Out of step with the game's store: it restarts it.
             return false;
         }
-        if frame.new_model.is_empty() {
-            return self.model_buffer.is_some() || frame.jobs.is_empty();
+        // Without its buffer (`forget_uploads`) a store with models is uploaded whole below.
+        if frame.new_model.is_empty() && (self.model_buffer.is_some() || self.model.is_empty()) {
+            return self.model_buffer.is_some()
+                || (frame.jobs.is_empty() && frame.cutouts.is_empty());
         }
         let old = self.model.len();
         self.model.extend_from_slice(&frame.new_model);
@@ -363,7 +475,8 @@ impl EntitySkin {
 
     /// Records the frame's jobs: they write `frame.vertices` vertices into
     /// `out` from vertex `base` on, and the outline jobs `frame.outline_vertices`
-    /// from vertex `outline_base` on. Call after the CPU vertices' upload. A job in one
+    /// from vertex `outline_base` on. The standalone cutouts follow the outlines.
+    /// Call after the CPU vertices' upload. A job in one
     /// of `kinds`' runs writes its kind into the layer, as `EntityBatch` does into the
     /// CPU copies' (a job is one draw: a run never splits it); the silhouettes take none.
     pub(super) fn dispatch(
@@ -404,6 +517,10 @@ impl EntitySkin {
                 })
                 .chain(frame.outline_jobs.iter().map(|job| SkinJob {
                     dst: job.dst + outline_base,
+                    ..*job
+                }))
+                .chain(frame.cutouts.iter().map(|(_, job)| SkinJob {
+                    dst: job.dst + outline_base + frame.outline_vertices,
                     ..*job
                 })),
             out,
@@ -534,9 +651,22 @@ fn expand_jobs(
     vertices: u32,
 ) -> Vec<Vertex> {
     let mut out = vec![bytemuck::Zeroable::zeroed(); vertices as usize];
-    for job in jobs {
+    for mut job in jobs.iter().copied() {
+        let translation = (job.mode & SkinJob::PLACED != 0).then(|| {
+            let at = glam::Vec3::new(
+                job.scroll,
+                f32::from_bits(job.glint),
+                f32::from_bits(job.cull),
+            );
+            job.scroll = 0.0;
+            job.glint = 0;
+            job.cull = 0;
+            at
+        });
+        let compact = job.mode & SkinJob::CREEPER != 0;
+        let mode = job.mode & SkinJob::FINISH_MASK;
         let r = job.rect;
-        let core = matches!(job.mode, SkinJob::MODEL | SkinJob::FLAT_MODEL)
+        let core = matches!(mode, SkinJob::MODEL | SkinJob::FLAT_MODEL)
             && job.scroll == 0.0
             // The overlay is the layer's low 16 bits: the HDR tier and `OIT_ENTITY` ride above it,
             // added after the CPU walk tags the vertex.
@@ -545,8 +675,18 @@ fn expand_jobs(
             && r[1] < r[3];
         for k in 0..job.count {
             let v = model[(job.first + k) as usize];
-            let part = &frame.parts[(job.part + v.part) as usize];
-            let m = glam::Mat4::from_cols_array(&part.matrix);
+            let compact_part;
+            let part = if compact {
+                compact_part =
+                    CreeperPose::part(&frame.parts[job.part as usize..], v.part as usize - 1);
+                &compact_part
+            } else {
+                &frame.parts[(job.part + v.part) as usize]
+            };
+            let mut m = part.transform();
+            if let Some(at) = translation {
+                m.w_axis = at.extend(1.0);
+            }
             let pos = m.transform_point3(glam::Vec3::from_array(v.pos));
             let c = (v.axis % 3) as usize * 3;
             let column = glam::Vec3::from_slice(&part.normal[c..c + 3]);
@@ -557,10 +697,10 @@ fn expand_jobs(
             } else {
                 (v.uv[0] + job.scroll) % 1.0
             };
-            let (color, normal) = if job.mode == SkinJob::ITEM {
+            let (color, normal) = if mode == SkinJob::ITEM {
                 let color = part.normal[v.axis as usize].to_bits();
                 (color, crate::mesher::CULL_BACK)
-            } else if matches!(job.mode, SkinJob::FLAT | SkinJob::FLAT_MODEL) {
+            } else if matches!(mode, SkinJob::FLAT | SkinJob::FLAT_MODEL) {
                 (job.color, [0; 4])
             } else {
                 let w = if job.cull != 0 {
@@ -613,6 +753,68 @@ pub(super) fn poses(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_skin_that_cannot_be_sorted_as_one_job_stays_on_the_cpu() {
+        let mut frame = SkinFrame::default();
+        frame.jobs.push(SkinJob {
+            count: 73 * 4,
+            ..Default::default()
+        });
+        assert!(!frame.cutout_since(0, 17));
+        frame.jobs[0].count = 36 * 4;
+        frame.jobs.push(frame.jobs[0]);
+        assert!(!frame.cutout_since(0, 17));
+        assert!(!frame.has_cutouts);
+        assert!(frame.jobs.iter().all(|j| j.overlay == 0 && j.glint == 0));
+    }
+
+    #[test]
+    fn a_culled_skin_leaves_no_run_and_other_layers_stay_on_the_atlas() {
+        let mut frame = SkinFrame::default();
+        let atlas = SkinJob {
+            count: 4,
+            ..Default::default()
+        };
+        let skin = SkinJob {
+            count: 8,
+            ..Default::default()
+        };
+        for job in [atlas, skin, atlas, skin] {
+            frame.jobs.push(SkinJob {
+                dst: frame.vertices,
+                ..job
+            });
+            if job.count == skin.count {
+                assert!(frame.cutout_since(frame.jobs.len() - 1, 17));
+            }
+            frame.vertices += job.count;
+        }
+        let keep = frame.mark();
+        frame.jobs.push(SkinJob {
+            dst: frame.vertices,
+            ..skin
+        });
+        assert!(frame.cutout_since(keep.0, 9));
+        frame.vertices += skin.count;
+        frame.truncate(keep);
+        frame.separate_cutouts();
+        assert_eq!(frame.vertices, 8);
+        assert_eq!(frame.cutout_vertices(), 16);
+        assert!(frame.jobs.iter().map(|job| job.dst).eq([0, 4]));
+        assert!(
+            frame
+                .cutouts
+                .iter()
+                .map(|(h, j)| (*h, j.dst, j.glint))
+                .eq([(17, 0, 0), (17, 8, 0)])
+        );
+        let mut runs = vec![(17, 0..2)];
+        super::super::entity_batch::append_cutout_runs(&mut runs, 5, &frame.cutouts);
+        assert_eq!(runs, [(17, 0..2), (17, 5..9)]);
+        frame.clear_draws();
+        assert!(!frame.pending());
+    }
 
     #[test]
     fn a_native_pack_poses_unless_a_mod_reads_the_cpu_entities() {
@@ -685,10 +887,79 @@ mod tests {
         out
     }
 
-    fn part(m: glam::Mat4, normal: glam::Mat3) -> SkinPart {
-        SkinPart {
-            matrix: m.to_cols_array(),
-            normal: normal.to_cols_array(),
+    /// A frame given up (its encoder dropped) took the models it registered with it, though the
+    /// game counts them as handed over: the next frame poses them all the same, with or without
+    /// new models of its own.
+    #[test]
+    fn a_frame_given_up_uploads_its_models_again() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some((device, queue)) = device() else {
+            eprintln!("no GPU adapter: skipped");
+            return;
+        };
+        for more in [false, true] {
+            let Some(mut skin) = EntitySkin::new(&device, true) else {
+                crate::gfx::test_gpu::skip_or_fail(format_args!("no compute shaders"));
+                return;
+            };
+            let mut model = cube(0);
+            let mut frame = SkinFrame {
+                new_model: model.clone(),
+                parts: vec![SkinPart::new(glam::Mat4::IDENTITY, glam::Mat3::IDENTITY); 2],
+                jobs: vec![SkinJob {
+                    count: 24,
+                    rect: [0.0, 0.0, 1.0, 1.0],
+                    ..Default::default()
+                }],
+                vertices: 24,
+                ..Default::default()
+            };
+            let mut uploads = Uploads::new(&device);
+            let mut lost = device.create_command_encoder(&Default::default());
+            assert!(skin.register(&device, &mut uploads, &mut lost, &frame));
+            drop(lost);
+            // As the game does where the store grew by the frame's models.
+            assert_eq!(skin.stored(), 24);
+            frame.handed();
+            skin.forget_uploads();
+
+            if more {
+                frame.new_model = cube(1);
+                model.extend_from_slice(&frame.new_model);
+                frame.jobs.push(SkinJob {
+                    first: 24,
+                    dst: 24,
+                    ..frame.jobs[0]
+                });
+                frame.vertices = 48;
+            }
+            let size = u64::from(frame.vertices) * 44;
+            let buffer = |usage| {
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: None,
+                    size,
+                    usage,
+                    mapped_at_creation: false,
+                })
+            };
+            let out = buffer(EntitySkin::usage(true) | wgpu::BufferUsages::COPY_SRC);
+            let read = buffer(wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
+            let mut encoder = device.create_command_encoder(&Default::default());
+            assert!(skin.register(&device, &mut uploads, &mut encoder, &frame));
+            skin.dispatch(&device, &mut uploads, &mut encoder, &frame, &out, 0, 0);
+            encoder.copy_buffer_to_buffer(&out, 0, &read, 0, size);
+            uploads.finish(&encoder);
+            queue.submit([encoder.finish()]);
+            read.slice(..)
+                .map_async(wgpu::MapMode::Read, |r| r.unwrap());
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            let data = read.slice(..).get_mapped_range().unwrap();
+            let want = expand(&model, &frame);
+            assert!(want.iter().any(|v| v.pos != [0.0; 3]));
+            assert!(
+                *data == *bytemuck::cast_slice::<Vertex, u8>(&want),
+                "with new models: {more}"
+            );
         }
     }
 
@@ -706,7 +977,7 @@ mod tests {
             crate::gfx::test_gpu::skip_or_fail(format_args!("no compute shaders"));
             return;
         };
-        let model: Vec<SkinVertex> = cube(0).into_iter().chain(cube(1)).collect();
+        let model: Vec<SkinVertex> = (0..=6).flat_map(cube).collect();
         let turn =
             glam::Mat4::from_quat(glam::Quat::from_euler(glam::EulerRot::ZYX, 0.3, -1.1, 2.0));
         let base = glam::Mat4::from_translation(glam::Vec3::new(-3.7, 1.25, 9.1)) * turn;
@@ -725,10 +996,10 @@ mod tests {
             base: 0,
             new_model: model.clone(),
             parts: vec![
-                part(base, glam::Mat3::from_mat4(turn)),
-                part(child, normals),
-                part(base * turn, glam::Mat3::from_mat4(turn * turn)),
-                part(child * turn, glam::Mat3::IDENTITY),
+                SkinPart::new(base, glam::Mat3::from_mat4(turn)),
+                SkinPart::new(child, normals),
+                SkinPart::new(base * turn, glam::Mat3::from_mat4(turn * turn)),
+                SkinPart::new(child * turn, glam::Mat3::IDENTITY),
                 // Colours whose bits as floats are NaNs and denormals: copied, never computed.
                 SkinPart::item(
                     child * turn,
@@ -799,8 +1070,7 @@ mod tests {
                 },
             ],
             vertices: 120,
-            outline_jobs: Vec::new(),
-            outline_vertices: 0,
+            ..Default::default()
         };
         // A glowing entity's silhouette: the item job and the first job again,
         // in its team colour with no normal.
@@ -814,15 +1084,75 @@ mod tests {
         frame.vertices = 192;
         frame.outline_since(4, 0xff20_c0e0);
         assert_eq!(frame.outline_vertices, 72);
+        // A compact pose mixed with ordinary jobs, and its silhouette.
+        // Start at part 1, as the root has no vertices.
+        let rotation = glam::Quat::from_euler(glam::EulerRot::ZYX, 0.0, 0.82, -0.65).to_array();
+        let pose = CreeperPose {
+            pivots: std::array::from_fn(|i| [-0.125, 0.375, i as f32 * 0.0625]),
+            rotation: [1, 2, 3, 0, 2, 3],
+            head: [rotation; 2],
+            legs: [0.6, -0.4].map(|angle| {
+                let q = glam::Quat::from_rotation_x(angle);
+                [q.x, q.w, q.x, q.w]
+            }),
+            ..Default::default()
+        };
+        let first = frame.jobs.len();
+        frame.jobs.push(SkinJob {
+            first: 24,
+            count: 6 * 24,
+            part: frame.parts.len() as u32,
+            dst: frame.vertices,
+            mode: SkinJob::CREEPER,
+            ..frame.jobs[0]
+        });
+        frame.parts.push(frame.parts[0]);
+        frame.parts.extend(bytemuck::cast::<_, [SkinPart; 2]>(pose));
+        frame.vertices += 6 * 24;
+        // Shared frame and item transforms in the same dispatch as the compact pose.
+        let at = glam::Vec3::new(-7.25, 3.5, 20.0);
+        for mut copy in [frame.jobs[0], frame.jobs[2]] {
+            copy.cull = 0;
+            copy.dst = frame.vertices;
+            frame.vertices += copy.count;
+            frame.jobs.push(copy.placed(at));
+        }
+        let outline = frame.outline_jobs.len();
+        frame.outline_since(first, 0xff20_c0e0);
+        assert_eq!(
+            frame.outline_jobs[outline].mode,
+            SkinJob::CREEPER | SkinJob::FLAT_MODEL
+        );
+        assert_eq!(
+            frame.outline_jobs[outline + 1].mode,
+            SkinJob::PLACED | SkinJob::FLAT_MODEL
+        );
+        assert_eq!(
+            frame.outline_jobs[outline + 2].mode,
+            SkinJob::PLACED | SkinJob::FLAT
+        );
         let expected = expand(&model, &frame);
         let outline = expand_outline(&model, &frame);
+        // The standalone body follows the outlines. It gets its own texture
+        // run but keeps the CPU sort within that run, including equal depths.
+        let job = SkinJob {
+            overlay: crate::gfx::DYNAMIC_OPAQUE_OVERLAY,
+            ..frame.jobs[0]
+        };
+        let mut cutout = expand_jobs(&model, &frame, &[job], job.count);
+        let distance = super::super::entity_batch::quad_distance_sq;
+        cutout
+            .as_chunks_mut::<4>()
+            .0
+            .sort_by(|a, b| distance(b).total_cmp(&distance(a)));
+        frame.cutouts.push((17, job));
         // The posed vertices land after 5 others, which they leave alone, and the
         // silhouettes 3 past them.
         let before = 5u32;
         let outline_base = before + frame.vertices + 3;
         let out = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
-            size: u64::from(outline_base + frame.outline_vertices) * 44,
+            size: u64::from(outline_base + frame.outline_vertices + frame.cutout_vertices()) * 44,
             usage: EntitySkin::usage(true) | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
@@ -862,8 +1192,12 @@ mod tests {
                 "vertex {i}: {got:?} != {want:?}"
             );
         }
-        let silhouettes = &got[(outline_base - before) as usize..];
-        assert_eq!(silhouettes.len(), outline.len());
+        let (silhouettes, body) = got[(outline_base - before) as usize..].split_at(outline.len());
+        assert_eq!(
+            bytemuck::cast_slice::<_, u8>(body),
+            bytemuck::cast_slice::<_, u8>(&cutout)
+        );
+        frame.cutouts.clear();
         for (i, (got, want)) in silhouettes.iter().zip(&outline).enumerate() {
             assert_eq!(
                 bytemuck::bytes_of(got),
@@ -968,7 +1302,7 @@ mod tests {
         };
         let mut frame = SkinFrame {
             new_model: model.clone(),
-            parts: vec![part(turn, glam::Mat3::from_mat4(turn)); 2],
+            parts: vec![SkinPart::new(turn, glam::Mat3::from_mat4(turn)); 2],
             // A mob (its HDR tier in the overlay word), an item entity drawn after it, then
             // a mob whose jobs are an ordinary and an eyes layer.
             jobs: vec![
@@ -1056,7 +1390,7 @@ mod tests {
             return;
         };
         let turn = glam::Mat4::from_rotation_y(0.7);
-        let pose = part(turn, glam::Mat3::from_mat4(turn));
+        let pose = SkinPart::new(turn, glam::Mat3::from_mat4(turn));
         let job = |dst| SkinJob {
             first: 0,
             count: 24,

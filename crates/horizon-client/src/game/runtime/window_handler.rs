@@ -126,6 +126,7 @@ fn is_input(event: &WindowEvent) -> bool {
             | WindowEvent::MouseInput { .. }
             | WindowEvent::MouseWheel { .. }
             | WindowEvent::CursorMoved { .. }
+            | WindowEvent::Touch(_)
             | WindowEvent::Ime(_)
     )
 }
@@ -134,6 +135,10 @@ fn input_release(event: &WindowEvent) -> bool {
     match event {
         WindowEvent::KeyboardInput { event, .. } => event.state == ElementState::Released,
         WindowEvent::MouseInput { state, .. } => *state == ElementState::Released,
+        WindowEvent::Touch(touch) => matches!(
+            touch.phase,
+            winit::event::TouchPhase::Ended | winit::event::TouchPhase::Cancelled
+        ),
         _ => false,
     }
 }
@@ -203,6 +208,9 @@ fn at_unclaimed(
             state: ElementState::Pressed,
             ..
         } => Unclaimed::Claims,
+        WindowEvent::Touch(touch) if touch.phase == winit::event::TouchPhase::Started => {
+            Unclaimed::Claims
+        }
         WindowEvent::CursorMoved { .. } => Unclaimed::Passes,
         WindowEvent::Focused(_) => Unclaimed::Dropped,
         _ if is_input(event) => Unclaimed::Dropped,
@@ -256,6 +264,10 @@ impl Game<'_> {
         event: WindowEvent,
         origin: input_trace::InputOrigin,
     ) {
+        let redraw = matches!(event, WindowEvent::RedrawRequested);
+        if redraw && let Some(timing) = &mut self.profile.perf.redraw {
+            timing.redraw(Instant::now(), origin == input_trace::InputOrigin::User);
+        }
         // A pointer a mod's screen moved (`set_pointer`) moves before this event is heard.
         self.apply_pointer_request(event_loop);
         let input = matches!(
@@ -269,6 +281,9 @@ impl Game<'_> {
             game.handle_window_event_as(event_loop, id, event, origin);
         });
         self.forget_stale_native_title_request();
+        if redraw && let Some(timing) = &mut self.profile.perf.redraw {
+            timing.finish_redraw(Instant::now());
+        }
     }
 
     pub(super) fn handle_window_event_as(
@@ -282,9 +297,11 @@ impl Game<'_> {
         // carry `WindowId::dummy()`.
         let ours = match &self.window {
             Some(w) => w.id() == id,
-            None => self.options.headless,
+            None => self.options.windowless(),
         };
-        if !ours {
+        if !ours
+            || (self.options.agent_session.is_some() && origin == input_trace::InputOrigin::User)
+        {
             return;
         }
         if let Some(modifiers) = held_modifiers(origin, self.unclaimed_window, &event) {
@@ -363,6 +380,71 @@ impl Game<'_> {
             }
             return;
         }
+        // Last device wins: a real key or mouse press puts the touch
+        // controls away. Synthetic pad pointer events are not the mouse.
+        if origin == input_trace::InputOrigin::User
+            && !self.pad_synthetic_input()
+            && matches!(
+                &event,
+                WindowEvent::KeyboardInput {
+                    event: winit::event::KeyEvent {
+                        state: ElementState::Pressed,
+                        repeat: false,
+                        ..
+                    },
+                    ..
+                } | WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    ..
+                }
+            )
+        {
+            self.touch_yield();
+        }
+        // Android only: part 11a promises no desktop change, so a
+        // desktop touchscreen does not get the play controls.
+        #[cfg(target_os = "android")]
+        if let WindowEvent::Touch(touch) = event {
+            // Touch is input for the idle frame limit, as the inner
+            // handler's timestamp update had it before this branch
+            // returned ahead of it; a scripted run's touch does not lift
+            // the cap.
+            if !self.scripted_run() {
+                self.last_input = Instant::now();
+            }
+            if touch.phase == winit::event::TouchPhase::Started {
+                self.touch_seen();
+            }
+            // The pack reload's overlay takes no input, as the inner
+            // handler's gate has it: a new finger or a drag behind it
+            // does nothing, while a release still lifts its finger so
+            // nothing stays held. The poll clears held touch under the
+            // overlay the same way.
+            let release = matches!(
+                touch.phase,
+                winit::event::TouchPhase::Ended | winit::event::TouchPhase::Cancelled
+            );
+            if self.pad_in_menu() {
+                if release || !self.reload_overlay_shown() {
+                    let overlay = self.reload_overlay_shown();
+                    self.menu_touch(event_loop, touch);
+                    // The overlay gate drops the synthetic release, so let
+                    // an options slider go here or it stays dragging.
+                    if release && overlay && self.screen == Screen::Options {
+                        let _ = self.options_mouse(false, false);
+                    }
+                }
+            } else {
+                // The menu closed under a finger: lift its press before
+                // play touch takes the event.
+                self.clear_menu_touch(event_loop);
+                if release || !self.reload_overlay_shown() {
+                    self.play_touch(touch);
+                }
+            }
+            self.settle_title_mode();
+            return;
+        }
         if matches!(
             &event,
             WindowEvent::MouseInput {
@@ -395,6 +477,7 @@ impl Game<'_> {
             let mut canceled = false;
             self.native_mouse_button_pre(button, pressed, modifiers, &mut canceled);
             if canceled {
+                self.note_button_cancel(origin, "mouse_button_pre", button, pressed);
                 return;
             }
         }
@@ -404,7 +487,11 @@ impl Game<'_> {
             self.mod_mappings_button(*button, *state == ElementState::Pressed);
         }
         let resized = matches!(event, WindowEvent::Resized(_));
-        self.handle_window_event_inner(event_loop, event);
+        if origin == input_trace::InputOrigin::User {
+            self.handle_window_event_inner(event_loop, event);
+        } else {
+            self.dispatch_window_event(event_loop, event, origin);
+        }
         if resized {
             self.notify_window_resize();
         }
@@ -456,6 +543,51 @@ impl Game<'_> {
         }
     }
 
+    /// ios: the world to disk before the app sits in the background (`touch_input.rs` has the
+    /// rest of the iOS layer). The integrated server holds a single-player world, so its thread
+    /// saves it; another machine's server keeps its own. iOS gives an app about five seconds
+    /// here: a save that needs longer goes on for as long as the app is let run.
+    #[cfg(target_os = "ios")]
+    fn save_for_background(&mut self) {
+        const WAIT: std::time::Duration = std::time::Duration::from_secs(4);
+        let Some(server) = &self.integrated else {
+            return;
+        };
+        let started = Instant::now();
+        if self
+            .pending_save
+            .as_ref()
+            .is_some_and(|save| save.server_stopping())
+        {
+            // The world is closing: its server saves it on its own thread, with no frame of this
+            // one needed, and takes no other save. Give it the time to end.
+            while !server.stopped() && started.elapsed() < WAIT {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            if !server.stopped() {
+                log::warn!("Horizon: the world is not closed after {WAIT:?}");
+            }
+            return;
+        }
+        // A save the server is already running ends before it takes this one.
+        let (done, saved) = std::sync::mpsc::sync_channel(1);
+        let asked = server.post(move |game| {
+            let _ = done.send(game.save_game_with(true).map_err(|e| e.to_string()));
+        });
+        if !asked {
+            return;
+        }
+        match saved.recv_timeout(WAIT) {
+            Ok(Ok(())) => {
+                log::info!(
+                    "Horizon: saved for the background in {:?}",
+                    started.elapsed()
+                );
+            }
+            Ok(Err(e)) => log::warn!("Horizon: background save failed: {e}"),
+            Err(_) => log::warn!("Horizon: the background save is not done after {WAIT:?}"),
+        }
+    }
     /// winit's `about_to_wait`: what happens between frames (stop requests, the closing
     /// save, world entry, the control socket, pads), then the next frame.
     pub(super) fn idle(&mut self, event_loop: &dyn EventLoopCtl) {
@@ -494,6 +626,9 @@ impl Game<'_> {
                 Ok(true) => event_loop.exit(),
                 Ok(false) => {
                     if let Some(window) = &self.window {
+                        if let Some(timing) = &mut self.profile.perf.redraw {
+                            timing.request(Instant::now());
+                        }
                         window.request_redraw();
                     }
                     // Yield between polls even when disk I/O is slow.
@@ -506,6 +641,11 @@ impl Game<'_> {
                     self.exit_on_error(event_loop);
                 }
             }
+            return;
+        }
+        #[cfg(target_os = "android")]
+        if self.window.is_none() && !self.options.windowless() {
+            event_loop.set_control_flow(ControlFlow::Wait);
             return;
         }
         if let Err(error) = horizon_client::spans::time("world_entry", || self.resume_world_entry())
@@ -586,9 +726,12 @@ impl Game<'_> {
                     input_trace::InputOrigin::Game,
                 );
             } else {
+                if let Some(timing) = &mut self.profile.perf.redraw {
+                    timing.request(Instant::now());
+                }
                 w.request_redraw();
             }
-        } else if self.options.headless {
+        } else if self.options.windowless() {
             // The headless loop paces the frames itself (`run_headless`).
             self.handle_window_event(
                 event_loop,
@@ -612,6 +755,27 @@ impl Game<'_> {
             Instant::now(),
         ));
     }
+
+    /// MouseHandler.onMove with the pointer grabbed, applied once per frame.
+    pub(super) fn play_mouse_motion(&mut self, event_loop: &dyn EventLoopCtl, x: f64, y: f64) {
+        if x != 0.0 || y != 0.0 {
+            self.pad_yield_to_desktop(event_loop);
+        }
+        self.note_input(
+            input_trace::InputOrigin::User,
+            input_trace::TraceKind::Motion { x, y },
+        );
+        self.mouse.on_move(0.0, 0.0, x, y, true, true);
+        self.last_input = Instant::now();
+    }
+
+    #[cfg(target_os = "android")]
+    pub(super) fn reset_android_frame_timing(&mut self) {
+        self.previous = Instant::now();
+        self.frame_drawn = false;
+        self.last_presented
+            .on_skipped(Some(horizon_client::gfx::NotDrawn::Suspended));
+    }
 }
 
 impl ApplicationHandler for Game<'_> {
@@ -619,7 +783,32 @@ impl ApplicationHandler for Game<'_> {
         if self.window.is_some() {
             return;
         }
+        #[cfg(target_os = "android")]
+        if let Some(renderer) = &mut self.renderer {
+            match renderer.resume_android_surface() {
+                Ok(window) => {
+                    if let Some(timing) = &mut self.profile.perf.redraw {
+                        timing.request(Instant::now());
+                    }
+                    window.request_redraw();
+                    self.window = Some(window);
+                    self.reset_android_frame_timing();
+                    self.notify_window_resize();
+                }
+                Err(error) => {
+                    self.error = Some(error.into());
+                    self.exit_on_error(event_loop);
+                }
+            }
+            return;
+        }
         debug_keys::warm_debug_cpu();
+        self.hidden_cursor = Some(
+            event_loop.create_custom_cursor(
+                winit::window::CustomCursor::from_rgba(vec![0, 0, 0, 0], 1, 1, 0, 0)
+                    .expect("the transparent cursor is a valid one-pixel image"),
+            ),
+        );
         // The Window constructor: created fullscreen when options.txt or --fullscreen says so.
         let fullscreen = self.settings.fullscreen || self.options.fullscreen;
         let size = self.options.window_size.map(f64::from);
@@ -639,9 +828,15 @@ impl ApplicationHandler for Game<'_> {
         self.unclaimed_window = agent_started && !self.options.offscreen;
         // `--offscreen` renders into a texture: its window would only show white.
         let window_step = startup::step("window.create");
+        // iOS: the window is the screen; a requested size larger than it (in points) gives a
+        // surface whose top-left corner alone shows.
+        let attributes = if cfg!(target_os = "ios") {
+            attributes
+        } else {
+            attributes.with_inner_size(winit::dpi::LogicalSize::new(size[0], size[1]))
+        };
         let window = match event_loop.create_window(
             attributes
-                .with_inner_size(winit::dpi::LogicalSize::new(size[0], size[1]))
                 .with_fullscreen(fullscreen.then_some(winit::window::Fullscreen::Borderless(None)))
                 .with_visible(!self.options.offscreen)
                 .with_active(!agent_started),
@@ -679,7 +874,107 @@ impl ApplicationHandler for Game<'_> {
         self.apply_settings();
         self.previous = Instant::now();
     }
+
+    #[cfg(target_os = "android")]
+    fn suspended(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            self.pause_for_android_suspend();
+            self.window = None;
+            if let Some(renderer) = &mut self.renderer {
+                renderer.suspend_android_surface();
+            }
+        }
+        event_loop.set_control_flow(ControlFlow::Wait);
+    }
+
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        let Some(timing) = &mut self.profile.perf.redraw else {
+            return self.window_input(event_loop, id, event);
+        };
+        let start = Instant::now();
+        let kind = match &event {
+            WindowEvent::RedrawRequested => return self.window_input(event_loop, id, event),
+            WindowEvent::CursorMoved { .. } => ("cursor_moved", true),
+            WindowEvent::CursorEntered { .. } => ("cursor_entered", true),
+            WindowEvent::CursorLeft { .. } => ("cursor_left", true),
+            WindowEvent::MouseInput { .. } => ("mouse_input", true),
+            WindowEvent::MouseWheel { .. } => ("mouse_wheel", true),
+            WindowEvent::KeyboardInput { .. } => ("keyboard_input", false),
+            WindowEvent::ModifiersChanged(_) => ("modifiers", false),
+            WindowEvent::Ime(_) => ("ime", false),
+            WindowEvent::Focused(_) => ("focused", false),
+            WindowEvent::Occluded(_) => ("occluded", false),
+            WindowEvent::Resized(_) => ("resized", false),
+            WindowEvent::Moved(_) => ("moved", false),
+            WindowEvent::ScaleFactorChanged { .. } => ("scale_factor", false),
+            WindowEvent::Touch(_) => ("touch", false),
+            _ => ("other_window", false),
+        };
+        timing.enter(start);
+        self.window_input(event_loop, id, event);
+        if let Some(timing) = &mut self.profile.perf.redraw {
+            timing.handler(kind.0, kind.1, start, Instant::now());
+        }
+    }
+
+    fn device_event(&mut self, event_loop: &ActiveEventLoop, _: DeviceId, event: DeviceEvent) {
+        let Some(timing) = &mut self.profile.perf.redraw else {
+            return self.device_input(event_loop, event);
+        };
+        let start = Instant::now();
+        timing.enter(start);
+        let (kind, mouse) = match &event {
+            DeviceEvent::MouseMotion { .. } => ("raw_mouse_motion", true),
+            DeviceEvent::MouseWheel { .. } => ("raw_mouse_wheel", true),
+            DeviceEvent::Button { .. } => ("device_button", false),
+            DeviceEvent::Motion { .. } => ("device_axis", false),
+            _ => ("other_device", false),
+        };
+        self.device_input(event_loop, event);
+        if let Some(timing) = &mut self.profile.perf.redraw {
+            timing.handler(kind, mouse, start, Instant::now());
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(timing) = &mut self.profile.perf.redraw {
+            timing.begin_idle(Instant::now());
+        }
+        self.idle(event_loop);
+        if let Some(timing) = &mut self.profile.perf.redraw {
+            timing.end_idle(Instant::now());
+        }
+    }
+    /// The application is ending. On macOS, Quit (Cmd+Q) ends it through
+    /// applicationWillTerminate without a CloseRequested; vanilla's GLFW
+    /// window turns it into a window close, so Minecraft.stop saves the world.
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.shut_down();
+    }
+}
+
+impl Game<'_> {
+    fn window_input(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        // ios: fingers drive the touch controls (game/interface/touch_input.rs).
+        #[cfg(target_os = "ios")]
+        if let WindowEvent::Touch(touch) = event {
+            // A scripted run takes no input from a person, and lets go of any finger already down
+            // (`touch_frame`).
+            if self.scripted_run() {
+                return;
+            }
+            // A window an agent started is a person's from their first touch, as from a click.
+            if self.unclaimed_window && touch.phase == winit::event::TouchPhase::Started {
+                self.claim_window(event_loop);
+            }
+            self.touch_event(event_loop, touch);
+            return;
+        }
+        // ios: the app went to the background, where iOS may end it without a word: save now.
+        #[cfg(target_os = "ios")]
+        if let WindowEvent::Occluded(true) = event {
+            self.save_for_background();
+        }
         let key = if self.window.as_ref().is_some_and(|w| w.id() == id)
             && !self.scripted_run()
             && !self.unclaimed_window
@@ -702,7 +997,7 @@ impl ApplicationHandler for Game<'_> {
                 PhysicalKey::Code(code) => horizon_client::keybinds::key_name(code),
                 PhysicalKey::Unidentified(_) => None,
             };
-            #[cfg(not(target_os = "android"))]
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
             let layout_key = {
                 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
                 horizon_client::keybinds::layout_key_name(
@@ -710,7 +1005,7 @@ impl ApplicationHandler for Game<'_> {
                     &event.key_without_modifiers(),
                 )
             };
-            #[cfg(target_os = "android")]
+            #[cfg(any(target_os = "android", target_os = "ios"))]
             let layout_key =
                 horizon_client::keybinds::layout_key_name(event.physical_key, &event.logical_key);
             let raw_code = horizon_client::keybinds::raw_key_code(event.physical_key);
@@ -725,7 +1020,11 @@ impl ApplicationHandler for Game<'_> {
             });
         }
     }
-    fn device_event(&mut self, event_loop: &ActiveEventLoop, _: DeviceId, event: DeviceEvent) {
+    fn device_input(&mut self, event_loop: &ActiveEventLoop, event: DeviceEvent) {
+        #[cfg(target_os = "android")]
+        if self.window.is_none() {
+            return;
+        }
         // A mod's own screen that grabbed the pointer reads its motion itself.
         if !self.scripted_run()
             && self.captured
@@ -763,26 +1062,8 @@ impl ApplicationHandler for Game<'_> {
             if self.replay.playing() {
                 return;
             }
-            if x != 0.0 || y != 0.0 {
-                self.pad_yield_input(event_loop);
-            }
-            // MouseHandler.onMove with the pointer grabbed; applied once per frame.
-            self.note_input(
-                input_trace::InputOrigin::User,
-                input_trace::TraceKind::Motion { x, y },
-            );
-            self.mouse.on_move(0.0, 0.0, x, y, true, true);
-            self.last_input = Instant::now();
+            self.play_mouse_motion(event_loop, x, y);
         }
-    }
-    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        self.idle(event_loop);
-    }
-    /// The application is ending. On macOS, Quit (Cmd+Q) ends it through
-    /// applicationWillTerminate without a CloseRequested; vanilla's GLFW
-    /// window turns it into a window close, so Minecraft.stop saves the world.
-    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
-        self.shut_down();
     }
 }
 

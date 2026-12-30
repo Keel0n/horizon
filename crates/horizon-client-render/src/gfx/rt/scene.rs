@@ -512,6 +512,8 @@ type Part = (SectionKey, Layer);
 pub struct RayScene {
     /// Each part's BLAS, while it has quads within reach.
     blas: FxHashMap<Part, wgpu::Blas>,
+    /// This frame's encoder holds commands the scene counts as run (`forget`).
+    recorded: bool,
     /// Parts meshed again or emptied since their BLAS was built.
     dirty: Vec<Part>,
     /// Cached slots that need looks without rebuilding their geometry.
@@ -608,6 +610,7 @@ impl RayScene {
         let slots = Slots::new(FIRST_STORE.min(most), most);
         Some(Self {
             blas: FxHashMap::default(),
+            recorded: false,
             dirty: Vec::new(),
             look_retries: VecDeque::new(),
             look_retry_limit: BUILDS_PER_FRAME,
@@ -702,6 +705,26 @@ impl RayScene {
         self.anchor = None;
     }
 
+    /// A frame starts with nothing recorded, once `forget` has dealt with the last one.
+    pub(in crate::gfx) fn begin_frame(&mut self) {
+        self.recorded = false;
+    }
+
+    /// After a frame given up whose commands never ran (`Renderer::upload_again`): its BLAS and
+    /// TLAS were never built, nor its slots of the stores written. The next `prepare` queues
+    /// every section in reach again, and nothing traces the scene before (`traced`). A frame
+    /// given up before it recorded any of that leaves the scene as the GPU has it.
+    pub(in crate::gfx) fn forget(&mut self, device: &wgpu::Device) {
+        if !std::mem::take(&mut self.recorded) {
+            return;
+        }
+        // The dropped encoder let go of the last TLAS's BLAS (`prepare`'s `traced`), which wgpu
+        // itself keeps only until that TLAS is built again: frames that trace them end first.
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        self.clear();
+        self.entities = None;
+    }
+
     /// Compacts BLAS built on earlier frames: built with room to spare, a compacted copy (made
     /// once the GPU has measured it) takes about a quarter. Whether a BLAS was replaced.
     fn compact(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
@@ -747,6 +770,8 @@ impl RayScene {
         camera: DVec3,
         stream: Option<Stream<'_>>,
     ) {
+        // The two returns below that record nothing take this back.
+        let recorded = std::mem::replace(&mut self.recorded, true);
         let retained = stream.as_ref().map_or(&[][..], |s| s.retained);
         match (&mut self.entities, stream) {
             (_, None) => self.entities = None,
@@ -833,8 +858,16 @@ impl RayScene {
                 }
                 self.rebuild = true;
                 self.dirty.truncate(dirty_before);
+                self.recorded = recorded || self.entities.is_some();
                 return;
             }
+        }
+        // Only trim the retained store once we know the TLAS will be rebuilt.
+        // The old TLAS may still address sections that left this frame.
+        if let Some(e) = &mut self.entities
+            && e.retained.shrink(device, encoder)
+        {
+            self.generation += 1;
         }
         // One growth a frame, for all it builds: each store before the last one stays in memory
         // until the frame is submitted.
@@ -927,10 +960,12 @@ impl RayScene {
         }
         self.dirty.drain(..taken);
         self.dirty.extend(deferred);
+        let looks_due = !self.look_retries.is_empty();
         self.upload_looks(encoder, sections, &builds, |records| {
             stage_looks(device, records)
         });
         if builds.is_empty() && !changed && self.anchor == Some(column) && self.entities.is_none() {
+            self.recorded = recorded || grew || looks_due;
             return;
         }
         self.unpacker
@@ -1530,14 +1565,7 @@ fn new_blas(
     device: &wgpu::Device,
     quads: u32,
 ) -> Option<(wgpu::BlasTriangleGeometrySizeDescriptor, wgpu::Blas)> {
-    let size = wgpu::BlasTriangleGeometrySizeDescriptor {
-        vertex_format: wgpu::VertexFormat::Float32x3,
-        vertex_count: quads * 4,
-        index_format: Some(wgpu::IndexFormat::Uint32),
-        index_count: Some(quads * 6),
-        // Not opaque: rays test cut-out texels (leaves, plants) and clear ones themselves.
-        flags: wgpu::AccelerationStructureGeometryFlags::empty(),
-    };
+    let size = geometry_size(quads);
     let blas = out_of_memory_free(device, || {
         device.create_blas(
             &wgpu::CreateBlasDescriptor {

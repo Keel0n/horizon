@@ -22,14 +22,25 @@ impl Game<'_> {
             .as_mut()
             .map(|r| r.pending_keys.take_tick())
             .unwrap_or_default();
-        for key in pending {
+        for (key, agent_drop) in pending {
             match key {
                 KeyCode::KeyF if !self.spectator() => self.remote_swap_hands(),
-                KeyCode::KeyQ if !self.spectator() => {
-                    // Minecraft.hasControlDown: the physical keys, so a toggled
-                    // sprint on Left Control does not make Q drop the stack.
-                    let all = self.has_control_down() || self.input_takes_stack_drop();
-                    self.remote_drop(all);
+                KeyCode::KeyQ if agent_drop.is_some() && self.discard_cancelled_drop() => {}
+                KeyCode::KeyQ => {
+                    // The stack the agent's drop is answered with is the one this tick drops
+                    // from: a selection made since the press moves it, as for a player.
+                    let before = agent_drop.map(|_| self.held_value());
+                    if !self.spectator() {
+                        // Minecraft.hasControlDown: the physical keys, so a toggled
+                        // sprint on Left Control does not make Q drop the stack.
+                        let all = agent_drop == Some(true)
+                            || self.has_control_down()
+                            || self.input_takes_stack_drop();
+                        self.remote_drop(all);
+                    }
+                    if let Some(before) = before {
+                        self.agent_drop_done(before);
+                    }
                 }
                 KeyCode::KeyE
                     if !self.in_portal_transition()

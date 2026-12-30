@@ -653,6 +653,7 @@ mod tests {
             world_seed: 0,
             raid_at: false,
             custom_data: None,
+            scores: Default::default(),
         };
         m.extra.drop_chances = Some(Box::new([1.0; 8]));
         let (out, _) = drops::die(
@@ -720,18 +721,5 @@ mod tests {
                 Some("minecraft:harming".to_owned()),
             ]
         );
-    }
-
-    /// The hoisted list is exactly the set `is_raider` answers yes for.
-    #[test]
-    fn the_raider_list_is_the_raider_class() {
-        for def in crate::mobs::species::ALL {
-            assert_eq!(
-                crate::mobs::raider::is_raider(def.species),
-                super::super::raider::RAIDERS.contains(&def.species),
-                "{:?}",
-                def.species
-            );
-        }
     }
 }

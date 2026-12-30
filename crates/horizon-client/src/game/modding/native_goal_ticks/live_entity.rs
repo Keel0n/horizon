@@ -246,7 +246,7 @@ impl GoalCx<'_, '_> {
     }
 
     pub(super) fn r_entity_is_crouching(&self, entity: EntityRef) -> Option<bool> {
-        Some(self.r_entity_pose(entity)? == "crouching")
+        Some(self.entity_mob(entity)?.is_crouching())
     }
 
     pub(super) fn r_entity_is_sitting(&self, entity: EntityRef) -> Option<bool> {

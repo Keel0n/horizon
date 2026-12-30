@@ -5,6 +5,7 @@
 use super::Game;
 use horizon_client::{
     containers::BlockEntity,
+    entity_nbt::TemplateOrder,
     gizmos::{Gizmos, InvisibleBlock},
     save,
     structure_block::{
@@ -14,7 +15,7 @@ use horizon_client::{
 };
 use horizon_core::position::BlockPos;
 use horizon_protocol::packets::play;
-use std::collections::HashSet;
+use std::{collections::HashSet, path::Path, sync::atomic::AtomicBool};
 use {
     horizon_core::nbt::{Compound, NamedTag, Tag},
     horizon_world::{
@@ -33,6 +34,7 @@ type Pos = (i32, i32, i32);
 pub(super) struct TemplateEntry {
     pub(super) tag: Tag,
     pub(super) author: String,
+    order: TemplateOrder,
 }
 
 /// `StructureTemplate.size` of a template's tree.
@@ -53,6 +55,48 @@ pub(super) fn template_size(tag: &Tag) -> [i32; 3] {
 fn portable_path(path: &str) -> bool {
     path.split('/')
         .all(|s| !s.is_empty() && s != "." && s != "..")
+}
+
+/// Writes `template` as `name`'s file in the world at `world_root`, whole or not at all: a crash or
+/// a full disk leaves the structure that was saved there before, and so does a region's game that
+/// is `abandoned` when it last looks, just before the new file takes the old one's place. Whether
+/// the new one is there.
+fn write_template_file(
+    world_root: &Path,
+    name: &str,
+    template: &TemplateFile,
+    abandoned: Option<&AtomicBool>,
+) -> bool {
+    let (ns, path) = name.split_once(':').unwrap_or(("minecraft", name));
+    if !portable_path(path) || !portable_path(ns) {
+        return false;
+    }
+    let file = world_root
+        .join("generated")
+        .join(ns)
+        .join("structures")
+        .join(format!("{path}.nbt"));
+    let written = template
+        .stored()
+        .and_then(|bytes| save::replace_file_fenced(&file, &bytes, abandoned, world_root));
+    match written {
+        Ok(save::Replaced::Durable) => true,
+        Ok(save::Replaced::Unsynced(e)) => {
+            log::warn!(
+                "Horizon: structure template {name} was saved, but a power cut may still undo it: {}: {e}",
+                file.display()
+            );
+            true
+        }
+        Ok(save::Replaced::Abandoned) => false,
+        Err(e) => {
+            log::warn!(
+                "Horizon: structure template {name} was not saved: {}: {e}",
+                file.display()
+            );
+            false
+        }
+    }
 }
 
 /// Clamps a `SetStructureBlock`'s `offset` to `[-limit, limit]` and its `size`
@@ -260,10 +304,13 @@ impl Game<'_> {
             self.structure_templates.clear();
         }
         if !self.structure_templates.contains_key(name) {
-            let loaded = self.read_template_tag(name).map(|tag| TemplateEntry {
-                tag,
-                author: "?".to_owned(),
-            });
+            let loaded = self
+                .read_template_tag(name)
+                .map(|(tag, entities)| TemplateEntry {
+                    order: TemplateOrder::loaded(&tag, &entities),
+                    tag,
+                    author: "?".to_owned(),
+                });
             self.structure_templates.insert(name.to_owned(), loaded);
         }
         self.structure_templates.get(name)?.as_ref()
@@ -272,23 +319,12 @@ impl Game<'_> {
     /// `StructureTemplateManager.save`: the file under the world's
     /// `generated` folder.
     fn write_template(&self, name: &str, template: &TemplateFile) -> bool {
-        let (ns, path) = name.split_once(':').unwrap_or(("minecraft", name));
-        if !portable_path(path) || !portable_path(ns) {
-            return false;
-        }
-        let file = self
-            .world_root
-            .join("generated")
-            .join(ns)
-            .join("structures")
-            .join(format!("{path}.nbt"));
-        let Some(parent) = file.parent() else {
-            return false;
-        };
-        let Ok(bytes) = template.stored() else {
-            return false;
-        };
-        std::fs::create_dir_all(parent).is_ok() && std::fs::write(file, bytes).is_ok()
+        write_template_file(
+            &self.world_root,
+            name,
+            template,
+            self.regions.abandoned.as_deref(),
+        )
     }
 
     /// `StructureTemplate.fillFromWorld` for a box at `origin`: every block
@@ -300,7 +336,7 @@ impl Game<'_> {
         size: [i32; 3],
         include_entities: bool,
         ignore_air: bool,
-    ) -> Tag {
+    ) -> (Tag, TemplateOrder) {
         let registry = self.pack.assets.registry;
         let void = registry.default_state("minecraft:structure_void");
         let air = ignore_air
@@ -336,25 +372,34 @@ impl Game<'_> {
                 }
             }
         }
+        let mut order = TemplateOrder::default();
         let entities = if include_entities {
-            self.template_entities(origin, size)
+            self.with_save_index(|game| game.template_entities(origin, size, &mut order))
         } else {
             Vec::new()
         };
         let transforms = self.state_transforms().expect("structure block table");
-        save_nbt(
+        let tag = save_nbt(
             registry,
             transforms,
             size,
             blocks,
             &entities,
             horizon_world::WORLD_DATA_VERSION,
-        )
+        );
+        (tag, order)
     }
 
     /// `StructureTemplate.fillEntityList`: the entities inside the box, at
     /// positions relative to its minimum corner.
-    fn template_entities(&mut self, origin: [i32; 3], size: [i32; 3]) -> Vec<EntityInfo> {
+    fn template_entities(
+        &mut self,
+        origin: [i32; 3],
+        size: [i32; 3],
+        order: &mut TemplateOrder,
+    ) -> Vec<EntityInfo> {
+        use horizon_core::geometry::{Aabb, Vec3};
+
         let min = origin.map(f64::from);
         let max = [0, 1, 2].map(|i| min[i] + f64::from(size[i]));
         // Entities are kept by stored chunk; the box's position filter below stays as it was.
@@ -365,36 +410,120 @@ impl Game<'_> {
             })
             .map(|(cx, cz)| alias.chunk(cx, cz))
             .collect();
-        let mut out = Vec::new();
-        for (_, tags) in self.entity_chunks(&chunks, false) {
+        let mut actors = Vec::new();
+        let mut records = self.entity_chunks(&chunks, false);
+        // The chunk writer already orders the sections within each chunk.
+        // Visit the chunks themselves in EntitySectionStorage order.
+        records.sort_by_key(|&((x, z), _)| (x, z as u32 & 0x3F_FFFF));
+        for (_, tags) in records {
             for tag in tags {
                 let Some(Tag::List(pos)) = tag.get("Pos") else {
                     continue;
                 };
-                let coords: Vec<f64> = pos
-                    .iter()
-                    .filter_map(|t| match t {
-                        Tag::Double(bits) => Some(f64::from_bits(*bits)),
-                        _ => None,
-                    })
-                    .collect();
-                if coords.len() != 3 || (0..3).any(|i| coords[i] < min[i] || coords[i] >= max[i]) {
-                    continue;
-                }
-                let Tag::Compound(mut nbt) = tag else {
+                let [Tag::Double(x), Tag::Double(y), Tag::Double(z)] = pos.as_slice() else {
                     continue;
                 };
-                let relative = [0, 1, 2].map(|i| coords[i] - min[i]);
-                let block_pos = relative.map(|v| v.floor() as i32);
-                nbt.remove(&"UUID".into());
-                out.push(EntityInfo {
-                    pos: relative,
-                    block_pos,
-                    nbt,
-                });
+                let at = [*x, *y, *z].map(f64::from_bits);
+                if (0..3).any(|i| at[i] < min[i] || at[i] >= max[i]) {
+                    continue;
+                }
+                // The UUID is part of the template. placed_entity removes
+                // it from the placement copy so each spawn gets a new one.
+                actors.push((None, at, tag));
             }
         }
-        out
+        // Entity.save returns false for a rider. fillEntityList still adds
+        // its empty output, independently of the vehicle's nested record.
+        let roots = actors.len();
+        let index = self.save_index();
+        let riders = index.into_iter().flat_map(|i| i.rider_ids()).chain(
+            self.resident_entities
+                .general
+                .rows
+                .iter()
+                .filter_map(|row| row.mount.map(|_| row.id)),
+        );
+        let point = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
+        let area = Aabb::new(point(min), point(max));
+        let mut seen = HashSet::new();
+        for id in riders {
+            if seen.insert(id)
+                && self.save_vehicle_of(id).is_some()
+                && let Some(target) = self.level_entity(id as i32)
+                && !matches!(
+                    target,
+                    super::commands::Target::Player | super::commands::Target::Guest(_)
+                )
+                && let Some(at) = self.target_position(target)
+                && self.selector_target_bounds(target).map_or_else(
+                    || (0..3).all(|i| min[i] <= at[i] && at[i] < max[i]),
+                    |bounds| area.intersects(bounds),
+                )
+            {
+                actors.push((Some(id), at, Tag::Compound(Compound::new())));
+            }
+        }
+        if actors.len() > roots {
+            // EntitySectionStorage visits sections in packed order and the
+            // entities within each in admission order, riders included.
+            for (id, _, tag) in &mut actors[..roots] {
+                *id = horizon_client::entity_nbt::uuid(tag).and_then(|uuid| {
+                    // Encoding can assign a UUID after building the save index.
+                    index
+                        .and_then(|i| i.only_with_uuid(self, uuid))
+                        .or_else(|| {
+                            self.resident_entities
+                                .table
+                                .borrow_mut()
+                                .level_uuid_candidate(self.dim.key(), uuid, None)
+                                .map(|id| id.get())
+                        })
+                });
+            }
+            let admission = self.resident_entities.table.get_mut().admission_order();
+            // Sort the slots to locate the riders. Fill the root slots in
+            // chunk-writer order: items and orbs can enter a section in a
+            // different order from their original admission to the level.
+            let mut slots: Vec<_> = (0..actors.len()).collect();
+            slots.sort_by_cached_key(|&i| {
+                let (id, at, _) = actors[i];
+                (
+                    super::entity_sections::section_order(point(at)),
+                    id.and_then(&admission),
+                    id,
+                )
+            });
+            let mut next_root = 0;
+            actors = slots
+                .into_iter()
+                .map(|slot| {
+                    let index = if slot < roots {
+                        let i = next_root;
+                        next_root += 1;
+                        i
+                    } else {
+                        slot
+                    };
+                    std::mem::replace(&mut actors[index], (None, [0.; 3], Tag::End))
+                })
+                .collect();
+        }
+        let data = self.persist.custom_snapshot();
+        actors
+            .into_iter()
+            .map(|(_, at, tag)| {
+                order.capture(&tag, &data);
+                let Tag::Compound(nbt) = tag else {
+                    unreachable!()
+                };
+                let pos = [0, 1, 2].map(|i| at[i] - min[i]);
+                EntityInfo {
+                    pos,
+                    block_pos: pos.map(|v| v.floor() as i32),
+                    nbt,
+                }
+            })
+            .collect()
     }
 
     /// `StructureBlockEntity.saveStructure(boolean)`: the template under the
@@ -432,22 +561,25 @@ impl Game<'_> {
         ignore_air: bool,
     ) -> bool {
         let existing = self.template_entry(name);
-        let tag = if size.iter().all(|s| *s >= 1) {
+        let (tag, order) = if size.iter().all(|s| *s >= 1) {
             self.template_from_world(origin, size, !ignore_entities, ignore_air)
         } else {
             existing.map_or_else(
                 || {
                     let transforms = self.state_transforms().expect("structure block table");
-                    save_nbt(
-                        self.pack.assets.registry,
-                        transforms,
-                        [0; 3],
-                        Vec::new(),
-                        &[],
-                        horizon_world::WORLD_DATA_VERSION,
+                    (
+                        save_nbt(
+                            self.pack.assets.registry,
+                            transforms,
+                            [0; 3],
+                            Vec::new(),
+                            &[],
+                            horizon_world::WORLD_DATA_VERSION,
+                        ),
+                        TemplateOrder::default(),
                     )
                 },
-                |e| e.tag,
+                |e| (e.tag, e.order),
             )
         };
         // One too large to be read again is not saved, nor kept.
@@ -455,7 +587,7 @@ impl Game<'_> {
             name: "".into(),
             tag,
         };
-        let template = match TemplateFile::save(&named) {
+        let template = match TemplateFile::save_ordered(&named, &order) {
             Ok(template) => template,
             Err(e) => {
                 log::warn!("Horizon: structure template {name} was not saved: {e}");
@@ -468,6 +600,7 @@ impl Game<'_> {
             Some(TemplateEntry {
                 tag: named.tag,
                 author: author.to_owned(),
+                order,
             }),
         );
         saved
@@ -570,8 +703,8 @@ impl Game<'_> {
         let Some((placed, entities)) = placed else {
             return false;
         };
-        for entity in entities {
-            self.spawn_entity_from_nbt(Tag::Compound(entity));
+        for (entity, data) in entry.order.placed(entities) {
+            self.spawn_ordered_entity(entity, data);
         }
         // The block entities the template loaded reach the clients.
         let area = template.bounding_box([at.x, at.y, at.z], rotation, [0; 3], mirror);
@@ -869,12 +1002,251 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "daily"]
+    fn template_entity_capture_keeps_uuids_and_places_only_the_root() {
+        use horizon_client::{chunk::Chunk, entity_nbt::uuid};
+        use horizon_world::worldgen::structure::{Mirror, Rotation};
+        use std::sync::Arc;
+
+        crate::game::region_teleport_tests::on_server_stack(|| {
+            crate::game::native_entity_refs::tests::with_game(|game| {
+                crate::game::growth::install_live_features(
+                    &game.res,
+                    &game.pack,
+                    &game.options,
+                    &Default::default(),
+                );
+                game.world_root = game.save.root.clone();
+                game.world.chunks.clear();
+                for x in 0..3 {
+                    game.world
+                        .chunks
+                        .insert((x, 0), Arc::new(Chunk::empty(x, 0)));
+                }
+                game.summon_with_nbt(
+                    "minecraft:armor_stand",
+                    [1.5, 64.0, 2.5],
+                    "{UUID:[I;1,1,1,1],data:{q:3,a:4,q:5},Passengers:[\
+                        {id:'minecraft:armor_stand',UUID:[I;2,2,2,2],Passengers:[\
+                            {id:'minecraft:armor_stand',UUID:[I;3,3,3,3]}]}]}",
+                )
+                .unwrap();
+                game.summon_with_nbt(
+                    "minecraft:armor_stand",
+                    [1.5, 64.0, 2.5],
+                    "{UUID:[I;4,4,4,4],data:{a:4,q:5}}",
+                )
+                .unwrap();
+                assert_eq!(game.armor_stands.len(), 4);
+                let name = "test:mounted_stands";
+                assert!(game.save_structure_area(
+                    name,
+                    [0, 64, 0],
+                    [8; 3],
+                    false,
+                    "test",
+                    true,
+                    true
+                ));
+
+                let mut seen = HashSet::from([[1; 4], [2; 4], [3; 4], [4; 4]]);
+                let mut placed = Vec::new();
+                for x in 1..=2 {
+                    if x == 2 {
+                        game.structure_templates.clear();
+                    }
+                    let entry = game.template_entry(name).unwrap();
+                    let Some(Tag::List(entries)) = entry.tag.get("entities") else {
+                        panic!()
+                    };
+                    assert_eq!(entries.len(), 4);
+                    assert_eq!(uuid(entries[3].get("nbt").unwrap()), Some([4; 4]));
+                    let mut tag = entries[0].get("nbt").unwrap();
+                    assert_eq!(uuid(tag), Some([1; 4]));
+                    for id in 2..=3 {
+                        let Some(Tag::List(riders)) = tag.get("Passengers") else {
+                            panic!()
+                        };
+                        assert_eq!(riders.len(), 1);
+                        tag = &riders[0];
+                        assert_eq!(uuid(tag), Some([id; 4]));
+                    }
+                    for rider in &entries[1..3] {
+                        assert_eq!(rider.get("nbt"), Some(&Tag::Compound(Compound::new())));
+                    }
+
+                    assert!(game.place_template_entry(
+                        &entry,
+                        BlockPos::new(16 * x, 64, 0),
+                        load_settings(Mirror::None, Rotation::None, 1.0, 37, false),
+                        Mirror::None,
+                        Rotation::None,
+                    ));
+                    assert_eq!(game.armor_stands.len(), 4 + 2 * x as usize);
+                    let chunks = game.entity_chunks(&HashSet::from([(x, 0)]), false);
+                    let [(_, roots)] = chunks.as_slice() else {
+                        panic!()
+                    };
+                    assert_eq!(roots.len(), 2);
+                    for root in roots {
+                        let id = uuid(root).unwrap();
+                        assert!(seen.insert(id));
+                        placed.push(id);
+                        assert!(root.get("Passengers").is_none());
+                    }
+                    let record = NamedTag {
+                        name: "".into(),
+                        tag: Tag::compound([("Entities", Tag::List(roots.clone()))]),
+                    };
+                    let mut raw = Vec::new();
+                    horizon_client::entity_nbt::write_entity_chunk_with_data(
+                        &record,
+                        &game.persist.custom_snapshot(),
+                        horizon_core::nbt::Limits::default(),
+                        &mut raw,
+                    )
+                    .unwrap();
+                    let expected = [
+                        b"\x0a\0\x04data\x03\0\x01q\0\0\0\x05\x03\0\x01a\0\0\0\x04\0",
+                        b"\x0a\0\x04data\x03\0\x01a\0\0\0\x04\x03\0\x01q\0\0\0\x05\0",
+                    ];
+                    let [first, second] = expected
+                        .map(|word| raw.windows(word.len()).position(|v| v == word).unwrap());
+                    assert!(first < second);
+                }
+                // Recapture the two placed pairs across their chunk boundary.
+                let (tag, _) = game.template_from_world([16, 64, 0], [24, 8, 8], true, true);
+                let Some(Tag::List(entries)) = tag.get("entities") else {
+                    panic!()
+                };
+                let ids: Vec<_> = entries
+                    .iter()
+                    .map(|entry| uuid(entry.get("nbt").unwrap()).unwrap())
+                    .collect();
+                assert_eq!(ids, placed);
+
+                // The stone joined the level first, but entered the dirt's
+                // section last. Capturing the riders must not reorder them.
+                game.summon_with_nbt(
+                    "minecraft:item",
+                    [2.5, 63.75, 2.5],
+                    "{UUID:[I;5,5,5,5],Item:{id:'minecraft:stone',count:1}}",
+                )
+                .unwrap();
+                game.summon_with_nbt(
+                    "minecraft:item",
+                    [2.5, 64.5, 2.5],
+                    "{UUID:[I;6,6,6,6],Item:{id:'minecraft:dirt',count:1}}",
+                )
+                .unwrap();
+                game.dropped[0].set_position(horizon_core::geometry::Vec3::new(2.5, 64.25, 2.5));
+                let (tag, _) = game.template_from_world([0, 64, 0], [8; 3], true, true);
+                let Some(Tag::List(entries)) = tag.get("entities") else {
+                    panic!()
+                };
+                let items: Vec<_> = entries
+                    .iter()
+                    .filter_map(|entry| uuid(entry.get("nbt")?))
+                    .filter(|id| matches!(id[0], 5 | 6))
+                    .collect();
+                assert_eq!(items, [[6; 4], [5; 4]]);
+            });
+        });
+    }
+
+    #[test]
     fn paths_must_stay_under_structures() {
         assert!(portable_path("house/small"));
         assert!(!portable_path("../x"));
         assert!(!portable_path("a//b"));
         assert!(!portable_path("a/./b"));
         assert!(!portable_path(""));
+    }
+
+    fn template(width: i32) -> TemplateFile {
+        let size = Tag::List(vec![Tag::Int(width), Tag::Int(1), Tag::Int(1)]);
+        TemplateFile::save(&NamedTag {
+            name: "".into(),
+            tag: Tag::compound([("size", size)]),
+        })
+        .unwrap()
+    }
+
+    fn width(file: &Path) -> i32 {
+        template_size(&TemplateFile::read(file).unwrap().tag().unwrap())[0]
+    }
+
+    /// The file saved before is replaced by a finished new one, never truncated and written over:
+    /// its other name still reads the old structure whole. A save that fails leaves it alone.
+    #[test]
+    fn saving_a_structure_again_never_writes_into_the_saved_file() {
+        let world = tempfile::tempdir().unwrap();
+        let folder = world.path().join("generated/demo/structures/house");
+        let (file, before) = (folder.join("small.nbt"), folder.join("before.nbt"));
+        let save =
+            |t: &TemplateFile| write_template_file(world.path(), "demo:house/small", t, None);
+
+        assert!(save(&template(1)));
+        std::fs::hard_link(&file, &before).unwrap();
+        assert!(save(&template(2)));
+        assert_eq!(width(&file), 2);
+        assert_eq!(width(&before), 1);
+
+        // A folder where the new file is prepared: the save fails.
+        std::fs::create_dir(folder.join("small.nbt_new")).unwrap();
+        assert!(!save(&template(3)));
+        assert_eq!(width(&file), 2);
+    }
+
+    /// In a folder that can be written but not listed, the new file takes the old one's place and
+    /// then can't be synced: it is saved, and said to be. (Root lists it all the same.)
+    #[cfg(unix)]
+    #[test]
+    fn a_structure_in_place_but_not_synced_counts_as_saved() {
+        use std::os::unix::fs::PermissionsExt;
+        let live = AtomicBool::new(false);
+        for abandoned in [None, Some(&live)] {
+            let world = tempfile::tempdir().unwrap();
+            let folder = world.path().join("generated/demo/structures");
+            std::fs::create_dir_all(&folder).unwrap();
+            let mode = |mode| {
+                std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode)).unwrap();
+            };
+            mode(0o300);
+            let saved = write_template_file(world.path(), "demo:small", &template(1), abandoned);
+            mode(0o700);
+            assert!(saved);
+            assert_eq!(width(&folder.join("small.nbt")), 1);
+        }
+    }
+
+    /// The new file keeps who may read the one it replaces, and one that may not be written stays.
+    #[cfg(unix)]
+    #[test]
+    fn a_saved_structure_keeps_its_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let world = tempfile::tempdir().unwrap();
+        let file = world.path().join("generated/demo/structures/small.nbt");
+        let live = AtomicBool::new(false);
+        let save = |width, abandoned| {
+            write_template_file(world.path(), "demo:small", &template(width), abandoned)
+        };
+        let set = |mode| {
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        assert!(save(1, None));
+        for (width_now, mode, abandoned) in [(2, 0o600, None), (3, 0o666, Some(&live))] {
+            set(mode);
+            assert!(save(width_now, abandoned));
+            assert_eq!(width(&file), width_now);
+            let now = std::fs::metadata(&file).unwrap().permissions().mode();
+            assert_eq!(now & 0o777, mode);
+        }
+        set(0o444);
+        // Root may write it all the same.
+        let writable = std::fs::OpenOptions::new().write(true).open(&file).is_ok();
+        assert_eq!(save(4, None), writable);
+        assert_eq!(width(&file), if writable { 4 } else { 3 });
     }
 
     #[test]

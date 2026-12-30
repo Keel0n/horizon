@@ -1161,5 +1161,17 @@
   "horizon.screenshot.success_hdr",
   "horizon.graphics.os_energy_saver",
   "horizon.graphics.os_thermal_limit",
-  "Coarse distant terrain in local worlds."
+  "Coarse distant terrain in local worlds.",
+  "horizon.touch.chat",
+  "horizon.radial.action.key_chat",
+  "horizon.radial.action.key_togglePerspective",
+  "horizon.radial.action.key_socialInteractions",
+  "horizon.radial.group.actions",
+  "horizon.radial.group.page",
+  "horizon.hdr.look.vanilla",
+  "horizon.pad.button.menu",
+  "horizon.pad.button.create",
+  "horizon.pad.button.options",
+  "horizon.missing_mods.entry",
+  "horizon.mods.screen.title"
 ]

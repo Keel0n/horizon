@@ -533,6 +533,7 @@ fn spawn_test_falling_block(
     at: Vec3,
 ) {
     game.falling.push(Box::new(crate::game::FallingBlock {
+        random: crate::game::FallingBlock::initial_random().0,
         on_ground: false,
         support: Default::default(),
         attachment_lifetime: Default::default(),
@@ -692,6 +693,27 @@ fn check_falling_blocks_and_camera_vehicle_chain() {
                 "nearer primed TNT wins over farther falling block"
             );
             game.remove_entity(tnt_id as i32);
+
+            // A block a size answer made wider than the reach is picked by its box,
+            // however far off its position is.
+            game.falling.update(0, |f| {
+                let vanilla = f.vanilla_dims();
+                f.position.z = 15.5;
+                f.size_answer = Some(horizon_client::pose::SizeAnswer {
+                    pose: mod_api::Pose::Standing,
+                    vanilla,
+                    size: Some([22.0, vanilla[1], vanilla[2]]),
+                });
+            });
+            assert_eq!(
+                game.pick_entity_hit_at().and_then(|(_, target)| target),
+                Some(falling_id as i32),
+                "a resized block is picked from beyond the reach"
+            );
+            game.falling.update(0, |f| {
+                f.position.z = 5.5;
+                f.size_answer = None;
+            });
 
             // Occluded by a wall in front.
             game.world.set(0, 65, 4, stone).unwrap();

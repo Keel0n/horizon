@@ -367,9 +367,9 @@ fn template_jigsaws<'a>(
         .jigsaws(palette, &|state| resources.jigsaw_horizontal(state))
         .iter()
         .map(|j| {
-            let relative = StructureTemplate::transform(j.info.pos, Mirror::None, rotation, [0; 3]);
+            let relative = StructureTemplate::transform(j.pos, Mirror::None, rotation, [0; 3]);
             let pos = std::array::from_fn(|i| relative[i] + position[i]);
-            let state = resources.transforms.rotate(j.info.state, rotation);
+            let state = resources.transforms.rotate(j.state, rotation);
             let orientation = resources
                 .registry
                 .state(state)
@@ -1352,7 +1352,17 @@ impl Placer<'_, '_> {
             let s = step(direction);
             let target_pos: [i32; 3] = std::array::from_fn(|i| jigsaw.pos[i] + s[i]);
             let local_y = jigsaw.pos[1] - source_y;
-            let mut base_height = i32::MIN;
+            let mut height = i32::MIN;
+            let mut base_height = || {
+                if height == i32::MIN {
+                    height = context.base_height(
+                        jigsaw.pos[0],
+                        jigsaw.pos[2],
+                        HeightmapType::WorldSurfaceWg,
+                    );
+                }
+                height
+            };
             let Some(target_pool) = self.pool(&jigsaw.pool) else {
                 continue;
             };
@@ -1430,18 +1440,11 @@ impl Placer<'_, '_> {
                         let raw_y = raw_box.min[1];
                         let target_rigid = target.projection() == Projection::Rigid;
                         let target_local_y = target_local[1];
-                        let delta_y = local_y - target_local_y + step(jigsaw.front)[1];
+                        let delta_y = local_y - target_local_y + s[1];
                         let target_y = if source_rigid && target_rigid {
                             source_y + delta_y
                         } else {
-                            if base_height == i32::MIN {
-                                base_height = context.base_height(
-                                    jigsaw.pos[0],
-                                    jigsaw.pos[2],
-                                    HeightmapType::WorldSurfaceWg,
-                                );
-                            }
-                            base_height - target_local_y
+                            base_height() - target_local_y
                         };
                         let offset = target_y - raw_y;
                         let mut target_box = raw_box.moved([0, offset, 0]);
@@ -1465,14 +1468,7 @@ impl Placer<'_, '_> {
                         } else if target_rigid {
                             target_y + target_local_y
                         } else {
-                            if base_height == i32::MIN {
-                                base_height = context.base_height(
-                                    jigsaw.pos[0],
-                                    jigsaw.pos[2],
-                                    HeightmapType::WorldSurfaceWg,
-                                );
-                            }
-                            base_height + delta_y / 2
+                            base_height() + delta_y / 2
                         };
                         self.pieces[source_index].junctions.push(Junction {
                             source_x: target_pos[0],

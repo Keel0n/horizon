@@ -45,7 +45,7 @@ pub(super) fn mesh_section(
         shader_pack_lighting: settings.shader_pack_lighting,
         separate_ao: settings.separate_ao,
         shader_pack: settings.shader_pack,
-        looks: settings.looks,
+        looks: settings.looks || settings.ray_looks,
         zoom: settings.zoom,
         blend_radius: settings.blend_radius,
         smooth_lighting: settings.smooth_lighting && !flat,
@@ -72,7 +72,7 @@ pub(super) fn mesh_section(
         mesh.apply_block_layers(&settings.block_layers, &context.tables);
     }
     mesh.merge = flat;
-    mesh.sort_solid();
+    mesh.sort_solid_for_frame(settings.looks);
     *faces = Some((context.tables.clone(), mesher.visibility));
     mesh
 }
@@ -85,7 +85,8 @@ impl Streaming {
             shader_pack_lighting: self.shader_pack_lighting,
             separate_ao: self.separate_ao,
             shader_pack: self.shader_pack,
-            looks: self.looks || self.ray_looks,
+            looks: self.looks,
+            ray_looks: self.ray_looks,
             zoom: self.biome_zoom,
             blend_radius: self.biome_blend,
             smooth_lighting: self.smooth_lighting,
@@ -157,6 +158,7 @@ mod tests {
             separate_ao: false,
             shader_pack: false,
             looks: false,
+            ray_looks: false,
             zoom: BiomeZoom::new(0),
             blend_radius: 2,
             smooth_lighting: true,
@@ -283,5 +285,75 @@ mod tests {
         // Stone turns and mirrors at random, which would keep the faces apart.
         mesh.greedy_merge_solid();
         assert_eq!(mesh.solid.len() / 4, 6);
+    }
+
+    /// A floor of dark stone under the open sky, and what is meshed when a client mod has the
+    /// block at (8, 8) of it drawn as `floor` and the air above it as `above`: the quads and the
+    /// sky light of the darkest corner at or above the floor block.
+    fn ghosted(context: &WorkerContext, floor: Option<&str>, above: Option<&str>) -> (usize, u16) {
+        let state = |name: &str| context.assets.registry.default_state(name).unwrap();
+        let mut world = crate::world::World::new(state("minecraft:air"), 0);
+        for z in -1..=1 {
+            for x in -1..=1 {
+                let mut chunk = Chunk::empty(x, z);
+                let mut light = Box::new([0xF0; 4096]);
+                for i in 0..5 * 256 {
+                    chunk.set(
+                        i & 15,
+                        MIN_Y + (i >> 8),
+                        i >> 4 & 15,
+                        state("minecraft:stone").0,
+                    );
+                    light[i as usize] = 0;
+                }
+                Arc::make_mut(&mut chunk.sections[0]).light = crate::chunk::Light::packed(light);
+                chunk.lit = true;
+                world.chunks.insert((x, z), Arc::new(chunk));
+            }
+        }
+        for (y, name) in [(BASE, floor), (BASE + 1, above)] {
+            if let Some(name) = name {
+                let dampening = |state| context.light.dampening(state);
+                assert!(world.set_ghost([8, y, 8], state(name), |s| dampening(s.0)));
+            }
+        }
+        let mesh = mesh_section(
+            context,
+            &settings(true, false),
+            &mut None,
+            &mut MeshScratch::default(),
+            Streaming::region(&world, 0, 0).unwrap().drawn(),
+            &[],
+            0,
+            SectionMesh::default(),
+        );
+        let quads = (mesh.solid.len() + mesh.translucent.len()) / 4;
+        // Not the floor's underside, dark at the bottom of the world.
+        let sky = (mesh.solid.iter())
+            .filter(|v| v.pos[1] >= 4.0)
+            .map(|v| v.light & 0xFF)
+            .min();
+        (quads, sky.unwrap())
+    }
+
+    /// An air ghost takes its block's top face away and shows the five faces around the hole, lit
+    /// from above; ghosts of glass and stone in the air are drawn, lit by the air around them.
+    #[test]
+    #[ignore = "daily"]
+    fn ghost_blocks_are_meshed_with_light_in_the_holes_they_open() {
+        let context = context();
+        let (floor, bright) = ghosted(&context, None, None);
+        // The top, and the floor's underside at the bottom of the world.
+        assert_eq!(floor, 512);
+        let (hole, darkest) = ghosted(&context, Some("minecraft:air"), None);
+        assert_eq!(hole, 512 - 1 + 5);
+        assert!(darkest > 0, "no face around the hole is black");
+        assert!(bright >= darkest);
+        let (glass, _) = ghosted(&context, None, Some("minecraft:glass"));
+        assert!(glass > 512, "the glass is drawn: {glass}");
+        // Stone drawn over the floor hides the face under it and shows its other five.
+        let (stone, lit) = ghosted(&context, None, Some("minecraft:stone"));
+        assert_eq!(stone, 512 - 1 + 5);
+        assert!(lit > 0, "a ghost in the air is lit by the air around it");
     }
 }

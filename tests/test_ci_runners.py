@@ -12,6 +12,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -31,7 +32,7 @@ CHECKS = ("horizon-checks",)
 FORK_GUARD = "github.event.pull_request.head.repo.full_name == github.repository"
 # verify-scope decides on a small runner which of the launcher and Rust parts start; it goes where they go.
 VERIFY_PARTS = ("verify-scope", "verify-tree", "verify-lint", "verify-server", "verify-launcher", "verify-test",
-                "verify-mod-api", "verify-extension-pair")
+                "verify-queue-test", "verify-mod-api", "verify-extension-pair")
 WINDOWS_WASM_JOB = "verify-windows-wasm-cache"
 # The Linux ARM64 cross-check runs on GitHub's hosted Ubuntu, as the Windows part does.
 LINUX_ARM64_JOB = "verify-linux-arm64"
@@ -254,10 +255,6 @@ class OwnRunnerTests(unittest.TestCase):
         ci = dict(jobs((WORKFLOWS / "ci.yml").read_text()))
         for name in VERIFY_PARTS:
             self.assertNotIn("head.repo", runs_on(ci[name]), name)
-        for where, on, _, block, _, pools in routed():
-            if "light" in pools and "pull_request" in on:
-                job_if = next((l for l in block.splitlines() if l.strip().startswith("if:")), "")
-                self.assertIn(FORK_GUARD, job_if, where)
 
     def test_only_the_checks_runners_take_forks(self):
         script = (ROOT / "tools/ci/checks-runners.sh").read_text()
@@ -272,6 +269,78 @@ class OwnRunnerTests(unittest.TestCase):
         self.assertIn("ACTIONS_RUNNER_HOOK_JOB_STARTED=$shared/job-started.sh", script)
         self.assertIn('.pull_request.head.repo.full_name // "unknown"', script)
         self.assertIn('if [ "$head" != "${GITHUB_REPOSITORY:-}" ]', script)  # refuses unless HORIZON_RUNNER_POOL=checks
+
+    @unittest.skipUnless(sys.platform == "linux" and shutil.which("bash") and shutil.which("jq")
+                         and not Path("/run/current-system/sw").is_dir(), "linux-runner.sh's apt path and the hook's jq")
+    def test_the_game_runner_refuses_forks_itself(self):
+        """linux-runner.sh install, on a machine whose system commands are stand-ins, then its hook on each event."""
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory).resolve()
+            stubs, runner = home / "stubs", home / ".actions-runners/horizon"
+            stubs.mkdir()
+            for name in ("systemctl", "loginctl", "dpkg-query", "sudo", "pgrep", "python3.13", "vscreen"):
+                (stubs / name).write_text(f"#!/bin/sh\n{'exit 1' if name == 'pgrep' else 'exit 0'}\n")
+            # The installed JDK's folder, found by name.
+            (stubs / "ls").write_text("#!/bin/sh\necho /usr/lib/jvm/java-stub\n")
+            for stub in stubs.iterdir():
+                stub.chmod(0o755)
+            (home / "shared/minecraft").mkdir(parents=True)
+            runner.mkdir(parents=True)
+            (runner / ".runner").write_text("{}")  # registered already: nothing is downloaded and GitHub is not asked
+            env = {"HOME": str(home), "USER": "runner", "PATH": f"{stubs}:/usr/bin:/bin",
+                   "HORIZON_SHARED_SOURCE": str(home / "shared")}
+            result = subprocess.run(["bash", str(ROOT / "tools/ci/linux-runner.sh"), "install"], env=env,
+                                    capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            settings = dict(line.split("=", 1) for line in (runner / ".env").read_text().splitlines())
+            self.assertNotIn("HORIZON_RUNNER_POOL", settings)
+            hook = Path(settings["ACTIONS_RUNNER_HOOK_JOB_STARTED"])
+            self.assertTrue(os.access(hook, os.X_OK))
+            self.assertTrue((hook.parent / "git-slim.sh").is_file())  # the hook runs the one beside it
+
+            repo = "horizon-rust/horizon"
+            own, fork = ({"pull_request": {"head": {"repo": {"full_name": name}}}} for name in (repo, "someone/horizon"))
+            cases = [("pull_request", own, 0), ("pull_request", fork, 1), ("pull_request_review", fork, 1),
+                     ("pull_request", {"pull_request": {"head": {"repo": None}}}, 1),  # the fork was deleted
+                     ("workflow_dispatch", {}, 0), ("push", {}, 0),
+                     ("merge_group", {"merge_group": {"head_ref": "refs/heads/gh-readonly-queue/main/pr-1"}}, 0)]
+            for event, payload, code in cases:
+                with self.subTest(event=event, payload=payload):
+                    (home / "event.json").write_text(json.dumps(payload))
+                    # A session of its own: the hook kills a Runner.Worker above it, which on CI is this job's.
+                    ran = subprocess.run([str(hook)], capture_output=True, text=True, timeout=30,
+                                         start_new_session=True, env={
+                        **settings, "HOME": str(home), "PATH": "/usr/bin:/bin", "GITHUB_REPOSITORY": repo,
+                        "GITHUB_EVENT_NAME": event, "GITHUB_EVENT_PATH": str(home / "event.json")})
+                    self.assertEqual(ran.returncode, code, ran.stdout + ran.stderr)
+                    self.assertEqual("never runs on this self-hosted runner" in ran.stdout, code == 1)
+
+    @unittest.skipUnless(sys.platform == "linux" and shutil.which("bash") and shutil.which("jq"), "/proc and the hook's jq")
+    def test_a_refused_job_runs_no_always_step(self):
+        """A stand-in named Runner.Worker runs the hook, then an `if: always()` step whatever the hook returned."""
+        worker = ("import ctypes, pathlib, subprocess, sys\n"
+                  "ctypes.CDLL(None).prctl(15, b'Runner.Worker', 0, 0, 0)\n"  # PR_SET_NAME
+                  "subprocess.run(['bash', sys.argv[1]])\n"
+                  "pathlib.Path(sys.argv[2]).touch()\n")
+        repo = "horizon-rust/horizon"
+        own, fork = ({"pull_request": {"head": {"repo": {"full_name": name}}}} for name in (repo, "someone/horizon"))
+        cases = [("pull_request", own, True), ("pull_request", fork, False), ("pull_request_review", fork, False),
+                 ("merge_group", {"merge_group": {"head_ref": "refs/heads/other"}}, False)]
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory).resolve()
+            hook, event_file, marker = home / "job-started.sh", home / "event.json", home / "always"
+            hook.write_text(subprocess.run(["bash", str(ROOT / "tools/ci/checks-runners.sh"), "job-started"],
+                                           capture_output=True, text=True, check=True).stdout)
+            for event, payload, runs in cases:
+                with self.subTest(event=event, payload=payload):
+                    marker.unlink(missing_ok=True)
+                    event_file.write_text(json.dumps(payload))
+                    ran = subprocess.run([sys.executable, "-c", worker, str(hook), str(marker)], capture_output=True,
+                                         text=True, timeout=30, start_new_session=True, env={
+                                             "PATH": os.environ["PATH"], "GITHUB_REPOSITORY": repo,
+                                             "GITHUB_EVENT_NAME": event, "GITHUB_EVENT_PATH": str(event_file)})
+                    self.assertEqual(ran.returncode, 0 if runs else -signal.SIGKILL, ran.stdout + ran.stderr)
+                    self.assertEqual(marker.exists(), runs)
 
 
 class HostedParityTests(unittest.TestCase):
@@ -532,12 +601,12 @@ class HostedParityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             output = Path(folder) / "output"
             env = {**os.environ, "DIGEST": "0123456789abcdef", "BUILD": "parity-build-v2-other-r-l-",
-                   "ORACLE": "j-r-f-other-", "PREPARE": "fedcba9876543210", "SHARD": "2",
+                   "ORACLE": "j-r-f-other-", "PREPARE": "fedcba9876543210", "SHARD": "2", "OF": "5",
                    "GITHUB_OUTPUT": str(output)}
             subprocess.run([BASH, "-c", self.step("Keys of the sealed entries")["run"]], env=env, check=True)
             keys = dict(line.split("=", 1) for line in output.read_text().splitlines())
         # The week, not the commit: one entry per week, never one per commit (a key is never overwritten).
-        self.assertRegex(keys["oracle"], "^" + re.escape(keys["oracle_prefix"]) + r"\d{4}-w\d{2}-2$")
+        self.assertRegex(keys["oracle"], "^" + re.escape(keys["oracle_prefix"]) + r"\d{4}-w\d{2}-2of5$")
         self.assertRegex(keys["build"], "^" + re.escape(keys["build_prefix"]) + r"\d{4}-w\d{2}$")
         self.assertEqual(keys["build"].rsplit("-", 1)[1], keys["oracle"].rsplit("-", 2)[1])
         self.assertNotIn("github.sha", repr(self.step("Keys of the sealed entries")))
@@ -993,11 +1062,11 @@ class VerifyGateTests(unittest.TestCase):
     that failed, was cancelled or was never decided for fails."""
 
     PASSED = {"SCOPE": "success", "TREE": "success", "LINT": "success", "NATIVE": "success", "SERVER": "success",
-              "LAUNCHER": "success", "TEST": "success", "MODAPI": "success", "EVENT": "pull_request",
+              "LAUNCHER": "success", "TEST": "success", "INACTIVE_TEST": "skipped", "MODAPI": "success", "EVENT": "pull_request",
               "RUST_ANSWER": "true", "LAUNCHER_ANSWER": "true", "MODAPI_ANSWER": "true",
               "EXTENSION_PAIR": "success", "EXTENSION_PAIR_ANSWER": "true",
               "WINDOWS_WASM_CACHE": "success", "WINDOWS_WASM_CACHE_ANSWER": "true", "ARM64": "success",
-              "ANDROID": "success", "ANDROID_ANSWER": "true"}
+              "ANDROID": "success", "ANDROID_ANSWER": "true", "WGPU_HAL": "success", "WGPU_HAL_ANSWER": "true"}
     # Each part verify-scope can leave out: its result's variable, its job, the answer that decides it, that answer's
     # output, and whether the merge queue leaves the part out too.
     GATED = [("LINT", "verify-lint", "RUST_ANSWER", "rust", False),
@@ -1014,6 +1083,7 @@ class VerifyGateTests(unittest.TestCase):
         import yaml
         cls.jobs = yaml.safe_load((WORKFLOWS / "ci.yml").read_text())["jobs"]
         cls.android_workflow = yaml.safe_load((WORKFLOWS / "android-arm64.yml").read_text())
+        cls.perf_workflow = yaml.safe_load((WORKFLOWS / "perf-wasm.yml").read_text())
         (cls.gate,) = [step for step in cls.jobs["verify"]["steps"] if step.get("id") == "verify-parts"]
         (cls.answers,) = [step for step in cls.jobs["verify-scope"]["steps"] if step.get("id") == "answers"]
 
@@ -1033,10 +1103,14 @@ class VerifyGateTests(unittest.TestCase):
         self.assertEqual(self.jobs["verify"]["if"], "always()")
         for name, part in [("SCOPE", "verify-scope"), ("TREE", "verify-tree"), ("LINT", "verify-lint"),
                            ("NATIVE", "native-clippy"), ("SERVER", "verify-server"),
-                           ("LAUNCHER", "verify-launcher"), ("TEST", "verify-test"),
+                           ("LAUNCHER", "verify-launcher"),
                            ("MODAPI", "verify-mod-api"), ("WINDOWS_WASM_CACHE", WINDOWS_WASM_JOB),
                            ("ARM64", LINUX_ARM64_JOB), ("ANDROID", ANDROID_JOB)]:
             self.assertEqual(self.gate["env"][name], "${{ needs.%s.result }}" % part)
+        for key, active, inactive in (("TEST", "verify-queue-test", "verify-test"),
+                                      ("INACTIVE_TEST", "verify-test", "verify-queue-test")):
+            self.assertEqual(self.gate["env"][key], "${{ github.event_name == 'merge_group' && needs.%s.result "
+                             "|| needs.%s.result }}" % (active, inactive))
         self.assertEqual(self.gate["env"]["EVENT"], "${{ github.event_name }}")
         self.assertEqual(self.gate["env"]["QUEUE_LINT"], "${{ vars.QUEUE_LINT }}")
         self.assertEqual(self.gate["env"]["RUST_ANSWER"], "${{ needs.verify-scope.outputs.rust }}")
@@ -1052,7 +1126,7 @@ class VerifyGateTests(unittest.TestCase):
             with self.subTest(part=part):
                 self.assertEqual(self.jobs[part]["needs"], "verify-scope")
                 condition = "needs.verify-scope.outputs.%s != 'false'" % output
-                if queue_skips:
+                if queue_skips or part == "verify-test":
                     condition = "github.event_name != 'merge_group' && " + condition
                 if part == "verify-lint":
                     condition += " && (github.event_name != 'merge_group' || vars.QUEUE_LINT != 'off')"
@@ -1067,13 +1141,16 @@ class VerifyGateTests(unittest.TestCase):
             "mod_api": "${{ steps.answers.outputs.mod_api }}",
             "extension_pair": "${{ steps.answers.outputs.extension_pair }}",
             "windows_wasm_cache": "${{ steps.answers.outputs.windows_wasm_cache }}",
-            "android": "${{ steps.answers.outputs.android }}"})
+            "android": "${{ steps.answers.outputs.android }}", "wgpu_hal": "${{ steps.answers.outputs.wgpu_hal }}",
+            "macos_lint": "${{ steps.answers.outputs.macos_lint }}"})
         self.assertEqual(self.answers["env"], {"RUST": "${{ steps.rust.outputs.required }}",
                                                "LAUNCHER": "${{ steps.launcher.outputs.required }}",
                                                "MOD_API": "${{ steps.rust.outputs.mod_api }}",
                                                "EXTENSION_PAIR": "${{ steps.rust.outputs.extension_pair }}",
                                                "WINDOWS_WASM_CACHE": "${{ steps.rust.outputs.windows_wasm_cache }}",
-                                               "ANDROID": "${{ steps.rust.outputs.android }}"})
+                                               "ANDROID": "${{ steps.rust.outputs.android }}",
+                                               "WGPU_HAL": "${{ steps.rust.outputs.wgpu_hal }}",
+                                               "MACOS_LINT": "${{ steps.rust.outputs.macos_lint }}"})
 
     def test_windows_cache_and_store_tests_run_as_parallel_legs_on_selected_pull_requests_and_pushes(self):
         job = self.jobs[WINDOWS_WASM_JOB]
@@ -1088,19 +1165,34 @@ class VerifyGateTests(unittest.TestCase):
         self.assertEqual(job["strategy"], {"fail-fast": False, "matrix": {"include": [
             {"leg": "mod-wasm", "cache-key": "windows-mod-wasm-cache"},
             {"leg": "chunk-store", "cache-key": "windows-chunk-store-cache"}]}})
-        checkout, version, toolchain, cache, test, store_test = job["steps"]
+        checkout, version, toolchain, _, cache, test, store_test = job["steps"]
         self.assertIs(checkout["with"]["persist-credentials"], False)
         self.assertIn("tools/ci/rust-version", version["run"])
         self.assertEqual(toolchain["with"]["toolchain"], "${{ steps.rust.outputs.version }}-x86_64-pc-windows-msvc")
         # Each leg restores its own shared-key cache, saved only from main's pushes, as native-clippy's is.
         self.assertTrue(cache["uses"].startswith("Swatinem/rust-cache@"), cache["uses"])
         self.assertEqual(cache["with"], {"shared-key": "${{ matrix.cache-key }}",
-                                         "save-if": "${{ github.ref == 'refs/heads/main' }}"})
+                                         "save-if": "${{ github.ref == 'refs/heads/main' && "
+                                                    "steps.daily.outputs.save == 'true' }}"})
         self.assertEqual(test["if"], "${{ matrix.leg == 'mod-wasm' }}")
         self.assertEqual(test["run"], "cargo test --locked --target x86_64-pc-windows-msvc -p horizon-mod-wasm --lib module_cache")
         self.assertEqual(store_test["if"], "${{ matrix.leg == 'chunk-store' }}")
         self.assertEqual(store_test["env"]["CARGO_PROFILE_TEST_OPT_LEVEL"], "2")
         self.assertEqual(store_test["run"], "cargo test --locked --target x86_64-pc-windows-msvc -p horizon-chunk-store --features test-support")
+
+    def test_check_caches_are_saved_in_one_hour_of_the_day(self):
+        perf = self.perf_workflow["jobs"]["build"]
+        for job in (self.jobs["native-clippy"], self.jobs[WINDOWS_WASM_JOB],
+                    self.android_workflow["jobs"]["compile"], perf):
+            daily = next(i for i, step in enumerate(job["steps"]) if step.get("id") == "daily")
+            self.assertIn("steps.daily.outputs.save == 'true'", job["steps"][daily + 1]["with"]["save-if"])
+            for hour, save in (("03", "false"), ("04", "true"), ("05", "false")):
+                with tempfile.TemporaryDirectory() as folder:
+                    output = Path(folder) / "output"
+                    result = self.bash(f"date() {{ echo {hour}; }}\n" + job["steps"][daily]["run"],
+                                       {"GITHUB_OUTPUT": output.as_posix()})
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(output.read_text(), f"save={save}\n")
 
     def test_verify_requires_the_windows_cache_result_only_on_selected_pull_requests(self):
         for event in ("push", "merge_group", "workflow_dispatch"):
@@ -1125,10 +1217,20 @@ class VerifyGateTests(unittest.TestCase):
         self.assertEqual(self.android_workflow["permissions"], {"contents": "read"})
         job = self.android_workflow["jobs"]["compile"]
         self.assertEqual(job["runs-on"], "ubuntu-24.04")
-        checkout, _, toolchain, cache, check = job["steps"]
+        checkout, version, toolchain, cache_env, _, cache, restore, check, bound = job["steps"]
+        self.assertEqual(cache_env["name"], "Select the pinned Android cache environment")
+        self.assertNotIn("if", cache_env)
+        self.assertIn("tools/ci/rust-version", version["run"])
+        self.assertEqual(toolchain["if"], "steps.rust.outputs.ready != 'true'")
+        self.assertEqual(toolchain["with"]["toolchain"], "${{ steps.rust.outputs.version }}")
+        self.assertIs(cache["with"]["cache-workspace-crates"], True)
+        self.assertEqual(restore["run"], "python3 tools/ci/platform_cache.py restore")
+        self.assertEqual(bound["run"], "python3 tools/ci/platform_cache.py bound --target aarch64-linux-android")
+        self.assertEqual(cache["with"]["save-if"], "${{ " + bound["if"] + " }}")
         self.assertIs(checkout["with"]["persist-credentials"], False)
         self.assertEqual(toolchain["with"]["targets"], "aarch64-linux-android")
-        self.assertEqual(cache["with"]["save-if"], "${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}")
+        self.assertEqual(cache["with"]["save-if"], "${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && "
+                                                   "steps.daily.outputs.save == 'true' }}")
         cargo = 'cargo() { printf "%s\\n" "$CC_aarch64_linux_android" "$AR_aarch64_linux_android" "$@"; }\n'
         result = self.bash(cargo + check["run"], {"ANDROID_NDK_HOME": "/ndk home"})
         ndk_bin = "/ndk home/toolchains/llvm/prebuilt/linux-x86_64/bin"
@@ -1149,28 +1251,29 @@ class VerifyGateTests(unittest.TestCase):
         self.assertEqual(rust["env"], {"BASE_SHA": "${{ github.event.pull_request.base.sha }}",
                                        "HEAD_SHA": "${{ github.event.pull_request.head.sha }}"})
 
-    def answer(self, rust, launcher, mod_api, windows_wasm_cache="true", android="true", extension_pair="true"):
+    def answer(self, rust, launcher, mod_api, windows_wasm_cache="true", android="true", extension_pair="true",
+               wgpu_hal="true", macos_lint="true"):
         """(exit code, GITHUB_OUTPUT) of verify-scope's answers step."""
         with tempfile.TemporaryDirectory() as scratch:
             output = Path(scratch) / "output"
             output.write_text("")
             result = self.bash(self.answers["run"], {"RUST": rust, "LAUNCHER": launcher, "MOD_API": mod_api,
                                                      "WINDOWS_WASM_CACHE": windows_wasm_cache,
-                                                     "ANDROID": android, "EXTENSION_PAIR": extension_pair,
-                                                     "GITHUB_OUTPUT": str(output)})
+                                                     "WGPU_HAL": wgpu_hal, "ANDROID": android, "EXTENSION_PAIR": extension_pair,
+                                                     "MACOS_LINT": macos_lint, "GITHUB_OUTPUT": str(output)})
             return result.returncode, output.read_text()
 
     def test_the_answers_are_exactly_true_or_false(self):
-        self.assertEqual(self.answer("true", "false", "false", "false", "false", "false"),
+        self.assertEqual(self.answer("true", "false", "false", "false", "false", "false", "false", "false"),
                          (0, "rust=true\nlauncher=false\nmod_api=false\nextension_pair=false\nwindows_wasm_cache=false\n"
-                             "android=false\n"))
+                             "android=false\nwgpu_hal=false\nmacos_lint=false\n"))
         self.assertEqual(self.answer("false", "true", "true", "true"),
                          (0, "rust=false\nlauncher=true\nmod_api=true\nextension_pair=true\nwindows_wasm_cache=true\n"
-                             "android=true\n"))
+                             "android=true\nwgpu_hal=true\nmacos_lint=true\n"))
         # A step that didn't run (a push, a manual run, no earlier commit): the part runs.
-        self.assertEqual(self.answer("", "", "", "", "", ""),
+        self.assertEqual(self.answer("", "", "", "", "", "", ""),
                          (0, "rust=true\nlauncher=true\nmod_api=true\nextension_pair=true\nwindows_wasm_cache=true\n"
-                             "android=true\n"))
+                             "android=true\nwgpu_hal=true\nmacos_lint=true\n"))
         # `if` compares without case: FALSE would skip a part as false does. Refused, as anything else.
         for answers in [("FALSE", "false", "false"), ("false", "False", "false"), ("true", "yes", "true"),
                         ("0", "true", "true"), ("true", "false\nrust=false", "true"), ("true", "true", "FALSE"),
@@ -1179,6 +1282,23 @@ class VerifyGateTests(unittest.TestCase):
                         ("true", "true", "true", "true", "true", "FALSE")]:
             with self.subTest(answers=answers):
                 self.assertNotEqual(self.answer(*answers)[0], 0)
+
+    def test_vendored_tests_run_after_even_a_failed_workspace_suite(self):
+        steps = self.jobs["verify-test"]["steps"]
+        workspace = next(i for i, step in enumerate(steps) if "--workspace --lib --bins --tests" in step.get("run", ""))
+        vendored = next(i for i, step in enumerate(steps) if step.get("id") == "wgpu_hal")
+        self.assertLess(workspace, vendored)
+        self.assertEqual(self.jobs["verify-test"]["env"]["WGPU_HAL_ANSWER"],
+                         "${{ needs.verify-scope.outputs.wgpu_hal }}")
+        self.assertEqual(steps[vendored]["if"],
+                         "!cancelled() && github.event_name == 'pull_request' && env.WGPU_HAL_ANSWER != 'false'")
+
+    def test_selected_vendored_tests_must_finish_on_pull_requests(self):
+        for result in ("skipped", "failure", "cancelled", ""):
+            self.assertFalse(self.passes(WGPU_HAL=result))
+        self.assertTrue(self.passes(WGPU_HAL="skipped", WGPU_HAL_ANSWER="false"))
+        self.assertTrue(self.passes(WGPU_HAL="", WGPU_HAL_ANSWER="false", RUST_ANSWER="false", TEST="skipped"))
+        self.assertTrue(self.passes(WGPU_HAL="skipped", EVENT="merge_group"))
 
     def test_a_part_left_out_passes(self):
         for name, _, answer, _, _ in self.GATED:
@@ -1219,11 +1339,12 @@ class VerifyGateTests(unittest.TestCase):
 
     def test_a_failed_or_cancelled_part_fails(self):
         for result in ("failure", "cancelled"):
-            for value in ("true", "false"):
-                for name, _, answer, _, _ in self.GATED:
+            for name, _, answer, _, _ in self.GATED:
+                with self.subTest(result=result, part=name, event="merge_group"):
+                    self.assertFalse(self.passes(**{name: result, "EVENT": "merge_group"}))
+                for value in ("true", "false"):
                     with self.subTest(result=result, part=name, answer=value):
                         self.assertFalse(self.passes(**{name: result, answer: value}))
-                        self.assertFalse(self.passes(**{name: result, "EVENT": "merge_group"}))
 
     def test_a_part_skipped_without_a_decision_fails(self):
         # verify-scope failed or was cancelled: what waits on it is skipped, and its outputs are empty.
@@ -1241,6 +1362,19 @@ class VerifyGateTests(unittest.TestCase):
 
     QUEUE = {"EVENT": "merge_group", "NATIVE": "skipped", "SERVER": "skipped", "EXTENSION_PAIR": "skipped",
              "ARM64": "skipped", "WINDOWS_WASM_CACHE": "skipped", "ANDROID": "skipped"}
+
+    def test_queue_starts_the_same_tests_independently_and_requires_success(self):
+        queue, regular = self.jobs["verify-queue-test"], self.jobs["verify-test"]
+        self.assertNotIn("needs", queue)
+        self.assertEqual(queue["if"], "github.event_name == 'merge_group'")
+        for key in ("steps", "runs-on", "timeout-minutes"):
+            self.assertEqual(queue[key], regular[key])
+        self.assertEqual(queue["env"], {**regular["env"], "WGPU_HAL_ANSWER": "false"})
+        for result in ("skipped", "cancelled", "failure", ""):
+            self.assertFalse(self.passes(**self.QUEUE, TEST=result, RUST_ANSWER="false"))
+        for result in ("success", "cancelled", "failure", ""):
+            self.assertFalse(self.passes(INACTIVE_TEST=result))
+            self.assertFalse(self.passes(**self.QUEUE, INACTIVE_TEST=result))
 
     def test_the_merge_queue_shape_passes(self):
         self.assertTrue(self.passes(**self.QUEUE))
@@ -1269,10 +1403,11 @@ class VerifyGateTests(unittest.TestCase):
                 self.assertFalse(self.passes(EVENT=event, LINT="skipped", QUEUE_LINT="off"))
 
     def test_a_new_clippy_lint_fails_pull_requests_and_main_but_not_the_merge_queue(self):
-        # With stand-ins for cargo: the arguments each event's step gives Clippy.
+        # With stand-ins for cargo, and for python3, which would otherwise run the real one through check_warnings.py:
+        # the arguments each event's step gives Clippy.
         def clippy(part, name, **env):
             (step,) = [s for s in self.jobs[part]["steps"] if s.get("name") == name]
-            done = self.bash('cargo() { echo "cargo $*"; }\n' + step["run"], env)
+            done = self.bash('cargo() { echo "cargo $*"; }\npython3() { echo "python3 $*"; }\n' + step["run"], env)
             self.assertEqual(done.returncode, 0, done.stderr)
             return [line for line in done.stdout.splitlines() if " clippy " in line]
 
@@ -1280,9 +1415,11 @@ class VerifyGateTests(unittest.TestCase):
         (step,) = [s for s in self.jobs["verify-lint"]["steps"] if s.get("name") == lint]
         self.assertEqual(step["env"], {"ALLOWED": "${{ github.event_name == 'merge_group' && '-A clippy::all' || '' }}"})
         (queue,) = clippy("verify-lint", lint, ALLOWED="-A clippy::all")
-        self.assertTrue(queue.endswith(" -- -D warnings -A clippy::all"), queue)
+        self.assertTrue(queue.endswith(" -- -A clippy::all"), queue)
         (other,) = clippy("verify-lint", lint, ALLOWED="")
-        self.assertTrue(other.endswith(" -- -D warnings"), other)
+        # check_warnings.py fails on any workspace warning, so no flag denies them.
+        self.assertTrue(other.startswith("python3 tools/ci/check_warnings.py cargo +stable clippy "), other)
+        self.assertTrue(other.endswith(" --"), other)
         self.assertEqual(clippy("verify-launcher", launcher, EVENT="merge_group", TESTED=""), [])
         self.assertEqual(len(clippy("verify-launcher", launcher, EVENT="push", TESTED="true")), 1)
         # Other flags lint the whole workspace again, so the two never share a build folder.
@@ -1292,6 +1429,18 @@ class VerifyGateTests(unittest.TestCase):
     def test_the_launcher_answer_reads_a_queue_entrys_own_range(self):
         (step,) = [s for s in self.jobs["verify-scope"]["steps"] if s.get("id") == "launcher"]
         self.assertIn("github.event.merge_group.base_sha", step["env"]["BASE_SHA"])
+
+    def test_parallel_tree_checks_propagate_each_failure_and_reap_the_other_checks(self):
+        step, = [s for s in self.jobs["verify-tree"]["steps"] if "check_layers.py" in s.get("run", "")]
+        expected = ["tools/check_layers.py --base HEAD^1", "tools/check_addresses.py --base HEAD^1",
+                    "tools/hotspots/check_wire_loopback.py --base HEAD^1", "tools/check_mod_vocabulary_state.py",
+                    "tools/ci/check_process_tests.py", "tools/port_ledger.py map-check --rust-only"]
+        # The work is concurrent. Order is immaterial, but every exit status matters.
+        script = 'python3() { echo "$*"; [[ "$*" != "$FAIL" ]]; }\n' + step["run"]
+        for failure in ["", *expected]:
+            result = self.bash(script, {"BASE": "HEAD^1", "FAIL": failure})
+            self.assertCountEqual(result.stdout.splitlines(), expected)
+            self.assertEqual(result.returncode, int(bool(failure)), result.stderr)
 
     def test_the_tree_part_is_judged_as_before(self):
         self.assertTrue(self.passes(TREE="skipped"))
@@ -1322,6 +1471,7 @@ class InstallRustTests(unittest.TestCase):
     and either one's failure fails the step."""
 
     STAND_INS = {
+        "dpkg-query": 'printf "%b\\n" "$FAKE_INSTALLED"\n',
         "rustup": 'echo "rustup $*"\nexit "${FAKE_RUSTUP:-0}"\n',
         "sudo": 'echo "sudo $*"\nexec "$@"\n',
         "apt-get": 'echo "apt-get $*"\nsleep "${FAKE_APT_SLEEP:-0}"\nexit "${FAKE_APT:-0}"\n',
@@ -1344,6 +1494,14 @@ class InstallRustTests(unittest.TestCase):
                    "PATH": scratch + os.pathsep + os.environ["PATH"]}
             return subprocess.run([BASH, str(ROOT / "tools/ci/install_rust.sh"), *packages], env=env,
                                   capture_output=True, text=True, timeout=60)
+
+    def test_preinstalled_packages_still_install_the_toolchain(self):
+        result = self.install("libudev-dev", "mold", FAKE_INSTALLED="installed\\ninstalled")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("rustup toolchain install stable", result.stdout)
+        self.assertNotIn("apt-get", result.stdout)
+        partial = self.install("libudev-dev", "mold", FAKE_INSTALLED="installed\\nunpacked")
+        self.assertIn("apt-get install", partial.stdout)
 
     def test_both_succeed(self):
         result = self.install("libudev-dev", "mold")
@@ -1529,10 +1687,23 @@ class NativeClippyTests(unittest.TestCase):
         self.assertIn("needs: verify-scope", native)
         self.assertIn("if: github.event_name != 'merge_group' && needs.verify-scope.outputs.rust != 'false'", native)
         self.assertEqual(parsed["runs-on"], "${{ matrix.runner }}")
-        self.assertEqual(parsed["strategy"]["matrix"]["include"], [
-            {"os": "windows-2025", "runner": "blacksmith-8vcpu-windows-2025"},
-            {"os": "macos-15", "runner": "blacksmith-6vcpu-macos-15"},
-        ])
+        windows = {"os": "windows-2025", "runner": "blacksmith-8vcpu-windows-2025"}
+        macos = {"os": "macos-15", "runner": "blacksmith-6vcpu-macos-15"}
+        # Only an exact `false` leaves macOS out: no answer (main's pushes, try runs) runs both.
+        include = " ".join(parsed["strategy"]["matrix"]["include"].split())
+        choice = re.fullmatch(r"\$\{\{ fromJSON\(needs\.verify-scope\.outputs\.macos_lint == 'false' "
+                              r"&& '([^']*)' \|\| '([^']*)'\) \}\}", include)
+        self.assertEqual([json.loads(legs) for legs in choice.groups()], [[windows], [windows, macos]])
+        cache, = [s for s in parsed["steps"] if "Swatinem/rust-cache" in s.get("uses", "")]
+        self.assertEqual(cache["with"]["cache-workspace-crates"], "${{ runner.os == 'Windows' }}")
+        self.assertEqual(cache["with"]["save-if"], "${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && "
+                         "steps.daily.outputs.save == 'true' }}")
+        restore, bound = [s for s in parsed["steps"] if s.get("run", "").startswith("python tools/ci/platform_cache.py")]
+        self.assertEqual(restore["if"], "runner.os == 'Windows'")
+        lint_index = next(i for i, s in enumerate(parsed["steps"]) if "cargo +stable clippy" in s.get("run", ""))
+        self.assertLess(parsed["steps"].index(cache), parsed["steps"].index(restore))
+        self.assertLess(parsed["steps"].index(restore), lint_index)
+        self.assertLess(lint_index, parsed["steps"].index(bound))
         self.assertIn("contents: read", native)
         self.assertIn("persist-credentials: false", native)
         self.assertNotRegex(native, r":\s*write|secrets\.|self-hosted")
@@ -1554,11 +1725,12 @@ class NativeClippyTests(unittest.TestCase):
         gate = verify["steps"][0]
         self.assertEqual(gate["env"]["NATIVE"], "${{ needs.native-clippy.result }}")
         base = {"SCOPE": "success", "TREE": "success", "LINT": "success", "NATIVE": "success",
-                "SERVER": "success", "LAUNCHER": "success", "TEST": "success", "MODAPI": "success",
+                "SERVER": "success", "LAUNCHER": "success", "TEST": "success", "INACTIVE_TEST": "skipped", "MODAPI": "success",
                 "EVENT": "pull_request", "RUST_ANSWER": "true", "LAUNCHER_ANSWER": "true",
                 "MODAPI_ANSWER": "true", "EXTENSION_PAIR": "success", "EXTENSION_PAIR_ANSWER": "true",
                 "WINDOWS_WASM_CACHE": "success", "WINDOWS_WASM_CACHE_ANSWER": "true",
-                "ARM64": "success", "ANDROID": "success", "ANDROID_ANSWER": "true"}
+                "ARM64": "success", "ANDROID": "success", "ANDROID_ANSWER": "true",
+                "WGPU_HAL": "success", "WGPU_HAL_ANSWER": "true"}
         if not BASH:
             self.skipTest("no bash")
 

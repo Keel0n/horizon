@@ -44,10 +44,20 @@
     "category": "immutable cache",
     "reason": "Empty or set-once resolved registry lookup returned when no installed Parts inventory supplies one."
   },
+  "content/attached_storage.rs::warn_unreadable::WARNED": {
+    "type": "std::sync::Mutex<Option<std::collections::HashSet<(&'staticstr,&'staticstr)>>,>",
+    "category": "diagnostic latch",
+    "reason": "Attachment types already warned about an unreadable saved value, so each is logged once per process. It only gates the log line, never whether a write is refused."
+  },
   "content/crash.rs::CURRENT_CRASH_OWNER": {
     "type": "Cell<CrashOwner>",
     "category": "crash owner",
     "reason": "The one addition to #2587: call and frame ownership stay local to avoid indirect callbacks on every subscribed dispatch."
+  },
+  "content/crash.rs::RETIRED": {
+    "type": "RefCell<Vec<(u64,Predecessor)>>",
+    "category": "crash owner",
+    "reason": "Keeps predecessors of native frames dropped out of order on this thread until the active guard can skip them when restoring crash attribution."
   },
   "content/registry_keys.rs::ENCHANTMENTS": {
     "type": "std::sync::LazyLock<std::sync::RwLock<Option<horizon_mod_runtime::registry_keys::Names>>,>",
@@ -66,6 +76,11 @@
   },
   "content/registry_keys.rs::resolved_entity_types::EMPTY": {
     "type": "std::sync::OnceLock<horizon_mod_runtime::registry_keys::Names>",
+    "category": "immutable cache",
+    "reason": "Empty or set-once resolved registry lookup returned when no installed Parts inventory supplies one."
+  },
+  "content/registry_keys.rs::resolved_game_events::EMPTY": {
+    "type": "std::sync::OnceLock<Names>",
     "category": "immutable cache",
     "reason": "Empty or set-once resolved registry lookup returned when no installed Parts inventory supplies one."
   },

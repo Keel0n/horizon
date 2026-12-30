@@ -80,8 +80,17 @@ changing what one means, makes schema 2.
 
 The registry's CI holds the whole index to these rules. A reader keeps what passes them: a version that breaks one is
 left out with its reason, a project left with no version goes too, a modpack version whose mod was left out goes with
-it, and an id listed twice leaves out every project with that id. The rest of the index still loads; only text that is
-not an index, or a newer schema, fails as a whole.
+it, and an id listed twice leaves out every project with that id. The rest of the index still loads. A project
+can have up to 2,048 versions, 64 authors and 64 owners. A version can list up to 1,024 requirements across both
+lists. Version names and the fields of each requirement are limited to 256 bytes each.
+
+Invalid JSON, unsupported schemas and documents over the following limits fail as a whole.
+
+- The encoded file is at most 16 MiB, including indentation and the final newline. JSON strings are at most
+  64 KiB including escapes. Nesting is limited to 32 levels and the file to 1,048,576 JSON separators (commas).
+- An index can list 4,096 projects, 16,384 revocations, 65,536 versions and 65,536 requirements in total.
+- Checking distinct dependency ranges can consider up to 1,048,576 candidate versions in total. Repeated
+  requests for the same range of the same project share one lookup. Exact modpack pins use direct lookups.
 
 Each version may list `native_binaries`, an array of records with `build` (the
 exact game build ID, at most 128 bytes with no ASCII control characters), `target` (the canonical Rust target triple), and `file`.

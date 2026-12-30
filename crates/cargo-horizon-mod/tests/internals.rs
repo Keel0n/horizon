@@ -21,7 +21,8 @@ impl Project {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/i3-d/tests")
             .join(format!("internals-{name}-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
+        // The SDK base `run` names: it answers that it has no release.
+        fs::create_dir_all(dir.join("no-sdk")).unwrap();
         fs::write(dir.join(MANIFEST), format!("# A modder's description\nid = 'example'\nname = 'Example'\nversion = '0.1.0'\napi = '0.2'\ncapabilities = ['registries']\n{declarations}\n[native] # native settings\ngame = '26.3'\nhorizon = '{OLD}' # pinned game\nmixins = '{}'\n", "a".repeat(40))).unwrap();
         fs::write(dir.join("Cargo.toml"), "# Keep this comment\n[package]\nname = 'example'\nversion = '0.1.0'\n[dependencies]\nhorizon-mod-api = { path = '.horizon/sdk/api/crates/horizon-mod-api' } # API pin\nhorizon-internals = { path = '.horizon/sdk/api/crates/horizon-internals' } # facade pin\n").unwrap();
         let project = Self { dir };
@@ -47,7 +48,6 @@ impl Project {
             .arg("horizon-mod")
             .args(args)
             .current_dir(&self.dir)
-            // An SDK base with no releases: nothing is downloaded.
             .env("HORIZON_SDK_BASE", self.dir.join("no-sdk"))
             .env(kept_sdk::trusted_key().0, kept_sdk::trusted_key().1)
             .env("HORIZON_HOME", self.dir.join("home"))
@@ -358,8 +358,6 @@ fn update_moves_past_an_old_catalog_nothing_vouches_for() {
     // Kept from before the signed lists: no signature vouches for it any more.
     let old = project.dir.join(".horizon/cache").join(OLD);
     fs::remove_file(old.join("SHA256SUMS.sig")).unwrap();
-    // A base that answers it has no such release.
-    fs::create_dir_all(project.dir.join("no-sdk")).unwrap();
     let report = success(&project.run(&["update", "--horizon", NEW]));
     let reason = format!("Not compared with Horizon {OLD}: ");
     assert_eq!(report.matches(&reason).count(), 1, "{report}");
@@ -402,8 +400,6 @@ fn update_to_a_build_every_host_lacks_says_only_why() {
         "target-gone",
         "internals = [{ path = 'horizon_client::game::Game', hash = '0000' }]\n",
     );
-    // A base that answers it has no such release.
-    fs::create_dir_all(project.dir.join("no-sdk")).unwrap();
     let manifest = fs::read(project.dir.join(MANIFEST)).unwrap();
     let output = project.run(&["update", "--horizon", OTHER]);
     assert!(!output.status.success());

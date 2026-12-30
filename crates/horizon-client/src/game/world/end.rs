@@ -873,7 +873,7 @@ impl Game<'_> {
     /// EnderEyeItem.use's `getPlayerPOVHitResult`: whether the block aimed
     /// at is an End portal frame (the use passes there).
     pub(super) fn aims_at_end_portal_frame(&self) -> bool {
-        self.pick()
+        self.pick_without_ghosts()
             .is_some_and(|hit| &*self.block_name(hit.pos) == "minecraft:end_portal_frame")
     }
 
@@ -1040,7 +1040,6 @@ impl Game<'_> {
         // a mod that cancels one keeps its fire out too.
         self.native_joins_flush(false, 0);
         self.tick_crystals();
-        self.count_down_crystal_portal_cooldowns();
         self.tick_eyes();
         self.tick_pending_gateways()?;
         if self.dimension_type().has_ender_dragon_fight {
@@ -1750,6 +1749,7 @@ impl Game<'_> {
                 return;
             }
             self.mark_object_motion(out.len(), crystal.id);
+            let outline = self.drawn_outline(crystal.id, false, || "minecraft:end_crystal");
             if !self.mod_entity_pre(camera, out, || {
                 super::native_thing_draw::Thing::new(
                     crystal.id,
@@ -1760,6 +1760,7 @@ impl Game<'_> {
                 )
                 .turned(None, crystal.rotation)
                 .aged(crystal.time as f32)
+                .outlined(outline)
             }) {
                 return;
             }
@@ -1793,6 +1794,10 @@ impl Game<'_> {
                 v.layer |= u32::from(horizon_client::mesher::BRIGHT) << 16;
             }
             self.lit_entity(start..out.len());
+            // Before the beam, which has no outline.
+            if let Some(rgb) = outline {
+                self.mark_outline(&out[start..], rgb);
+            }
             if let Some(target) = crystal.beam {
                 // The beam from the target's centre up to the bobbing crystal.
                 let from = glam::DVec3::new(
@@ -1811,31 +1816,18 @@ impl Game<'_> {
     /// then an EyeOfEnder signalled towards it, carrying one of `stack`
     /// (`setItem`). Without a stronghold (other dimensions) nothing is thrown.
     fn throw_ender_eye(&mut self, stack: &ItemStack) {
-        let rings = self
-            .end
-            .locator
-            .lock()
-            .unwrap()
-            .as_ref()
-            .and_then(|t| t.ring_positions("minecraft:strongholds"));
-        let (Some(rings), Some(p)) = (rings, self.player.as_ref()) else {
+        let Some(p) = self.player.as_ref() else {
             return;
         };
-        let block = [
-            p.position.x.floor(),
-            p.position.y.floor(),
-            p.position.z.floor(),
-        ];
         // ChunkGenerator.getNearestGeneratedStructure: the ring chunk closest to
         // its (8, 32, 8) block, located at the chunk's corner.
-        let Some(nearest) = rings.iter().min_by(|a, b| {
-            let d = |c: &horizon_core::position::ChunkPos| {
-                (f64::from(c.x * 16 + 8) - block[0]).powi(2)
-                    + (32.0 - block[1]).powi(2)
-                    + (f64::from(c.z * 16 + 8) - block[2]).powi(2)
-            };
-            d(a).total_cmp(&d(b))
-        }) else {
+        let block = [p.position.x.floor() as i32, p.position.z.floor() as i32];
+        let locator = self.end.locator.lock().unwrap();
+        let nearest = locator
+            .as_ref()
+            .and_then(|t| t.nearest_ring_position("minecraft:strongholds", block));
+        drop(locator);
+        let Some(nearest) = nearest else {
             return;
         };
         let target = glam::DVec3::new(f64::from(nearest.x * 16), 0.0, f64::from(nearest.z * 16));
@@ -2086,16 +2078,11 @@ impl Game<'_> {
         }
         let ticking = self.entity_ticking_area();
         let ticks = |at: Vec3| ticking(at.x.floor() as i32, at.z.floor() as i32);
-        let items: Vec<(u32, Vec3, f32, f32)> = self
-            .dropped
-            .iter()
-            .filter(|e| ticks(e.position))
-            .map(|e| {
-                let [width, height, _] = e.dims();
-                (e.id, e.position, width, height)
-            })
-            .collect();
-        let mobs: Vec<(u32, Vec3, f32, f32)> = self
+        let items = self.dropped.iter().filter(|e| ticks(e.position)).map(|e| {
+            let [width, height, _] = e.dims();
+            (e.id, e.position, width, height)
+        });
+        let mobs = self
             .mobs
             .iter()
             .filter(|m| ticks(m.position) && self.mob_portal_eligible(m))
@@ -2117,10 +2104,10 @@ impl Game<'_> {
                         let [width, height, _] = c.dims();
                         (c.id, c.position, width, height)
                     }),
-            )
-            .collect();
+            );
+        let candidates: Vec<_> = items.chain(mobs).collect();
         let mut inside: Vec<(u32, BlockPos)> = Vec::new();
-        for (id, to, width, height) in items.into_iter().chain(mobs) {
+        for (id, to, width, height) in candidates {
             let from = self.portals.before.get(&id).copied().unwrap_or(to);
             if !self.gateway_may_hold(from, to, width, height) {
                 continue;

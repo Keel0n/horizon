@@ -3381,19 +3381,9 @@ impl super::Adapter {
                 self.instance
                     .raw
                     .create_device(self.raw, &info, None)
-                    .map_err(map_err)?
+                    .map_err(|err| map_create_device_error(err, &self.phd_capabilities))?
             }
         };
-        fn map_err(err: vk::Result) -> crate::DeviceError {
-            match err {
-                vk::Result::ERROR_TOO_MANY_OBJECTS => crate::DeviceError::OutOfMemory,
-                vk::Result::ERROR_INITIALIZATION_FAILED => crate::DeviceError::Lost,
-                vk::Result::ERROR_EXTENSION_NOT_PRESENT | vk::Result::ERROR_FEATURE_NOT_PRESENT => {
-                    crate::hal_usage_error(err)
-                }
-                other => super::map_host_device_oom_and_lost_err(other),
-            }
-        }
 
         unsafe {
             self.device_from_raw(
@@ -3407,6 +3397,28 @@ impl super::Adapter {
                 0,
             )
         }
+    }
+}
+
+fn map_create_device_error(err: vk::Result, caps: &PhysicalDeviceProperties) -> crate::DeviceError {
+    match err {
+        vk::Result::ERROR_TOO_MANY_OBJECTS => crate::DeviceError::OutOfMemory,
+        vk::Result::ERROR_INITIALIZATION_FAILED => crate::DeviceError::Lost,
+        // Horizon #28521: let the caller retry without extra extensions or try another adapter.
+        vk::Result::ERROR_EXTENSION_NOT_PRESENT | vk::Result::ERROR_FEATURE_NOT_PRESENT => {
+            let name = caps.properties.device_name_as_c_str().unwrap_or(c"?");
+            let driver = caps
+                .driver
+                .as_ref()
+                .and_then(|d| d.driver_name_as_c_str().ok())
+                .unwrap_or(c"?");
+            log::warn!(
+                "Vulkan vkCreateDevice on {name:?} (driver {driver:?}, version {}): {err:?}",
+                caps.properties.driver_version
+            );
+            crate::DeviceError::Lost
+        }
+        other => super::map_host_device_oom_and_lost_err(other),
     }
 }
 
@@ -3929,6 +3941,21 @@ fn query_cooperative_matrix_properties(
 #[cfg(test)]
 mod tests {
     use super::arm_driver_leaks_timeline_semaphores as leaks;
+
+    #[test]
+    fn refused_device_features_and_extensions_are_recoverable() {
+        use super::{map_create_device_error, vk};
+
+        for err in [
+            vk::Result::ERROR_FEATURE_NOT_PRESENT,
+            vk::Result::ERROR_EXTENSION_NOT_PRESENT,
+        ] {
+            assert!(matches!(
+                map_create_device_error(err, &Default::default()),
+                crate::DeviceError::Lost
+            ));
+        }
+    }
 
     #[test]
     fn arm_timeline_semaphore_driver_versions() {

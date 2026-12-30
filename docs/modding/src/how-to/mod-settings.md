@@ -145,6 +145,14 @@ and `no_tooltip` override the derived keys verbatim. The builder refuses nothing
 leaf with the same name, and keys past the length cap come back from `register_setting` exactly as hand-written
 specs do, and builder output mixes freely with hand-written specs.
 
+Text comes in two kinds. `SettingSpec::text(key, label, default, max_len)` is one line in a text field, and
+`SettingSpec::text_list(key, label, default, max_len)` is up to 64 lines (64 KiB together), drawn as rows the player adds and
+removes. `max_len` is the longest line, 1 to 1024 UTF-16 units; a line holds no control character. Read them
+with `setting_text` and `setting_text_list`. `setting_changed` fires on every edit, so a mod may see a value
+while the player is still typing it. `host.setting` and `host.set_setting` see the text as it is kept: a text
+as itself, a list as one entry per line, each ending in a line break. A kept value that doesn't fit reads as
+the default.
+
 - Read a setting with `host.setting(mod_id, key)` or a typed read. Typed reads are cached per data folder and key.
 - `host.set_setting(mod_id, key, value)` keeps a value. A successful write updates the cache; a failed one leaves
   it. This write does not fire `setting_changed`.
@@ -156,3 +164,27 @@ A mod reads and writes only its own settings: another mod's id, or a key its own
 The settings folder is settings only, not bulk storage: ordinary files there are read as setting keys and
 subfolders or unsafe entries still warn during snapshots. Use the bulk services above instead; their files are
 not included in settings snapshots.
+
+### Find a missing setting
+
+Select your mod in **Options > Mods**. Its details show which definition the game skipped and why, even
+when no setting made it onto the Config page. These messages count toward the first 16 loading warnings
+for this mod. The game log also records the mod ID, the warning key and its arguments. The rest of the mod
+can still load. Handle the `Result` from `register_setting` if your mod needs to respond to the error.
+
+`cargo horizon-mod check` doesn't run `Hooks::register`. To catch invalid bounds, steps or defaults
+before launching the game, use the same definition in your registration code and a Rust test.
+
+```rust
+fn speed() -> mod_api::SettingSpec {
+    mod_api::SettingSpec::range("speed", "example.speed", 0.0, 1.0, 0.1, 0.5)
+}
+
+#[test]
+fn speed_has_valid_bounds() {
+    speed().check().unwrap();
+}
+```
+
+`SettingSpec::check` validates one definition. The registrar also checks for duplicate keys and
+conflicts between a setting and a group, such as `render` and `render.fog`.

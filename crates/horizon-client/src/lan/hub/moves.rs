@@ -3,19 +3,44 @@
 //! check is in `move_collision`.
 use super::*;
 impl Hub {
+    /// A mod holds guest `conn` up on something the server doesn't know as a block or an entity
+    /// (`PlayerRef::hold_up`): for the rest of this tick and through the next, so a mod that says
+    /// so every tick leaves no gap between its call and the moves read at the next tick's start.
+    /// Whether there is such a guest.
+    pub fn hold_up(&mut self, conn: u32) -> bool {
+        let until = self.ticks + 1;
+        self.update_guest(conn, |g| g.held_up_until = Some(until))
+            .is_some()
+    }
+
+    /// Whether a mod holds `g` up this tick ([`Self::hold_up`]).
+    pub fn held_up(&self, g: &Guest) -> bool {
+        g.held_up_until.is_some_and(|until| self.ticks <= until)
+    }
+
     /// Whether guest `g` hovering at `at` can't fall yet, for a while the server sets: on its
     /// loading screen after a join or a respawn, or in a chunk it wasn't sent after a respawn or a
-    /// teleport far away (the deadlines `loading_exempt_until`, `unsent_exempt_until`).
+    /// teleport far away (the deadlines `loading_exempt_until`, `unsent_exempt_until`), or while a
+    /// mod holds it up.
     pub(super) fn hover_excused(&self, g: &Guest, at: [f64; 3]) -> bool {
         let chunk = ((at[0].floor() as i32) >> 4, (at[2].floor() as i32) >> 4);
         (g.loading && self.ticks < g.loading_exempt_until)
             || (!g.sent_chunks.contains(&chunk) && self.ticks < g.unsent_exempt_until)
+            || self.held_up(g)
     }
 
     /// `ServerGamePacketListenerImpl.tickPlayer`'s flying check: a player the
     /// last move left hovering for more than `getMaximumFlyingTicks` ticks is
     /// kicked.
     pub(super) fn tick_floating(&mut self, i: usize, events: &mut Vec<HostEvent>) {
+        // A client standing still sends no new move: one that floated before the mod held it up
+        // stops here, and floats again once the hold ends.
+        if self.guests[i].client_is_floating && self.held_up(&self.guests[i]) {
+            self.guests.update(i, |g| {
+                g.client_is_floating = false;
+                g.hover_excused = true;
+            });
+        }
         // A hover the loading screen or an unsent chunk excused floats once its deadline passes,
         // with no new move needed.
         let expired = {

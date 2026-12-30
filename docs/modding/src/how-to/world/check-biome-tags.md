@@ -6,7 +6,7 @@ Use the world's live biome tags without loading chunks:
 use mod_api::{Host, LevelRef};
 
 fn is_forest(host: &dyn Host, level: LevelRef, biome: &str) -> Option<bool> {
-    host.level_biome_in_tag(level, biome, "minecraft:is_forest")
+    level.biome_in_tag(host, biome, "minecraft:is_forest")
 }
 ```
 

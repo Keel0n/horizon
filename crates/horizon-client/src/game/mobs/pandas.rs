@@ -89,8 +89,8 @@ impl PandaLevel for Game<'_> {
             self.mob_event_particles(id, 18);
         }
     }
-    fn consume_held(&mut self) {
-        Game::consume_held(self);
+    fn use_player_item(&mut self) {
+        Game::use_player_item(self);
     }
     fn after_mobs_lifted(&mut self) {
         #[cfg(test)]

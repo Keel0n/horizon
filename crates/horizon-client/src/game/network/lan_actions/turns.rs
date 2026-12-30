@@ -370,6 +370,7 @@ impl Game<'_> {
         motion.yaw = g.yaw;
         motion.pitch = g.pitch;
         motion.sprinting = g.sprinting;
+        motion.spectator = g.spectator();
         let abilities = g.abilities;
         motion.may_fly = abilities.may_fly;
         motion.flying = abilities.flying;
@@ -384,7 +385,11 @@ impl Game<'_> {
         motion
             .collision_exclusions
             .clone_from(&g.collision_exclusions);
-        let _ = motion.set_health(g.health, false);
+        // Only a health the record changed: the same one again would be cut to a maximum that
+        // is lowered for now, which `refreshDirtyAttributes` does at the end of the tick.
+        if motion.health.health().to_bits() != g.health.to_bits() {
+            let _ = motion.set_health(g.health, false);
+        }
         motion.health.food.food = g.food;
         motion.health.food.saturation = g.saturation;
         let mut player = Some(*motion);
@@ -624,6 +629,7 @@ impl Game<'_> {
                     .all(|(a, b)| same(a.as_ref(), b.as_ref()))
                 && same(eq[self.armor.len()].as_ref(), selected_item)
         });
+        let absorption = self.new_body_absorption();
         if !unchanged && (play.equipped.is_none() || self.held_item_ticked()) {
             let mut equipped: Vec<Option<ItemStack>> = self.armor.to_vec();
             equipped.push(selected_item.cloned());
@@ -635,6 +641,7 @@ impl Game<'_> {
         // entity through a level change, with its attributes and effects.
         if fresh {
             self.apply_effect_status();
+            self.settle_new_body_absorption(absorption);
         }
         self.update_totem_ready();
         let building_boxes = std::mem::replace(&mut self.lan_building_boxes, other_boxes);
@@ -1085,7 +1092,7 @@ impl Game<'_> {
             std::mem::replace(&mut self.command_block_screen, host_command_block).map(|s| s.pos());
         // A mount inventory the guest's action opened (shift + use, or the
         // inventory key while riding).
-        let guest_mount = std::mem::replace(&mut self.mount_menu, host_mount_menu).opened_mob();
+        let mut guest_mount_menu = std::mem::replace(&mut self.mount_menu, host_mount_menu);
         self.keys = host_keys;
         let new_mode = self.mode_id();
         let turn_previous = std::mem::replace(&mut self.previous_mode, outer_previous);
@@ -1109,7 +1116,7 @@ impl Game<'_> {
             g.attachments = std::mem::replace(&mut self.player_state.attachments, attachments);
             let left_vehicle = g.vehicle.filter(|_| guest_vehicle.is_none());
             if guest_vehicle.is_none() {
-                g.vehicle_good = None;
+                (g.vehicle_good, g.vehicle_first_good) = (None, None);
             }
             g.vehicle = guest_vehicle;
             let fell_asleep = bed.is_some() && g.bed.is_none();
@@ -1382,7 +1389,10 @@ impl Game<'_> {
         if let Some(pos) = opened_table {
             self.lan_open_crafting(conn, pos);
         }
-        if let Some(mob) = guest_mount {
+        for (mob, replaced) in guest_mount_menu.take_written() {
+            self.mount_menu_written(mob, replaced);
+        }
+        if let Some(mob) = guest_mount_menu.opened_mob() {
             self.lan_open_mount(conn, mob);
         }
         // The turn's teleports are in the hub now: the mods hear them.

@@ -1,4 +1,5 @@
 //! `RandomSequences`: the named random streams `/random` draws from.
+use horizon_core::identifier::full;
 use horizon_core::random::{XoroshiroRandom, mix_stafford13, seed_from_hash};
 use std::collections::BTreeMap;
 
@@ -47,9 +48,11 @@ fn create(id: &str, world_seed: i64, salt: i32, world: bool, with_id: bool) -> X
     XoroshiroRandom::from_state(mix_stafford13(lo), mix_stafford13(hi))
 }
 impl RandomSequences {
-    /// `RandomSequences.get`: the caller's draws on it mark the data dirty.
+    /// `RandomSequences.get`: the caller's draws on it mark the data dirty. A table may name
+    /// its sequence without a namespace.
     pub fn get(&mut self, id: &str, world_seed: i64) -> &mut XoroshiroRandom {
         self.settle();
+        let id = &*full(id);
         let (salt, w, i) = (self.salt, self.include_world_seed, self.include_sequence_id);
         let random = self
             .sequences
@@ -136,6 +139,7 @@ impl RandomSequences {
     /// is no draw; what was drawn from it marks the data when it comes back.
     pub fn lend(&mut self, id: &str, world_seed: i64) -> XoroshiroRandom {
         self.settle();
+        let id = &*full(id);
         let (salt, w, i) = (self.salt, self.include_world_seed, self.include_sequence_id);
         let random = self
             .sequences
@@ -146,6 +150,7 @@ impl RandomSequences {
     }
     pub fn give_back(&mut self, id: String, random: XoroshiroRandom) {
         self.settle();
+        let id = full(&id).into_owned();
         if self.lent.remove(&id).is_none_or(|then| then != random) {
             self.dirty = true;
         }
@@ -207,8 +212,15 @@ impl RandomSequences {
                     _ => None,
                 };
                 if let Some((lo, hi)) = words {
-                    out.sequences
-                        .insert(id.to_string_lossy(), XoroshiroRandom::from_state(lo, hi));
+                    let random = XoroshiroRandom::from_state(lo, hi);
+                    let kept = id.to_string_lossy();
+                    let id = full(&kept).into_owned();
+                    // An older save can hold a sequence under both names: the full one stays.
+                    if *id == *kept {
+                        out.sequences.insert(id, random);
+                    } else {
+                        out.sequences.entry(id).or_insert(random);
+                    }
                 }
             }
         }
@@ -313,6 +325,43 @@ mod tests {
             .next_int_bound(1_000_000)
             .unwrap();
         assert_eq!(next, again);
+    }
+
+    /// `Identifier.CODEC`: a sequence named without a namespace is `minecraft`'s, so
+    /// `/random reset` finds it, also when an older save kept it as written.
+    #[test]
+    fn a_sequence_without_a_namespace_is_minecrafts() {
+        let mut sequences = RandomSequences::default();
+        let first = sequences.get("x", 42).next_long();
+        assert_eq!(sequences.ids(), ["minecraft:x"]);
+        sequences.reset("minecraft:x", 42);
+        assert_eq!(sequences.get(":x", 42).next_long(), first);
+        let stream = sequences.get("x", 42).clone();
+        let mut old = RandomSequences::default();
+        old.sequences.insert("x".to_owned(), stream);
+        let loaded = RandomSequences::from_nbt(&old.to_nbt());
+        assert_eq!(loaded.ids(), ["minecraft:x"]);
+        // A trade set's sequence, which a merchant borrows.
+        let lent = sequences.lend("x", 42);
+        assert!(sequences.ids().is_empty());
+        sequences.give_back("x".to_owned(), lent);
+        assert_eq!(sequences.ids(), ["minecraft:x"]);
+    }
+
+    /// An older save can hold `x` and `minecraft:x`. The full name's stream stays, whichever of
+    /// the two the save lists first.
+    #[test]
+    fn a_full_name_wins_over_a_short_one_in_an_older_save() {
+        for short in ["a", "z", ":a"] {
+            let long = full(short).into_owned();
+            let stream = |seed| create("minecraft:x", seed, 0, true, true);
+            let mut old = RandomSequences::default();
+            old.sequences.insert(short.to_owned(), stream(1));
+            old.sequences.insert(long.clone(), stream(2));
+            let loaded = RandomSequences::from_nbt(&old.to_nbt());
+            assert_eq!(loaded.ids(), std::slice::from_ref(&long));
+            assert_eq!(loaded.sequences[&long], stream(2), "{short}");
+        }
     }
 
     #[test]

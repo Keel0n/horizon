@@ -37,6 +37,10 @@ mod test_cwd_isolation {
         );
     }
 }
+pub use horizon_client_debug::{
+    debug_chart, debug_entries, debug_keys, debug_layout, debug_overlay, debug_subscriber,
+    debug_widgets,
+};
 pub use horizon_client_perf::{client_perf, perf_net, perf_overlay, profiler_chart, server_perf};
 pub use horizon_client_render::{
     assets, atlas_sources, audio, auth, autotune, ban_notice, bidi, biome, block_edit,
@@ -44,8 +48,8 @@ pub use horizon_client_render::{
     border_render, breaking, brewing, camera, chat, chunk, chunk_map, cit, cit_armor, cit_assets,
     cit_glint, client_resources, clouds, collisions, command_block, containers, controller_ui,
     crash, custom_sky, datapack, distant_decorations, dynamic_light, dynamic_resolution, effects,
-    environment, extras, fast_hash, fluid_models, fluid_render, fog, font, gfx, graphics,
-    graphics_style, graphics_ui, hdr_calibration, hud, hud_kit, hud_layout, hud_overlays,
+    environment, extras, fast_hash, fluid_models, fluid_render, fog, font, gfx, ghost_blocks,
+    graphics, graphics_style, graphics_ui, hdr_calibration, hud, hud_kit, hud_layout, hud_overlays,
     inventory_effects, java_text, jigsaw_block, json_folder, level_loading, light, lod, logging,
     mark_sprite, menu_blur, menu_style, mesher, minimap, mipmap, mod_browser, mod_chunk_tickets,
     mod_list, mod_pipelines, model_library, models, mods_screen, monitor, multiline_edit,
@@ -87,13 +91,6 @@ pub mod cushion;
 pub mod data_cmd;
 pub mod data_maps_net;
 pub mod datapack_net;
-pub mod debug_chart;
-pub mod debug_entries;
-pub mod debug_keys;
-pub mod debug_layout;
-pub mod debug_overlay;
-pub mod debug_subscriber;
-pub mod debug_widgets;
 pub mod debugworld;
 pub mod desktop;
 pub mod dialog;

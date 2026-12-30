@@ -569,8 +569,8 @@ fn tables(input: &FrameInputs<'_>, words: &mut Vec<u32>) -> Option<Params> {
 /// and runs compute shaders, where its multi-draws offset instance-rate origins
 /// by each draw's first instance (`multi_draw`; Intel Gen11/Gen12's Vulkan
 /// driver gets that wrong, `flat::is_broken_intel_vulkan`, tested here too for
-/// when flat draws are off), where Translucent Batching is
-/// (`translucent_batchable`), and where vanilla frames never draw flat (flat
+/// when flat draws are off), outside OpenGL (its native lists still need a
+/// CPU-supplied count), and where vanilla frames never draw flat (flat
 /// draws off, or for a shader pack's terrain alone): flat draws copy the CPU's
 /// lists.
 pub(super) fn supported(
@@ -581,7 +581,8 @@ pub(super) fn supported(
     multi_draw: bool,
     flat_min_sections: Option<usize>,
 ) -> bool {
-    super::translucent_batchable(info, multi_draw)
+    multi_draw
+        && info.backend != wgpu::Backend::Gl
         && flat_min_sections.is_none_or(|min| min == usize::MAX)
         && features.contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT)
         && downlevel.contains(wgpu::DownlevelFlags::COMPUTE_SHADERS)
@@ -614,7 +615,7 @@ pub(super) fn offer(
     supported: bool,
     flat_page_groups: bool,
 ) -> GpuCullingOffer {
-    match (supported, super::is_software(info.device_type)) {
+    match (supported, super::spares_software(info)) {
         (false, _) if loses_base_vertex(info, flat_page_groups) => GpuCullingOffer::Dx12,
         (false, _) => GpuCullingOffer::Unsupported,
         (true, true) => GpuCullingOffer::Software,
@@ -1972,7 +1973,7 @@ impl GpuCulling {
 mod tests {
     use super::*;
     use crate::streaming::in_view_distance;
-    use glam::{Mat4, Vec4};
+    use glam::Vec4;
     use std::collections::BTreeMap;
 
     /// xorshift64*.
@@ -2328,7 +2329,6 @@ mod tests {
         });
         let wall_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("gpu hiz test wall"),
-            bind_group_layouts: &[],
             ..Default::default()
         });
         let wall_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -2417,7 +2417,6 @@ mod tests {
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("gpu hiz wall"),
-                color_attachments: &[],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &depth,
                     depth_ops: Some(wgpu::Operations {
@@ -4175,7 +4174,6 @@ struct Quad {
             before = kept;
             gpu.dispatch(&mut encoder, None);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: None,
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
                     resolve_target: None,

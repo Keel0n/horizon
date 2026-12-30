@@ -20,8 +20,11 @@ use horizon_client::{
 use horizon_client_core::registries::Registries;
 use horizon_core::nbt::{Compound, JavaString, Tag};
 use horizon_items::{item_nbt::item_from_nbt, properties::swing_animation::SwingAnimation};
-
-const MAX_NESTING_DEPTH: usize = 16;
+use horizon_world::item_predicate::{
+    ItemLookup, MAX_NESTING_DEPTH, canonical_id, double_of, eval_sub_predicate, int_of, list_slice,
+    tag_str, unsigned_byte_of,
+};
+use std::cell::OnceCell;
 
 /// Borrowed item catalog, command registries, and tag resolver for evaluating
 /// item predicates.
@@ -59,18 +62,6 @@ impl<'a> PredicateEnv<'a> {
     }
 }
 
-fn canonical_id(raw: &str) -> String {
-    horizon_core::identifier::Identifier::parse(raw)
-        .map(|id| id.to_string())
-        .unwrap_or_else(|_| {
-            if raw.contains(':') {
-                raw.to_owned()
-            } else {
-                format!("minecraft:{raw}")
-            }
-        })
-}
-
 /// A missing field is valid. A present field must decode.
 fn optional_field<T>(
     c: &Compound,
@@ -81,49 +72,6 @@ fn optional_field<T>(
         Some(v) => decode(v).map(Some),
         None => Some(None),
     }
-}
-
-fn tag_str(tag: &Tag) -> Option<String> {
-    match tag {
-        Tag::String(s) => Some(s.to_string_lossy()),
-        _ => None,
-    }
-}
-
-/// Java `Number.intValue` conversion used by `Codec.INT` via `NbtOps`.
-fn int_of(tag: &Tag) -> Option<i64> {
-    Some(match tag {
-        Tag::Byte(v) => i64::from(*v),
-        Tag::Short(v) => i64::from(*v),
-        Tag::Int(v) => i64::from(*v),
-        Tag::Long(v) => i64::from(*v as i32),
-        Tag::Float(bits) => i64::from(f32::from_bits(*bits) as i32),
-        Tag::Double(bits) => i64::from(f64::from_bits(*bits) as i32),
-        _ => return None,
-    })
-}
-
-/// Vanilla `ExtraCodecs.UNSIGNED_BYTE` (`0..=255`).
-/// Horizon serializes `u8` fields like `flight_duration` as `Tag::Byte(v as i8)`,
-/// so `128..=255` arrives as negative `i8` bytes and must be read unsigned (`*b as u8`).
-fn unsigned_byte_of(tag: &Tag) -> Option<u8> {
-    match tag {
-        Tag::Byte(b) => Some(*b as u8),
-        other => u8::try_from(int_of(other)?).ok(),
-    }
-}
-
-/// Java `Number.doubleValue` conversion used by `Codec.DOUBLE` via `NbtOps`.
-fn double_of(tag: &Tag) -> Option<f64> {
-    Some(match tag {
-        Tag::Byte(v) => f64::from(*v),
-        Tag::Short(v) => f64::from(*v),
-        Tag::Int(v) => f64::from(*v),
-        Tag::Long(v) => *v as f64,
-        Tag::Float(bits) => f64::from(f32::from_bits(*bits)),
-        Tag::Double(bits) => f64::from_bits(*bits),
-        _ => return None,
-    })
 }
 
 /// Java `Number.floatValue` conversion used by `Codec.FLOAT` via `NbtOps`.
@@ -151,170 +99,76 @@ fn f64_bits_key(v: f64) -> u64 {
     }
 }
 
-/// `MinMaxBounds.Ints.matches`: exact numeric tag or `{min?, max?}`.
-pub(super) fn matches_int_bounds(value: i64, bounds: &Tag) -> bool {
-    match bounds {
-        Tag::Compound(c) => {
-            let min = match c.get(&"min".into()) {
-                Some(v) => match int_of(v) {
-                    Some(n) => Some(n),
-                    None => return false,
-                },
-                None => None,
-            };
-            let max = match c.get(&"max".into()) {
-                Some(v) => match int_of(v) {
-                    Some(n) => Some(n),
-                    None => return false,
-                },
-                None => None,
-            };
-            if let (Some(lo), Some(hi)) = (min, max)
-                && lo > hi
-            {
-                return false;
-            }
-            min.is_none_or(|lo| value >= lo) && max.is_none_or(|hi| value <= hi)
-        }
-        other => int_of(other).is_some_and(|exact| value == exact),
-    }
-}
-
-fn is_any_int_bounds(bounds: &Tag) -> bool {
-    matches!(bounds, Tag::Compound(c) if c.get(&"min".into()).is_none() && c.get(&"max".into()).is_none())
-}
-
-/// `MinMaxBounds.Doubles.matches`: exact numeric tag or `{min?, max?}`.
-fn matches_double_bounds(value: f64, bounds: &Tag) -> bool {
-    match bounds {
-        Tag::Compound(c) => {
-            let min = match c.get(&"min".into()) {
-                Some(v) => match double_of(v) {
-                    Some(n) => Some(n),
-                    None => return false,
-                },
-                None => None,
-            };
-            let max = match c.get(&"max".into()) {
-                Some(v) => match double_of(v) {
-                    Some(n) => Some(n),
-                    None => return false,
-                },
-                None => None,
-            };
-            if let (Some(lo), Some(hi)) = (min, max)
-                && lo > hi
-            {
-                return false;
-            }
-            min.is_none_or(|lo| value >= lo) && max.is_none_or(|hi| value <= hi)
-        }
-        other => double_of(other).is_some_and(|exact| value == exact),
-    }
-}
-
-/// `HolderSet.contains`: `"#tag"`, `"id"`, or `["id", ...]`.
-fn holder_set_matches(env: &PredicateEnv<'_>, registry: &str, set: &Tag, candidate: &str) -> bool {
-    let candidate = canonical_id(candidate);
-    match set {
-        Tag::String(raw) => {
-            let text = raw.to_string_lossy();
-            if let Some(tag_raw) = text.strip_prefix('#') {
-                tag_contains(env, registry, tag_raw, &candidate)
-            } else {
-                canonical_id(&text) == candidate
-            }
-        }
-        Tag::List(items) => items
-            .iter()
-            .filter_map(tag_str)
-            .any(|id| canonical_id(&id) == candidate),
-        Tag::ByteArray(v) if v.is_empty() => false,
-        Tag::IntArray(v) if v.is_empty() => false,
-        Tag::LongArray(v) if v.is_empty() => false,
-        _ => false,
-    }
-}
-
-fn tag_contains(env: &PredicateEnv<'_>, registry: &str, tag: &str, candidate: &str) -> bool {
-    let reg_path = registry.strip_prefix("minecraft:").unwrap_or(registry);
-    let cand_short = candidate.strip_prefix("minecraft:").unwrap_or(candidate);
-    if reg_path == "item" {
-        let short_tag = tag.strip_prefix("minecraft:").unwrap_or(tag);
-        let full_tag = canonical_id(tag);
-        if env
-            .items
-            .item_tags
-            .get(short_tag)
-            .or_else(|| env.items.item_tags.get(&full_tag))
-            .is_some_and(|set| set.contains(candidate) || set.contains(cand_short))
-        {
-            return true;
-        }
-    }
-    (env.tag_lookup)(reg_path, tag)
-        .iter()
-        .any(|entry| canonical_id(entry) == candidate)
-}
-
-/// `CollectionPredicate.test`: `contains`, `count`, and `size`.
-fn matches_collection<T>(pred: &Tag, elements: &[T], test_elem: impl Fn(&Tag, &T) -> bool) -> bool {
-    let Tag::Compound(c) = pred else {
-        return false;
-    };
-    if let Some(contains) = c.get(&"contains".into()) {
-        let Some(tests) = list_slice(contains) else {
-            return false;
-        };
-        // `CollectionContentsPredicate.Multiple`: every predicate must match at
-        // least one element (a single element may satisfy multiple predicates).
-        if !tests
-            .iter()
-            .all(|p| elements.iter().any(|elem| test_elem(p, elem)))
-        {
-            return false;
-        }
-    }
-    if let Some(counts) = c.get(&"count".into()) {
-        let Some(entries) = list_slice(counts) else {
-            return false;
-        };
-        for entry in entries {
-            let Tag::Compound(ec) = entry else {
-                return false;
-            };
-            let (Some(test_p), Some(bound)) = (ec.get(&"test".into()), ec.get(&"count".into()))
-            else {
-                return false;
-            };
-            let matched = elements.iter().filter(|e| test_elem(test_p, e)).count() as i64;
-            if !matches_int_bounds(matched, bound) {
-                return false;
-            }
-        }
-    }
-    if let Some(size) = c.get(&"size".into())
-        && !matches_int_bounds(elements.len() as i64, size)
-    {
-        return false;
-    }
-    true
-}
-
-fn list_slice(tag: &Tag) -> Option<&[Tag]> {
-    match tag {
-        Tag::List(items) => Some(items.as_slice()),
-        Tag::ByteArray(v) if v.is_empty() => Some(&[]),
-        Tag::IntArray(v) if v.is_empty() => Some(&[]),
-        Tag::LongArray(v) if v.is_empty() => Some(&[]),
-        _ => None,
-    }
-}
-
 fn parse_snbt_arg(raw: &str) -> Option<Tag> {
     parse_fully(raw)
         .ok()
         .or_else(|| horizon_core::nbt::parse_snbt(raw).ok().map(|(t, _)| t))
+}
+
+/// A stack with its effective components, read when a test first asks for one.
+pub(super) struct ViewedStack {
+    stack: ItemStack,
+    components: OnceCell<Compound>,
+}
+
+impl PredicateEnv<'_> {
+    fn view(&self, stack: ItemStack) -> ViewedStack {
+        ViewedStack {
+            stack,
+            components: OnceCell::new(),
+        }
+    }
+}
+
+impl ItemLookup for PredicateEnv<'_> {
+    type Stack = ViewedStack;
+    fn item<'a>(&self, viewed: &'a ViewedStack) -> &'a str {
+        &viewed.stack.item
+    }
+    fn count(&self, viewed: &ViewedStack) -> i64 {
+        i64::from(viewed.stack.count)
+    }
+    fn component(&self, viewed: &ViewedStack, id: &str) -> Option<Tag> {
+        let stack = &viewed.stack;
+        let components = viewed.components.get_or_init(|| {
+            effective_components(stack, self.items.component_defaults.get(&*stack.item))
+        });
+        effective_value(self, stack, components, id)
+    }
+    fn has_component(&self, viewed: &ViewedStack, id: &str) -> bool {
+        component_present_in(self, &viewed.stack, id)
+    }
+    fn stack(&self, template: &Tag) -> Option<ViewedStack> {
+        item_from_nbt(template).map(|stack| self.view(stack))
+    }
+    fn in_tag(&self, registry: &str, tag: &str, candidate: &str) -> bool {
+        let cand_short = candidate.strip_prefix("minecraft:").unwrap_or(candidate);
+        if registry == "item" {
+            let short_tag = tag.strip_prefix("minecraft:").unwrap_or(tag);
+            let full_tag = canonical_id(tag);
+            if self
+                .items
+                .item_tags
+                .get(short_tag)
+                .or_else(|| self.items.item_tags.get(&full_tag))
+                .is_some_and(|set| set.contains(candidate) || set.contains(cand_short))
+            {
+                return true;
+            }
+        }
+        (self.tag_lookup)(registry, tag)
+            .iter()
+            .any(|entry| canonical_id(entry) == candidate)
+    }
+    fn snbt(&self, text: &str) -> Option<Tag> {
+        parse_fully(text).ok()
+    }
+    fn component_equals(&self, id: &str, have: &Tag, want: &Tag, depth: usize) -> bool {
+        exact_component_equals(self, id, have, want, depth)
+    }
+    fn text_equals(&self, a: &Tag, b: &Tag) -> bool {
+        text_component_equal(a, b)
+    }
 }
 
 /// Evaluate `ItemPredicateArgument` on a live `ItemStack`.
@@ -342,7 +196,7 @@ fn stack_matches_in(env: &PredicateEnv<'_>, predicate: &ItemInput, stack: &ItemS
         .strip_prefix('[')
         .and_then(|t| t.strip_suffix(']'))
         .unwrap_or("");
-    let components = effective_components(stack, env.items.component_defaults.get(&*stack.item));
+    let viewed = env.view(stack.clone());
     let test = |term: &str| -> bool {
         let term = term.trim();
         let (negated, term) = match term.strip_prefix('!') {
@@ -360,7 +214,7 @@ fn stack_matches_in(env: &PredicateEnv<'_>, predicate: &ItemInput, stack: &ItemS
                 if id == "minecraft:count" {
                     super::item_count::matches(stack.count, &want)
                 } else {
-                    match effective_value(env, stack, &components, &id) {
+                    match env.component(&viewed, &id) {
                         Some(have) => exact_component_equals(env, &id, &have, &want, 0),
                         None => false,
                     }
@@ -376,7 +230,7 @@ fn stack_matches_in(env: &PredicateEnv<'_>, predicate: &ItemInput, stack: &ItemS
                     let Some(pred) = parse_snbt_arg(raw) else {
                         return false;
                     };
-                    eval_sub_predicate(env, stack, &components, &id, &pred, 0)
+                    eval_sub_predicate(env, &viewed, &id, &pred, 0)
                 }
             }
             // `ItemPredicateArgument.PSEUDO_COMPONENTS`: `count` presenceChecker
@@ -428,650 +282,13 @@ fn effective_value(
     if id == "minecraft:damage" && component_present_in(env, stack, id) {
         return Some(Tag::Int(stack.damage as i32));
     }
+    if id == "minecraft:max_damage" && component_present_in(env, stack, id) {
+        return env
+            .items
+            .get(&stack.item)
+            .map(|item| Tag::Int(item.max_damage as i32));
+    }
     None
-}
-
-// ---- Sub-predicates (`~`, vanilla 26.3 DataComponentPredicates) -----------
-
-fn eval_sub_predicate(
-    env: &PredicateEnv<'_>,
-    stack: &ItemStack,
-    components: &Compound,
-    id: &str,
-    pred: &Tag,
-    depth: usize,
-) -> bool {
-    if depth > MAX_NESTING_DEPTH {
-        return false;
-    }
-    match id {
-        "minecraft:count" => super::item_count::matches(stack.count, pred),
-        // `CustomDataPredicate` -> `NbtPredicate.matches(DataComponentGetter)`:
-        // `getter.getOrDefault(DataComponents.CUSTOM_DATA, CustomData.EMPTY).matchedBy(tag)`.
-        "minecraft:custom_data" => {
-            let pattern = match pred {
-                Tag::Compound(_) => pred.clone(),
-                Tag::String(s) => match parse_fully(&s.to_string_lossy()) {
-                    Ok(c @ Tag::Compound(_)) => c,
-                    _ => return false,
-                },
-                _ => return false,
-            };
-            let actual = match components.get(&"minecraft:custom_data".into()) {
-                None => Tag::Compound(Compound::new()),
-                Some(c @ Tag::Compound(_)) => c.clone(),
-                Some(Tag::String(s)) => match parse_fully(&s.to_string_lossy()) {
-                    Ok(c @ Tag::Compound(_)) => c,
-                    _ => return false,
-                },
-                Some(_) => return false,
-            };
-            compare_nbt(&pattern, Some(&actual))
-        }
-        // `DamagePredicate.matches(DataComponentGetter)`:
-        // requires `DAMAGE` present; `maxDamage = getOrDefault(MAX_DAMAGE, 0)`;
-        // checks `durability.matches(maxDamage - damage)` and `damage.matches(damage)`.
-        "minecraft:damage" => {
-            let Tag::Compound(c) = pred else {
-                return false;
-            };
-            let Some(damage_tag) = effective_value(env, stack, components, "minecraft:damage")
-            else {
-                return false;
-            };
-            let Some(damage) = int_of(&damage_tag) else {
-                return false;
-            };
-            let max_damage = match components.get(&"minecraft:max_damage".into()) {
-                Some(v) => int_of(v).unwrap_or(0),
-                None => {
-                    if component_present_in(env, stack, "minecraft:max_damage") {
-                        env.items
-                            .get(&stack.item)
-                            .map_or(0, |item| i64::from(item.max_damage))
-                    } else {
-                        0
-                    }
-                }
-            };
-            let durability = max_damage - damage;
-            c.get(&"durability".into())
-                .is_none_or(|b| matches_int_bounds(durability, b))
-                && c.get(&"damage".into())
-                    .is_none_or(|b| matches_int_bounds(damage, b))
-        }
-        // `EnchantmentsPredicate$Enchantments` / `StoredEnchantments`:
-        // `SingleComponentItemPredicate` (component must exist), then every
-        // `EnchantmentPredicate` in the list must be `containedIn(enchantments)`.
-        "minecraft:enchantments" | "minecraft:stored_enchantments" => {
-            let Some(have) = effective_value(env, stack, components, id) else {
-                return false;
-            };
-            let Some(entries) = list_slice(pred) else {
-                return false;
-            };
-            let levels = extract_enchantment_levels(&have);
-            entries
-                .iter()
-                .all(|ep| matches_enchantment_predicate(env, ep, &levels))
-        }
-        // `PotionsPredicate` (26.3): `{potions?: HolderSet<Potion>, effects?: CollectionPredicate}`.
-        "minecraft:potion_contents" => {
-            let Some(have) = effective_value(env, stack, components, id) else {
-                return false;
-            };
-            matches_potions_predicate(env, pred, &have)
-        }
-        // `ContainerPredicate`: `{items?: CollectionPredicate<ItemPredicate>}` over nonEmptyItems.
-        "minecraft:container" => {
-            let Some(have) = effective_value(env, stack, components, id) else {
-                return false;
-            };
-            let Tag::Compound(c) = pred else {
-                return false;
-            };
-            let Some(items_pred) = c.get(&"items".into()) else {
-                return true;
-            };
-            let items = extract_container_items(&have);
-            matches_collection(items_pred, &items, |ip, item_stack| {
-                matches_item_predicate_nbt(env, ip, item_stack, depth + 1)
-            })
-        }
-        // `BundlePredicate`: `{items?: CollectionPredicate<ItemPredicate>}` over bundle items.
-        "minecraft:bundle_contents" => {
-            let Some(have) = effective_value(env, stack, components, id) else {
-                return false;
-            };
-            let Tag::Compound(c) = pred else {
-                return false;
-            };
-            let Some(items_pred) = c.get(&"items".into()) else {
-                return true;
-            };
-            let items = extract_bundle_items(&have);
-            matches_collection(items_pred, &items, |ip, item_stack| {
-                matches_item_predicate_nbt(env, ip, item_stack, depth + 1)
-            })
-        }
-        // `FireworkExplosionPredicate`: `{shape?, has_twinkle?, has_trail?}`.
-        "minecraft:firework_explosion" => {
-            let Some(have) = effective_value(env, stack, components, id) else {
-                return false;
-            };
-            matches_firework_explosion_predicate(pred, &have)
-        }
-        // `FireworksPredicate`: `{explosions?: CollectionPredicate, flight_duration?: Ints}`.
-        "minecraft:fireworks" => {
-            let Some(have) = effective_value(env, stack, components, id) else {
-                return false;
-            };
-            let (Tag::Compound(pc), Tag::Compound(hc)) = (pred, &have) else {
-                return false;
-            };
-            let flight = match hc.get(&"flight_duration".into()) {
-                Some(v) => match unsigned_byte_of(v) {
-                    Some(n) => i64::from(n),
-                    None => return false,
-                },
-                None => 0,
-            };
-            let explosions = hc
-                .get(&"explosions".into())
-                .and_then(list_slice)
-                .unwrap_or(&[]);
-            pc.get(&"explosions".into()).is_none_or(|ep| {
-                matches_collection(ep, explosions, matches_firework_explosion_predicate)
-            }) && pc
-                .get(&"flight_duration".into())
-                .is_none_or(|b| matches_int_bounds(flight, b))
-        }
-        // `WritableBookPredicate`: `{pages?: CollectionPredicate<String>}` against raw page text.
-        "minecraft:writable_book_content" => {
-            let Some(have) = effective_value(env, stack, components, id) else {
-                return false;
-            };
-            let (Tag::Compound(pc), Tag::Compound(hc)) = (pred, &have) else {
-                return false;
-            };
-            let Some(pages_pred) = pc.get(&"pages".into()) else {
-                return true;
-            };
-            let pages: Vec<String> = hc
-                .get(&"pages".into())
-                .and_then(list_slice)
-                .unwrap_or(&[])
-                .iter()
-                .filter_map(filterable_raw_str)
-                .collect();
-            matches_collection(pages_pred, &pages, |want, raw| {
-                tag_str(want).is_some_and(|w| w == *raw)
-            })
-        }
-        // `WrittenBookPredicate`: `{pages?, author?, title?, generation?, resolved?}`.
-        "minecraft:written_book_content" => {
-            let Some(have) = effective_value(env, stack, components, id) else {
-                return false;
-            };
-            let (Tag::Compound(pc), Tag::Compound(hc)) = (pred, &have) else {
-                return false;
-            };
-            if let Some(want_author) = pc.get(&"author".into()) {
-                let have_author = hc.get(&"author".into()).and_then(tag_str);
-                if tag_str(want_author) != have_author {
-                    return false;
-                }
-            }
-            if let Some(want_title) = pc.get(&"title".into()) {
-                let have_title = hc.get(&"title".into()).and_then(filterable_raw_str);
-                if tag_str(want_title) != have_title {
-                    return false;
-                }
-            }
-            let generation = hc.get(&"generation".into()).and_then(int_of).unwrap_or(0);
-            if pc
-                .get(&"generation".into())
-                .is_some_and(|b| !matches_int_bounds(generation, b))
-            {
-                return false;
-            }
-            if let Some(want_resolved) = pc.get(&"resolved".into()) {
-                let have_resolved = hc
-                    .get(&"resolved".into())
-                    .and_then(component_bool)
-                    .unwrap_or(false);
-                if component_bool(want_resolved) != Some(have_resolved) {
-                    return false;
-                }
-            }
-            if let Some(pages_pred) = pc.get(&"pages".into()) {
-                let pages: Vec<Tag> = hc
-                    .get(&"pages".into())
-                    .and_then(list_slice)
-                    .unwrap_or(&[])
-                    .iter()
-                    .map(filterable_raw_tag)
-                    .collect();
-                if !matches_collection(pages_pred, &pages, text_component_equal) {
-                    return false;
-                }
-            }
-            true
-        }
-        // `AttributeModifiersPredicate`: `{modifiers?: CollectionPredicate<EntryPredicate>}`.
-        "minecraft:attribute_modifiers" => {
-            let Some(have) = effective_value(env, stack, components, id) else {
-                return false;
-            };
-            let Tag::Compound(pc) = pred else {
-                return false;
-            };
-            let Some(mods_pred) = pc.get(&"modifiers".into()) else {
-                return true;
-            };
-            let entries = extract_attribute_modifiers(&have);
-            matches_collection(mods_pred, &entries, |ep, entry| {
-                matches_attribute_entry_predicate(env, ep, entry)
-            })
-        }
-        // `TrimPredicate`: `{material?: HolderSet<TrimMaterial>, pattern?: HolderSet<TrimPattern>}`.
-        "minecraft:trim" => {
-            let Some(have) = effective_value(env, stack, components, id) else {
-                return false;
-            };
-            let (Tag::Compound(pc), Tag::Compound(hc)) = (pred, &have) else {
-                return false;
-            };
-            if let Some(mat_set) = pc.get(&"material".into()) {
-                let Some(mat) = hc.get(&"material".into()).and_then(tag_str) else {
-                    return false;
-                };
-                if !holder_set_matches(env, "minecraft:trim_material", mat_set, &mat) {
-                    return false;
-                }
-            }
-            if let Some(pat_set) = pc.get(&"pattern".into()) {
-                let Some(pat) = hc.get(&"pattern".into()).and_then(tag_str) else {
-                    return false;
-                };
-                if !holder_set_matches(env, "minecraft:trim_pattern", pat_set, &pat) {
-                    return false;
-                }
-            }
-            true
-        }
-        // `JukeboxPlayablePredicate`: `{song?: HolderSet<JukeboxSong>}`.
-        "minecraft:jukebox_playable" => {
-            let Some(have) = effective_value(env, stack, components, id) else {
-                return false;
-            };
-            let Tag::Compound(pc) = pred else {
-                return false;
-            };
-            let Some(song_set) = pc.get(&"song".into()) else {
-                return true;
-            };
-            let song = match &have {
-                Tag::String(s) => Some(s.to_string_lossy()),
-                Tag::Compound(c) => c.get(&"song".into()).and_then(tag_str),
-                _ => None,
-            };
-            song.is_some_and(|s| holder_set_matches(env, "minecraft:jukebox_song", song_set, &s))
-        }
-        // `VillagerTypePredicate`: `HolderSet<VillagerType>` directly.
-        "minecraft:villager/variant" => {
-            let Some(have) = effective_value(env, stack, components, id) else {
-                return false;
-            };
-            tag_str(&have)
-                .is_some_and(|v| holder_set_matches(env, "minecraft:villager_type", pred, &v))
-        }
-        // `ItemPredicateArgument.createComponentExistencePredicate`:
-        // any non-predicate `DataComponentType` used with `~{}` checks `stack.has(type)`.
-        _ => matches!(pred, Tag::Compound(_)) && component_present_in(env, stack, id),
-    }
-}
-
-fn extract_enchantment_levels(tag: &Tag) -> Vec<(String, i64)> {
-    let Tag::Compound(map) = tag else {
-        return Vec::new();
-    };
-    map.iter()
-        .filter_map(|(k, v)| {
-            let lvl = int_of(v)?;
-            (lvl > 0).then(|| (canonical_id(&k.to_string_lossy()), lvl))
-        })
-        .collect()
-}
-
-/// `EnchantmentPredicate.containedIn(ItemEnchantments)`.
-fn matches_enchantment_predicate(
-    env: &PredicateEnv<'_>,
-    pred: &Tag,
-    levels: &[(String, i64)],
-) -> bool {
-    let Tag::Compound(c) = pred else {
-        return false;
-    };
-    let level_bound = c.get(&"levels".into());
-    if let Some(ench_set) = c.get(&"enchantments".into()) {
-        return levels.iter().any(|(id, lvl)| {
-            *lvl != 0
-                && holder_set_matches(env, "minecraft:enchantment", ench_set, id)
-                && level_bound.is_none_or(|b| matches_int_bounds(*lvl, b))
-        });
-    }
-    if let Some(bound) = level_bound
-        && !is_any_int_bounds(bound)
-    {
-        return levels
-            .iter()
-            .any(|(_, lvl)| matches_int_bounds(*lvl, bound));
-    }
-    !levels.is_empty()
-}
-
-struct EffectInstance {
-    id: String,
-    amplifier: i64,
-    duration: i64,
-    ambient: bool,
-    visible: bool,
-}
-
-fn extract_potion_contents(have: &Tag) -> (Option<String>, Vec<EffectInstance>) {
-    let (potion_id, custom_list) = match have {
-        Tag::String(s) => (Some(canonical_id(&s.to_string_lossy())), None),
-        Tag::Compound(c) => (
-            c.get(&"potion".into())
-                .and_then(tag_str)
-                .map(|s| canonical_id(&s)),
-            c.get(&"custom_effects".into()).and_then(list_slice),
-        ),
-        _ => (None, None),
-    };
-    let mut effects = Vec::new();
-    if let Some(pid) = potion_id.as_deref()
-        && let Some(def) = horizon_client_core::potions::potion(pid)
-    {
-        for (eid, dur, amp) in def.effects {
-            effects.push(EffectInstance {
-                id: canonical_id(eid),
-                amplifier: i64::from(*amp),
-                duration: i64::from(*dur),
-                ambient: false,
-                visible: true,
-            });
-        }
-    }
-    for entry in custom_list.unwrap_or(&[]) {
-        let Tag::Compound(ec) = entry else {
-            continue;
-        };
-        let Some(eid) = ec.get(&"id".into()).and_then(tag_str) else {
-            continue;
-        };
-        effects.push(EffectInstance {
-            id: canonical_id(&eid),
-            amplifier: ec
-                .get(&"amplifier".into())
-                .and_then(unsigned_byte_of)
-                .map_or(0, i64::from),
-            duration: ec.get(&"duration".into()).and_then(int_of).unwrap_or(0),
-            ambient: ec
-                .get(&"ambient".into())
-                .and_then(component_bool)
-                .unwrap_or(false),
-            visible: ec
-                .get(&"show_particles".into())
-                .and_then(component_bool)
-                .unwrap_or(true),
-        });
-    }
-    (potion_id, effects)
-}
-
-fn matches_potions_predicate(env: &PredicateEnv<'_>, pred: &Tag, have: &Tag) -> bool {
-    let Tag::Compound(pc) = pred else {
-        return false;
-    };
-    let (potion_id, effects) = extract_potion_contents(have);
-    if let Some(potions_set) = pc.get(&"potions".into()) {
-        let Some(pid) = potion_id.as_deref() else {
-            return false;
-        };
-        if !holder_set_matches(env, "minecraft:potion", potions_set, pid) {
-            return false;
-        }
-    }
-    if let Some(effects_pred) = pc.get(&"effects".into()) {
-        return matches_collection(effects_pred, &effects, matches_mob_effects_predicate);
-    }
-    true
-}
-
-/// `MobEffectsPredicate.test(MobEffectInstance)`: looks up `inst.getEffect()` in `effectMap`.
-fn matches_mob_effects_predicate(pred: &Tag, inst: &EffectInstance) -> bool {
-    let Tag::Compound(map) = pred else {
-        return false;
-    };
-    let Some((_, entry)) = map
-        .iter()
-        .find(|(k, _)| canonical_id(&k.to_string_lossy()) == inst.id)
-    else {
-        return false;
-    };
-    let Tag::Compound(ec) = entry else {
-        return false;
-    };
-    ec.get(&"amplifier".into())
-        .is_none_or(|b| matches_int_bounds(inst.amplifier, b))
-        && ec
-            .get(&"duration".into())
-            .is_none_or(|b| matches_int_bounds(inst.duration, b))
-        && ec
-            .get(&"ambient".into())
-            .is_none_or(|b| component_bool(b) == Some(inst.ambient))
-        && ec
-            .get(&"visible".into())
-            .is_none_or(|b| component_bool(b) == Some(inst.visible))
-}
-
-fn extract_container_items(have: &Tag) -> Vec<ItemStack> {
-    list_slice(have)
-        .unwrap_or(&[])
-        .iter()
-        .filter_map(|entry| {
-            let item_tag = entry.get("item")?;
-            item_from_nbt(item_tag)
-        })
-        .filter(|stack| stack.count > 0 && stack.item.as_ref() != "minecraft:air")
-        .collect()
-}
-
-fn extract_bundle_items(have: &Tag) -> Vec<ItemStack> {
-    list_slice(have)
-        .unwrap_or(&[])
-        .iter()
-        .filter_map(item_from_nbt)
-        .filter(|stack| stack.count > 0 && stack.item.as_ref() != "minecraft:air")
-        .collect()
-}
-
-/// `ItemPredicate.test(ItemInstance)` as encoded in NBT (`ContainerPredicate`, `BundlePredicate`).
-fn matches_item_predicate_nbt(
-    env: &PredicateEnv<'_>,
-    pred: &Tag,
-    stack: &ItemStack,
-    depth: usize,
-) -> bool {
-    if depth > MAX_NESTING_DEPTH {
-        return false;
-    }
-    let Tag::Compound(c) = pred else {
-        return false;
-    };
-    if let Some(items_set) = c.get(&"items".into())
-        && !holder_set_matches(env, "minecraft:item", items_set, &stack.item)
-    {
-        return false;
-    }
-    if let Some(count_bound) = c.get(&"count".into())
-        && !matches_int_bounds(i64::from(stack.count), count_bound)
-    {
-        return false;
-    }
-    let need_components =
-        c.get(&"components".into()).is_some() || c.get(&"predicates".into()).is_some();
-    if !need_components {
-        return true;
-    }
-    let components = effective_components(stack, env.items.component_defaults.get(&*stack.item));
-    if let Some(exact) = c.get(&"components".into()) {
-        let Tag::Compound(map) = exact else {
-            return false;
-        };
-        for (k, want) in map {
-            let id = canonical_id(&k.to_string_lossy());
-            let Some(have) = effective_value(env, stack, &components, &id) else {
-                return false;
-            };
-            if !exact_component_equals(env, &id, &have, want, depth + 1) {
-                return false;
-            }
-        }
-    }
-    if let Some(partial) = c.get(&"predicates".into()) {
-        let Tag::Compound(map) = partial else {
-            return false;
-        };
-        for (k, sub_pred) in map {
-            let id = canonical_id(&k.to_string_lossy());
-            if !eval_sub_predicate(env, stack, &components, &id, sub_pred, depth + 1) {
-                return false;
-            }
-        }
-    }
-    true
-}
-
-fn matches_firework_explosion_predicate(pred: &Tag, have: &Tag) -> bool {
-    let (Tag::Compound(pc), Tag::Compound(hc)) = (pred, have) else {
-        return false;
-    };
-    if let Some(shape) = pc.get(&"shape".into())
-        && tag_str(shape) != hc.get(&"shape".into()).and_then(tag_str)
-    {
-        return false;
-    }
-    if let Some(twinkle) = pc.get(&"has_twinkle".into()) {
-        let actual = hc
-            .get(&"has_twinkle".into())
-            .and_then(component_bool)
-            .unwrap_or(false);
-        if component_bool(twinkle) != Some(actual) {
-            return false;
-        }
-    }
-    if let Some(trail) = pc.get(&"has_trail".into()) {
-        let actual = hc
-            .get(&"has_trail".into())
-            .and_then(component_bool)
-            .unwrap_or(false);
-        if component_bool(trail) != Some(actual) {
-            return false;
-        }
-    }
-    true
-}
-
-fn filterable_raw_str(tag: &Tag) -> Option<String> {
-    match tag {
-        Tag::String(s) => Some(s.to_string_lossy()),
-        Tag::Compound(c) => c.get(&"raw".into()).and_then(tag_str),
-        _ => None,
-    }
-}
-
-fn filterable_raw_tag(tag: &Tag) -> Tag {
-    match tag {
-        Tag::Compound(c) => c.get(&"raw".into()).cloned().unwrap_or_else(|| tag.clone()),
-        _ => tag.clone(),
-    }
-}
-
-struct AttributeEntry {
-    attribute: String,
-    id: String,
-    amount: f64,
-    operation: String,
-    slot: String,
-}
-
-fn extract_attribute_modifiers(have: &Tag) -> Vec<AttributeEntry> {
-    let list = match have {
-        Tag::Compound(c) => c.get(&"modifiers".into()).and_then(list_slice),
-        _ => list_slice(have),
-    };
-    list.unwrap_or(&[])
-        .iter()
-        .filter_map(|entry| {
-            let Tag::Compound(ec) = entry else {
-                return None;
-            };
-            let attribute = canonical_id(&ec.get(&"type".into()).and_then(tag_str)?);
-            let id = canonical_id(&ec.get(&"id".into()).and_then(tag_str)?);
-            let amount = double_of(ec.get(&"amount".into())?)?;
-            let operation = ec.get(&"operation".into()).and_then(tag_str)?;
-            let slot = ec
-                .get(&"slot".into())
-                .and_then(tag_str)
-                .unwrap_or_else(|| "any".to_owned());
-            Some(AttributeEntry {
-                attribute,
-                id,
-                amount,
-                operation,
-                slot,
-            })
-        })
-        .collect()
-}
-
-fn matches_attribute_entry_predicate(
-    env: &PredicateEnv<'_>,
-    pred: &Tag,
-    entry: &AttributeEntry,
-) -> bool {
-    let Tag::Compound(c) = pred else {
-        return false;
-    };
-    if let Some(attr) = c.get(&"attribute".into())
-        && !holder_set_matches(env, "minecraft:attribute", attr, &entry.attribute)
-    {
-        return false;
-    }
-    if let Some(id) = c.get(&"id".into())
-        && tag_str(id).map(|s| canonical_id(&s)).as_deref() != Some(entry.id.as_str())
-    {
-        return false;
-    }
-    if let Some(amount) = c.get(&"amount".into())
-        && !matches_double_bounds(entry.amount, amount)
-    {
-        return false;
-    }
-    if let Some(op) = c.get(&"operation".into())
-        && tag_str(op).as_deref() != Some(entry.operation.as_str())
-    {
-        return false;
-    }
-    if let Some(slot) = c.get(&"slot".into())
-        && tag_str(slot).as_deref() != Some(entry.slot.as_str())
-    {
-        return false;
-    }
-    true
 }
 
 // ---- Exact component equality (`=`, vanilla Objects.equals on decoded values) ----

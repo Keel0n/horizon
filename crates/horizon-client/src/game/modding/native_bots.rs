@@ -17,6 +17,9 @@ use mod_api::{PlayerInput, SimulatedMove};
 use std::io;
 use std::ops::ControlFlow;
 
+#[path = "native_bots/no_collision.rs"]
+mod no_collision;
+
 /// The most block cells `native_collision_boxes` looks at: a box of about 100 blocks a side.
 const COLLISION_CELLS: usize = 1_000_000;
 
@@ -105,16 +108,18 @@ impl Game<'_> {
         player: mod_api::PlayerRef,
         input: PlayerInput,
     ) -> Option<SimulatedMove> {
-        let body = self.native_bot_tick(player, input)?;
+        let body = self.native_bot_tick(player, input, false)?;
         Some(simulated_move(&body))
     }
 
     /// One tick of `input` on `player`'s body, from where it stands, as the client's own
-    /// movement code plays it. Nothing is written: the body comes back for the caller.
+    /// movement code plays it. `held_up` (`PlayerRef::hold_up`): it doesn't fall in this tick, nor
+    /// is a landing one. Nothing is written: the body comes back for the caller.
     fn native_bot_tick(
         &mut self,
         player: mod_api::PlayerRef,
         input: PlayerInput,
+        held_up: bool,
     ) -> Option<PlayerMotion> {
         if !self.native_authoritative() || !(input.yaw.is_finite() && input.pitch.is_finite()) {
             return None;
@@ -132,10 +137,21 @@ impl Game<'_> {
         if let Some([x, y, z]) = input.velocity {
             body.velocity = Vec3::new(x, y, z);
         }
-        // Game.sync_player_body's part that depends on the blocks, as the replay does.
-        body.nudge = crate::game::closest_space_nudge(&body, &self.world, self.mob_suffocation());
+        if held_up {
+            // Further below zero than one tick can fall: a landing in it has fallen nothing.
+            body.fall_distance = -1.0E6;
+        }
+        // The client and guest replay also use these boxes for both wall escape and travel.
+        let mut mod_boxes = Vec::new();
+        self.add_player_mod_boxes(&mut mod_boxes, player.entity().id(), None);
+        body.nudge = crate::game::closest_space_nudge(
+            &body,
+            &self.world,
+            self.mob_suffocation(),
+            &mod_boxes,
+        );
         MotionWorld {
-            entities: &[],
+            entities: &mod_boxes,
             player: &mut body,
             scene: &mut self.world,
             assets: &self.pack.assets,
@@ -149,6 +165,9 @@ impl Game<'_> {
         }
         .replayed_tick(keys, sprints(&input))
         .ok()?;
+        if held_up {
+            body.fall_distance = 0.0;
+        }
         Some(body)
     }
 
@@ -165,7 +184,9 @@ impl Game<'_> {
             return None;
         }
         let index = self.fake_guest_index(player)?;
-        let body = self.native_bot_tick(player, input)?;
+        let hub = &self.lan.as_ref()?.hub;
+        let held_up = hub.held_up(&hub.guests[index]);
+        let body = self.native_bot_tick(player, input, held_up)?;
         let result = simulated_move(&body);
         // The tick's own state, as the guest record keeps it for the next call and for the
         // server's tick: a shift input, a double jump's flight, and a glide that started or
@@ -304,19 +325,7 @@ impl Game<'_> {
         mut visit: impl FnMut(&[Aabb]) -> ControlFlow<()>,
     ) -> Option<()> {
         let bounds = aabb_of(aabb)?;
-        let (world, refuse_missing) = if self.is_logical_server() {
-            (self.level_in_place(level).then_some(&self.world)?, false)
-        } else {
-            (self.client_view_world(level)?, true)
-        };
-        let mut scene = ScanColumns {
-            scene: SceneCollisions {
-                world,
-                binding: self.collision,
-                subject: None,
-            },
-            refuse_missing,
-        };
+        let mut scene = self.collision_columns(level)?;
         let Ok(scan) = BlockCollisionScan::new(
             &mut scene,
             CollisionContext::empty(false),
@@ -338,11 +347,34 @@ impl Game<'_> {
     }
 }
 
+impl<'r> Game<'r> {
+    /// All three collision reads walk the level in place on a server or the client's own
+    /// or viewed world. A missing column is empty on a server and unknown on a client.
+    fn collision_columns(&self, level: mod_api::LevelRef) -> Option<ScanColumns<'_, 'r>> {
+        let (world, refuse_missing) = if self.is_logical_server() {
+            (self.level_in_place(level).then_some(&self.world)?, false)
+        } else {
+            (self.client_view_world(level)?, true)
+        };
+        Some(ScanColumns {
+            scene: SceneCollisions {
+                world,
+                binding: self.collision,
+                subject: None,
+            },
+            refuse_missing,
+            ignored: [None; 2],
+        })
+    }
+}
+
 /// The world a collision scan walks: a client's columns refuse the walk where one is missing,
 /// since the client cannot know what the server holds there.
 struct ScanColumns<'w, 'r> {
     scene: SceneCollisions<'w, 'r>,
     refuse_missing: bool,
+    /// The rail support and uphill neighbour ignored by an experimental minecart.
+    ignored: [Option<BlockPos>; 2],
 }
 
 impl<'w> BlockCollisionWorld for ScanColumns<'w, '_> {
@@ -357,7 +389,9 @@ impl<'w> BlockCollisionWorld for ScanColumns<'w, '_> {
         }
     }
     fn collision_block(&mut self, chunk: Self::Chunk, p: BlockPos) -> io::Result<CollisionBlock> {
-        self.scene.collision_block(chunk, p)
+        let mut block = self.scene.collision_block(chunk, p)?;
+        block.empty_shape |= self.ignored.contains(&Some(p));
+        Ok(block)
     }
     fn is_suffocating(
         &mut self,
@@ -631,6 +665,53 @@ mod tests {
                 game.player_apply_move(player, turned).is_none(),
                 "a real player's client owns its movement"
             );
+            // It falls, unless a mod holds it up (`PlayerRef::hold_up`).
+            edit_guest(game, conn, |guest| {
+                guest.abilities.flying = false;
+                guest.position = [8.5, 100.0, 8.5];
+            });
+            let chunk = horizon_client::chunk::Chunk::empty(0, 0);
+            game.streaming.insert_remote(&mut game.world, chunk);
+            let mut fallen = |held: bool| {
+                if held {
+                    assert!(game.player_hold_up(fake));
+                }
+                for _ in 0..2 {
+                    game.player_apply_move(fake, input(0.0, 0.0)).unwrap();
+                }
+                let guest = game.lan.as_ref().unwrap().hub.guest(conn).unwrap();
+                guest.motion.as_ref().unwrap().fall_distance
+            };
+            let fell = fallen(false);
+            assert!(fell > 0.0, "{fell}");
+            assert_eq!(fallen(true), 0.0);
+            // Nor does a landing hurt it, even one that falls the whole way in its one tick.
+            let stone = game.pack.assets.registry.default_state("minecraft:stone");
+            game.world.set(8, 63, 8, stone.unwrap()).unwrap();
+            let mut lands = |held: bool| {
+                game.lan.as_mut().unwrap().hub.ticks += 40;
+                edit_guest(game, conn, |guest| {
+                    guest.game_mode = 0;
+                    guest.position = [8.5, 80.0, 8.5];
+                    guest.on_ground = false;
+                    guest.motion.as_mut().unwrap().fall_distance = 0.0;
+                });
+                if held {
+                    assert!(game.player_hold_up(fake));
+                }
+                let health = |game: &Game<'_>| {
+                    let guest = game.lan.as_ref().unwrap().hub.guest(conn).unwrap();
+                    guest.motion.as_ref().unwrap().health.health()
+                };
+                let before = health(game);
+                let mut dive = input(0.0, 0.0);
+                dive.velocity = Some([0.0, -20.0, 0.0]);
+                assert!(game.player_apply_move(fake, dive).unwrap().on_ground);
+                before - health(game)
+            };
+            assert_eq!(lands(true), 0.0);
+            let hurt = lands(false);
+            assert!(hurt > 0.0, "{hurt}");
             assert!(game.player_remove_fake(fake));
             assert!(game.player_apply_move(fake, turned).is_none());
             assert!(game.player_simulate_move(fake, turned).is_none());

@@ -248,12 +248,7 @@ impl Game<'_> {
     fn release_removed_village_pois(&mut self) {
         use horizon_client::mobs::villager_brain::{poi_of_state, release_removed_pois};
         use horizon_world::registry::BlockStateId;
-        if self
-            .world
-            .path_writes
-            .get_or_insert_with(Vec::new)
-            .is_empty()
-        {
+        if self.world.path_writes.get_or_insert_default().is_empty() {
             return;
         }
         let removed = {
@@ -554,6 +549,7 @@ impl Game<'_> {
             e.has_raid = self.raid_at_mob(m);
         }
         e.custom_data = Some(self.mob_custom_data(m));
+        e.scores = self.known_scores(crate::game::commands::Target::Mob(m.id));
         e
     }
     /// `Entity.get(CUSTOM_DATA)`: the `data` compound of the saved entity
@@ -1045,7 +1041,7 @@ impl Game<'_> {
             // matches the ominous banner instance (a plain white banner a
             // raider was given does not block the pursuit).
             let wears_banner = raider::wears_ominous_banner(m);
-            let s = m.extra.raider.get_or_insert_with(Box::default);
+            let s = m.extra.raider.get_or_insert_default();
             s.rider = has_rider;
             s.in_village = in_village;
             // `Vindicator.customServerAiStep` and `Raider.hasRaid` read
@@ -1390,7 +1386,10 @@ impl Game<'_> {
     }
     /// `BehaviorUtils.throwItem`: a hero's gift tossed toward the player.
     pub(super) fn throw_gift(&mut self, table: &str, from: [f64; 3], to: [f64; 3]) {
-        let drops = world_items!(self).loot_table(table, false, None, &mut self.world.random);
+        let place = self.loot_place_at(from, None);
+        let drops = horizon_world::loot::with_native_loot_place(place, || {
+            world_items!(self).loot_table(table, false, None, &mut self.world.random)
+        });
         let d = Vec3::new(to[0] - from[0], to[1] - from[1], to[2] - from[2]).normalize();
         for stack in drops {
             self.spawn_item(stack, from, [d.x * 0.3, d.y * 0.3, d.z * 0.3], 10);

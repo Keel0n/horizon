@@ -15,7 +15,7 @@ pub enum RegistrationKeyKind {
     EntityType,
     GameEvent,
     Particle,
-    GameRule,
+    GameRule(horizon_mod_runtime::registry_keys::GameRuleKind),
 }
 
 // no wire: process-local callbacks and an API-owned activity counter.
@@ -37,9 +37,12 @@ pub struct RegistrationAccess {
 #[cfg(any(not(target_arch = "wasm32"), test))]
 pub(crate) fn registration_membership(kind: RegistrationKeyKind, slot: u32) -> Option<bool> {
     #[cfg(test)]
-    if let Some(result) =
-        with_registering_keys(|keys| keys.map(|keys| names(keys, kind).id(slot).is_some()))
-    {
+    if let Some(result) = with_registering_keys(|keys| {
+        keys.map(|keys| match kind {
+            RegistrationKeyKind::GameRule(rule_kind) => keys.is_game_rule(slot, rule_kind),
+            _ => names(keys, kind).id(slot).is_some(),
+        })
+    }) {
         return Some(result);
     }
     let access = &crate::dispatch_scope::backend()?.registration;
@@ -146,7 +149,7 @@ fn names(
         RegistrationKeyKind::EntityType => &keys.entity_types,
         RegistrationKeyKind::GameEvent => &keys.game_events,
         RegistrationKeyKind::Particle => &keys.particles,
-        RegistrationKeyKind::GameRule => &keys.game_rules,
+        RegistrationKeyKind::GameRule(_) => &keys.game_rules,
     }
 }
 

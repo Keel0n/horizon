@@ -73,6 +73,51 @@ class RunTests(unittest.TestCase):
         self.assertEqual(ni.run(api, True, NOW), [])
         self.assertEqual(api.calls, [])
 
+    def test_apply_refreshes_label_and_comments_before_mutation(self):
+        # The API's first read was a valid snapshot. A reviewer or reporter can change the issue
+        # between requests, while the needs-info label is still present.
+        recent = "2026-11-20T11:59:00Z"
+        old_answer = comment("2026-11-15T09:00:00Z")
+        new_answer = comment("2026-11-20T11:59:01Z")
+
+        class ChangingApi(FakeApi):
+            def __init__(self, before, after):
+                super().__init__({1: before})
+                self.after = after
+                self.first = True
+
+            def comments_since(self, n, since):
+                snapshot = super().comments_since(n, since)
+                if self.first:
+                    self.first = False
+                    self.issues[n] = self.after
+                return snapshot
+
+        cases = (
+            ("relabel before close", (LABELLED, []), (recent, []), [], []),
+            ("human answer before close", (LABELLED, []), (LABELLED, [new_answer]),
+             ["#1 unlabel"], [("unlabel", 1)]),
+            ("relabel before unlabel", (LABELLED, [old_answer]), (recent, [old_answer]), [], []),
+            ("bot comment before close", (LABELLED, []), (LABELLED, [comment(new_answer["at"], bot=True)]),
+             ["#1 close"], [("close", 1)]),
+        )
+        for name, before, after, expected, calls in cases:
+            with self.subTest(name=name):
+                api = ChangingApi(before, after)
+                self.assertEqual(ni.run(api, True, NOW), expected)
+                self.assertEqual(api.calls, calls)
+
+    def test_the_label_is_found_on_a_later_page(self):
+        pages = [[f"label-{i}" for i in range(100)], ["needs-info"]]
+
+        def gh(*args):
+            return "\n".join(name for page in (pages if "--paginate" in args else pages[:1]) for name in page)
+
+        with mock.patch.object(ni, "gh", side_effect=gh):
+            self.assertTrue(ni.Api("o/r").has_label(5))
+            pages[1] = ["bug"]
+            self.assertFalse(ni.Api("o/r").has_label(5))
+
     def test_close_closes_before_it_comments(self):
         calls = []
         with mock.patch.object(ni, "gh", side_effect=lambda *a: calls.append(a[:2]) or ""):

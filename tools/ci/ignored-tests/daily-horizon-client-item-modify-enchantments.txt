@@ -1,0 +1,1 @@
+horizon-client game::commands::items::set_enchantments_tests::set_enchantments_through_item_modify_uses_the_signed_level_and_transmutes_books lib daily resources

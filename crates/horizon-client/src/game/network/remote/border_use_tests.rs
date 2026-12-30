@@ -11,7 +11,7 @@ use horizon_protocol::packets::play::{self, Clientbound as C, Serverbound as S};
 use std::sync::Arc;
 
 /// What the window sent since the last call, as play packets.
-fn sent(reader: &mut ConnReader) -> Vec<S> {
+pub(super) fn sent(reader: &mut ConnReader) -> Vec<S> {
     reader
         .set_read_timeout(Some(std::time::Duration::from_millis(200)))
         .unwrap();
@@ -34,7 +34,7 @@ fn uses(packets: &[S]) -> [usize; 3] {
 
 /// A survival window logged in to the overworld, standing at (0.5, 64, 0.5) facing south,
 /// stone in its main hand and a torch in its off hand.
-fn scene(game: &mut crate::game::Game<'_>) -> (ConnReader, ConnWriter) {
+pub(super) fn scene(game: &mut crate::game::Game<'_>) -> (ConnReader, ConnWriter) {
     let (mut reader, writer) = connect_menu_test(game);
     game.handle_packet(C::Login(play::Login {
         player_id: 7,
@@ -111,6 +111,37 @@ fn a_block_beyond_the_border_is_not_used() {
             assert_eq!(game.world.block(0, 65, 2) != air, inside, "inside={inside}");
             assert_eq!(game.swings_started - swings, u32::from(inside));
             assert_eq!(game.offhand.as_ref().unwrap().count, 4);
+        }
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_block_placed_during_a_swing_drops_the_hand() {
+    with_client_game(|game| {
+        let (_reader, _server) = scene(game);
+        let stone = game
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:stone")
+            .unwrap();
+        game.world.set(0, 64, 2, stone).unwrap();
+        hold(game);
+        for y in [65, 66] {
+            // A swing on its first tick may restart; one tick later it may not.
+            game.tick_hand();
+            game.heights.main = 1.0;
+            game.forced_hit = Some(crate::game::Hit {
+                pos: [0, y - 1, 2],
+                face: [0, 1, 0],
+                point: [0.5, f64::from(y), 2.5],
+                inside: false,
+            });
+            game.tick_hit.set(None);
+            game.remote_use(mod_api::InteractionAttempt::Press);
+            assert_eq!(game.world.block(0, y, 2), stone);
+            assert_eq!(game.heights.main, 0.0);
         }
     });
 }

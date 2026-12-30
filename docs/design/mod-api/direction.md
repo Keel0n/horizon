@@ -27,8 +27,8 @@ editing match arms.
 Once an SDK is published, its functions, hooks and types keep their shape. Something new gets a name of its own:
 
 - **A function or hook** keeps its arguments and its answer. One that needs more is a second one beside it.
-  `neighbor_changed_v2` and `use_animation_v2` replace the hooks they are named after: one part of a mod that has both
-  forms, to support older games too, is asked at the newer one only. The other pairs do what their docs say: both run,
+  `neighbor_changed_v2`, `use_animation_v2` and `critical_hit_v2` replace the hooks they are named after: a mod or
+  part with both forms is asked at the newer one only. The other pairs do what their docs say: both run,
   or, as with `can_eat`, the older one is asked when no `can_eat_v2` answers.
 - **A closure or trait method the mod writes** keeps its arguments, as the mod's source names them.
 - **A struct mods write as a literal** gets no new field, not even one with a default: a literal that lists every field
@@ -47,6 +47,8 @@ These keep the next published mistakes away. The surface gate (`tools/ci/surface
 a pull request adds. It goes by names, so it can miss one; an exception needs a reason under `[allowed_new]` in
 `tools/ci/surface.toml`.
 
+- **Anything new** does what a mod can't already do another way without problems. No mod has to need it yet, but the
+  pull request gives an example of what one could use it for.
 - **A new struct** is `#[non_exhaustive]` with a constructor ([struct kinds](struct-kinds.md)).
 - **A new hook** carries `EntityRef`, `LivingRef` or `PlayerRef`, never a raw entity id or UUID.
 - **A new call** refuses with an error type of its own, never with a `String`.
@@ -65,7 +67,7 @@ side does not compile:
   `&dyn ClientHost`.
 
 A method with a natural receiver belongs to a handle, not to the host: `EntityRef`, `LivingRef`, `PlayerRef`,
-`LevelRef`, `BlockEntityRef` and the other handles carry the per-object methods. A block entity's lock is the vanilla item-predicate compound: `lock` reads it and `set_lock` sets or clears it through the transaction journal. `replace_data` replaces saved data while retaining the entity's identity and position; it does not change its type. Changing type requires the owning block's lifecycle path, as described in [transactional block-entity removal](block-entity-removal.md). Reads take `&dyn Host`; writes
+`LevelRef`, `BlockEntityRef` and the other handles carry the per-object methods. A block entity's lock is the vanilla item-predicate compound: `lock` reads it and `set_lock` sets or clears it through the transaction journal. `replace_data` replaces saved data while retaining the entity's identity and position; it does not change its type. Changing type requires the owning block's lifecycle path. Reads take `&dyn Host`; writes
 take `&mut dyn ServerHost`. Once a handle method exists, the id-based helper it covers is removed, so there is
 one way to do each thing. Attachments live on handles too. Commands, players, messages and scheduling are small
 services reached from the host, not methods on it.
@@ -111,6 +113,10 @@ and [Parts](../../modding/src/concepts/parts.md).
 | Block entity types, default entity attributes and entity spawn placements | `declare_block_entity_type`, `declare_entity_attributes`, `modify_entity_attributes`, `declare_spawn_placement` | Startup declarations on the sides that load the mod | When the registered types, defaults and spawn rules are resolved against the content tables. |
 | Biome modifiers | `declare_biome_modifier` | Startup declarations on the sides that load the mod | When the world's biome tables build, with the data-file biome modifiers. Not applied by the game yet. |
 | Biome regions | `declare_biome_region` | Startup declarations on the sides that load the mod | Sorted by mod id, then region id. A new world records them; from then on its saved layout, not the mods, decides the Overworld's and Nether's regions ([the design](mod-biome-regions.md)). |
+| [Mod hooks](../../modding/src/concepts/mod-hooks.md) | `declare_hook`, `listen` on a `ModHook` | During registration | When a mod posts the event on its declared side. |
+| Server-side mod code registries | `declare_registry`, `register`, `read_registry` on the registrar | At startup in server or both-side mods | When registration seals, each native or wasm reader decodes the complete registry. [Read it on the server](../../modding/src/concepts/registry-keys.md#server-side-code-registries). |
+| [Library-defined Part kinds](../../modding/src/concepts/parts.md#library-defined-part-kinds) | `declare_part_kind`, `attach_part` | During registration | At world open and reload the game resolves holders. The library visits the enabled implementations on the server. |
+| [Server services](../../modding/src/concepts/services.md) | `declare_service`, `provide_service`, `ServiceKey::required` | During registration | The server creates a service on first lookup and releases it after `server_stopped`. |
 | New attribute types | `declare_attribute` | Startup declarations on the sides that load the mod | When the attribute catalog grows, before entity attribute rows resolve. The mod attributes append after the vanilla ones, sorted by mod id then attribute id — the network id order on every side running the same mods. |
 | Game rules and categories | `game_rule_bool`, `game_rule_category` | Startup, before the game validates and installs the rule schema | When the game uses the installed schema to load rule values and build the rule UI. |
 | Dimension, chunk generation, biome source and density function code, structure types, ticket controllers | `register_dimension`, `register_chunk_generator`, `register_biome_source`, `register_density_function_type`, `register_structure_type`, `register_ticket_controller` | Startup declarations, consumed by world setup and generation | When the world resolves its dimension, structure or ticket registrations; a density function type when density JSON naming it loads. |

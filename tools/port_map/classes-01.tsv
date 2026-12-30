@@ -44,7 +44,7 @@ Pillager.applyRaidBuffs	port	crates/horizon-client/src/game/mobs/mob_gear.rs::Ga
 Pillager.createAttributes	skip:data		attributes come from entity-types.json
 Pillager.finalizeSpawn	inline	crates/horizon-client/src/mobs/finalize.rs::Ctx::mob	crossbow in the main hand via populate; the enchant roll is in Ctx::enchant
 Pillager.getArmPose	port	crates/horizon-client/src/mobs/illager.rs::arm_pose
-Pillager.getSlot	skip:other		Horizon's /item addresses named slots (weapon.mainhand, armor.head, ...); a mob has no numeric slot ids, so the pillager's 300+ inventory slots have no target
+Pillager.getSlot	port	crates/horizon-client/src/game/administration/commands/items.rs::Game::slots_named	mob.inventory.N is id 300 + N, below the five slots villager::inventory_size gives it
 Pillager.pickUpItem	inline	crates/horizon-client/src/game/mobs/raids/mod.rs::Game::sync_raiders	an ominous banner beside a raider in a live raid with no leader becomes its head slot and the wave's leader (banner scan at 779-789, pickup at 894-906); gap: minor: a plain banner falls through to Mob.pickUpItem's gear swap, which Horizon does not do
 Pillager.registerGoals	port	crates/horizon-client/src/mobs/illager.rs::register_pillager
 Pillager.wantsItem	skip:other		dead code: only a white banner passes, and Pillager.pickUpItem sends every BannerItem to Raider.pickUpItem before consulting it; the ominous banner pickup is in game/mobs/raids/mod.rs
@@ -70,7 +70,7 @@ StopAdmiringIfItemTooFarAway.create	inline	crates/horizon-client/src/mobs/piglin
 StopAdmiringIfTiredOfTryingToReachItem.create	inline	crates/horizon-client/src/mobs/piglin.rs::Memories::admire_seen	the 200 tick TIME_TRYING_TO_REACH_ADMIRE_ITEM countdown that ends the admire, then DISABLE_WALK_TO_ADMIRE_ITEM for 200
 Parched.getArrow	inline	crates/horizon-client/src/mobs/undead.rs::perform_ranged_attack	Parched arrows carry weakness for 600 ticks
 Parched.canBeAffected	port	crates/horizon-client/src/mobs.rs::Mob::can_be_affected	weakness only, so weakness arrows a parched fires still land on others
-Stray.checkStraySpawnRules	port	crates/horizon-client/src/mobs/spawn_rules.rs::check_spawn_rules	S::Stray arm: powder snow skipped, sky must be visible
+Stray.checkStraySpawnRules	port	crates/horizon-client/src/mobs/spawn_rules.rs::check_spawn_rules	S::Stray | S::Frostbite arm (Monster.checkColdVariantSpawnRules): no sky test in #spawns_cold_variants_underground; otherwise powder snow skipped, sky must be visible
 Stray.getArrow	inline	crates/horizon-client/src/mobs/undead.rs::perform_ranged_attack	Stray arrows carry slowness for 600 ticks
 CaveSpider.getVehicleAttachmentPoint	port	crates/horizon-client/src/mobs/riders.rs::vehicle_attachment	0.21875 of the scale when the vehicle's box is no wider than the spider's; the wider case falls to the type default
 VillagerDataHolder.finalizeVillagerType	inline	crates/horizon-client/src/mobs/finalize.rs::Ctx::villager_type
@@ -82,7 +82,7 @@ SpectralArrow.doPostHurtEffects	port	crates/horizon-client/src/game/items/potion
 SpectralArrow.addAdditionalSaveData	port	crates/horizon-client/src/entity_nbt.rs::arrow_to_nbt	Saved integer Duration from modeled spectral state, including constructor default 200; no hit-effect duration claim
 SpectralArrow.readAdditionalSaveData	port	crates/horizon-client/src/entity_nbt.rs::arrow_from_nbt	Adopts signed integer Duration with default 200 into spectral saved state; no setter or hit-effect change
 SpectralArrow.tick	port	crates/horizon-client/src/game/network/remote_projectiles.rs::Game::arrow_effect_particles	client tick: an effect sparkle at the arrow's position while it is not stuck; the tipped arrow's colour swirls share the fn
-Fireball.getSlot	missing		minor: entity slot access (`/loot insert` on an entity) is not modelled, so nothing here can set the slot the fireball's item sits in
+Fireball.getSlot	port	crates/horizon-client/src/game/administration/commands/items.rs::Game::slots_named	slot 0 is the item it is drawn as; Projectile::slot_item reads it and set_slot_item sets it
 Fireball.readAdditionalSaveData	port	crates/horizon-client/src/entity_nbt.rs::fireball_from_nbt	the `Item` it is drawn as goes through `setItem`, which refuses an empty stack and keeps a single one
 Fireball.setItem	port	crates/horizon-client/src/projectiles.rs::Projectile::set_item	an empty stack puts the default fire charge back, anything else is kept as one (`copyWithCount(1)`); a kind that is no `Fireball` has no item
 Fireball.shouldRenderAtSqrDistance	skip:ui		render distance rule for the first two ticks; Horizon draws the projectile as its own pass
@@ -107,9 +107,9 @@ SpawnConditions.bootstrap	skip:data		registry bootstrap of spawn condition codec
 SpawnContext.create	inline	crates/horizon-client/src/mobs/finalize.rs::VariantRegistry::select	the level and position passed to select; no separate context object
 variant/StructureCheck.test	inline	crates/horizon-client/src/mobs/finalize.rs::VariantRegistry::select	Condition::Structure arm: structures with a piece at the position
 AbstractMinecartContainer.applyNaturalSlowdown	inline	crates/horizon-client/src/game/entities/minecarts.rs::Game::natural_slowdown	gap: minor: plain cart friction 0.96; the container's 0.98 plus 0.001 per empty redstone level is missing
-AbstractMinecartContainer.createMenu	inline	crates/horizon-client/src/game/entities/minecarts.rs::Game::interact_cart	gap: minor: opens the chest for anyone; no refusal of a loot-table cart for spectators
+AbstractMinecartContainer.createMenu	port	crates/horizon-client/src/game/network/lan_actions/menus.rs::Game::create_vehicle_menu	refuse spectators while loot is pending; otherwise unpack for the opener before sharing chest or hopper slots
 AbstractMinecartContainer.remove	port	crates/horizon-client/src/game/entities/minecarts.rs::Game::drop_vehicle_contents	Containers.dropContents on every destroying removal, whatever entity_drops says: the damage path's kill or a creative player's discard, and /kill after the open menu writes its slots back; a loot table still held drops the roll made on load
-MinecartChest.interact	inline	crates/horizon-client/src/game/entities/minecarts.rs::Game::interact_cart	chest arm: opens the cart's items and plays the chest sound
+MinecartChest.interact	inline	crates/horizon-client/src/game/entities/minecarts.rs::Game::interact_cart	the chest arm requests vehicle admission; create_vehicle_menu posts container_open and angers nearby piglins after a non-spectator opens the chest
 MinecartCommandBlock.activateMinecart	inline	crates/horizon-client/src/game/entities/minecarts.rs::Game::activate_cart	gap: minor: no command ever runs; the cart holds no command since its editor is missing
 MinecartCommandBlock.defineSynchedData	port	crates/horizon-gameplay/src/minecarts.rs::Minecart::new	the cart's `synced_command` and `synced_output` start empty on the cart itself, as `DATA_ID_COMMAND_NAME` and `DATA_ID_LAST_OUTPUT` do
 MinecartCommandBlock.interact	port	crates/horizon-client/src/game/network/remote/interaction_prediction.rs::Game::remote_use_entity	the client opens the command editor of the cart it right-clicked
@@ -227,6 +227,7 @@ KnowledgeBookItem.use	port	crates/horizon-client/src/game/interface/advancements
 LingeringPotionItem.createPotion	port	crates/horizon-client/src/game/items/potions.rs::thrown_kind	lingering entity type
 LingeringPotionItem.use	inline	crates/horizon-client/src/game/items/potions.rs::Game::use_potion_item	lingering potion throw
 NameTagItem.interactLivingEntity	port	crates/horizon-client/src/game/interface/names.rs::Game::name_mob	a tag with a custom name names the mob under the crosshair, makes it persistent and is used up, in creative too
-PlaceOnWaterBlockItem.use	inline	crates/horizon-client/src/game/blocks/block_items.rs::Game::apply_placed_item	placed by generic block placement; the water rule is not checked here
+PlaceOnFluidBlockItem.use	inline	crates/horizon-client/src/game/items/use_hand.rs::Game::use_hand	use casts a SOURCE_ONLY ray and places above its hit through BlockItem.useOn
+PlaceOnFluidBlockItem.useOn	inline	crates/horizon-client/src/game/items/use_hand.rs::Game::use_hand	the targeted block gets its turn and the item passes until use
 Pillager.addAdditionalSaveData	port	crates/horizon-client/src/entity_nbt.rs::mob_to_nbt	modeled occupied Inventory list, including empty; inherited Raider fields separate
 Pillager.readAdditionalSaveData	port	crates/horizon-client/src/entity_nbt/mob_load.rs::mob_from_nbt	InventoryCarrier read adopts the saved Inventory into the five-slot model for a pillager; gap: aggregation and existing pickup-flag load remain separate

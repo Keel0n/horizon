@@ -115,7 +115,8 @@ pub fn main() -> Result<()> {
             let mut player = TabPlayer::new(uuid, name);
             player.game_mode = p["gameMode"].as_i64().unwrap_or(0) as i32;
             player.latency = p["latency"].as_i64().unwrap_or(0) as i32;
-            player.display_name = (!p["displayName"].is_null()).then(|| p["displayName"].clone());
+            player.display_name =
+                (!p["displayName"].is_null()).then(|| p["displayName"].clone().into());
             player.list_order = p["listOrder"].as_i64().unwrap_or(0) as i32;
             player.show_hat = p["showHat"].as_bool().unwrap_or(true);
             if let Some(t) = p.get("textures").filter(|t| !t.is_null()) {
@@ -165,6 +166,7 @@ pub fn main() -> Result<()> {
             if visible {
                 let up = |id: u128| upside.contains(&id);
                 let inputs = TabInputs {
+                    replaced: None,
                     players: &players,
                     board: &board,
                     objective: objective_name.as_deref().and_then(|n| board.objective(n)),
@@ -175,21 +177,21 @@ pub fn main() -> Result<()> {
                     upside_down: &up,
                     mark: &|_| None,
                 };
-                for d in list.layout(&inputs, font) {
+                for d in &*list.layout(&inputs, font) {
                     draws.push(match d {
                         GuiDraw::Fill { x0, y0, x1, y1, color } => {
-                            json!({"type": "fill", "x0": x0, "y0": y0, "x1": x1, "y1": y1, "color": color as i32})
+                            json!({"type": "fill", "x0": x0, "y0": y0, "x1": x1, "y1": y1, "color": *color as i32})
                         }
                         GuiDraw::Sprite { sprite, x, y, w, h, .. } => {
                             json!({"type": "sprite", "sprite": sprite, "x": x, "y": y, "w": w, "h": h})
                         }
                         GuiDraw::Text { text, x, y, color, shadow } => json!({
-                            "type": "text", "runs": runs(&text), "x": x, "y": y, "color": color as i32, "shadow": shadow
+                            "type": "text", "runs": runs(text), "x": x, "y": y, "color": *color as i32, "shadow": shadow
                         }),
                         GuiDraw::Blit { texture, x, y, w, h, uv, src, tex, color, .. } => {
-                            let a = [x as f64, y as f64, f64::from(uv[0]), f64::from(uv[1]), w as f64, h as f64,
+                            let a = [*x as f64, *y as f64, f64::from(uv[0]), f64::from(uv[1]), *w as f64, *h as f64,
                                 src[0] as f64, src[1] as f64, tex[0] as f64, tex[1] as f64];
-                            json!({"type": "blit", "texture": texture, "args": a, "color": color as i32})
+                            json!({"type": "blit", "texture": texture, "args": a, "color": *color as i32})
                         }
                         other => json!({"type": "unexpected", "draw": format!("{other:?}")}),
                     });

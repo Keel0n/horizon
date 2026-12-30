@@ -64,7 +64,9 @@ impl Game<'_> {
             },
             "minecraft:generic_9x1" => rows(1),
             "minecraft:generic_9x2" => rows(2),
-            "minecraft:generic_9x3" | "minecraft:shulker_box" => rows(3),
+            "minecraft:generic_9x3"
+            | "minecraft:shulker_box"
+            | horizon_client::containers::JUKEBOX_MENU => rows(3),
             "minecraft:generic_9x4" => rows(4),
             "minecraft:generic_9x5" => rows(5),
             "minecraft:generic_9x6" => rows(6),

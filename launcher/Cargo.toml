@@ -9,6 +9,7 @@ description = "Downloads, prepares and starts Horizon builds"
 
 [dependencies]
 horizon-addresses = { path = "../crates/horizon-addresses" }
+horizon-modrinth = { path = "../crates/horizon-modrinth" }
 # Reads the object members out of the mods' rlibs for the API route's C link (`native_mods/api_route.rs`).
 object = { version = "0.39", default-features = false, features = ["read_core", "archive", "elf", "pe", "std"] }
 # The catalog and mod-owned trait injections share their generation rules.
@@ -41,6 +42,7 @@ httpdate = "1"
 # The mod browser checks Modrinth's SHA-512 before a pack reaches the game folder (browser/download.rs).
 sha2 = "0.10"
 tempfile = "3"
+same-file = "1"
 # The secrets file is encrypted where no keychain answers (account.rs, FileStore).
 chacha20poly1305 = "0.10"
 pulldown-cmark = { version = "0.12", default-features = false }
@@ -94,7 +96,7 @@ cap-fs-ext = "3"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 # Microsoft account secrets in the OS keychain: the Secret Service on Linux through oo7 (the same
-# build gpui uses), Keychain and Credential Manager through keyring.
+# build gpui uses), and Windows Credential Manager through keyring.
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
 # The GPU's texture limit, which caps the pictures made for GPUI's atlas (`pictures::gpu_limit`): the
 # wgpu GPUI itself uses on Linux.
@@ -105,9 +107,6 @@ futures-lite = "2"
 # x11rb GPUI itself uses.
 x11rb = { version = "0.13", default-features = false, features = ["randr"] }
 [target.'cfg(target_os = "macos")'.dependencies]
-keyring = { version = "3", features = ["apple-native"] }
-# Decode Keychain OSStatus errors without matching localized error strings (account.rs).
-security-framework = "3"
 # Painting the window's title bar dark or light (titlebar::apply_appearance), and the system's
 # reduced motion (sky::moves): crates already in the lockfile through gpui and wgpu.
 objc2-app-kit = { version = "0.3", default-features = false, features = ["NSAccessibility", "NSAppearance", "NSView", "NSWindow", "NSWorkspace"] }
@@ -117,7 +116,7 @@ keyring = { version = "3", features = ["windows-native"] }
 # Java's heap slider reads the computer's memory; the uninstaller hides its running copy; an
 # abandoned launcher update is one whose process has gone; a pre-launch command runs in a job
 # (launch/hook.rs). Already in the lockfile.
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_DataExchange", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_Pipes", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
 # Shortcuts written by the shell itself (shortcut::write_windows_link): the hand-laid Shell Link has
 # no target ID list, so Explorer shows an empty target and starts nothing.
 # Move Data reads Task Scheduler for background servers (servers::scheduled_tasks).
@@ -144,6 +143,8 @@ gpui = { package = "gpui-fast", version = "0.1.13", features = ["test-support"] 
 # 0.1.49 build counts bits without POPCNT under MSVC, and `horizon-threads`' heap-owner
 # report uses the vendored `mi_thread_id` export.
 [patch.crates-io]
+# Use an opaque visual on uncomposited X11 until gpui-fast-linux supports it (#30272).
+gpui-fast-linux = { git = "https://github.com/horizon-rust/gpui-fast.git", rev = "7d6482e88564f1feffbe600a37873a09daa716d3" }
 libmimalloc-sys = { path = "../third_party/libmimalloc-sys" }
 
 [profile.release]

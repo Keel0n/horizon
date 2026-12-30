@@ -132,6 +132,76 @@ pub mod tests {
     }
 
     #[test]
+    pub(crate) fn game_rule_keys_validate_only_as_their_declared_kind() {
+        use super::Registrar;
+        use mod_vocab::__private::parts_installation::{
+            bool_game_rule_key, bool_game_rule_key_slot, int_game_rule_key, int_game_rule_key_slot,
+            validate_bool_game_rule_key, validate_int_game_rule_key,
+        };
+        struct Rule(std::sync::Arc<std::sync::Mutex<Option<(u32, u32)>>>);
+        #[mod_api::__subscriptions]
+        impl Hooks for Rule {
+            fn register(&self, r: &mut dyn Registrar, _: &RegistrationContext) {
+                r.game_rule_category("machines").unwrap();
+                let bool_key = r
+                    .game_rule_bool("active", "example:machines", true)
+                    .unwrap();
+                let int_key = r
+                    .game_rule_int("cap", "example:machines", 8, 0, 64)
+                    .unwrap();
+                let bool_slot = bool_game_rule_key_slot(bool_key);
+                let int_slot = int_game_rule_key_slot(int_key);
+                // During registration each slot validates only as its own kind.
+                assert!(validate_bool_game_rule_key(bool_slot).is_ok());
+                assert_eq!(
+                    validate_bool_game_rule_key(int_slot),
+                    Err("unknown bool rule slot")
+                );
+                assert!(validate_int_game_rule_key(int_slot).is_ok());
+                assert_eq!(
+                    validate_int_game_rule_key(bool_slot),
+                    Err("unknown int rule slot")
+                );
+                *self.0.lock().unwrap() = Some((bool_slot, int_slot));
+            }
+        }
+        let slots = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let mods = [ModEntry::new("example", Box::new(Rule(slots.clone())))];
+        super::install_parts(&mods, &crate::parts::tests::rule_schema(), |_| false).unwrap();
+        let (bool_slot, int_slot) = slots.lock().unwrap().unwrap();
+        // After install the same checks hold.
+        assert!(validate_bool_game_rule_key(bool_slot).is_ok());
+        assert_eq!(
+            validate_bool_game_rule_key(int_slot),
+            Err("unknown bool rule slot")
+        );
+        assert!(validate_int_game_rule_key(int_slot).is_ok());
+        assert_eq!(
+            validate_int_game_rule_key(bool_slot),
+            Err("unknown int rule slot")
+        );
+        assert!(super::game_rule_bool_slot(bool_game_rule_key(bool_slot)).is_some());
+        assert!(super::game_rule_bool_slot(bool_game_rule_key(int_slot)).is_none());
+        assert!(super::game_rule_int_slot(int_game_rule_key(int_slot)).is_some());
+        assert!(super::game_rule_int_slot(int_game_rule_key(bool_slot)).is_none());
+        // Narrowing a registry entry answers None for the int rule.
+        let entry = |path: &str| {
+            crate::RegistryEntry::new(
+                crate::Identifier::parse("minecraft:game_rule").unwrap(),
+                crate::Identifier::parse(path).unwrap(),
+            )
+        };
+        assert_eq!(
+            mod_vocab::__private::registry_entry_key_slot(&entry("example:active")),
+            Some(bool_slot)
+        );
+        assert_eq!(
+            mod_vocab::__private::registry_entry_key_slot(&entry("example:cap")),
+            None
+        );
+    }
+
+    #[test]
     pub(crate) fn int_rule_declarations_check_their_range_and_install_with_slots() {
         let mut refused = super::PartRegistrar::new("example");
         refused.game_rule_category("machines").unwrap();
@@ -236,8 +306,11 @@ impl GameRulesRegistrar for PartRegistrar {
             let slot = self
                 .registry_keys
                 .borrow_mut()
-                .game_rules
-                .request(self.mod_id, &id)
+                .request_game_rule(
+                    self.mod_id,
+                    &id,
+                    horizon_mod_runtime::registry_keys::GameRuleKind::Bool,
+                )
                 .map_err(|_| crate::GameRuleError::InvalidId)?;
             self.game_rules.push(
                 mod_vocab::__private::parts_installation::game_rule_declaration(
@@ -274,8 +347,11 @@ impl GameRulesRegistrar for PartRegistrar {
             let slot = self
                 .registry_keys
                 .borrow_mut()
-                .game_rules
-                .request(self.mod_id, &id)
+                .request_game_rule(
+                    self.mod_id,
+                    &id,
+                    horizon_mod_runtime::registry_keys::GameRuleKind::Int,
+                )
                 .map_err(|_| crate::GameRuleError::InvalidId)?;
             self.game_rules.push(
                 mod_vocab::__private::parts_installation::game_rule_declaration(

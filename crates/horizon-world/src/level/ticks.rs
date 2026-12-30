@@ -111,6 +111,11 @@ impl Ticks {
         self.blocks.shrink_to_fit();
         self.fluids.shrink_to_fit();
     }
+    /// Gives back room far above what the chunks here now call for.
+    pub fn trim(&mut self) {
+        self.blocks.trim();
+        self.fluids.trim();
+    }
     /// Wake parked deferred block and fluid ticks across all loaded chunks.
     pub fn wake_deferred(&mut self) {
         self.blocks.wake_deferred();

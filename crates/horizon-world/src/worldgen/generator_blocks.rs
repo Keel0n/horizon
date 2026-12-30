@@ -8,7 +8,7 @@ use crate::{
     block_support::BlockSupportRegistry,
     block_survival::{BlockSurvivalRegistry, SurvivalDefinitions, SurvivalRule},
     collision::CachedCollisionRegistry,
-    registry::{BlockRegistry, BlockStateId, BlockTableFile},
+    registry::{BlockRegistry, BlockTableFile, StateSet},
 };
 use serde_json::Value;
 use std::{
@@ -155,7 +155,7 @@ impl BlockBehavior {
         registry: &'static BlockRegistry,
         tags: &BTreeMap<String, Vec<String>>,
         fluid_tags: &BTreeMap<String, Vec<String>>,
-        asks_their_ground: BTreeSet<BlockStateId>,
+        asks_their_ground: StateSet,
     ) -> Result<Option<Self>, GeneratorError> {
         if !dir.join("block-properties.nbt").exists() {
             return Ok(None);
@@ -166,8 +166,11 @@ impl BlockBehavior {
         let (collisions, properties, support) = match snapshot::read(dir, registry) {
             Some(tables) => tables,
             None => {
+                let before = snapshot::stamps_before_load(dir);
                 let tables = read_tables(dir, registry)?;
-                snapshot::store(dir, registry, &tables);
+                if let Some(before) = before {
+                    snapshot::store(dir, registry, &tables, before);
+                }
                 tables
             }
         };

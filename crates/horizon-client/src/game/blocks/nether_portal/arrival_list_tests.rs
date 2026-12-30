@@ -92,6 +92,79 @@ fn file(game: &Game<'_>) -> std::path::PathBuf {
     game.world_root.join("data/horizon_portal_arrivals.dat")
 }
 
+/// A portal arrival joins the destination worker before its entity-pass cutoffs:
+/// the pearl flies during this tick, not one tick after it has landed.
+#[test]
+#[ignore = "daily"]
+fn an_arriving_pearl_moves_in_its_regions_first_tick() {
+    regions_tests::with_worker_region(Dim::Overworld, |region, _| {
+        light_the_exit(region);
+        // Out of the End, the shared spawn's column top is the arrival point.
+        // Leave air above the stone and keep the pearl clear of the players.
+        let stone = region
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:stone")
+            .unwrap();
+        region.world.set(4, 79, 4, stone).unwrap();
+        let plan = Plan::end_portal(Dim::End, region.dim, BlockPos::new(4, 80, 4), 0.25, 0.25);
+        let uuid = [7, 7, 7, 28316];
+        let (tag, _) = horizon_core::nbt::parse_snbt(
+            r#"{id:"minecraft:ender_pearl",Pos:[0d,80d,0d],Motion:[0.3d,0d,0d],NoGravity:1b,UUID:[I;7,7,7,28316]}"#,
+        )
+        .unwrap();
+        region.queue_arrival(plan, tag, None, Some(PROJECTILE_DELAY), false);
+        assert!(region.arrival_pending(uuid));
+        assert!(region.creatures.projectiles.is_empty());
+
+        // The real worker tick resolves, joins and ticks the arrival. Calling
+        // land_portal_arrivals directly would bypass the ordering under test.
+        region
+            .with_residency_tick(|w| w.tick_region_phases())
+            .unwrap();
+
+        assert!(!region.arrival_pending(uuid), "the queued pearl landed");
+        let mut pearls = region.creatures.projectiles.iter().filter(|p| {
+            p.kind == horizon_client::projectiles::ProjectileKind::EnderPearl
+                && region.persist.uuids.get(&p.id) == Some(&uuid)
+        });
+        let pearl = pearls.next().expect("the arriving pearl");
+        assert!(pearls.next().is_none(), "the pearl landed only once");
+        let advance = pearl.position.x - 4.5;
+        // The destination is x=4.5. One unobstructed tick at the captured
+        // speed 0.3 advances by about 0.3 after air drag; no tick gives 0.
+        assert!(
+            (0.25..0.35).contains(&advance),
+            "the pearl must move on its arrival tick: {:?}",
+            pearl.position
+        );
+    });
+}
+
+/// An armor stand in a portal leaves as its tick opens, before it falls on: on the regional tick too.
+#[test]
+#[ignore = "daily"]
+fn a_falling_stand_leaves_its_region_before_it_moves() {
+    regions_tests::with_worker_region(Dim::Overworld, |region, _| {
+        let registry = region.pack.assets.registry;
+        let portal = registry.default_state("minecraft:nether_portal").unwrap();
+        region.world.set(4, 80, 4, portal).unwrap();
+        let stand = horizon_client::entities::ArmorStand::new(1, Vec3::new(4.5, 80.5, 4.5), 0.0);
+        region.armor_stands.push(stand);
+        for left in [false, true] {
+            region
+                .with_residency_tick(|w| w.tick_region_phases())
+                .unwrap();
+            assert_eq!(region.armor_stands.is_empty(), left);
+        }
+        // The region has handed it to the server. It fell for one tick: gravity 0.08, then the air's drag of 0.98.
+        let sent = region.regions.tasks.arrivals.take(SERVER, None);
+        let fall = horizon_client::entity_nbt::motion(&sent[0].0[0].tag).y;
+        assert!((fall + 0.0784).abs() < 1e-6, "{fall}");
+    });
+}
+
 #[test]
 #[ignore = "daily"]
 fn an_arrival_a_region_waits_to_land_survives_a_crash_after_the_autosave() {
@@ -350,29 +423,35 @@ fn resident(server: &mut Game<'_>, region: Box<Game<'static>>, shared: Arc<SetSh
     server.regions.resident.insert(server.dim, set);
 }
 
-/// An autosave has begun, and the region comes home before it has written its part. Then the server dies.
+/// An autosave has begun, and the region comes home before it has written its part: it does so then, unless that
+/// fails. Then the server dies.
 #[test]
 #[ignore = "daily"]
 fn an_arrival_in_a_region_that_came_home_before_its_save_is_kept() {
-    with_region(|server, mut region, shared| {
-        let uuid = cow_leaves(server, 930, server.dim);
-        server.route_portal_arrivals(Some(&shared));
-        region.run_region_tasks();
-        light_the_exit(&mut region);
-        region.land_portal_arrivals();
-        assert_eq!(cows(&region, uuid), 1);
-        resident(server, region, shared);
-        server.save_game_with(false).unwrap();
-        server.land_residents();
-        assert_eq!(cows(server, uuid), 1);
-        assert_eq!(on_the_disk(server, uuid), 0);
-        server.finish_arrivals_save();
-        save(server);
-        assert_eq!(on_their_way(server, &[uuid]), [true]);
-        server.save_game().unwrap();
-        assert_eq!(on_the_disk(server, uuid), 1);
-        assert_eq!(on_their_way(server, &[uuid]), [false]);
-    });
+    for fails in [false, true] {
+        with_region(move |server, mut region, shared| {
+            let uuid = cow_leaves(server, 930, server.dim);
+            server.route_portal_arrivals(Some(&shared));
+            region.run_region_tasks();
+            light_the_exit(&mut region);
+            region.land_portal_arrivals();
+            assert_eq!(cows(&region, uuid), 1);
+            resident(server, region, shared);
+            server.save_game_with(false).unwrap();
+            // A save with an entity pass outstanding fails.
+            let pass = fails.then(horizon_client::join_seq::visibility::PassLease::enter);
+            server.land_residents();
+            drop(pass);
+            assert_eq!(cows(server, uuid), 1);
+            assert_eq!(on_the_disk(server, uuid), usize::from(!fails));
+            server.finish_arrivals_save();
+            save(server);
+            assert_eq!(on_their_way(server, &[uuid]), [fails]);
+            server.save_game().unwrap();
+            assert_eq!(on_the_disk(server, uuid), 1);
+            assert_eq!(on_their_way(server, &[uuid]), [false]);
+        });
+    }
 }
 
 /// The region splits while a save runs, and only the part without the arrival has written the save. The server's
@@ -716,5 +795,47 @@ fn an_item_that_lands_before_its_regions_part_of_a_save_is_in_that_save_only() {
             horizon_client::save::number(item.get("count"))
         });
         assert_eq!(sticks.sum::<i64>(), 8);
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_failed_region_flush_keeps_arrivals_and_does_not_announce_success() {
+    with_region(|server, mut region, shared| {
+        let home = server.dim;
+        server.enter_level(Dim::Nether).unwrap();
+        let other = server.save.clone();
+        server
+            .world
+            .chunks
+            .insert((4, 5), Arc::new(Chunk::empty(4, 5)));
+        server.world.modified.insert((4, 5));
+        server.enter_level(home).unwrap();
+
+        // Only the resident region writes this column, after the server's own pass.
+        region
+            .world
+            .chunks
+            .insert((40, 40), Arc::new(Chunk::empty(40, 40)));
+        region.world.modified.insert((40, 40));
+        std::fs::create_dir_all(region.save.root.join("region/r.1.1.mca")).unwrap();
+        resident(server, region, shared);
+        let id = cow_leaves(server, 930, home);
+        server.message = None;
+        let result = server.save_game();
+        assert!(server.save.flush().is_err());
+        let reopened = horizon_client::save::SaveDir::new(other.root.clone(), other.shape);
+        assert!(reopened.raw_chunk(4, 5).is_some());
+        assert_eq!(on_their_way(server, &[id]), [true]);
+        assert!(
+            result.is_err(),
+            "a failed region flush was reported as success"
+        );
+        assert!(
+            server
+                .message
+                .as_ref()
+                .is_none_or(|(m, _)| m != "Saved the game")
+        );
     });
 }

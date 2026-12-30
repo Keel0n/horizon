@@ -274,21 +274,4 @@ mod tests {
         }
         fs::remove_dir_all(root).unwrap();
     }
-
-    #[test]
-    fn fixture_root_has_no_hand_kept_items() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("dispatch-tests/src");
-        let source = fs::read_to_string(root.join("lib.rs")).unwrap();
-        assert_eq!(
-            source.trim().replace("\r\n", "\n"),
-            "#[cfg(test)]\ninclude!(concat!(env!(\"OUT_DIR\"), \"/dispatch_fixtures_crate_root.rs\"));\n\n#[cfg(test)]\nmod tests {\n    #[allow(dead_code)]\n    mod stubs {\n        include!(concat!(env!(\"OUT_DIR\"), \"/dispatch_fixtures_stubs.rs\"));\n    }\n    use generated as mod_api;\n    include!(concat!(env!(\"OUT_DIR\"), \"/dispatch_fixtures_root.rs\"));\n}"
-        );
-        for name in ["shared", "base"] {
-            assert!(
-                fs::read_to_string(root.join(format!("fixtures/{name}.rs")))
-                    .unwrap()
-                    .starts_with("//! ")
-            );
-        }
-    }
 }

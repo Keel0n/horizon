@@ -365,6 +365,9 @@ impl Game<'_> {
         if self.settings.running_pack.as_deref() != pack {
             self.settings.running_pack = pack.map(str::to_owned);
         }
+        self.ui
+            .options
+            .set_refused_shader_pack(self.native_shaders.refused_selection());
         self.ui.options.set_shader_pack_loading(
             self.renderer
                 .as_ref()
@@ -464,6 +467,7 @@ impl Game<'_> {
         });
         let mut ui = std::mem::take(&mut self.ui.options);
         ui.shift = self.modifiers.shift_key();
+        ui.touch_relative_drag = self.touch_menu.press_active;
         let events = ui.click(
             &mut self.settings,
             &self.gui.atlas,
@@ -484,6 +488,7 @@ impl Game<'_> {
             [r.config.width as i32, r.config.height as i32]
         });
         let mut ui = std::mem::take(&mut self.ui.options);
+        ui.touch_relative_drag = self.touch_menu.press_active;
         let events = ui.click(
             &mut self.settings,
             &self.gui.atlas,
@@ -511,14 +516,29 @@ impl Game<'_> {
         self.ui.options = ui;
         self.handle_option_events(events)
     }
-    /// Ctrl+A/C/V/X in the options' search boxes; false when none has focus.
+    /// Text the window's input method, a pad's keyboard or `horizon-ctl` types into the
+    /// options; a mod's text field keeps it at once.
+    pub(super) fn options_type_text(&mut self, text: &str) {
+        self.ui.options.type_text(&self.gui.atlas, text);
+        self.keep_typed_setting();
+    }
+    fn keep_typed_setting(&mut self) {
+        let events = self.ui.options.take_typed(&mut self.settings);
+        if let Err(error) = self.handle_option_events(events) {
+            log::warn!("keeping a typed setting failed: {error:#}");
+        }
+    }
+    /// Ctrl+A/C/V/X in the options' text boxes; false when none has focus.
     pub(super) fn options_shortcut(
         &mut self,
         shortcut: horizon_client::clipboard::EditShortcut,
     ) -> bool {
-        self.ui
+        let handled = self
+            .ui
             .options
-            .shortcut(&self.gui.atlas, shortcut, &mut self.clipboard)
+            .shortcut(&self.gui.atlas, shortcut, &mut self.clipboard);
+        self.keep_typed_setting();
+        handled
     }
     pub(super) fn options_scroll(&mut self, amount: f32) -> Result<()> {
         let cursor = self.cursor.input();
@@ -563,6 +583,15 @@ impl Game<'_> {
     pub(super) fn handle_option_events(&mut self, events: Vec<Event>) -> Result<()> {
         for e in events {
             match e {
+                // A test uses the exact installed package set in its private home.
+                // Never hand off to an installer or a separate tuning process.
+                Event::InstallMod(_) | Event::DownloadPack(_) | Event::GraphicsBenchmark(_)
+                    if self.options.agent_session.is_some() =>
+                {
+                    log::warn!(
+                        "Horizon: installs, downloads and tuning are unavailable in an agent session"
+                    );
+                }
                 Event::ButtonClick => self.audio.play_button_click(),
                 Event::GraphicsBenchmark(action) => {
                     // The title remains interactive after resource loading hands it off to Game.
@@ -706,7 +735,7 @@ impl Game<'_> {
                         self.settings.save(&Self::options_path());
                     }
                     self.settings.shader_packs =
-                        horizon_client::shader_pack_list::scan(&Self::shader_packs_dir());
+                        horizon_client::shader_pack_list::list(&Self::shader_packs_dir());
                 }
                 // Saved; the next frame's `shader_pack_inputs` loads the pick.
                 Event::ShaderPack => self.settings.save(&Self::options_path()),
@@ -894,9 +923,21 @@ impl Game<'_> {
     }
     /// Fires `window_resize` once when the physical or GUI-scaled dimensions change.
     pub(super) fn notify_window_resize(&mut self) {
-        let Some(window) = &self.window else { return };
-        let now = self.resize_state_of(window.inner_size());
+        let size = if self.options.agent_rendered() {
+            let Some(renderer) = &self.renderer else {
+                return;
+            };
+            winit::dpi::PhysicalSize::new(renderer.config.width, renderer.config.height)
+        } else if let Some(window) = &self.window {
+            window.inner_size()
+        } else {
+            return;
+        };
+        let now = self.resize_state_of(size);
         if now.differs_from(&mut self.resize_state) {
+            if self.options.agent_rendered() {
+                self.ui_wait.clicked();
+            }
             if let Some(position) = self.cursor.physical {
                 // pad_follow_resize needs the old GUI point until the new layout is drawn.
                 // Its synthesized window position is no longer a valid drag origin.
@@ -964,8 +1005,8 @@ impl Game<'_> {
     }
     /// `FramerateLimitTracker.getFramerateLimit`: the Max Framerate option,
     /// throttled when minimised, idle, or in a menu without a world.
-    pub(super) fn framerate_limit_and_cap(&self) -> FrameLimit {
-        let context = FrameContext {
+    pub(super) fn frame_context(&self) -> FrameContext {
+        FrameContext {
             inactivity: if self.settings.inactivity_fps_limit == "minimized" {
                 InactivityFpsLimit::Minimized
             } else {
@@ -986,7 +1027,10 @@ impl Game<'_> {
             has_level: self.title.is_none(),
             has_screen: self.title.is_some() || self.screen != super::Screen::Playing,
             has_overlay: false,
-        };
+        }
+    }
+
+    pub(super) fn framerate_limit_and_cap(&self, context: FrameContext) -> FrameLimit {
         resolve_framerate_limit(
             framerate_limit(self.settings.max_fps as i32, context),
             |limit| {
@@ -1009,14 +1053,14 @@ impl Game<'_> {
     /// throttled when minimised, idle, or in a menu without a world.
     #[allow(dead_code)]
     pub(super) fn framerate_limit(&self) -> i32 {
-        self.framerate_limit_and_cap().value
+        self.framerate_limit_and_cap(self.frame_context()).value
     }
     /// The limit and cap source this frame's draw was answered with, asking only when no draw has
     /// answered yet: splitscreen pacing and the debug overlay reuse the draw's answer, so a
     /// stateful listener is asked once per frame and its chosen answer (even `0`) is the one paced.
     pub(super) fn frame_limit_and_cap_answer(&self) -> FrameLimit {
         self.framerate_limit_answer
-            .unwrap_or_else(|| self.framerate_limit_and_cap())
+            .unwrap_or_else(|| self.framerate_limit_and_cap(self.frame_context()))
     }
     /// The limit this frame's draw was answered with (see `frame_limit_and_cap_answer`).
     pub(super) fn frame_limit_answer(&self) -> i32 {

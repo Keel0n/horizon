@@ -599,13 +599,13 @@ fn declared_waterlogged_validates_templates_and_populates_tables() {
         r#"{"minecraft:item":{"entries":{"minecraft:stone":{"protocol_id":0},"minecraft:poppy":{"protocol_id":1},"minecraft:lava":{"protocol_id":2},"minecraft:kelp":{"protocol_id":3}}},"minecraft:block":{"entries":{"minecraft:stone":{"protocol_id":0},"minecraft:poppy":{"protocol_id":1},"minecraft:lava":{"protocol_id":2},"minecraft:kelp":{"protocol_id":3}}}}"#,
     )
     .unwrap();
-    // FluidKind::ALL: 0=Empty, 1=FlowingWater, 2=Water, 3=FlowingLava, 4=Lava
+    // The behaviour export uses registry ids: 0 empty, 1 water, 2 lava.
     let behaviours_text = r#"{
       "states":[
         [0, 1, 0, 0, false],
         [1, 0, 0, 0, false],
-        [2, 0, 4, 8, false],
-        [3, 0, 2, 8, false]
+        [2, 0, 2, 8, false],
+        [3, 0, 1, 8, false]
       ],
       "blocks":[
         {"name":"minecraft:stone","class":["Block"],"interfaces":[],"fields":{}},
@@ -616,6 +616,12 @@ fn declared_waterlogged_validates_templates_and_populates_tables() {
       "items":{}
     }"#;
     fs::write(base.join("block-behaviours.json"), behaviours_text).unwrap();
+    assert_eq!(
+        block_rules::read_template_rules(&base)
+            .unwrap()
+            .state_is_water,
+        [false, false, false, true]
+    );
 
     // 1. LiquidBlock template (lava) must be refused.
     let lava_mod = folder_mod(
@@ -632,11 +638,10 @@ fn declared_waterlogged_validates_templates_and_populates_tables() {
         Err(e) => e.to_string(),
         Ok(_) => panic!("LiquidBlock template with declared waterlogged must fail"),
     };
-    assert!(
-        err.contains("wltest:bad_lava")
-            && err.contains("state_properties.waterlogged")
-            && err.contains("minecraft:lava"),
-        "{err}"
+    assert_eq!(
+        err,
+        "data/wltest/horizon/block/bad_lava.json: wltest:bad_lava: \
+         state_properties.waterlogged cannot be added to liquid template minecraft:lava"
     );
 
     // 2. All-water template (kelp) must be refused.
@@ -654,11 +659,10 @@ fn declared_waterlogged_validates_templates_and_populates_tables() {
         Err(e) => e.to_string(),
         Ok(_) => panic!("all-water template with declared waterlogged must fail"),
     };
-    assert!(
-        err.contains("wltest:bad_kelp")
-            && err.contains("state_properties.waterlogged")
-            && err.contains("minecraft:kelp"),
-        "{err}"
+    assert_eq!(
+        err,
+        "data/wltest/horizon/block/bad_kelp.json: wltest:bad_kelp: \
+         state_properties.waterlogged cannot be added to all-water template minecraft:kelp"
     );
 
     // 3. Dry templates (open poppy + blocked stone) succeed and populate all tables.
@@ -712,9 +716,9 @@ fn declared_waterlogged_validates_templates_and_populates_tables() {
         let J::Arr(row) = &b_states[idx] else {
             panic!("expected row {idx}");
         };
-        let expected_ord = if wet { 2u64 } else { 0u64 };
+        let expected_id = if wet { 1u64 } else { 0u64 };
         let expected_amt = if wet { 8u64 } else { 0u64 };
-        assert_eq!(row[2], J::Num(expected_ord.into()), "fluid kind at {idx}");
+        assert_eq!(row[2], J::Num(expected_id.into()), "fluid id at {idx}");
         assert_eq!(row[3], J::Num(expected_amt.into()), "fluid amount at {idx}");
         assert_eq!(row[4], J::Bool(false), "fluid falling at {idx}");
     }
@@ -1013,4 +1017,122 @@ fn a_block_on_a_template_with_a_changing_shape_collides_as_its_template() {
     }
     assert!(compared > templates.len());
     fs::remove_dir_all(&scratch).unwrap();
+}
+
+/// The faces of a mod's block that hold others up come from its declared collision shape, as
+/// vanilla's `getBlockSupportShape` does, whichever template it has.
+#[test]
+#[ignore = "daily"]
+fn declared_shapes_decide_which_faces_are_sturdy() {
+    use horizon_core::geometry::Direction::{Down, East, Up};
+    use horizon_world::level::Behaviours;
+
+    let Some(base) = prepared() else {
+        return;
+    };
+    let scratch = std::env::temp_dir().join(format!("horizon-mod-sturdy-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&scratch);
+    let dir = scratch.join("shelf");
+    for (name, text) in [
+        (
+            "horizon-mod.toml",
+            "id = \"shelf\"\nname = \"Shelf\"\nversion = \"0.1.0\"\napi = \"0.2\"\nside = \"both\"\ncapabilities = [\"registries\"]\n",
+        ),
+        (
+            "data/shelf/horizon/block/tray.json",
+            r#"{"template": "minecraft:iron_block", "shapes": {"default": [[0, 0, 0, 1, 0.25, 1]]}}"#,
+        ),
+        (
+            "data/shelf/horizon/block/post.json",
+            r#"{"template": "minecraft:iron_block", "shapes": {"default": [[0.375, 0, 0.375, 0.625, 1, 0.625]]}}"#,
+        ),
+        (
+            "data/shelf/horizon/block/crate.json",
+            r#"{"template": "minecraft:end_rod", "shapes": {"default": [[0, 0, 0, 1, 1, 1]]}}"#,
+        ),
+        (
+            "data/shelf/horizon/block/plain.json",
+            r#"{"template": "minecraft:iron_block"}"#,
+        ),
+        // A full outline, and a collision shape that differs by state.
+        (
+            "data/shelf/horizon/block/lid.json",
+            r#"{"template": "minecraft:iron_block", "state_properties": {"low": {"type": "boolean"}},
+                "shapes": {"default": [[0, 0, 0, 1, 1, 1]]},
+                "collision_shapes": {"property": "low", "values":
+                    {"false": [[0, 0, 0, 1, 1, 1]], "true": [[0, 0, 0, 1, 0.25, 1]]}}}"#,
+        ),
+    ] {
+        let path = dir.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    let package = horizon_mod_package::Package::read(&dir).unwrap();
+    let m = ContentMod {
+        id: "shelf".into(),
+        content: Content::read(&dir, &package.manifest).unwrap(),
+        jars: Vec::new(),
+    };
+    let relative = relative_base(&base);
+    let root = resource_root_fixture(
+        &relative,
+        Path::new(""),
+        std::slice::from_ref(&m),
+        &scratch.join("cache"),
+    )
+    .unwrap();
+    let assets = Assets::load(&root).unwrap();
+    let registry = assets.registry;
+    let b = Behaviours::load(registry, &root).unwrap();
+    // Full, centre and rigid support, on the top, bottom and east faces.
+    let faces = |id: &str| {
+        let state = registry.default_state(id).unwrap();
+        [Up, Down, East].map(|d| {
+            [
+                b.is_face_sturdy(state, d),
+                b.is_face_sturdy_center(state, d),
+                b.is_face_sturdy_rigid(state, d),
+            ]
+        })
+    };
+    let (all, none) = ([true; 3], [false; 3]);
+    assert_eq!(faces("shelf:tray"), [none, all, none]);
+    let middle = [false, true, false];
+    assert_eq!(faces("shelf:post"), [middle, middle, none]);
+    assert_eq!(faces("shelf:crate"), [all; 3]);
+    assert_eq!(faces("shelf:plain"), [all; 3]);
+    // World generation reads the same faces from its own table.
+    let file = horizon_world::registry::BlockTableFile::open(
+        &root.join("worldgen/blocks/cached-support.nbt"),
+        registry,
+    )
+    .unwrap();
+    let support = horizon_world::block_support::CachedBlockSupportRegistry::from_table(
+        file.table("support").unwrap(),
+    )
+    .unwrap();
+    let tray = registry.default_state("shelf:tray").unwrap();
+    for (direction, sturdy) in [(Up, false), (Down, true)] {
+        let full = horizon_world::block_support::SupportType::Full;
+        assert_eq!(
+            support.is_face_sturdy(tray, direction, full).unwrap(),
+            Some(sturdy)
+        );
+    }
+    for (low, sturdy) in [("false", true), ("true", false)] {
+        let mut lid = registry
+            .state(registry.default_state("shelf:lid").unwrap())
+            .unwrap()
+            .clone();
+        lid.properties.insert("low".into(), low.into());
+        let lid = registry.id(&lid).unwrap();
+        assert_eq!(b.is_face_sturdy(lid, Up), sturdy, "low={low}");
+        let full = horizon_world::block_support::SupportType::Full;
+        assert_eq!(
+            support.is_face_sturdy(lid, Up, full).unwrap(),
+            Some(sturdy),
+            "low={low}"
+        );
+    }
+    fs::remove_dir_all(scratch).unwrap();
 }

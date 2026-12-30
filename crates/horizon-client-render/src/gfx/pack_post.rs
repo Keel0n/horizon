@@ -11,7 +11,7 @@
 //! own). A buffer that is not cleared reads back what was written last (OQ-8): when the last
 //! frame ended on B, B is copied to A, and B keeps what was last written into it, which is what
 //! a write leaves alone or blends onto there (a model that fits Iris 1.11.7's values in probe
-//! packs of our own).
+//! packs of our own). The copy is omitted only where the pack can't observe it (`history_copies`).
 //! Pack buffers store rows as GL does (row 0 at the bottom: the translator negates clip y), so
 //! the world is copied in upside down, and its reverse-Z depth becomes GL window depth.
 
@@ -21,6 +21,7 @@ use glam::{DMat4, DVec3};
 use horizon_shaders::{BUFFERS, Format, Group, Kind, Post, SHADOW_COLORS};
 use smallvec::SmallVec;
 
+use super::mod_pipelines::DepthConvention;
 use super::native_pack::checked;
 use super::pack_draw::DrawUniforms;
 use super::pack_entities::{PROGRAMS, PackEntities};
@@ -28,6 +29,7 @@ use super::pack_images;
 use super::pack_sky::PackSky;
 use super::pack_textures;
 use super::pack_uniforms::{self, FrameUniforms, PackInputs};
+use super::upload_cache::UploadCache;
 
 mod blend_capability;
 #[cfg(test)]
@@ -71,7 +73,7 @@ mod mixed_size_tests;
 mod sky_disc_blend_tests;
 
 #[cfg(test)]
-mod undrawn_terrain_tests;
+mod missing_terrain_tests;
 
 mod image_formats;
 use image_formats::{binds_as, image_format, storage_formats_of};
@@ -523,6 +525,7 @@ struct Pass {
     depth_prepass: Option<[Slot<wgpu::RenderPipeline>; 2]>,
     layout: wgpu::BindGroupLayout,
     ubo: wgpu::Buffer,
+    uploaded_block: UploadCache,
     block: Vec<u8>,
     /// Shader-declared defaults must survive a reset of the mutable upload block.
     initial_block: Vec<u8>,
@@ -564,7 +567,7 @@ struct Pass {
     portal_groups: HashMap<u64, wgpu::BindGroup>,
     /// Separate UBO for End portal draws so `portal_group` writes the cropped portal texture's
     /// `atlasSize` without overwriting the entity pass's `ubo`.
-    portal_ubo: Option<wgpu::Buffer>,
+    portal_ubo: Option<(wgpu::Buffer, UploadCache)>,
     /// (binding, target) of each image: for a buffer, the side its sampler reads.
     images: Vec<(u32, Image)>,
     /// Binds the pack's storage buffers in set 4.
@@ -594,6 +597,20 @@ struct Pass {
 }
 
 impl Pass {
+    fn bind_render_groups(
+        &self,
+        rp: &mut wgpu::RenderPass<'_>,
+        group: &wgpu::BindGroup,
+        buffers: &pack_images::Buffers,
+    ) {
+        rp.set_bind_group(0, group, &[]);
+        if self.buffers
+            && let Some(g) = &buffers.group
+        {
+            rp.set_bind_group(4, g, &[]);
+        }
+    }
+
     fn can_overwrite(&self, location: u32) -> bool {
         self.viewport.is_none()
             && location < 32
@@ -603,6 +620,10 @@ impl Pass {
     /// Back to the uniform values the pass was made with, and no bind groups.
     fn reset_history(&mut self) {
         self.block.clone_from(&self.initial_block);
+        self.uploaded_block.invalidate();
+        if let Some((_, uploaded)) = &mut self.portal_ubo {
+            uploaded.invalidate();
+        }
         self.groups.clear();
         self.portal_groups.clear();
         for compute in &mut self.compute {
@@ -773,10 +794,6 @@ pub struct PackPost {
     shared_terrain_label: Option<String>,
     /// What draws translucent terrain (`gbuffers_water` or its fallback), after `deferred`.
     water: Option<Pass>,
-    /// The pack has no program for solid and cutout terrain, or for translucent terrain:
-    /// nothing draws it (`horizon_shaders::Post::terrain_undrawn`).
-    terrain_undrawn: bool,
-    water_undrawn: bool,
     /// What draws the sky (`gbuffers_skybasic` or its fallback), before terrain, and its vertices.
     sky: Option<Sky>,
     /// What draws entities and block entities, after terrain, and their vertices.
@@ -869,6 +886,9 @@ pub struct PackPost {
     /// Labels of render passes opened for solid shadow terrain (`TerrainList::ShadowSolid*`).
     #[cfg(test)]
     recorded_shadow_terrain_passes: Vec<String>,
+    /// Buffers copied from B to A at the start of the last frame.
+    #[cfg(test)]
+    recorded_history_copies: u16,
     /// Actual attachment load ops recorded during `run()` for post passes.
     #[cfg(test)]
     recorded_post_loads: Vec<(String, u32, wgpu::LoadOp<wgpu::Color>)>,
@@ -901,6 +921,8 @@ pub struct PackPost {
     /// Buffers bound as images, and those also copied for a pass that samples them.
     storage: u16,
     copied: u16,
+    /// Uncleared buffers needing B copied back to A when a frame ends on B.
+    history_copies: u16,
     /// Bit n set: B is buffer n's "main".
     main: u16,
     targets: Option<Targets>,
@@ -1287,6 +1309,52 @@ fn pass_can_skip_for_size(
         return false;
     };
     it.any(|s| s != first)
+}
+
+/// Which of the uncleared, double-buffered targets need their frame-start copy (#30480).
+///
+/// `preserve` excludes in-place/compute accesses, images, pre-flips and flips without a write.
+/// For the rest, require *every* write to replace the entire alternate and flip to it. Then
+/// the first write replaces B before any read of A. A stays inaccessible until another full
+/// write replaces A and flips back to it, even if that write never comes. This holds anew on
+/// every frame. A read in the very first writer (including mip generation) still sees old A.
+fn history_copies(
+    passes: &[Pass],
+    sizes: &[Option<horizon_shaders::BufferSize>; BUFFERS],
+    history: u16,
+    mut preserve: u16,
+) -> u16 {
+    let mut replaced = 0;
+    for pass in passes {
+        if history & !preserve == 0 {
+            break;
+        }
+        preserve |= (pass.reads | pass.mipmaps) & !replaced;
+        if pass.written & history & !preserve == 0 {
+            continue;
+        }
+        // Setup runs once, geometry can be culled and mixed-size draws can disappear on resize.
+        if !matches!(
+            pass.group,
+            Group::Begin | Group::Prepare | Group::Deferred | Group::Composite
+        ) || pass.geometry != 0
+            || pass_can_skip_for_size(pass, sizes)
+        {
+            preserve |= pass.written;
+            continue;
+        }
+        for &(location, b) in &pass.writes {
+            let bit = 1 << b;
+            // Use the effective flip, including forced flips carried from dropped passes,
+            // and the same vertex, fragment, blend, write-mask and viewport proof as LoadOp.
+            if pass.flip & bit != 0 && pass.can_overwrite(location) {
+                replaced |= bit;
+            } else {
+                preserve |= bit;
+            }
+        }
+    }
+    history & (preserve | !replaced)
 }
 
 /// Clears `pass.mipmaps` bits that no reachable pass can observe beyond mip level 0 before an
@@ -1851,11 +1919,15 @@ impl Resources<'_> {
     }
 }
 
-/// A second pipeline [`build_pass`] makes of a program, beside its own.
+/// Fixed-state overrides or additional pipelines [`build_pass`] makes for this draw.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ExtraPipeline {
     None,
-    ThroughWalls,
+    /// Each registration supplies its own state even if two slots link the same GLSL.
+    Mod {
+        through_walls: bool,
+        bias: Option<wgpu::DepthBiasState>,
+    },
     /// `Pass::water_mask`.
     WaterMask,
     /// `Pass::no_depth_write`.
@@ -2685,6 +2757,15 @@ fn build_pass(
     .then(|| horizon_shaders::build_depth_prepass(&program.vertex, &fragment))
     .flatten()
     .filter(|built| built.stats.worth_prepass());
+    let (through_walls, bias) = match extra {
+        ExtraPipeline::Mod {
+            through_walls,
+            bias,
+        } => (through_walls, bias),
+        _ => (false, None),
+    };
+    // Damage and block text both pull toward the camera in the pack's GL depth.
+    let offset = DepthConvention::Pack.bias((-1.0, -10));
     let created = checked(device, || {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some(&p.name),
@@ -2726,21 +2807,15 @@ fn build_pass(
             depth_stencil: geometry.map(|g| wgpu::DepthStencilState {
                 format: wgpu::TextureFormat::Depth32Float,
                 depth_write_enabled: Some(g.depth_write),
-                depth_compare: Some(if extra == ExtraPipeline::ThroughWalls {
+                depth_compare: Some(if through_walls {
                     wgpu::CompareFunction::Always
                 } else {
                     wgpu::CompareFunction::LessEqual
                 }),
                 stencil: Default::default(),
-                bias: if p.name == "gbuffers_damagedblock" {
-                    wgpu::DepthBiasState {
-                        constant: -10,
-                        slope_scale: -1.0,
-                        clamp: 0.0,
-                    }
-                } else {
-                    Default::default()
-                },
+                bias: bias
+                    .or_else(|| (p.name == "gbuffers_damagedblock").then_some(offset))
+                    .unwrap_or_default(),
             }),
             targets: targets.to_vec(),
         };
@@ -2828,14 +2903,10 @@ fn build_pass(
             pack.render_pipeline(
                 device,
                 RenderJob {
-                    depth_stencil: job.depth_stencil.clone().map(|d| wgpu::DepthStencilState {
-                        bias: wgpu::DepthBiasState {
-                            constant: -10,
-                            slope_scale: -1.0,
-                            clamp: 0.0,
-                        },
-                        ..d
-                    }),
+                    depth_stencil: job
+                        .depth_stencil
+                        .clone()
+                        .map(|d| wgpu::DepthStencilState { bias: offset, ..d }),
                     ..job.clone()
                 },
             )
@@ -2916,6 +2987,7 @@ fn build_pass(
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         }),
+        uploaded_block: UploadCache::new(),
         block: interface.initial_values.clone(),
         initial_block: interface.initial_values.clone(),
         uniforms: interface
@@ -3075,6 +3147,7 @@ fn build_compute(
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         }),
+        uploaded_block: UploadCache::new(),
         block: interface.initial_values.clone(),
         initial_block: interface.initial_values.clone(),
         uniforms: interface
@@ -3499,6 +3572,9 @@ impl PackPost {
         // one without depth writes for the beams' glow.
         let extra_next = std::cell::Cell::new(ExtraPipeline::None);
         let notes = std::cell::RefCell::new(notes);
+        // Geometry (including mod draws) runs between post stages, and compute stages may run
+        // before their parent draw. Neither is an unconditional full-target replacement.
+        let mut geometry_or_compute = 0u16;
         let mut build = |mut p: horizon_shaders::PostProgram, geometry: Option<&Geometry<'_>>| {
             // Not wanted any more: the rest is skipped and the build refused below.
             if cancel.load(std::sync::atomic::Ordering::Relaxed) {
@@ -3603,6 +3679,9 @@ impl PackPost {
                 } else {
                     used.set(used.get() | p.reads | p.written | p.flip);
                     doubled.set(doubled.get() | p.flip);
+                    if geometry.is_some() || matches!(p.pipeline, Pipeline::Compute { .. }) {
+                        geometry_or_compute |= p.reads | p.written;
+                    }
                 }
                 storage |= image_buffers(&p.images);
                 image_copied |= p.image_copies;
@@ -3621,7 +3700,6 @@ impl PackPost {
             cull: g.cull,
         });
         let split = post.terrain.is_some() && post.terrain_cutout.is_some();
-        let (terrain_undrawn, water_undrawn) = (post.terrain_undrawn, post.water_undrawn);
         let prepass_extra = if super::tiled_solid_gpu(&adapter.get_info())
             && features.contains(wgpu::Features::SHADER_EARLY_DEPTH_TEST)
         {
@@ -3904,6 +3982,16 @@ impl PackPost {
             .map(|rain| {
                 let mut snow = rain.clone();
                 snow.name = format!("{} (snow)", rain.name);
+                // Each kind binds its own uniform block, so the two passes no longer share a
+                // buffer whose contents the other kind can overwrite.
+                snow.ubo = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("Shader pack weather (snow)"),
+                    size: rain.ubo.size(),
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                snow.portal_ubo = None;
+                snow.uploaded_block = UploadCache::new();
                 [rain, snow]
             });
         let clouds = post
@@ -3941,10 +4029,9 @@ impl PackPost {
             {
                 continue;
             }
-            extra_next.set(if mp.through_walls {
-                ExtraPipeline::ThroughWalls
-            } else {
-                ExtraPipeline::None
+            extra_next.set(ExtraPipeline::Mod {
+                through_walls: mp.through_walls,
+                bias: mp.depth_bias.map(|bias| DepthConvention::Pack.bias(bias)),
             });
             let aux_depth = mp.depth_target_id.as_deref().map(&mut ensure_aux_depth);
             let geom = Geometry {
@@ -4524,6 +4611,17 @@ impl PackPost {
                 }
             }
         }
+        let doubled = doubled.get() & used.get();
+        let history = (1..BUFFERS)
+            .filter(|&b| clears[b].is_none())
+            .fold(0u16, |m, b| m | 1 << b)
+            & doubled;
+        let history_copies = history_copies(
+            &passes,
+            &sizes,
+            history,
+            geometry_or_compute | storage | copied | unwritten_flips,
+        );
         let built = Self {
             notes,
             setup_pending: true,
@@ -4532,8 +4630,6 @@ impl PackPost {
             terrain_cutout,
             shared_terrain_label,
             water,
-            terrain_undrawn,
-            water_undrawn,
             sky,
             entities,
             clouds,
@@ -4589,6 +4685,8 @@ impl PackPost {
             #[cfg(test)]
             recorded_shadow_terrain_passes: Vec::new(),
             #[cfg(test)]
+            recorded_history_copies: 0,
+            #[cfg(test)]
             recorded_post_loads: Vec::new(),
             #[cfg(test)]
             recorded_mipmaps: Vec::new(),
@@ -4606,7 +4704,8 @@ impl PackPost {
             rgb,
             rgb_unset: true,
             used: used.get(),
-            doubled: doubled.get() & used.get(),
+            doubled,
+            history_copies,
             storage,
             copied,
             sizes,
@@ -4886,7 +4985,7 @@ impl PackPost {
             self.mod_uniform_store
                 .write(*slot_idx, ty, &mut pass.block, *offset as usize);
         }
-        if !pass.block.is_empty() {
+        if !pass.block.is_empty() && pass.uploaded_block.changed(&pass.block) {
             queue.write_buffer(&pass.ubo, 0, &pass.block);
         }
         let targets = self.targets.as_ref().expect("resized");
@@ -5265,7 +5364,6 @@ impl PackPost {
         let timestamp_writes = self.timing.as_mut().and_then(|t| t.writes(label));
         encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some(label),
-            color_attachments: &[],
             timestamp_writes,
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: &targets.depth,
@@ -5432,12 +5530,7 @@ impl PackPost {
         draw: &mut TerrainDraw<'_>,
     ) {
         rp.set_pipeline(pipeline);
-        rp.set_bind_group(0, group, &[]);
-        if pass.buffers
-            && let Some(g) = &self.buffers.group
-        {
-            rp.set_bind_group(4, g, &[]);
-        }
+        pass.bind_render_groups(rp, group, &self.buffers);
         if pass.draw {
             let stage = if list.translucent() {
                 "TERRAIN_TRANSLUCENT"
@@ -5582,12 +5675,7 @@ impl PackPost {
             {
                 let mut rp = self.begin(encoder, pass);
                 rp.set_pipeline(pass.render());
-                rp.set_bind_group(0, &group, &[]);
-                if pass.buffers
-                    && let Some(g) = &self.buffers.group
-                {
-                    rp.set_bind_group(4, g, &[]);
-                }
+                pass.bind_render_groups(&mut rp, &group, &self.buffers);
                 rp.set_bind_group(1, &geometry.table_group, &[]);
                 rp.set_vertex_buffer(0, geometry.vertices());
                 rp.set_index_buffer(geometry.indices.slice(..), wgpu::IndexFormat::Uint32);
@@ -5640,12 +5728,7 @@ impl PackPost {
             {
                 let mut rp = self.begin_with(encoder, pass, true, None);
                 rp.set_pipeline(mask);
-                rp.set_bind_group(0, &group, &[]);
-                if pass.buffers
-                    && let Some(g) = &self.buffers.group
-                {
-                    rp.set_bind_group(4, g, &[]);
-                }
+                pass.bind_render_groups(&mut rp, &group, &self.buffers);
                 rp.set_bind_group(1, &geometry.table_group, &[]);
                 rp.set_vertex_buffer(0, geometry.vertices());
                 rp.set_index_buffer(geometry.indices.slice(..), wgpu::IndexFormat::Uint32);
@@ -5698,19 +5781,25 @@ impl PackPost {
         // draws in the same render pass keep the shared atlas's `atlasSize`.
         let view = self.portal_texture.as_ref().map(|p| p.1.clone());
         let saved_atlas = std::mem::replace(&mut pass.atlas, view);
-        let portal_ubo = pass.portal_ubo.take().unwrap_or_else(|| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(&pass.name),
-                size: pass.ubo.size(),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })
+        let (portal_ubo, portal_uploaded) = pass.portal_ubo.take().unwrap_or_else(|| {
+            (
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(&pass.name),
+                    size: pass.ubo.size(),
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }),
+                UploadCache::new(),
+            )
         });
         let saved_ubo = std::mem::replace(&mut pass.ubo, portal_ubo);
+        let saved_uploaded = std::mem::replace(&mut pass.uploaded_block, portal_uploaded);
         let groups = std::mem::replace(&mut pass.groups, std::mem::take(&mut pass.portal_groups));
         let group = self.bind(device, queue, encoder, pass, size);
         pass.portal_groups = std::mem::replace(&mut pass.groups, groups);
-        pass.portal_ubo = Some(std::mem::replace(&mut pass.ubo, saved_ubo));
+        let portal_uploaded = std::mem::replace(&mut pass.uploaded_block, saved_uploaded);
+        let portal_ubo = std::mem::replace(&mut pass.ubo, saved_ubo);
+        pass.portal_ubo = Some((portal_ubo, portal_uploaded));
         pass.atlas = saved_atlas;
         Some(group)
     }
@@ -5754,12 +5843,7 @@ impl PackPost {
             let mut on_portal = false;
             let mut rp = self.begin(encoder, pass);
             rp.set_pipeline(pass.render());
-            rp.set_bind_group(0, &group, &[]);
-            if pass.buffers
-                && let Some(g) = &self.buffers.group
-            {
-                rp.set_bind_group(4, g, &[]);
-            }
+            pass.bind_render_groups(&mut rp, &group, &self.buffers);
             rp.set_bind_group(1, &geometry.table_group, &[]);
             rp.set_vertex_buffer(0, geometry.vertices());
             rp.set_index_buffer(geometry.indices.slice(..), wgpu::IndexFormat::Uint32);
@@ -5974,12 +6058,7 @@ impl PackPost {
             {
                 let mut rp = self.begin(encoder, &pass);
                 rp.set_pipeline(pass.render());
-                rp.set_bind_group(0, &group, &[]);
-                if pass.buffers
-                    && let Some(g) = &self.buffers.group
-                {
-                    rp.set_bind_group(4, g, &[]);
-                }
+                pass.bind_render_groups(&mut rp, &group, &self.buffers);
                 rp.set_bind_group(1, &geometry.group, &[]);
                 rp.set_vertex_buffer(0, geometry.vertices());
                 rp.set_index_buffer(geometry.indices.slice(..), wgpu::IndexFormat::Uint32);
@@ -6042,12 +6121,7 @@ impl PackPost {
         {
             let mut rp = self.begin(encoder, &pass);
             rp.set_pipeline(pass.render());
-            rp.set_bind_group(0, &group, &[]);
-            if pass.buffers
-                && let Some(g) = &self.buffers.group
-            {
-                rp.set_bind_group(4, g, &[]);
-            }
+            pass.bind_render_groups(&mut rp, &group, &self.buffers);
             rp.set_bind_group(1, &clouds.group, &[]);
             if pass.draw {
                 self.draws.bind(&mut rp, "CLOUDS");
@@ -6079,12 +6153,7 @@ impl PackPost {
         {
             let mut rp = self.begin(encoder, &pass);
             rp.set_pipeline(pass.render());
-            rp.set_bind_group(0, &group, &[]);
-            if pass.buffers
-                && let Some(g) = &self.buffers.group
-            {
-                rp.set_bind_group(4, g, &[]);
-            }
+            pass.bind_render_groups(&mut rp, &group, &self.buffers);
             if pass.draw {
                 self.draws.bind(&mut rp, "OUTLINE");
             }
@@ -6189,12 +6258,7 @@ impl PackPost {
             {
                 let mut rp = self.begin(encoder, &pass);
                 rp.set_pipeline(pass.render());
-                rp.set_bind_group(0, &group, &[]);
-                if pass.buffers
-                    && let Some(g) = &self.buffers.group
-                {
-                    rp.set_bind_group(4, g, &[]);
-                }
+                pass.bind_render_groups(&mut rp, &group, &self.buffers);
                 rp.set_bind_group(1, &geometry.group, &[]);
                 rp.set_vertex_buffer(0, geometry.vertices());
                 rp.set_index_buffer(geometry.indices.slice(..), wgpu::IndexFormat::Uint32);
@@ -6241,12 +6305,7 @@ impl PackPost {
             {
                 let mut rp = self.begin(encoder, pass);
                 rp.set_pipeline(pass.render());
-                rp.set_bind_group(0, &group, &[]);
-                if pass.buffers
-                    && let Some(g) = &self.buffers.group
-                {
-                    rp.set_bind_group(4, g, &[]);
-                }
+                pass.bind_render_groups(&mut rp, &group, &self.buffers);
                 if pass.draw {
                     self.draws.bind(&mut rp, "RAIN_SNOW");
                 }
@@ -6322,28 +6381,28 @@ impl PackPost {
         !pass.group.shadow() && pass.group != Group::Final && sizes.any(|s| Some(s) != first)
     }
 
+    /// Includes split programs and fallbacks chosen when the pack was built.
+    pub(super) fn reads_terrain(&self) -> bool {
+        self.has_terrain() || self.has_water() || self.has_shadow()
+    }
+
     pub(super) fn with_attribute_ids(mut self, ids: impl FnOnce() -> Vec<i32>) -> Self {
-        if self.block_ids.is_none()
-            && (self.terrain.is_some()
-                || self.terrain_cutout.is_some()
-                || self.water.is_some()
-                || self.has_shadow())
-        {
+        if self.block_ids.is_none() && self.reads_terrain() {
             self.attribute_ids = Some(ids());
         }
         self
     }
 
-    /// Whether the pack draws terrain itself, or has nothing draw it.
+    /// Whether the pack draws terrain itself.
     pub fn has_terrain(&self) -> bool {
-        self.terrain.is_some() || self.terrain_cutout.is_some() || self.terrain_undrawn
+        self.terrain.is_some() || self.split_terrain()
     }
 
     /// Whether the pack's shadow pass draws terrain.
     pub fn has_shadow(&self) -> bool {
         self.shadow_targets.is_some()
             && (self.shadow_terrain.is_some()
-                || self.shadow_terrain_cutout.is_some()
+                || self.split_shadow_terrain()
                 || self.shadow_water.is_some())
     }
 
@@ -6353,7 +6412,7 @@ impl PackPost {
     /// they do where no program draws them (`gfx::pack_shadow_indirect`).
     pub fn shadow_solid_flat(&self) -> bool {
         self.shadow_targets.is_some()
-            && (self.shadow_terrain.is_some() || self.shadow_terrain_cutout.is_some())
+            && (self.shadow_terrain.is_some() || self.split_shadow_terrain())
             && self.shadow_terrain.as_ref().is_none_or(|p| p.geometry == 0)
             && self
                 .shadow_terrain_cutout
@@ -6380,7 +6439,7 @@ impl PackPost {
 
     /// Whether the pack draws translucent terrain itself.
     pub fn has_water(&self) -> bool {
-        self.water.is_some() || self.water_undrawn
+        self.water.is_some()
     }
 
     /// The names of the programs that run, in order.
@@ -6471,7 +6530,11 @@ impl PackPost {
         }
     }
 
-    /// The accepted shadow-cache eligibility conditions, shared with frame initialization.
+    /// Fixed pack requirements, independent of this frame's entities and cache key.
+    pub(super) fn can_cache_shadows(&self) -> bool {
+        self.shadow_cache_eligible && self.images.is_empty() && self.shadow_targets.is_some()
+    }
+
     fn shadow_cache_hit(&self, key: &ShadowCacheKey) -> bool {
         // Entity vertices are interpolated each frame, so their shadows cannot be reused.
         let has_shadow_entities = self
@@ -6479,11 +6542,9 @@ impl PackPost {
             .as_ref()
             .is_some_and(|entities| entities.geometry.draws.iter().any(|draw| draw.shadow));
         // Custom images are cleared each frame before the shadow pass writes them.
-        self.shadow_cache_eligible
+        self.can_cache_shadows()
             && !has_shadow_entities
-            && self.images.is_empty()
             && self.shadow_cache.key.as_ref() == Some(key)
-            && self.shadow_targets.is_some()
     }
 
     /// The shadow pass (2.1, passes 2 and 3): the shadow buffers cleared, then the `shadowcomp`
@@ -6610,12 +6671,7 @@ impl PackPost {
                     ..Default::default()
                 });
                 rp.set_pipeline(pass.render());
-                rp.set_bind_group(0, &group, &[]);
-                if pass.buffers
-                    && let Some(g) = &self.buffers.group
-                {
-                    rp.set_bind_group(4, g, &[]);
-                }
+                pass.bind_render_groups(&mut rp, &group, &self.buffers);
                 rp.draw(0..6, 0..1);
             }
             drop(attachments);
@@ -6762,7 +6818,7 @@ impl PackPost {
 
     /// Runs the pack with optional mod world geometry (`WorldPrimitives` + `ModPipelines`)
     /// routed through pack targets and compiled `PackBinding` mod programs, and exports pack
-    /// depth back to `world_depth` for post-pack draws.
+    /// depth back to `world_depth` unless the renderer knows it is unused.
     pub fn run_with_mod_geometry(
         &mut self,
         gpu: (&wgpu::Device, &wgpu::Queue, &mut wgpu::CommandEncoder),
@@ -6859,12 +6915,21 @@ impl PackPost {
         let Some(targets) = &self.targets else {
             return false;
         };
-        // Every frame starts on A. A buffer that isn't cleared and ended the last frame on B has B
-        // copied back to A, and B keeps what was last written into it: a model that fits Iris 1.11.7's
-        // values in probe packs of our own (#9009), not a documented Iris rule. colortex0's A is
-        // overwritten by the world below.
-        for b in (1..BUFFERS).filter(|&b| self.main & 1 << b != 0 && self.clears[b].is_none()) {
+        // Restore observable history on A without disturbing B (#9009). The world replaces
+        // colortex0 below. All pass and coverage analysis was done at pack load.
+        let mut restore = self.main & self.history_copies;
+        #[cfg(test)]
+        {
+            self.recorded_history_copies = 0;
+        }
+        while restore != 0 {
+            let b = restore.trailing_zeros() as usize;
+            restore &= restore - 1;
             if let Some([a, b_side]) = &targets.color[b] {
+                #[cfg(test)]
+                {
+                    self.recorded_history_copies |= 1 << b;
+                }
                 encoder.copy_texture_to_texture(
                     b_side.texture().as_image_copy(),
                     a.texture().as_image_copy(),
@@ -7213,12 +7278,7 @@ impl PackPost {
                     ..Default::default()
                 });
                 rp.set_pipeline(pass.render());
-                rp.set_bind_group(0, &group, &[]);
-                if pass.buffers
-                    && let Some(g) = &self.buffers.group
-                {
-                    rp.set_bind_group(4, g, &[]);
-                }
+                pass.bind_render_groups(&mut rp, &group, &self.buffers);
                 if let Some(scale) = pass.viewport {
                     let [x, y, w, h] = viewport(out, scale);
                     rp.set_viewport(x, y, w, h, 0.0, 1.0);
@@ -7249,9 +7309,9 @@ impl PackPost {
         if !water_drawn {
             self.draw_translucent(device, queue, encoder, size, terrain, mod_primitives);
         }
-        // Export pack depthtex0 back into Horizon's reversed-Z world_depth so post-pack draws
-        // (AfterLevel, raw world_drawn mods) depth-test against pack-drawn geometry.
-        self.export_depth_to_world(device, encoder, world_depth);
+        if !mods.skip_depth_export {
+            self.export_depth_to_world(device, encoder, world_depth);
+        }
         let targets = self.targets.as_ref().expect("resized");
         // depthtex0 as the frame leaves it, for next frames' `centerDepthSmooth`.
         if let Some(center) = &mut self.center_depth {
@@ -8228,7 +8288,6 @@ mod tests {
             let mut enc = device.create_command_encoder(&Default::default());
             {
                 let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: None,
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                         view: &color_view,
                         depth_slice: None,

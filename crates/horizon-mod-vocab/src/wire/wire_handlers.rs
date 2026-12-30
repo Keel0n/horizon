@@ -132,6 +132,10 @@ handler!(
     "ItemCapabilityProvider<dyn LongEnergyHandler>"
 );
 handler!(
+    dyn ItemCapabilityProvider<dyn ItemStorage>,
+    "ItemCapabilityProvider<dyn ItemStorage>"
+);
+handler!(
     dyn EntityCapabilityProvider<dyn ResourceHandler<ItemResource>, ()>,
     "EntityCapabilityProvider<dyn ResourceHandler<ItemResource>, ()>"
 );

@@ -133,14 +133,18 @@ fn reserve_more(output: &mut Vec<u8>) {
     output.reserve((output.len() / 2).max(8192));
 }
 
-/// `bytes` deflated as a zlib stream at the default level, on this thread's
+/// The level chunks are deflated at. Vanilla's is 6, where zlib-rs works a quarter longer than at 5
+/// for chunks that are 0.6% smaller; any zlib reads both.
+const ZLIB_LEVEL: Level = Level::new(5);
+
+/// `bytes` deflated as a zlib stream at [`ZLIB_LEVEL`], on this thread's
 /// reused compressor. The input is fed with no flush and the stream then
 /// finished, as `ZlibEncoder`'s `write_all` and `finish` did, but straight
 /// into the output instead of through the encoder's own 32 KiB buffer (and
 /// its copy out), so the bytes are the ones that encoder produced.
 fn zlib_encode(bytes: &[u8]) -> io::Result<Vec<u8>> {
     DEFLATER.with_borrow_mut(|slot| {
-        let compressor = slot.get_or_insert_with(|| Compress::new(Level::default(), true));
+        let compressor = slot.get_or_insert_with(|| Compress::new(ZLIB_LEVEL, true));
         compressor.reset();
         // Capped: a highly compressible input's output is far smaller, and
         // callers may retain every encoded chunk (a region upgrade does), so
@@ -522,7 +526,7 @@ mod tests {
                         _ => (i * 37) as u8,
                     })
                     .collect();
-                let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), Level::default());
+                let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), ZLIB_LEVEL);
                 encoder.write_all(&bytes).unwrap();
                 let expected = encoder.finish().unwrap();
                 for _ in 0..2 {

@@ -239,7 +239,7 @@ fn leash_ends(
         }
         ropes.push(Rope {
             holder,
-            here: lerp3(m.previous, m.position),
+            here: m.presentation_pose().feet(alpha as f32),
             body: body_of(m.previous_body_yaw, m.body_yaw),
             offset: leash::leash_offset(m),
             quad: leash::supports_quad_leash(m.species()).then(|| leash::quad_leash_offsets(m)),
@@ -309,7 +309,7 @@ fn leash_ends(
                     && let Some(holder_points) = leash::quad_holder_offsets(o)
                 {
                     let roper_body = body_of(o.previous_body_yaw, o.body_yaw);
-                    let holder_pos = lerp3(o.previous, o.position);
+                    let holder_pos = o.presentation_pose().feet(alpha as f32);
                     let mut pairs = [(glam::DVec3::ZERO, glam::DVec3::ZERO); 4];
                     for (pair, (mine, theirs)) in
                         pairs.iter_mut().zip(offsets.into_iter().zip(holder_points))
@@ -321,7 +321,7 @@ fn leash_ends(
                     ends.push(RopeEnds::Quad(pairs));
                     continue;
                 }
-                lerp3(o.previous, o.position) + glam::DVec3::new(0.0, o.eye_height() * 0.7, 0.0)
+                o.presentation_pose().feet(alpha as f32) + glam::DVec3::Y * (o.eye_height() * 0.7)
             }
             Holder::Boat(id) => {
                 let Some(o) = boat_index.get(id).map(|i| &boats[i]) else {
@@ -839,6 +839,39 @@ impl Game<'_> {
             }
         }
     }
+    pub(super) fn saved_leash_holder(
+        &self,
+        pending: Pending,
+    ) -> Option<(Holder, Option<[i32; 4]>)> {
+        let player_uuid = self.level.player_uuid.unwrap_or([0, 0, 0, 1]);
+        let is_guest = |u| {
+            self.lan.as_ref().is_some_and(|h| {
+                h.hub
+                    .guests
+                    .iter()
+                    .any(|g| horizon_client::lan::playerdata::uuid_ints(g.uuid) == u)
+            })
+        };
+        // The server knows its owner's UUID before the player joins. Keep
+        // both their real and legacy leashes pending until the body exists.
+        let owner_uuid = self
+            .serving
+            .as_ref()
+            .map(|s| s.owner)
+            .or_else(|| self.lan.as_ref().and_then(|h| h.hub.singleplayer_owner))
+            .map(horizon_client::lan::playerdata::uuid_ints)
+            .filter(|&u| is_guest(u));
+        resolve_pending_leash(
+            pending,
+            player_uuid,
+            owner_uuid,
+            is_guest,
+            |u| self.mob_by_uuid(u),
+            |u| self.boat_by_uuid(u),
+            |u| self.knot_by_uuid(u),
+        )
+    }
+
     /// Holders read from a save become real once the entity is found; a
     /// holder that never shows up drops the lead after 100 ticks.
     pub(super) fn tick_leads(&mut self) {
@@ -849,33 +882,11 @@ impl Game<'_> {
             self.lead_killers
                 .retain(|id, (_, at)| *at != dim || mobs.iter().any(|m| m.id == *id && !m.removed));
         }
-        let player_uuid = self.level.player_uuid.unwrap_or([0, 0, 0, 1]);
-        let owner_uuid = self
-            .serving
-            .as_ref()
-            .map(|s| s.owner)
-            .or_else(|| self.lan.as_ref().and_then(|h| h.hub.singleplayer_owner))
-            .map(horizon_client::lan::playerdata::uuid_ints);
         for i in 0..self.mobs.len() {
             let Some(pending) = self.mobs[i].extra.leash_pending else {
                 continue;
             };
-            let holder = resolve_pending_leash(
-                pending,
-                player_uuid,
-                owner_uuid,
-                |u| {
-                    self.lan.as_ref().is_some_and(|h| {
-                        h.hub
-                            .guests
-                            .iter()
-                            .any(|g| horizon_client::lan::playerdata::uuid_ints(g.uuid) == u)
-                    })
-                },
-                |u| self.mob_by_uuid(u),
-                |u| self.boat_by_uuid(u),
-                |u| self.knot_by_uuid(u),
-            );
+            let holder = self.saved_leash_holder(pending);
             if let Some((Holder::Knot(_), _)) = holder {
                 self.forget_untied_knots();
             }

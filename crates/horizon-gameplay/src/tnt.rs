@@ -6,6 +6,7 @@ use horizon_client::{Result, collisions::SceneCollisions, mobs::Who};
 use horizon_core::{
     geometry::{Aabb, Vec3},
     position::BlockPos,
+    random::EntityRandom,
 };
 
 #[derive(Clone, Debug)]
@@ -18,6 +19,8 @@ pub struct PrimedTnt {
     pub join: horizon_client::join_seq::JoinSeq,
     /// The entity id a server tracks it by (0 until it is tracked).
     pub id: u32,
+    /// `Entity.random`, already advanced past the constructor UUID.
+    pub random: EntityRandom,
     pub position: Vec3,
     pub previous: Vec3,
     pub velocity: Vec3,
@@ -51,6 +54,40 @@ pub struct PrimedTnt {
     pub size_answer: Option<horizon_client::pose::SizeAnswer>,
 }
 impl PrimedTnt {
+    /// `PrimedTnt(EntityType, Level)`: `Entity` draws a UUID from the first two
+    /// longs of its own random, even if a save or packet supplies another UUID.
+    /// The push and any shortened fuse on block ignition use the level random.
+    pub fn new_with_uuid(id: u32, position: Vec3) -> (Self, [i32; 4]) {
+        let mut random = EntityRandom::own(horizon_client::random_source::entity());
+        let uuid = horizon_client::save::insecure_uuid(&mut random);
+        let tnt = Self {
+            attachment_lifetime: Default::default(),
+            rotation: [0.0, 0.0],
+            join: Default::default(),
+            id,
+            random,
+            position,
+            previous: position,
+            velocity: Vec3::ZERO,
+            ticks: 0,
+            fuse: 80,
+            on_ground: false,
+            support: Default::default(),
+            fall_distance: 0.0,
+            stuck: Vec3::ZERO,
+            in_water: false,
+            owner: None,
+            guest: None,
+            primer: None,
+            no_gravity: false,
+            power: 4.0,
+            used_portal: false,
+            block_state: None,
+            size_answer: None,
+        };
+        (tnt, uuid)
+    }
+
     /// The live state encoded for each existing save view.
     pub fn block_state_nbt(
         &self,
@@ -107,11 +144,19 @@ impl PrimedTnt {
     }
     /// PowderSnowBlock.getCollisionShape: a top that holds it once it has
     /// fallen more than 2.5 blocks, read with [`Self::collision_context`].
-    pub fn powder_snow_subject(&self) -> horizon_client::collisions::PowderSnowSubject<'static> {
+    pub fn powder_snow_subject<'a>(
+        &self,
+        context: &'a horizon_world::native_load_context::LoopContext,
+    ) -> horizon_client::collisions::PowderSnowSubject<'a> {
         horizon_client::collisions::PowderSnowSubject {
             fall_distance: self.fall_distance,
             ..Default::default()
         }
+        .with_walkable(
+            context,
+            self.id,
+            horizon_client::motion::powder_snow_walkable,
+        )
     }
     pub fn collision_context(&self) -> horizon_world::collision_context::CollisionContext<'static> {
         horizon_world::collision_context::CollisionContext::for_entity(
@@ -289,7 +334,7 @@ impl PrimedTnt {
         let scene = SceneCollisions {
             world,
             binding: collision,
-            subject: Some(self.powder_snow_subject()),
+            subject: Some(self.powder_snow_subject(context)),
         };
         // Entity.collide: the world border's walls and the entities that
         // `canBeCollidedWith` it (a boat, a shulker) stop it too.

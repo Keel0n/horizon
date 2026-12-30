@@ -181,6 +181,15 @@ pub fn apply_saved(attributes: &mut Live, saved: Option<&Tag>) -> Result<()> {
     let Some(Tag::List(list)) = saved else {
         return Ok(());
     };
+    apply_entries(attributes, list, BaseSource::Saved)
+}
+
+enum BaseSource {
+    Saved,
+    Live,
+}
+
+fn apply_entries(attributes: &mut Live, list: &[Tag], source: BaseSource) -> Result<()> {
     for entry in list {
         let Some(key) = text(entry.get("id")).and_then(|id| attributes.key(&id)) else {
             continue;
@@ -200,15 +209,17 @@ pub fn apply_saved(attributes: &mut Live, saved: Option<&Tag>) -> Result<()> {
                 .collect(),
             _ => Vec::new(),
         };
-        let definition = attributes.catalog().attribute(key.attribute()).definition;
-        let packed = Packed {
-            base: loaded_base(
-                key.name(),
-                definition,
-                float(entry.get("base")).unwrap_or(0.0),
-            ),
-            modifiers,
+        let base = float(entry.get("base")).unwrap_or(0.0);
+        let base = match source {
+            BaseSource::Saved => {
+                let definition = attributes.catalog().attribute(key.attribute()).definition;
+                loaded_base(key.name(), definition, base)
+            }
+            // AttributeInstance.setBaseValue keeps the live base, even outside the
+            // effective bounds. A lazy map rebuild is not another world load.
+            BaseSource::Live => base,
         };
+        let packed = Packed { base, modifiers };
         let Some(handle) = attributes
             .get_instance(Some(key))
             .map_err(attribute_error)?
@@ -443,9 +454,9 @@ impl LivingAttributes {
 
     fn build(&self, catalog: &Arc<Catalog>, entity: &str, seed: Vec<Tag>) -> Result<Live> {
         let mut live = new_live(catalog, entity)?;
-        apply_saved(&mut live, Some(&Tag::List(seed)))?;
+        apply_entries(&mut live, &seed, BaseSource::Live)?;
         if let Some(saved) = &self.saved {
-            apply_saved(&mut live, Some(&Tag::List(saved.to_vec())))?;
+            apply_entries(&mut live, saved, BaseSource::Saved)?;
         }
         for (name, modifier) in self.transient.iter().flat_map(|t| t.iter()) {
             let Some(key) = live.key(name) else {
@@ -571,6 +582,34 @@ impl LivingAttributes {
             self.saved = Some(saved.into_boxed_slice());
         }
         true
+    }
+
+    /// Puts a permanent modifier of another record (`finalize`'s) on a built map in place, or
+    /// with `None` takes the one with id `id` away: the item modifiers the map holds stay. A map
+    /// not built yet takes the modifier from its seed.
+    pub fn set_permanent(&mut self, name: &str, id: &str, modifier: Option<Modifier>) {
+        let Some(map) = self.map.get_mut() else {
+            return;
+        };
+        let Some(key) = map.key(name) else {
+            return;
+        };
+        let written = map.get_instance(Some(key)).and_then(|handle| {
+            let Some(handle) = handle else {
+                return Ok(());
+            };
+            map.edit(&handle, |value, observer| {
+                value.remove(id, observer)?;
+                if let Some(modifier) = modifier {
+                    value.add_permanent(modifier, observer)?;
+                }
+                Ok(())
+            })
+        });
+        // A map that refused the write is out of date: the next use builds it again.
+        if written.is_err() {
+            self.invalidate();
+        }
     }
 
     /// Keeps a mod's transient modifier on `name` for the next build, or

@@ -17,6 +17,7 @@ use horizon_core::{
     geometry::{Aabb, Vec3, VoxelShape, trig},
     random::RandomSource,
 };
+use horizon_world::block_landing::LandingDamage;
 
 pub(super) fn steering_item(species: Species, main: Option<&str>, offhand: Option<&str>) -> bool {
     let item = match species {
@@ -368,6 +369,36 @@ impl Game<'_> {
         };
         mob_passengers + guest_passengers + host_passenger
     }
+    /// What `Horse`, `AbstractChestedHorse` and `ZombieHorse.mobInteract` read
+    /// from the player before the hand is looked at: whether the player
+    /// sneaks (`Player.isSecondaryUseActive`) and whether the hand in use or
+    /// the off hand holds a golden dandelion.
+    fn mount_hand(&self) -> (bool, bool) {
+        let sneaking =
+            self.keys.held(Action::Sneak) || self.keys.raw(&winit::keyboard::KeyCode::ShiftRight);
+        let dandelion = [self.held(), self.offhand.as_ref()]
+            .into_iter()
+            .flatten()
+            .any(|s| &*s.item == "minecraft:golden_dandelion");
+        (sneaking, dandelion)
+    }
+    /// Whether a click with `item` ends at the mount's own feeding without the
+    /// mount eating. `Horse`, `AbstractChestedHorse`, `ZombieHorse` and
+    /// `Camel.mobInteract` return `fedFood`'s result, which is `PASS` then: no
+    /// swing, the food stays. A mount with a passenger (`isVehicle`) never
+    /// reaches `fedFood`: `AbstractHorse.mobInteract` hands the click to
+    /// `Animal.mobInteract`, which feeds it like any other animal. A camel
+    /// does: `Camel.mobInteract` has no `isVehicle` check.
+    pub(super) fn food_offered_to_mount(&self, index: usize, item: &str) -> bool {
+        let m = &self.mobs[index];
+        if !matches!(m.species(), Species::Camel | Species::CamelHusk)
+            && (m.rider.is_some() || self.mount_passenger_count(m.id) > 0)
+        {
+            return false;
+        }
+        let (sneaking, dandelion) = self.mount_hand();
+        equine::offers_food(m, item, sneaking, dandelion)
+    }
     /// `AbstractHorse.mobInteract`. Returns whether the click was used.
     pub(super) fn interact_mount(&mut self, index: usize, item: &str) -> bool {
         let m = &self.mobs[index];
@@ -403,14 +434,9 @@ impl Game<'_> {
         if species == Species::SkeletonHorse && !m.extra.tame {
             return false;
         }
-        let sneaking =
-            self.keys.held(Action::Sneak) || self.keys.raw(&winit::keyboard::KeyCode::ShiftRight);
-        // Horse / ZombieHorse.mobInteract: food is fed, and anything else in
-        // hand makes an untamed one mad instead of seating the player.
-        let dandelion = [self.held(), self.offhand.as_ref()]
-            .into_iter()
-            .flatten()
-            .any(|s| &*s.item == "minecraft:golden_dandelion");
+        let (sneaking, dandelion) = self.mount_hand();
+        // Horse / ZombieHorse / Camel.mobInteract: food is fed, and anything
+        // else in hand makes an untamed horse mad instead of seating the player.
         let mut events = Vec::new();
         match equine::held_item(
             &mut self.mobs[index],
@@ -917,6 +943,64 @@ impl Game<'_> {
         )
     }
 
+    /// `getDismountLocationForPassenger` of a live `vehicle` for an armor stand:
+    /// a boat's, a minecart's or a mob's own search, standing only
+    /// (`LivingEntity.getDismountPoses`), else on top of the vehicle's box.
+    /// `cart` is the vehicle when a minecart tick has lent it out.
+    pub(super) fn stand_dismount_location(
+        &self,
+        stand: &horizon_client::entities::ArmorStand,
+        vehicle: u32,
+        cart: Option<&super::minecarts::Minecart>,
+    ) -> Option<Vec3> {
+        let [width, height, eye_height] = stand.dims();
+        if let Some(cart) = cart.or_else(|| self.cart_object(vehicle)) {
+            let (at, _) = horizon_gameplay::vehicle_teleport::cart_dismount(
+                cart,
+                self.minecart_improvements(),
+                f64::from(width),
+                f64::from(height),
+                |pos| self.block_collision_shape(pos),
+                |bounds| self.can_dismount_to(bounds),
+            );
+            return Some(at);
+        }
+        let rider = Rider {
+            yaw: stand.yaw,
+            width,
+            poses: vec![(
+                Pose::Standing,
+                Dimensions {
+                    width,
+                    height,
+                    eye_height,
+                },
+            )],
+            main_arm_left: false,
+        };
+        let world = GameDismountWorld(self);
+        if let Some(boat) = self.boat_object(vehicle) {
+            return Some(boat_dismount_location(boat.position, boat.bounds(), &rider, &world).0);
+        }
+        if let Some(mount) = self.mob_object(vehicle) {
+            if mount.species() == Species::HappyGhast {
+                return Some(on_top(mount));
+            }
+            return Some(dismount_location(&Mount::of(mount), &rider, &world).0);
+        }
+        // An interaction's box has its own height, not its type's.
+        if let Some(other) = self.others.iter().find(|other| other.id == vehicle)
+            && let Some(interaction) = &other.interaction
+        {
+            let up = Vec3::new(0.0, f64::from(interaction.height), 0.0);
+            return Some(other.position.add_vector(up));
+        }
+        let bounds = self.local_passenger_vehicle_bounds(vehicle)?;
+        let target = self.level_entity(vehicle as i32)?;
+        let [x, _, z] = self.target_position(target)?;
+        Some(Vec3::new(x, bounds.max_position().y, z))
+    }
+
     /// The same player search when the mount is lent out during a mob tick.
     pub(super) fn player_dismount_from_lent_mob(
         &self,
@@ -1093,9 +1177,15 @@ impl Game<'_> {
     /// `causeFallDamage` of its fall, as the mount's own damage does. The local
     /// player, the server players and the mob on its back each get it, with
     /// their own safe distance and armour.
-    pub(super) fn fall_to_passengers(&mut self, mob: u32, distance: f64, modifier: f32) {
+    pub(super) fn fall_to_passengers(
+        &mut self,
+        mob: u32,
+        distance: f64,
+        modifier: f32,
+        source: LandingDamage,
+    ) {
         let riders = self.fall_riders(mob);
-        self.fall_to(&riders, distance, modifier);
+        self.fall_to(&riders, distance, modifier, source);
     }
     /// `Entity.getPassengers` of `vehicle` now, for a fall that reaches them later in the tick.
     pub(super) fn fall_riders(&self, vehicle: u32) -> FallRiders {
@@ -1123,15 +1213,21 @@ impl Game<'_> {
         }
     }
     /// `causeFallDamage` on each of `riders`.
-    pub(super) fn fall_to(&mut self, riders: &FallRiders, distance: f64, modifier: f32) {
+    pub(super) fn fall_to(
+        &mut self,
+        riders: &FallRiders,
+        distance: f64,
+        modifier: f32,
+        source: LandingDamage,
+    ) {
         if riders.player {
-            self.rider_fall_damage(distance, modifier);
+            self.rider_fall_damage(distance, modifier, source);
         }
         for &conn in &riders.guests {
             if self.lan_acting == Some(conn) {
-                self.rider_fall_damage(distance, modifier);
+                self.rider_fall_damage(distance, modifier, source);
             } else {
-                self.guest_hit_by(conn, |g| g.rider_fall_damage(distance, modifier));
+                self.guest_hit_by(conn, |g| g.rider_fall_damage(distance, modifier, source));
             }
         }
         for &rider in &riders.mobs {
@@ -1142,6 +1238,7 @@ impl Game<'_> {
                     crate::game::entity::damage_level_of!(self),
                     distance,
                     modifier,
+                    source,
                     &mut events,
                 );
                 let _ = self.handle_mob_events(events);
@@ -1153,7 +1250,12 @@ impl Game<'_> {
     /// landing code's own fall damage for the player: creative flight is
     /// exempt, and the statistic, the sounds and the damage records wait in the
     /// player's events for its next tick, as a landing of its own leaves them.
-    pub(super) fn rider_fall_damage(&mut self, distance: f64, modifier: f32) {
+    pub(super) fn rider_fall_damage(
+        &mut self,
+        distance: f64,
+        modifier: f32,
+        source: LandingDamage,
+    ) {
         let Some(player) = self.player.as_mut() else {
             return;
         };
@@ -1170,7 +1272,7 @@ impl Game<'_> {
             tag_items: Some(world_items!(self)),
             block_registries: Some(&self.pack.block_registries),
         }
-        .cause_mount_fall(distance, modifier);
+        .cause_mount_fall(distance, modifier, source);
     }
     /// `PlayerRideableJumping`: horses, camels and nautili (the dash).
     fn jumps(species: Species) -> bool {
@@ -1702,9 +1804,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn steering_stick_break_converts_to_fishing_rod() {
-        use horizon_client::mobs::Mob;
-        use horizon_client::motion::PlayerMotion;
-        use horizon_core::geometry::Vec3;
         super::super::native_entity_refs::tests::with_game(|game| {
             game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
             let kind = game.res.mob_types().get("minecraft:pig").unwrap().clone();
@@ -2658,6 +2757,133 @@ mod tests {
         assert!(game.interact_mob(target).unwrap(), "the saddle is used");
         assert!(game.mobs[0].extra.saddled(), "the saddle went on");
         assert!(game.mobs[0].persistent, "a clicked camel husk stays");
+    }
+
+    /// `Horse.mobInteract` returns `fedFood`'s result, which is `PASS` unless
+    /// the mount ate: a whole tamed adult horse offered wheat is not put in
+    /// love, is not mounted, keeps the wheat in the hand, and the arm does not
+    /// swing.
+    #[test]
+    #[ignore = "daily"]
+    fn a_whole_tamed_horse_offered_wheat_neither_loves_nor_mounts() {
+        let mut resources = None;
+        let Some(mut game) = server_game(&mut resources) else {
+            return;
+        };
+        mount(&mut game, "minecraft:horse", 7, [1.5, 64.0, -2.5], 7);
+        game.inventory[game.selected] = Some(ItemStack::new("minecraft:wheat", 2));
+        let swings = game.swings_started;
+        let click = || {
+            Some(crate::game::InteractTarget {
+                id: 7,
+                location: [0.0; 3],
+            })
+        };
+        assert!(
+            game.interact_mob(click()).unwrap(),
+            "the click ends at the horse's own food branch"
+        );
+        assert_eq!(
+            game.mobs[0].extra.in_love, 0,
+            "wheat does not put a whole horse in love"
+        );
+        assert_eq!(
+            game.inventory[game.selected].as_ref().map(|s| s.count),
+            Some(2),
+            "and stays in the hand"
+        );
+        assert_eq!(game.riding, None, "nobody is seated");
+        assert_eq!(game.swings_started, swings, "PASS: the arm does not swing");
+    }
+
+    /// A horse with a passenger is `isVehicle()`: `Horse.mobInteract` hands the
+    /// click to `Animal.mobInteract`, which breeds an adult with its food.
+    #[test]
+    #[ignore = "daily"]
+    fn wheat_offered_to_a_ridden_horse_still_puts_it_in_love() {
+        let mut resources = None;
+        let Some(mut game) = server_game(&mut resources) else {
+            return;
+        };
+        mount(&mut game, "minecraft:horse", 7, [1.5, 64.0, -2.5], 7);
+        let kind = game.res.mob_types().get("minecraft:horse").unwrap().clone();
+        let mut passenger =
+            horizon_client::mobs::Mob::new(8, kind, Vec3::new(1.5, 64.0, -2.5), 0.0);
+        passenger.extra.mount = Some(7);
+        game.mobs.push(passenger);
+        game.inventory[game.selected] = Some(ItemStack::new("minecraft:wheat", 2));
+        assert!(
+            game.interact_mob(Some(crate::game::InteractTarget {
+                id: 7,
+                location: [0.0; 3],
+            }))
+            .unwrap()
+        );
+        assert_eq!(
+            game.mobs[0].extra.in_love, 600,
+            "Animal.mobInteract breeds it"
+        );
+        assert_eq!(
+            game.inventory[game.selected].as_ref().map(|s| s.count),
+            Some(1),
+            "and takes one"
+        );
+    }
+
+    /// `Camel.mobInteract` returns `fedFood`'s result for the camel's food, and
+    /// that is `PASS` when it eats nothing: a whole camel that has just bred
+    /// leaves the cactus, and a whole camel husk, which never falls in love,
+    /// leaves the rabbit's foot. Nobody is seated, with or without a passenger
+    /// aboard, and the arm does not swing. A hurt one still eats.
+    #[test]
+    #[ignore = "daily"]
+    fn a_camel_offered_food_it_does_not_eat_seats_nobody() {
+        let mut resources = None;
+        let Some(mut game) = server_game(&mut resources) else {
+            return;
+        };
+        let click = || {
+            Some(crate::game::InteractTarget {
+                id: 7,
+                location: [0.0; 3],
+            })
+        };
+        for (kind, food, age) in [
+            ("minecraft:camel", "minecraft:cactus", 6000),
+            ("minecraft:camel_husk", "minecraft:rabbit_foot", 0),
+        ] {
+            for passenger in [false, true] {
+                let case = format!("{kind}, passenger: {passenger}");
+                mount(&mut game, kind, 7, [1.5, 64.0, -2.5], 7);
+                game.mobs[0].extra.age = age;
+                if passenger {
+                    let husk = game.res.mob_types().get("minecraft:husk").unwrap().clone();
+                    let mut rider =
+                        horizon_client::mobs::Mob::new(8, husk, Vec3::new(1.5, 64.0, -2.5), 0.0);
+                    rider.extra.mount = Some(7);
+                    game.mobs.push(rider);
+                }
+                let held = |game: &Game<'_>| {
+                    game.inventory[game.selected]
+                        .as_ref()
+                        .map(|s| (s.item.to_string(), s.count))
+                };
+                game.inventory[game.selected] = Some(ItemStack::new(food, 5));
+                let swings = game.swings_started;
+                assert!(game.interact_mob(click()).unwrap(), "{case}: click ends");
+                assert_eq!(game.riding, None, "{case}: nobody is seated");
+                assert_eq!(held(&game), Some((food.to_string(), 5)), "{case}");
+                assert_eq!(game.mobs[0].extra.in_love, 0, "{case}");
+                assert_eq!(game.swings_started, swings, "{case}: no swing");
+
+                let max = game.mobs[0].attrs.max_health;
+                game.mobs[0].health = max - 4.0;
+                assert!(game.interact_mob(click()).unwrap(), "{case}: it eats");
+                assert_eq!(game.mobs[0].health, max - 2.0, "{case}: heals 2");
+                assert_eq!(held(&game), Some((food.to_string(), 4)), "{case}");
+                assert_eq!(game.riding, None, "{case}: eating seats nobody");
+            }
+        }
     }
 }
 

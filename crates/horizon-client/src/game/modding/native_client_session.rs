@@ -77,6 +77,11 @@ impl Game<'_> {
         Some(sidebar(&self.score.board, self.sidebar_objective()?))
     }
 
+    pub(super) fn client_scoreboard(&self) -> Option<mod_api::ClientScoreboard> {
+        self.native_session()?;
+        Some(self.score.client_snapshot())
+    }
+
     /// Ask `tab_list_players` who the overlay lists. The answer is written back as list orders,
     /// so the rows, faces and narration sort to it.
     pub(in crate::game) fn modded_tab_players(
@@ -533,6 +538,41 @@ impl Game<'_> {
         Some(self.inventory.clone())
     }
 
+    /// True when the entry at `index` has a parent chain reaching a root.
+    /// Results are memoized in `known` across one enumeration, so a deep
+    /// valid chain costs one walk in total, not one per node; a chain that
+    /// enters a cycle or an absent parent reaches no root. Used by both
+    /// local advancement reads so they agree on which ids are held.
+    fn advancement_chain_reaches_root(
+        tree: &horizon_client::advancements::Tree,
+        index: usize,
+        known: &mut std::collections::HashMap<usize, bool>,
+    ) -> bool {
+        let mut path = Vec::new();
+        let mut on_path = std::collections::HashSet::new();
+        let mut current = index;
+        let reaches = loop {
+            if let Some(known) = known.get(&current) {
+                break *known;
+            }
+            if !on_path.insert(current) {
+                break false;
+            }
+            path.push(current);
+            match tree.list[current].parent.as_deref() {
+                None => break true,
+                Some(parent) => match tree.find_id(parent) {
+                    Some(next) => current = next,
+                    None => break false,
+                },
+            }
+        };
+        for node in path {
+            known.insert(node, reaches);
+        }
+        reaches
+    }
+
     /// The local player's synced progress on advancement `id`, from the tree and
     /// progress the server sent this client, as the advancements screen reads
     /// them. None outside a logged-in client world and for an id the client
@@ -543,23 +583,48 @@ impl Game<'_> {
     ) -> Option<mod_api::AdvancementProgress> {
         self.native_session()?;
         let tree = &self.adv.tree;
-        let advancement = tree.get(&id.to_string())?;
+        let index = tree.find_id(&id.to_string())?;
+        let advancement = &tree.list[index];
         // A held child whose parent chain does not reach a root is not part of
-        // the tree the screen shows: treat it as unknown. Bounded so a cycle
-        // cannot loop forever.
-        let mut current = advancement;
-        for _ in 0..=tree.list.len() {
-            match current.parent.as_deref() {
-                None => {
-                    return Some(super::advancements::progress_snapshot(
-                        advancement,
-                        &self.adv.progress,
-                    ));
-                }
-                Some(parent) => current = tree.get(parent)?,
+        // the tree the screen shows: treat it as unknown.
+        if !Self::advancement_chain_reaches_root(tree, index, &mut Default::default()) {
+            return None;
+        }
+        Some(super::advancements::progress_snapshot(
+            advancement,
+            &self.adv.progress,
+        ))
+    }
+
+    /// The ids of the advancements this client holds, in tree order. None
+    /// outside a logged-in client world. A logged-in client that holds
+    /// nothing yet returns an empty list. Sends nothing.
+    pub(in crate::game) fn local_advancement_ids(&self) -> Option<Vec<mod_api::Identifier>> {
+        self.native_session()?;
+        let tree = &self.adv.tree;
+        let mut ids = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut known = std::collections::HashMap::new();
+        for advancement in &tree.list {
+            let Ok(id) = mod_api::Identifier::parse(&advancement.id) else {
+                continue;
+            };
+            if seen.contains(&id) {
+                continue;
+            }
+            // List an id only when the single-id read resolves that same
+            // canonical spelling to an entry reaching a root: a raw spelling
+            // the lookup cannot find (`:foo`), or one it resolves to a
+            // different entry, must not promise progress it cannot read.
+            let Some(index) = tree.find_id(&id.to_string()) else {
+                continue;
+            };
+            if Self::advancement_chain_reaches_root(tree, index, &mut known) {
+                seen.insert(id.clone());
+                ids.push(id);
             }
         }
-        None
+        Some(ids)
     }
 
     /// Two of the local player's 36 main inventory slots swapped, hotbar first
@@ -737,6 +802,24 @@ impl Game<'_> {
                 .is_some_and(|player| player.ground.on_ground)
     }
 
+    /// For a client mod: `Entity.fallDistance` of the local player. None outside a logged-in
+    /// client world.
+    pub(super) fn local_fall_distance(&self) -> Option<f64> {
+        self.native_session()?;
+        Some(self.player.as_ref()?.fall_distance)
+    }
+
+    /// For a client mod: `Entity.resetFallDistance` of the local player. Whether there is one.
+    pub(super) fn reset_local_fall_distance(&mut self) -> bool {
+        if self.native_session().is_none() {
+            return false;
+        }
+        self.player
+            .as_mut()
+            .map(|p| p.fall_distance = 0.0)
+            .is_some()
+    }
+
     /// Existing local frame counters; None outside a logged-in client world.
     /// This read collects no history and sends nothing anywhere.
     pub(super) fn native_client_frame_stats(&self) -> Option<ClientFrameStats> {
@@ -900,7 +983,7 @@ fn dialog_view(dialog: &horizon_client::dialog::Dialog) -> mod_api::ClientDialog
 }
 
 /// A text too deep for the API reads as its plain words rather than dropping the entry.
-fn api_text(text: &horizon_client::text::Text) -> mod_api::Text {
+pub(super) fn api_text(text: &horizon_client::text::Text) -> mod_api::Text {
     use super::api_values::TryIntoApi;
     text.try_into_api()
         .unwrap_or_else(|_| mod_api::Text::literal(text.plain()))
@@ -1003,6 +1086,19 @@ fn player_skins(skins: &[(u128, String, bool, bool)]) -> mod_api::ClientPlayerSk
 pub(super) mod tests {
     use super::super::native_entity_refs::tests::with_client_game;
     use super::*;
+    use crate::game::Screen;
+    use horizon_client::items::ItemStack;
+
+    fn plain(text: &mod_api::Text) -> String {
+        let own = match &text.content {
+            mod_api::text::TextContent::Literal(words) => words.as_str(),
+            _ => "",
+        };
+        text.children
+            .iter()
+            .map(plain)
+            .fold(own.to_owned(), |all, c| all + &c)
+    }
 
     /// A pre-join server dialog reads with its title, body, typed input
     /// kinds and button labels; no logged-in session is involved in the read.
@@ -1010,16 +1106,6 @@ pub(super) mod tests {
     fn a_server_dialog_reads_with_typed_input_kinds() {
         use horizon_client::dialog::{Body, Button, Control, Dialog, Input, Kind};
         use horizon_client::text::Text as EngineText;
-        fn plain(text: &mod_api::Text) -> String {
-            let own = match &text.content {
-                mod_api::text::TextContent::Literal(words) => words.as_str(),
-                _ => "",
-            };
-            text.children
-                .iter()
-                .map(plain)
-                .fold(own.to_owned(), |all, c| all + &c)
-        }
         let button = |label: &str| Button {
             label: EngineText::literal(label),
             tooltip: None,
@@ -1092,7 +1178,7 @@ pub(super) mod tests {
         team.suffix = serde_json::json!(" *");
         board.add_to_team("Alex", "red");
         let mut named = TabPlayer::new(1, "Steve");
-        named.display_name = Some(serde_json::json!({"text": "Captain"}));
+        named.display_name = Some(serde_json::json!({"text": "Captain"}).into());
         named.latency = 42;
         let teamed = TabPlayer::new(2, "Alex");
         let mut watcher = TabPlayer::new(3, "Bob");
@@ -1112,16 +1198,6 @@ pub(super) mod tests {
             ["Zed", "Steve", "Alex", "Bob"],
             "list order, then spectators last"
         );
-        fn plain(text: &mod_api::Text) -> String {
-            let own = match &text.content {
-                mod_api::text::TextContent::Literal(words) => words.as_str(),
-                _ => "",
-            };
-            text.children
-                .iter()
-                .map(plain)
-                .fold(own.to_owned(), |all, c| all + &c)
-        }
         assert_eq!(plain(&list.entries[1].display), "Captain");
         assert_eq!(list.entries[1].latency, 42);
         assert_eq!(list.entries[1].uuid, 1);
@@ -1245,21 +1321,10 @@ pub(super) mod tests {
     #[ignore = "daily"]
     fn title_and_boss_bar_reads_follow_what_the_server_sent() {
         use horizon_core::nbt::Tag;
-        use horizon_protocol::packets::play::{self, Clientbound as C};
+        use horizon_protocol::packets::play::Clientbound as C;
 
         fn s(text: &str) -> Tag {
             Tag::String(text.into())
-        }
-
-        fn plain(text: &mod_api::Text) -> String {
-            let own = match &text.content {
-                mod_api::text::TextContent::Literal(words) => words.as_str(),
-                _ => "",
-            };
-            text.children
-                .iter()
-                .map(plain)
-                .fold(own.to_owned(), |all, c| all + &c)
         }
 
         with_client_game(|game| {
@@ -1324,16 +1389,6 @@ pub(super) mod tests {
     #[test]
     fn the_sidebar_reads_as_the_hud_draws_it() {
         use horizon_client::scoreboard::{NumberFormat, RenderType, Scoreboard};
-        fn plain(text: &mod_api::Text) -> String {
-            let own = match &text.content {
-                mod_api::text::TextContent::Literal(words) => words.as_str(),
-                _ => "",
-            };
-            text.children
-                .iter()
-                .map(plain)
-                .fold(own.to_owned(), |all, c| all + &c)
-        }
         let mut board = Scoreboard::default();
         board.add_objective(
             "kills",
@@ -1393,7 +1448,7 @@ pub(super) mod tests {
     fn fishing_hook_read_follows_the_local_players_bobber() {
         use horizon_protocol::{
             entity_data::{Value, serializer},
-            packets::play::{self, Clientbound as C},
+            packets::play::Clientbound as C,
         };
 
         with_client_game(|game| {
@@ -1532,7 +1587,6 @@ pub(super) mod tests {
     #[ignore = "daily"]
     fn lectern_read_follows_the_tracked_block_entity() {
         use horizon_client::containers::{BlockEntity, Lectern};
-        use horizon_client::items::ItemStack;
 
         with_client_game(|game| {
             let pos = BlockPos::new(3, 64, -2);
@@ -1815,8 +1869,6 @@ pub(super) mod tests {
     #[ignore = "daily"]
     #[test]
     fn swap_chest_armor_moves_armor_to_slot_0_with_remote_no_menu() {
-        use crate::game::Screen;
-        use horizon_client::items::ItemStack;
         with_client_game(|game| {
             let _server = logged_client(game);
             // No container open: remote_menu() is (0, "inventory").
@@ -1852,8 +1904,6 @@ pub(super) mod tests {
     #[ignore = "daily"]
     #[test]
     fn swap_chest_armor_refuses_on_creative_screen() {
-        use crate::game::Screen;
-        use horizon_client::items::ItemStack;
         with_client_game(|game| {
             let _server = logged_client(game);
             let stack = ItemStack::new("minecraft:diamond_chestplate", 1);
@@ -1878,7 +1928,6 @@ pub(super) mod tests {
     #[ignore = "daily"]
     #[test]
     fn swap_chest_armor_refuses_with_chest_open() {
-        use horizon_client::items::ItemStack;
         with_client_game(|game| {
             let _server = logged_client(game);
             let stack = ItemStack::new("minecraft:diamond_chestplate", 1);
@@ -1940,7 +1989,6 @@ pub(super) mod tests {
     #[ignore = "daily"]
     #[test]
     fn can_click_menu_slot_refuses_creative_menu() {
-        use crate::game::Screen;
         with_client_game(|game| {
             let _server = logged_client(game);
             game.screen = Screen::Creative;
@@ -1962,8 +2010,6 @@ pub(super) mod tests {
     #[ignore = "daily"]
     #[test]
     fn swap_inventory_slots_swaps_distinct_items() {
-        use crate::game::Screen;
-        use horizon_client::items::ItemStack;
         with_client_game(|game| {
             let _server = logged_client(game);
             game.screen = Screen::Inventory;
@@ -1994,8 +2040,6 @@ pub(super) mod tests {
     #[ignore = "daily"]
     #[test]
     fn swap_inventory_slots_same_item_type_documented() {
-        use crate::game::Screen;
-        use horizon_client::items::ItemStack;
         with_client_game(|game| {
             let _server = logged_client(game);
             game.screen = Screen::Inventory;
@@ -2025,8 +2069,6 @@ pub(super) mod tests {
     #[ignore = "daily"]
     #[test]
     fn swap_inventory_slots_refuses_without_screen() {
-        use crate::game::Screen;
-        use horizon_client::items::ItemStack;
         with_client_game(|game| {
             let _server = logged_client(game);
             game.screen = Screen::Inventory;
@@ -2049,7 +2091,8 @@ pub(super) mod tests {
     #[test]
     fn send_use_item_on_refuses_face_above_5() {
         with_client_game(|game| {
-            let _server = logged_client(game);
+            let _server = crate::game::remote::tests::connect_menu_test(game);
+            crate::game::remote::tests::spawn_menu_test(game);
             assert!(
                 !game.send_use_item_on([0, 0, 0], 6, false),
                 "face 6 refused"
@@ -2178,7 +2221,6 @@ pub(super) mod tests {
     #[ignore = "daily"]
     #[test]
     fn local_equipment_reads_each_slot_from_its_own_place() {
-        use horizon_client::items::ItemStack;
         use horizon_core::equipment_slot::EquipmentSlot as Slot;
         with_client_game(|game| {
             let _server = logged_client(game);
@@ -2207,13 +2249,11 @@ pub(super) mod tests {
     }
 
     /// `local_chest_armor` returns `None` when the chest armor slot is empty and `Some`
-    /// when occupied; `local_selected_slot`, `local_rotation` and the `local_is_*` reads
+    /// when occupied; `local_selected_slot` and `local_rotation`
     /// work on a logged-in client.
     #[ignore = "daily"]
     #[test]
     fn local_chest_armor_and_local_reads_smoke() {
-        use crate::game::Screen;
-        use horizon_client::items::ItemStack;
         with_client_game(|game| {
             let _server = logged_client(game);
             assert_eq!(game.local_chest_armor(), None, "empty chest armor slot");
@@ -2240,11 +2280,6 @@ pub(super) mod tests {
                 Some([12.5, -30.0]),
                 "rotation reads the live view angles"
             );
-            let _ground = game.local_is_on_ground();
-            let _flying = game.local_is_flying();
-            let _swimming = game.local_is_swimming();
-            let _fall_flying = game.local_is_fall_flying();
-            game.screen = Screen::Inventory;
         });
     }
 
@@ -2252,13 +2287,47 @@ pub(super) mod tests {
     /// partial with the packet's real obtained date, and complete; unknown,
     /// orphan, removed, and reset-away ids read `None`, as does a read with
     /// no logged-in client world. A snapshot already read does not change
-    /// when later progress arrives.
+    /// when later progress arrives. `local_advancement_ids` lists exactly
+    /// the ids that progress read answers `Some` for, in tree order, `None`
+    /// before login and an empty list while logged in before the tree
+    /// arrives; orphans and cycles stay out of both reads.
     #[test]
     #[ignore = "daily"]
     fn local_advancement_progress_reads_the_synced_tree() {
+        use horizon_client::advancements::{Advancement, Tree};
         use horizon_protocol::packets::play::{
             Advancement as WireAdvancement, Clientbound, UpdateAdvancements,
         };
+        use std::sync::Arc;
+        fn listed_matches_progress(game: &Game<'_>, extra: &[mod_api::Identifier]) {
+            let listed = game
+                .local_advancement_ids()
+                .expect("logged-in enumeration returns a list");
+            for id in &listed {
+                assert!(
+                    game.local_advancement_progress(id).is_some(),
+                    "listed id {id} must read Some through local_advancement_progress"
+                );
+            }
+            for advancement in &game.adv.tree.list {
+                if let Ok(id) = mod_api::Identifier::parse(&advancement.id) {
+                    let held = game.local_advancement_progress(&id).is_some();
+                    assert_eq!(
+                        listed.contains(&id),
+                        held,
+                        "enumeration and the single-id read must agree on {id}"
+                    );
+                }
+            }
+            for id in extra {
+                let held = game.local_advancement_progress(id).is_some();
+                assert_eq!(
+                    listed.contains(id),
+                    held,
+                    "enumeration and the single-id read must agree on {id}"
+                );
+            }
+        }
         fn wire(id: &str, parent: Option<&str>, requirements: Vec<Vec<&str>>) -> WireAdvancement {
             WireAdvancement {
                 id: id.to_owned(),
@@ -2280,9 +2349,20 @@ pub(super) mod tests {
         with_client_game(|game| {
             // No logged-in client world yet.
             assert_eq!(game.local_advancement_progress(&two_step), None);
+            assert_eq!(game.local_advancement_ids(), None);
             let _server = logged_client(game);
             // Logged in, but no tree sent yet: unknown, not not-started.
             assert_eq!(game.local_advancement_progress(&two_step), None);
+            assert_eq!(game.local_advancement_ids(), Some(Vec::new()));
+            listed_matches_progress(
+                game,
+                &[
+                    two_step.clone(),
+                    untouched.clone(),
+                    orphan.clone(),
+                    missing.clone(),
+                ],
+            );
             game.apply_packet(Clientbound::UpdateAdvancements(UpdateAdvancements {
                 reset: true,
                 added: vec![
@@ -2331,6 +2411,21 @@ pub(super) mod tests {
             assert!(!fresh.done);
             assert_eq!(game.local_advancement_progress(&orphan), None);
             assert_eq!(game.local_advancement_progress(&missing), None);
+            assert_eq!(
+                game.local_advancement_ids(),
+                Some(vec![two_step.clone(), untouched.clone()]),
+                "held and untouched ids list in tree order; the orphan stays out"
+            );
+            let held_list = game.local_advancement_ids().unwrap();
+            listed_matches_progress(
+                game,
+                &[
+                    two_step.clone(),
+                    untouched.clone(),
+                    orphan.clone(),
+                    missing.clone(),
+                ],
+            );
             // Completing the last group flips done; the earlier snapshot stays.
             game.apply_packet(Clientbound::UpdateAdvancements(UpdateAdvancements {
                 reset: false,
@@ -2363,6 +2458,25 @@ pub(super) mod tests {
                 show: false,
             });
             assert_eq!(game.local_advancement_progress(&two_step), None);
+            assert_eq!(
+                game.local_advancement_ids(),
+                Some(vec![untouched.clone()]),
+                "a removal drops the id from the next list"
+            );
+            assert_eq!(
+                held_list,
+                vec![two_step.clone(), untouched.clone()],
+                "a list already read does not change when a later removal arrives"
+            );
+            listed_matches_progress(
+                game,
+                &[
+                    two_step.clone(),
+                    untouched.clone(),
+                    orphan.clone(),
+                    missing.clone(),
+                ],
+            );
             // Give `untouched` obtained progress so the reset has something to clear.
             game.apply_packet(Clientbound::UpdateAdvancements(UpdateAdvancements {
                 reset: false,
@@ -2402,6 +2516,110 @@ pub(super) mod tests {
             );
             assert_eq!(after_reset.completed_requirements, 0);
             assert!(!after_reset.done);
+            assert_eq!(
+                game.local_advancement_ids(),
+                Some(vec![untouched.clone()]),
+                "a reset lists only the replacement tree's ids"
+            );
+            listed_matches_progress(
+                game,
+                &[
+                    two_step.clone(),
+                    untouched.clone(),
+                    orphan.clone(),
+                    missing.clone(),
+                ],
+            );
+
+            // A cycle present in a locally loaded tree: both ids stay out,
+            // the bounded walk returns, and the single-id read agrees.
+            let cycle_a = mod_api::Identifier::parse("testmod:cycle_a").unwrap();
+            let cycle_b = mod_api::Identifier::parse("testmod:cycle_b").unwrap();
+            let mut cycle = Tree::default();
+            for (id, parent) in [
+                ("testmod:cycle_a", "testmod:cycle_b"),
+                ("testmod:cycle_b", "testmod:cycle_a"),
+            ] {
+                let index = cycle.list.len();
+                cycle.by_id.insert(id.to_owned(), index);
+                cycle.list.push(Advancement {
+                    id: id.to_owned(),
+                    parent: Some(parent.to_owned()),
+                    display: None,
+                    criteria: Vec::new(),
+                    requirements: vec![vec!["done".into()]],
+                    rewards: Default::default(),
+                });
+            }
+            game.adv.tree = Arc::new(cycle);
+            assert_eq!(game.local_advancement_progress(&cycle_a), None);
+            assert_eq!(game.local_advancement_progress(&cycle_b), None);
+            assert_eq!(
+                game.local_advancement_ids(),
+                Some(Vec::new()),
+                "a parent cycle is excluded from the list"
+            );
+            listed_matches_progress(game, &[cycle_a, cycle_b]);
+
+            // Raw spellings arriving as a packet: a bare id and its canonical
+            // twin list once, and a spelling the progress lookup cannot find
+            // (`:foo`) stays out instead of promising an unreadable id.
+            game.apply_packet(Clientbound::UpdateAdvancements(UpdateAdvancements {
+                reset: true,
+                added: vec![
+                    wire("example", None, vec![vec!["done"]]),
+                    wire("minecraft:example", None, vec![vec!["done"]]),
+                    wire(":foo", None, vec![vec!["done"]]),
+                ],
+                removed: Vec::new(),
+                progress: Vec::new(),
+                show: false,
+            }))
+            .unwrap();
+            let example = mod_api::Identifier::parse("minecraft:example").unwrap();
+            let foo = mod_api::Identifier::parse("minecraft:foo").unwrap();
+            assert_eq!(
+                game.local_advancement_ids(),
+                Some(vec![example.clone()]),
+                "the bare and canonical spellings list once; `:foo` stays out"
+            );
+            assert!(game.local_advancement_progress(&example).is_some());
+            assert_eq!(game.local_advancement_progress(&foo), None);
+            listed_matches_progress(game, &[example, foo]);
+
+            // The same pair arriving as a packet never enters the tree.
+            game.apply_packet(Clientbound::UpdateAdvancements(UpdateAdvancements {
+                reset: true,
+                added: vec![
+                    wire(
+                        "testmod:cycle_a",
+                        Some("testmod:cycle_b"),
+                        vec![vec!["done"]],
+                    ),
+                    wire(
+                        "testmod:cycle_b",
+                        Some("testmod:cycle_a"),
+                        vec![vec!["done"]],
+                    ),
+                ],
+                removed: Vec::new(),
+                progress: Vec::new(),
+                show: false,
+            }))
+            .unwrap();
+            assert_eq!(
+                game.local_advancement_progress(
+                    &mod_api::Identifier::parse("testmod:cycle_a").unwrap()
+                ),
+                None
+            );
+            assert_eq!(
+                game.local_advancement_progress(
+                    &mod_api::Identifier::parse("testmod:cycle_b").unwrap()
+                ),
+                None
+            );
+            assert_eq!(game.local_advancement_ids(), Some(Vec::new()));
         });
     }
 

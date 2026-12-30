@@ -866,43 +866,6 @@ mod tests {
                 .zip(&flat)
                 .all(|(a, b)| format!("{a:?}") == format!("{b:?}"))
         );
-        // Lookup cost, the flat table against the deduplicated one: a world
-        // reads a few thousand states over and over, in no order.
-        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
-        let mut next = move || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed
-        };
-        for hot in [3_000usize, 100_000, flat.len()] {
-            let ids: Vec<usize> = (0..hot).map(|_| next() as usize % flat.len()).collect();
-            let walk: Vec<usize> = (0..4_000_000).map(|_| ids[next() as usize % hot]).collect();
-            let time = |read: &dyn Fn(usize) -> f32| {
-                let start = std::time::Instant::now();
-                let mut sum = 0.0;
-                for _ in 0..5 {
-                    for &id in &walk {
-                        sum += read(id);
-                    }
-                }
-                (start.elapsed().as_secs_f64() * 1e9 / 20_000_000.0, sum)
-            };
-            let (flat_ns, a) = time(&|id| flat[id].hardness + f32::from(flat[id].emission));
-            let (table_ns, b) =
-                time(&|id| facts.states[id].hardness + f32::from(facts.states[id].emission));
-            assert_eq!(a, b);
-            println!(
-                "{hot} hot states: flat {flat_ns:.2} ns/lookup, deduplicated {table_ns:.2} ns/lookup"
-            );
-        }
-        println!(
-            "{} states, {} distinct records, {} MB of table (the flat table was {} MB)",
-            flat.len(),
-            facts.states.distinct(),
-            facts.states.heap_bytes() >> 20,
-            (flat.len() * std::mem::size_of::<super::StateFacts>()) >> 20,
-        );
     }
 
     #[test]

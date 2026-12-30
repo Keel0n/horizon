@@ -542,7 +542,8 @@ macro_rules! move_entity {
                 if !$pos {
                     w.bool(v.on_ground);
                 } else {
-                    let delta = v.delta.clone().unwrap_or(VecDelta::Linear([0; 3]));
+                    let zero = VecDelta::Linear([0; 3]);
+                    let delta = v.delta.as_ref().unwrap_or(&zero);
                     w.varint(i32::from(v.on_ground) | (delta.steps() as i32) << 1);
                     delta.write(w);
                 }
@@ -796,7 +797,7 @@ impl Codec<(i32, Option<(String, Option<f32>)>)> for SoundHolder {
             return Ok((crate::adapter::ids::sound_event(id.wrapping_sub(1)), None));
         }
         let location = r.string(32767)?;
-        let range = if r.bool()? { Some(r.f32()?) } else { None };
+        let range = Opt::<Float>::read(r)?;
         Ok((-1, Some((location, range))))
     }
     fn write(v: &(i32, Option<(String, Option<f32>)>), w: &mut Writer) {
@@ -812,7 +813,7 @@ impl Codec<(i32, Option<(String, Option<f32>)>)> for SoundHolder {
             Some((location, range)) => {
                 w.varint(0);
                 w.string(location);
-                <Opt<Float> as Codec<Option<f32>>>::write(range, w);
+                Opt::<Float>::write(range, w);
             }
         }
     }
@@ -1854,82 +1855,59 @@ packet_enum!(Serverbound, crate::ids::play::serverbound {
 });
 
 // Generated retained-allocation traversals; regenerate with protocol-retained-gen.
-impl crate::retained::OwnedHeap for HolderId {
+use crate::retained::OwnedHeap;
+impl OwnedHeap for HolderId {
     fn owned_heap_bytes(&self) -> usize {
         let Self = self;
         0usize
     }
 }
-impl crate::retained::OwnedHeap for DialogHolder {
+impl OwnedHeap for DialogHolder {
     fn owned_heap_bytes(&self) -> usize {
         match self {
-            Self::Registry(field_0) => {
-                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
-            }
-            Self::Direct(field_0) => {
-                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
-            }
+            Self::Registry(field_0) => OwnedHeap::owned_heap_bytes(field_0),
+            Self::Direct(field_0) => OwnedHeap::owned_heap_bytes(field_0),
         }
     }
 }
-impl crate::retained::OwnedHeap for ChatTypeDecoration {
+impl OwnedHeap for ChatTypeDecoration {
     fn owned_heap_bytes(&self) -> usize {
-        0usize
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(
-                &self.translation_key,
-            ))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(
-                &self.parameters,
-            ))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(&self.style))
+        OwnedHeap::owned_heap_bytes(&self.translation_key)
+            .saturating_add(OwnedHeap::owned_heap_bytes(&self.parameters))
+            .saturating_add(OwnedHeap::owned_heap_bytes(&self.style))
     }
 }
-impl crate::retained::OwnedHeap for InlineChatType {
+impl OwnedHeap for InlineChatType {
     fn owned_heap_bytes(&self) -> usize {
-        0usize
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(&self.chat))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(
-                &self.narration,
-            ))
+        OwnedHeap::owned_heap_bytes(&self.chat)
+            .saturating_add(OwnedHeap::owned_heap_bytes(&self.narration))
     }
 }
-impl crate::retained::OwnedHeap for ChatTypeHolder {
+impl OwnedHeap for ChatTypeHolder {
     fn owned_heap_bytes(&self) -> usize {
         match self {
-            Self::Registry(field_0) => {
-                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
-            }
-            Self::Direct(field_0) => {
-                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
-            }
+            Self::Registry(field_0) => OwnedHeap::owned_heap_bytes(field_0),
+            Self::Direct(field_0) => OwnedHeap::owned_heap_bytes(field_0),
         }
     }
 }
-impl crate::retained::OwnedHeap for PositionPath {
+impl OwnedHeap for PositionPath {
     fn owned_heap_bytes(&self) -> usize {
         match self {
-            Self::Linear(field_0) => {
-                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
-            }
-            Self::Stepped(field_0, _) => {
-                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
-            }
+            Self::Linear(field_0) => OwnedHeap::owned_heap_bytes(field_0),
+            Self::Stepped(field_0, _) => OwnedHeap::owned_heap_bytes(field_0),
         }
     }
 }
-impl crate::retained::OwnedHeap for VecDelta {
+impl OwnedHeap for VecDelta {
     fn owned_heap_bytes(&self) -> usize {
         match self {
-            Self::Linear(field_0) => {
-                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
-            }
-            Self::Stepped(field_0, _) => {
-                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
-            }
+            Self::Linear(field_0) => OwnedHeap::owned_heap_bytes(field_0),
+            Self::Stepped(field_0, _) => OwnedHeap::owned_heap_bytes(field_0),
         }
     }
 }
-impl crate::retained::OwnedHeap for MoveEntity {
+impl OwnedHeap for MoveEntity {
     fn owned_heap_bytes(&self) -> usize {
         let Self {
             id,
@@ -1937,44 +1915,43 @@ impl crate::retained::OwnedHeap for MoveEntity {
             rotation,
             on_ground,
         } = self;
-        0usize
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(id))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(delta))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(rotation))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(on_ground))
+        OwnedHeap::owned_heap_bytes(id)
+            .saturating_add(OwnedHeap::owned_heap_bytes(delta))
+            .saturating_add(OwnedHeap::owned_heap_bytes(rotation))
+            .saturating_add(OwnedHeap::owned_heap_bytes(on_ground))
     }
 }
-impl crate::retained::OwnedHeap for PackedSignature {
+impl OwnedHeap for PackedSignature {
     fn owned_heap_bytes(&self) -> usize {
         let Self = self;
         0usize
     }
 }
-impl crate::retained::OwnedHeap for Signature {
+impl OwnedHeap for Signature {
     fn owned_heap_bytes(&self) -> usize {
         let Self = self;
         0usize
     }
 }
-impl crate::retained::OwnedHeap for FilterMask {
+impl OwnedHeap for FilterMask {
     fn owned_heap_bytes(&self) -> usize {
         let Self = self;
         0usize
     }
 }
-impl crate::retained::OwnedHeap for Equipment {
+impl OwnedHeap for Equipment {
     fn owned_heap_bytes(&self) -> usize {
         let Self = self;
         0usize
     }
 }
-impl crate::retained::OwnedHeap for SoundHolder {
+impl OwnedHeap for SoundHolder {
     fn owned_heap_bytes(&self) -> usize {
         let Self = self;
         0usize
     }
 }
-impl crate::retained::OwnedHeap for LevelParticles {
+impl OwnedHeap for LevelParticles {
     fn owned_heap_bytes(&self) -> usize {
         let Self {
             particle,
@@ -1986,20 +1963,17 @@ impl crate::retained::OwnedHeap for LevelParticles {
             count,
             randomization,
         } = self;
-        0usize
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(particle))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(
-                override_limiter,
-            ))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(always_show))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(pos))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(dist))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(max_speed))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(count))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(randomization))
+        OwnedHeap::owned_heap_bytes(particle)
+            .saturating_add(OwnedHeap::owned_heap_bytes(override_limiter))
+            .saturating_add(OwnedHeap::owned_heap_bytes(always_show))
+            .saturating_add(OwnedHeap::owned_heap_bytes(pos))
+            .saturating_add(OwnedHeap::owned_heap_bytes(dist))
+            .saturating_add(OwnedHeap::owned_heap_bytes(max_speed))
+            .saturating_add(OwnedHeap::owned_heap_bytes(count))
+            .saturating_add(OwnedHeap::owned_heap_bytes(randomization))
     }
 }
-impl crate::retained::OwnedHeap for ExplosionParticle {
+impl OwnedHeap for ExplosionParticle {
     fn owned_heap_bytes(&self) -> usize {
         let Self {
             particle,
@@ -2007,14 +1981,13 @@ impl crate::retained::OwnedHeap for ExplosionParticle {
             speed,
             weight,
         } = self;
-        0usize
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(particle))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(scaling))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(speed))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(weight))
+        OwnedHeap::owned_heap_bytes(particle)
+            .saturating_add(OwnedHeap::owned_heap_bytes(scaling))
+            .saturating_add(OwnedHeap::owned_heap_bytes(speed))
+            .saturating_add(OwnedHeap::owned_heap_bytes(weight))
     }
 }
-impl crate::retained::OwnedHeap for Explode {
+impl OwnedHeap for Explode {
     fn owned_heap_bytes(&self) -> usize {
         let Self {
             center,
@@ -2024,50 +1997,45 @@ impl crate::retained::OwnedHeap for Explode {
             sound,
             block_particles,
         } = self;
-        0usize
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(center))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(radius))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(block_count))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(particle))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(sound))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(
-                block_particles,
-            ))
+        OwnedHeap::owned_heap_bytes(center)
+            .saturating_add(OwnedHeap::owned_heap_bytes(radius))
+            .saturating_add(OwnedHeap::owned_heap_bytes(block_count))
+            .saturating_add(OwnedHeap::owned_heap_bytes(particle))
+            .saturating_add(OwnedHeap::owned_heap_bytes(sound))
+            .saturating_add(OwnedHeap::owned_heap_bytes(block_particles))
     }
 }
-impl crate::retained::OwnedHeap for StopSound {
+impl OwnedHeap for StopSound {
     fn owned_heap_bytes(&self) -> usize {
         let Self { source, sound } = self;
-        0usize
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(source))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(sound))
+        OwnedHeap::owned_heap_bytes(source).saturating_add(OwnedHeap::owned_heap_bytes(sound))
     }
 }
-impl crate::retained::OwnedHeap for StatList {
+impl OwnedHeap for StatList {
     fn owned_heap_bytes(&self) -> usize {
         let Self = self;
         0usize
     }
 }
-impl crate::retained::OwnedHeap for Fixed3 {
+impl OwnedHeap for Fixed3 {
     fn owned_heap_bytes(&self) -> usize {
         let Self = self;
         0usize
     }
 }
-impl crate::retained::OwnedHeap for ArgumentSignatures {
+impl OwnedHeap for ArgumentSignatures {
     fn owned_heap_bytes(&self) -> usize {
         let Self = self;
         0usize
     }
 }
-impl crate::retained::OwnedHeap for ChangedSlots {
+impl OwnedHeap for ChangedSlots {
     fn owned_heap_bytes(&self) -> usize {
         let Self = self;
         0usize
     }
 }
-impl crate::retained::OwnedHeap for SetStructureBlock {
+impl OwnedHeap for SetStructureBlock {
     fn owned_heap_bytes(&self) -> usize {
         let Self {
             pos,
@@ -2086,47 +2054,42 @@ impl crate::retained::OwnedHeap for SetStructureBlock {
             integrity,
             seed,
         } = self;
-        0usize
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(pos))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(update_type))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(mode))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(name))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(offset))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(size))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(mirror))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(rotation))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(data))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(
-                ignore_entities,
-            ))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(strict))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(show_air))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(
-                show_bounding_box,
-            ))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(integrity))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(seed))
+        OwnedHeap::owned_heap_bytes(pos)
+            .saturating_add(OwnedHeap::owned_heap_bytes(update_type))
+            .saturating_add(OwnedHeap::owned_heap_bytes(mode))
+            .saturating_add(OwnedHeap::owned_heap_bytes(name))
+            .saturating_add(OwnedHeap::owned_heap_bytes(offset))
+            .saturating_add(OwnedHeap::owned_heap_bytes(size))
+            .saturating_add(OwnedHeap::owned_heap_bytes(mirror))
+            .saturating_add(OwnedHeap::owned_heap_bytes(rotation))
+            .saturating_add(OwnedHeap::owned_heap_bytes(data))
+            .saturating_add(OwnedHeap::owned_heap_bytes(ignore_entities))
+            .saturating_add(OwnedHeap::owned_heap_bytes(strict))
+            .saturating_add(OwnedHeap::owned_heap_bytes(show_air))
+            .saturating_add(OwnedHeap::owned_heap_bytes(show_bounding_box))
+            .saturating_add(OwnedHeap::owned_heap_bytes(integrity))
+            .saturating_add(OwnedHeap::owned_heap_bytes(seed))
     }
 }
-impl crate::retained::OwnedHeap for BookPages {
+impl OwnedHeap for BookPages {
     fn owned_heap_bytes(&self) -> usize {
         let Self = self;
         0usize
     }
 }
-impl crate::retained::OwnedHeap for SignSide {
+impl OwnedHeap for SignSide {
     fn owned_heap_bytes(&self) -> usize {
         let Self = self;
         0usize
     }
 }
-impl crate::retained::OwnedHeap for SignLines {
+impl OwnedHeap for SignLines {
     fn owned_heap_bytes(&self) -> usize {
         let Self = self;
         0usize
     }
 }
-impl crate::retained::OwnedHeap for Cursor {
+impl OwnedHeap for Cursor {
     fn owned_heap_bytes(&self) -> usize {
         let Self = self;
         0usize

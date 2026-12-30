@@ -6,6 +6,18 @@ use horizon_client::mobs::{Mob, Who};
 use horizon_core::nbt::{JavaString, Tag};
 
 impl Game<'_> {
+    pub(super) fn saved_attacker(&self, attacker: u32, since: i32) -> Option<[i32; 4]> {
+        // An armor stand attacker is a LivingEntity too.
+        if since <= 100
+            && (self.mobs.iter().any(|a| a.id == attacker && a.alive())
+                || self.armor_stands.iter().any(|a| a.id == attacker))
+        {
+            self.persist.uuid_of(attacker)
+        } else {
+            None
+        }
+    }
+
     /// `LivingEntity.addAdditionalSaveData`'s hurt records, a PARTIAL
     /// projection at save time. `last_hurt_by_mob` and
     /// `ticks_since_last_hurt_by_mob` come from `ai.last_hurt_by` while the
@@ -37,23 +49,16 @@ impl Game<'_> {
         } else {
             let since = (m.age as i32).wrapping_sub(m.ai.last_hurt_by_time);
             let reference = match m.ai.last_hurt_by {
-                Some(Who::Mob(attacker))
-                    if since <= 100
-                        && (self.mobs.iter().any(|a| a.id == attacker && a.alive())
-                            // An armor stand attacker is a LivingEntity too
-                            // (recorded as Who::Mob at the damage source).
-                            || self.armor_stands.iter().any(|a| a.id == attacker)) =>
-                {
-                    self.persist.uuid_of(attacker)
-                }
+                Some(Who::Mob(attacker)) => self.saved_attacker(attacker, since),
                 // A player's hit sets both records in vanilla
                 // (`resolveMobResponsibleForDamage` names any living source):
-                // the mob reference is that player's UUID — the exact credit
+                // the mob reference is that player's UUID, else the exact credit
                 // where one stands, else the retained player reference (it
                 // outlives the credit map's hundred-tick entry), else the
                 // level's single player (the identity `singleplayer_uuid`
                 // names), never a made-up one.
-                Some(Who::Player) if since <= 100 => credit_uuid
+                Some(Who::Player) if since <= 100 => (m.ai.last_hurt_by_uuid)
+                    .or(credit_uuid)
                     .or(m.ai.last_hurt_by_player_ref)
                     .or(self.level.player_uuid),
                 _ => None,
@@ -101,14 +106,22 @@ impl Game<'_> {
     /// reference to the mob itself resolves like any other (`getEntity` looks
     /// up the UUID and does not exclude the holder).
     pub(in crate::game) fn resolve_last_hurt_by_refs(&mut self) {
+        self.release_absent_attackers();
         let resolved: Vec<(usize, Who)> = self
             .mobs
             .iter()
             .enumerate()
-            .filter_map(|(i, m)| Some((i, self.who_by_uuid(m.ai.last_hurt_by_ref?)?)))
+            .filter_map(|(i, m)| {
+                let uuid = m.ai.last_hurt_by_ref?;
+                let guest = || self.guest_by_uuid(uuid).map(|_| Who::Player);
+                Some((i, self.who_by_uuid(uuid).or_else(guest)?))
+            })
             .collect();
         for (i, who) in resolved {
             let ai = &mut self.mobs[i].ai;
+            if who == Who::Player {
+                ai.last_hurt_by_uuid = ai.last_hurt_by_ref;
+            }
             ai.last_hurt_by = Some(who);
             ai.last_hurt_by_ref = None;
         }
@@ -130,6 +143,43 @@ impl Game<'_> {
                 id,
                 crate::game::combat::PlayerCredit(horizon_client::lan::playerdata::ints_uuid(uuid)),
             );
+        }
+    }
+    /// A guest who hit a mob and is not in its level any more is nobody to
+    /// it, not the player it sees next: the record goes back to their UUID.
+    /// One who died is forgotten (`LivingEntity.baseTick`).
+    fn release_absent_attackers(&mut self) {
+        let Some(host) = self.lan.as_ref() else {
+            return;
+        };
+        let dimension = self.dim.id();
+        let gone: Vec<(usize, Option<[i32; 4]>)> = self
+            .mobs
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.ai.last_hurt_by == Some(Who::Player))
+            .filter_map(|(i, m)| {
+                let ints = m.ai.last_hurt_by_uuid?;
+                if self.player.is_some() && self.level.player_uuid == Some(ints) {
+                    return None;
+                }
+                let uuid = horizon_client::lan::playerdata::ints_uuid(ints);
+                let guest = host.hub.guests.iter().find(|g| g.uuid == uuid);
+                match guest.filter(|g| g.placed_in(dimension)) {
+                    Some(guest) => guest.dead.then_some((i, None)),
+                    None => Some((i, Some(ints))),
+                }
+            })
+            .collect();
+        for (i, uuid) in gone {
+            let m = &mut self.mobs[i];
+            match uuid {
+                Some(_) => {
+                    m.ai.last_hurt_by = None;
+                    m.ai.last_hurt_by_ref = uuid;
+                }
+                None => m.ai.forget_hurt_by(m.age as i32),
+            }
         }
     }
     /// Remove a departing entity's UUID from `persist.uuids` and switch any
@@ -164,27 +214,28 @@ impl Game<'_> {
             combat.remember_last_hurt_by_uuid(id, uuid);
         }
     }
+    pub(super) fn angry_guest_uuid(&self, id: u32) -> Option<[i32; 4]> {
+        let host = self.lan.as_ref()?;
+        let guest = host.hub.guest(*host.mob_players.get(&id)?)?;
+        Some(horizon_client::lan::playerdata::uuid_ints(guest.uuid))
+    }
+
     /// `NeutralMob.addPersistentAngerSaveData` names the player a mob is angry
     /// at by that player's UUID. `mob_to_nbt` writes `Who::Player` as the
     /// level's single player; on a server, a mob that answers to a guest
     /// (`mob_players`) is angry at that guest, so the save names them instead.
     pub(in crate::game) fn put_angry_at_guest(&self, m: &Mob, tag: &mut Tag) {
-        if m.extra.angry_at != Some(Who::Player) || m.extra.angry_at_ref.is_some() {
+        if !angry_at_player(m) {
             return;
         }
-        let Some(uuid) = self.lan.as_ref().and_then(|host| {
-            let conn = host.mob_players.get(&m.id)?;
-            host.hub.guest(*conn).map(|g| g.uuid)
-        }) else {
+        let Some(uuid) = self.angry_guest_uuid(m.id) else {
             return;
         };
         if let Tag::Compound(c) = tag
-            && c.contains_key(&JavaString::from("angry_at"))
+            && (c.contains_key(&JavaString::from("angry_at"))
+                || m.species() == horizon_client::mobs::Species::Bee)
         {
-            c.insert(
-                "angry_at".into(),
-                Tag::IntArray(horizon_client::lan::playerdata::uuid_ints(uuid).to_vec()),
-            );
+            c.insert("angry_at".into(), Tag::IntArray(uuid.to_vec()));
         }
     }
     /// A dedicated server has no player of its own, so `Who::Player` names a
@@ -193,6 +244,7 @@ impl Game<'_> {
     /// is angry at a player who is not here, as vanilla is angry at a UUID
     /// nobody online has: kept as that UUID, not handed to the nearest guest.
     fn unbind_absent_player_anger(&mut self) {
+        self.release_absent_anger();
         if !self.options.execution_role.is_dedicated_server() {
             return;
         }
@@ -220,6 +272,45 @@ impl Game<'_> {
             let m = &mut self.mobs[i];
             m.extra.angry_at = Some(Who::Mob(0));
             m.extra.angry_at_ref = Some(single);
+        }
+    }
+    /// A mob stays angry at a guest who left its level (`EntityReference`),
+    /// and is free to see the others: the anger keeps their UUID until they
+    /// are back.
+    pub(in crate::game) fn release_absent_anger(&mut self) {
+        let Some(host) = self.lan.as_ref() else {
+            return;
+        };
+        let dimension = self.dim.id();
+        let gone: Vec<(usize, [i32; 4])> = self
+            .mobs
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| angry_at_player(m))
+            .filter_map(|(i, m)| {
+                let conn = *host.mob_players.get(&m.id)?;
+                let guest = host.hub.guest(conn);
+                if guest.is_some_and(|g| g.placed_in(dimension)) {
+                    return None;
+                }
+                let uuid = match guest {
+                    Some(g) => horizon_client::lan::playerdata::uuid_ints(g.uuid),
+                    None => m.ai.guest_identity.filter(|(seen, _)| *seen == conn)?.1,
+                };
+                Some((i, uuid))
+            })
+            .collect();
+        for (i, uuid) in gone {
+            let m = &mut self.mobs[i];
+            if m.species() == horizon_client::mobs::Species::Bee {
+                horizon_client::mobs::bee::set_angry_at_absent(m, uuid);
+            } else {
+                m.extra.angry_at = Some(Who::Mob(0));
+                m.extra.angry_at_ref = Some(uuid);
+            }
+            if m.ai.target == Some(Who::Player) {
+                m.set_target(None);
+            }
         }
     }
     /// A guest in this level whose UUID is `uuid`: the connection a mob's
@@ -289,5 +380,15 @@ impl Game<'_> {
                 }
             }
         }
+    }
+}
+
+/// Whether the player a mob is bound to is who it is angry at.
+fn angry_at_player(m: &Mob) -> bool {
+    match m.species() {
+        horizon_client::mobs::Species::Bee => {
+            horizon_client::mobs::bee::get(m).and_then(|b| b.angry_at) == Some(Who::Player)
+        }
+        _ => m.extra.angry_at == Some(Who::Player) && m.extra.angry_at_ref.is_none(),
     }
 }

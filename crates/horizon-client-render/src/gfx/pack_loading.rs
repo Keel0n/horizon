@@ -904,6 +904,7 @@ impl Renderer {
             clouds: Some(pack_entities::cloud_inputs()),
             weather: Some(pack_weather::inputs()),
             lines: Some(pack_lines::inputs()),
+            lines_widened_by_pack: Some(pack_lines::widened_by_pack()),
             hand: Some(pack_hand::inputs()),
             mod_programs: crate::mod_pipelines::pack_program_requests(),
             ..pack_atlas::game_terrain(terrain, &self.pack_lava_layers, true)

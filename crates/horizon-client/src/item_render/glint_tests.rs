@@ -477,7 +477,7 @@ fn prepared_item_atlas_matches_pinned_vanilla() {
         16384,
     )
     .unwrap();
-    assert_eq!(atlas.len(), 896);
+    assert_eq!(atlas.len(), 901);
     let book = atlas["item/enchanted_book"];
     assert_eq!(
         [book.u0, book.v0, book.u1, book.v1],

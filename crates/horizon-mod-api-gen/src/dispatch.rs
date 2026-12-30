@@ -403,6 +403,9 @@ pub(super) fn emit<'a>(
         // The fields an isolated dispatch rolls back to the requested values on a listener's
         // unwind (arismoko/horizon#2414 ruling), each with whether the event holds it behind a `&mut`.
         let mut rollback: Vec<(String, bool)> = Vec::new();
+        // What each Part of an `undo_declined` hook starts from, and how that is put back.
+        let mut undo_keep = String::new();
+        let mut undo_restore = String::new();
         let stack_outputs: Vec<_> = args
             .iter()
             .chain(output.as_ref().filter(|_| contract == Contract::Collect))
@@ -488,6 +491,22 @@ pub(super) fn emit<'a>(
                 ty.clone()
             };
             let (field, scalar) = lifetimes.field(&field_ty);
+            if hook.undo_declined && matches!(ty, Type::Reference(r) if r.mutability.is_some()) {
+                if scalar {
+                    return Err(format!(
+                        "{}: undo_declined does not support the mutable scalar {name}",
+                        hook.name
+                    ));
+                }
+                if mutable_entity {
+                    undo_keep.push_str(&format!("let __asked_{name} = {name}.snapshot(); "));
+                    undo_restore
+                        .push_str(&format!("{name}.apply_snapshot(__asked_{name}.clone()); "));
+                } else {
+                    undo_keep.push_str(&format!("let __asked_{name} = {name}.clone(); "));
+                    undo_restore.push_str(&format!("{name}.clone_from(&__asked_{name}); "));
+                }
+            }
             if scalar {
                 rollback.push((name.clone(), false));
             } else if matches!(&field_ty, Type::Reference(reference) if reference.mutability.is_some())
@@ -515,11 +534,19 @@ pub(super) fn emit<'a>(
                 inits.push(format!("{name}: *{name}"));
                 write_back.push_str(&format!("*{name} = {event}.{name};"));
             } else if mutable_entity {
-                inits.push(format!("{name}: ModBlockEntityView::new({name})"));
+                inits.push(if hook.undo_declined {
+                    format!("{name}: ModBlockEntityView::new(&mut *{name})")
+                } else {
+                    format!("{name}: ModBlockEntityView::new({name})")
+                });
             } else if optional_mutable_entity {
                 inits.push(format!("{name}: {name}.map(ModBlockEntityView::new)"));
             } else if batch_entry.is_some() {
                 inits.push(format!("{name}: &mut {batch}"));
+            } else if hook.undo_declined
+                && matches!(ty, Type::Reference(r) if r.mutability.is_some())
+            {
+                inits.push(format!("{name}: &mut *{name}"));
             } else {
                 inits.push(name.clone());
             }
@@ -901,11 +928,10 @@ pub(super) fn emit<'a>(
             Some(owner) if answered => {
                 format!("super::entered_owned_with_id(HookId::{hook_id}, \"{name}\", {owner})")
             }
-            Some(owner) => format!("super::entered_owned(HookId::{hook_id}, \"{name}\", {owner})"),
-            None if answered || hook.collect_validator.is_some() => {
+            _ if answered || hook.collect_validator.is_some() => {
                 format!("super::entered_with_id(HookId::{hook_id}, \"{name}\")")
             }
-            None => format!("super::entered(HookId::{hook_id}, \"{name}\")"),
+            _ => format!("super::entered(HookId::{hook_id}, \"{name}\")"),
         };
         // One callee's call: a mod's, or a scoped hook's part's.
         let call = |callee: &str, exit: &str| {
@@ -926,6 +952,34 @@ pub(super) fn emit<'a>(
                 Contract::Replace => format!(
                     "if let Some({replacement}) = {callee}.{name}({invoke}) {{ *{o} = Some({replacement}); {exit}; }}",
                     o = out.unwrap()
+                ),
+                // Each stepper gets an independent candidate, including the read-only
+                // contact fields. Never expose a previous part's damage to a later one.
+                Contract::Collect if name == "step_on" => format!(
+                    r#"
+                    let mut velocity = *{event}.velocity;
+                    let mut stuck = *{event}.stuck;
+                    let mut candidate = StepOnEvent {{
+                        velocity: &mut velocity, stuck: &mut stuck, damage: 0.0, ..{event}
+                    }};
+                    let answer = super::content::crash::catch_in_recovery_scope(|| {{
+                        super::contain_listener_refusal(|| {{
+                            {callee}.step_on(&mut candidate);
+                            true
+                        }})
+                    }});
+                    let total = {event}.damage + candidate.damage;
+                    if matches!(answer, Ok(true)) && candidate.damage >= 0.0 && total.is_finite()
+                        && candidate.velocity.iter().all(|v| v.is_finite())
+                        && candidate.stuck.iter().all(|v| v.is_finite() && *v >= 0.0)
+                    {{
+                        *{event}.velocity = *candidate.velocity;
+                        *{event}.stuck = *candidate.stuck;
+                        {event}.damage = total;
+                    }} else {{
+                        log::warn!("refused step_on outputs from {{}}", super::content::crash::current_native_mod().unwrap_or("unknown"));
+                    }}
+                    "#
                 ),
                 Contract::Collect if answered => format!(
                     "{callee}.{name}({invoke}); {o}.extend({event}.{o}.drain(..).map(|answer| Answered {{ answer, mod_id }}));",
@@ -985,8 +1039,12 @@ pub(super) fn emit<'a>(
             let cancel = format!(
                 "if matches!({mod_item}.{name}({invoke}), Flow::Cancel) {{ {event}.cancelled = true; }}"
             );
-            // The raw player-command hook can already have executed the command.
-            let cancel = if sticky_cancel {
+            // A listener can rebind borrowed fields on its event. Never let a prior mod
+            // substitute the destination a later pre-connect listener is deciding on.
+            let cancel = if name == "client_connect_pre" {
+                format!("{event}.address = address; {event}.name = name; {cancel}")
+            } else if sticky_cancel {
+                // The raw player-command hook can already have executed the command.
                 format!(
                     "let __was_cancelled = {event}.cancelled; {cancel} {event}.cancelled |= __was_cancelled;"
                 )
@@ -1007,20 +1065,14 @@ pub(super) fn emit<'a>(
                 ),
             ),
             // The one mod the hook names (its `owner` argument) is the only one told.
-            None if matches!(
-                name,
-                "setting_changed" | "http_response" | "client_http_response" | "websocket_event"
-            ) =>
-            {
-                (
-                    String::new(),
-                    format!(
-                        "{{ let mut {entered} = super::runtime::ListenerScope::new(); for (_, owner) in super::listening(HookId::{hook_id}) {{ if owner.id != {event}.{field} {{ continue; }} let {mod_item} = {entered}.enter(owner, \"{name}\"); {} }} }}",
-                        call(&mod_item, "break"),
-                        field = hook.owner.as_deref().unwrap_or("mod_id"),
-                    ),
-                )
-            }
+            None if contract == Contract::Listen && hook.owner.is_some() => (
+                String::new(),
+                format!(
+                    "{{ let mut {entered} = super::runtime::ListenerScope::new(); for (_, owner) in super::listening(HookId::{hook_id}) {{ if owner.id != {event}.{field} {{ continue; }} let {mod_item} = {entered}.enter(owner, \"{name}\"); {} }} }}",
+                    call(&mod_item, "break"),
+                    field = hook.owner.as_deref().unwrap(),
+                ),
+            ),
             None if name == "apply_effect_tick" => (
                 String::new(),
                 format!(
@@ -1076,12 +1128,22 @@ pub(super) fn emit<'a>(
                         format!("super::parts(HookId::{hook_id}, \"{name}\")")
                     }
                 ),
-                format!(
-                    "for {part_item} in super::entered_parts({part_list}, \"{name}\") {{ {} }}",
-                    call(&part_item, "break"),
-                ),
+                if hook.undo_declined {
+                    // Each Part gets a transaction and an event of its own.
+                    let (host, _) = host.as_ref().expect("a server hook has a host");
+                    format!(
+                        "for {part_item} in super::entered_parts({part_list}, \"{name}\") {{ if super::taken_alone(&mut *{host}, |{host}| {{ {build} {part_item}.{name}({invoke}) }}) {{ *{o} = true; break; }} {undo_restore} }}",
+                        o = out.unwrap()
+                    )
+                } else {
+                    format!(
+                        "for {part_item} in super::entered_parts({part_list}, \"{name}\") {{ {} }}",
+                        call(&part_item, "break"),
+                    )
+                },
             ),
         };
+        let build = if hook.undo_declined { undo_keep } else { build };
         let write_back = if name == "block_entity_tick" {
             format!(
                 "*{event}.reply = if tick_changed {{ BlockEntityTickReply::Changed }} else {{ BlockEntityTickReply::Unchanged }}; {write_back}"
@@ -2278,10 +2340,11 @@ fn main() {{ generated::dispatch_setting_changed(&mut (), "a", "toggle"); assert
 #![allow(dead_code)]
 mod mod_api {{
     #[derive(Clone, Copy, Debug, PartialEq)] pub enum SettingValue {{ Toggle(bool), Choice(usize), Range(f64), Color(u32) }}
-    pub struct Spec;
-    impl Spec {{ pub fn store(&self, value: SettingValue) -> Option<String> {{ match value {{ SettingValue::Toggle(v) => Some(v.to_string()), _ => None }} }} pub fn read(&self, raw: Option<&str>) -> SettingValue {{ SettingValue::Toggle(raw == Some("true")) }} }}
+    pub enum SettingKind {{ Toggle, TextLine {{}}, TextList {{}} }}
+    pub struct Spec {{ pub kind: SettingKind }}
+    impl Spec {{ pub fn store(&self, value: SettingValue) -> Option<String> {{ match value {{ SettingValue::Toggle(v) => Some(v.to_string()), _ => None }} }} pub fn read(&self, raw: Option<&str>) -> SettingValue {{ SettingValue::Toggle(raw == Some("true")) }} pub fn read_text(&self, _: Option<&str>) -> Option<String> {{ None }} pub fn read_text_list(&self, _: Option<&str>) -> Option<Vec<String>> {{ None }} pub fn store_texts(&self, _: &[String]) -> Option<String> {{ None }} }}
     pub mod content {{ pub mod crash {{ pub fn current_native_mod() -> Option<&'static str> {{ Some("a") }} }} }}
-    pub mod __private {{ pub fn setting(owner: &str, key: &str) -> Option<super::Spec> {{ (owner == "a" && key == "toggle").then_some(super::Spec) }} }}
+    pub mod __private {{ pub fn setting(owner: &str, key: &str) -> Option<super::Spec> {{ (owner == "a" && key == "toggle").then_some(super::Spec {{ kind: super::SettingKind::Toggle }}) }} }}
 }}
 mod horizon_world {{ pub mod native_load_context {{ pub fn read_setting(dir: &std::path::Path, key: &str) -> Option<String> {{ std::fs::read_to_string(dir.join(key)).ok() }} }} }}
 mod game {{
@@ -2295,7 +2358,7 @@ pub(super) fn typed(dir: &Path, key: &str) -> Option<mod_api::SettingValue> {{ r
 use std::{{fs, path::PathBuf, cell::RefCell, collections::BTreeMap}};
 struct Context;
 impl Context {{ fn setting(&self, _: &str, _: &str) -> Option<String> {{ Some("loaded".into()) }} }}
-enum NativeSettingValue {{ Toggle(bool), Choice {{ index: usize }}, Range {{ value: f64 }}, Color(u32) }}
+enum NativeSettingValue {{ Toggle(bool), Choice {{ index: usize }}, Range {{ value: f64 }}, Color(u32), Text {{ value: String }}, TextList {{ values: Vec<String> }} }}
 struct Setting {{ key: String, value: NativeSettingValue }}
 struct Page {{ settings: Vec<Setting> }}
 struct Row {{ id: String, native: Option<Page> }}
@@ -2304,6 +2367,7 @@ struct Settings {{ mods: Mods }}
 struct Game {{ settings: Settings, notifications: usize, loop_context: Context, setting_overrides: RefCell<BTreeMap<(String, String), String>>, root: PathBuf }}
 impl Game {{
     fn native_setting_changed(&mut self, _: &str, _: &str) {{ self.notifications += 1; }}
+    fn native_settings_refresh(&mut self, _: usize) {{}}
     fn native_data_dir(&self, id: &str) -> PathBuf {{ self.root.join(id) }}
     {methods}
 }}

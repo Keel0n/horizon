@@ -117,35 +117,8 @@ fn head_fallback(profile: &Tag) -> String {
     }
 }
 #[cfg(test)]
-mod fetchprofile_tests {
-    use super::*;
-    #[test]
-    fn unsigned_profile_without_properties_omits_them() {
-        let profile = ResolvedProfile {
-            id: 0x0000_0001_0000_0002_0000_0003_0000_0004,
-            name: "Steve".into(),
-            properties: Vec::new(),
-        };
-        let tag = encode_profile(&profile);
-        assert_eq!(snbt::to_snbt(&tag), "{id:[I;1,2,3,4],name:\"Steve\"}");
-    }
-    #[test]
-    fn properties_keep_the_signature_only_when_signed() {
-        let profile = ResolvedProfile {
-            id: 1,
-            name: "Alex".into(),
-            properties: vec![
-                ("textures".into(), "v".into(), Some("s".into())),
-                ("other".into(), "w".into(), None),
-            ],
-        };
-        let tag = encode_profile(&profile);
-        assert_eq!(
-            snbt::to_snbt(&tag),
-            "{id:[I;0,0,0,1],name:\"Alex\",properties:[{name:\"textures\",signature:\"s\",value:\"v\"},{name:\"other\",value:\"w\"}]}"
-        );
-    }
-}
+#[path = "extra/fetchprofile_tests.rs"]
+mod fetchprofile_tests;
 /// Server-side player and server state these commands keep.
 #[derive(Default)]
 pub(in crate::game) struct CommandExtras {
@@ -182,7 +155,8 @@ pub(in crate::game) struct CommandExtras {
     pub waypoint_icons: HashMap<Target, Icon>,
     /// `/datapack disable vanilla` took the built-in pack out of the selection.
     pub vanilla_disabled: bool,
-    /// The waypoint manager's tracked transmitters (None until first used).
+    /// The tracked transmitters of every level (None until first used), but a hosted
+    /// world's players: `LanHost::waypoints` tracks those.
     pub waypoints: Option<Vec<Target>>,
     /// Entities whose waypoint transmit range changed since they last ticked.
     pub waypoint_dirty: Vec<Target>,
@@ -366,11 +340,6 @@ impl Game<'_> {
 
     /// A living entity's `waypoint_transmit_range` (`isTransmittingWaypoint`).
     fn transmit_range(&mut self, t: Target) -> f64 {
-        if matches!(t, Target::Guest(_)) {
-            return self
-                .for_player(t, |g| g.transmit_range(Target::Player))
-                .unwrap_or(0.0);
-        }
         if t == Target::Player {
             return self
                 .player
@@ -392,35 +361,57 @@ impl Game<'_> {
             None => 0.0,
         }
     }
-    /// `ServerWaypointManager.transmitters()`: the tracked set. The player
-    /// joins tracked when transmitting; a changed range takes effect when the
-    /// entity next ticks (`LivingEntity.onAttributeUpdated`), and
-    /// `/waypoint modify` re-tracks its waypoint whatever its range.
+    /// The tracked set but a host's players: a player with no host joins tracked
+    /// when transmitting; a changed range takes effect when the entity next ticks
+    /// (`LivingEntity.onAttributeUpdated`), and `/waypoint modify` re-tracks its
+    /// waypoint whatever its range.
     fn refresh_waypoint_transmitters(&mut self) {
         let mut tracked = self.cmds.waypoints.take().unwrap_or_else(|| {
-            if self.transmit_range(Target::Player) > 0.0 {
-                vec![self.waypoint_target(Target::Player)]
+            if self.lan.is_none() && self.transmit_range(Target::Player) > 0.0 {
+                vec![Target::Player]
             } else {
                 Vec::new()
             }
         });
-        tracked.retain(|t| self.target_position(*t).is_some());
+        // An entity of another level has no position here, but is still tracked there.
+        tracked.retain(|t| {
+            self.target_position(*t).is_some() || self.resident_target_dimension(*t).is_some()
+        });
         self.cmds.waypoints = Some(tracked);
     }
 
+    /// `ServerWaypointManager.transmitters()` of the level in place.
     fn waypoint_transmitters(&mut self) -> Vec<Target> {
         self.refresh_waypoint_transmitters();
-        self.cmds
-            .waypoints
-            .as_deref()
-            .unwrap_or_default()
-            .iter()
-            .copied()
-            .map(|t| match t {
-                Target::Guest(conn) if self.lan_acting == Some(conn) => Target::Player,
-                _ => t,
-            })
-            .collect()
+        let mut found = Vec::new();
+        let level = self.dim.id();
+        if let Some(host) = self.lan.as_ref()
+            && let Some(manager) = host.waypoints.get(level)
+        {
+            found.extend(
+                host.hub
+                    .online_players()
+                    .filter(|g| g.dimension == level && manager.tracks(g.uuid))
+                    .map(|g| match self.lan_acting {
+                        Some(conn) if conn == g.conn => Target::Player,
+                        _ => Target::Guest(g.conn),
+                    }),
+            );
+        }
+        // With no host the player is in the level the command came from.
+        let player_here = self.lan.is_none()
+            && self
+                .command_source
+                .is_none_or(|s| s.origin_dimension == self.dim);
+        let tracked = self.cmds.waypoints.as_deref().unwrap_or_default();
+        found.extend(tracked.iter().copied().filter(|t| {
+            if t.is_player() {
+                player_here
+            } else {
+                self.target_position(*t).is_some()
+            }
+        }));
+        found
     }
     /// The waypoint part of a living entity's tick: dirty transmit ranges
     /// track or untrack it.
@@ -431,6 +422,9 @@ impl Game<'_> {
         }
         self.refresh_waypoint_transmitters();
         for t in dirty {
+            if t.is_player() && self.lan.is_some() {
+                continue;
+            }
             let on = self.transmit_range(t) > 0.0;
             if let Some(tracked) = self.cmds.waypoints.as_mut() {
                 tracked.retain(|x| *x != t);
@@ -494,16 +488,11 @@ impl Game<'_> {
                 };
                 // getFeedbackDisplayName().copy().withStyle(color): the
                 // waypoint colour replaces the team colour of the name.
-                let name = match (
-                    *t,
-                    self.score
-                        .board
-                        .players_team(super::super::chat::PLAYER_NAME),
-                ) {
+                let name = match (*t, self.score.board.players_team(self.acting_player_name())) {
                     (Target::Player, Some(team)) => {
                         let mut n = Text::empty();
                         n.push(horizon_client::scoreboard::comp_text(&team.prefix));
-                        n.push(super::super::chat::PLAYER_NAME);
+                        n.push(self.acting_player_name());
                         n.push(horizon_client::scoreboard::comp_text(&team.suffix));
                         n
                     }
@@ -569,13 +558,19 @@ impl Game<'_> {
             // icon when saving the guest, not into whichever compound is here now.
             if let Some(host) = self.lan.as_mut() {
                 host.hub.update_guest(conn, |g| g.waypoint_icon = icon);
+                if let Some(g) = host.hub.guest(conn) {
+                    host.waypoints
+                        .entry(g.dimension.to_string())
+                        .or_default()
+                        .retrack(g.uuid);
+                }
             }
-        } else {
-            if t == Target::Player {
-                Self::save_waypoint_icon(&icon, &mut self.level.player_extra);
-            }
-            self.cmds.waypoint_icons.insert(t, icon);
+            return;
         }
+        if t == Target::Player {
+            Self::save_waypoint_icon(&icon, &mut self.level.player_extra);
+        }
+        self.cmds.waypoint_icons.insert(t, icon);
         self.refresh_waypoint_transmitters();
         if let Some(tracked) = self.cmds.waypoints.as_mut() {
             tracked.retain(|x| *x != t);
@@ -1324,7 +1319,7 @@ impl Game<'_> {
     /// source, and go to the console's log, to the player's connection wherever on the server they are by now, or
     /// to this game's own chat (an outer capture first).
     fn answer_later(&mut self, asker: Asker, say: impl FnOnce(&mut Self)) {
-        use horizon_protocol::packets::play::{Clientbound as C, SystemChat};
+        use horizon_protocol::packets::play::SystemChat;
 
         let outer_source = std::mem::replace(&mut self.command_source, asker.source);
         let outer_capture = self.chat_capture.replace(Vec::new());
@@ -1559,109 +1554,8 @@ impl Game<'_> {
 }
 
 #[cfg(test)]
-mod waypoint_icon_save_tests {
-    use super::*;
-    use crate::save::Level;
-
-    fn icon(style: &str, color: Option<i32>) -> Icon {
-        Icon {
-            style: Identifier::parse(style).unwrap(),
-            color,
-        }
-    }
-
-    #[test]
-    fn an_icon_set_by_waypoint_modify_survives_a_save_and_a_load() {
-        let mut level = Level::default();
-        Game::save_waypoint_icon(
-            &icon("minecraft:bowtie", Some(0x00FF_0000)),
-            &mut level.player_extra,
-        );
-        // The player's file: `locator_bar_icon` is `{style, color}`.
-        let saved = level.player_tag();
-        assert_eq!(
-            saved.get("locator_bar_icon"),
-            Some(&Tag::compound([
-                ("style", Tag::String("minecraft:bowtie".into())),
-                ("color", Tag::Int(0x00FF_0000)),
-            ]))
-        );
-        // Loaded again: the same icon.
-        assert_eq!(
-            Game::waypoint_icon_from_saved(Some(&saved)),
-            Some(icon("minecraft:bowtie", Some(0x00FF_0000)))
-        );
-    }
-
-    #[test]
-    fn a_style_alone_or_a_colour_alone_is_data_and_is_saved() {
-        let mut only_style = None;
-        Game::save_waypoint_icon(&icon("minecraft:bowtie", None), &mut only_style);
-        let tag = only_style.unwrap();
-        assert_eq!(
-            tag.get("locator_bar_icon"),
-            Some(&Tag::compound([(
-                "style",
-                Tag::String("minecraft:bowtie".into())
-            )]))
-        );
-        let mut only_color = None;
-        Game::save_waypoint_icon(&icon("minecraft:default", Some(7)), &mut only_color);
-        assert_eq!(
-            Game::waypoint_icon_from_saved(only_color.as_ref()),
-            Some(icon("minecraft:default", Some(7)))
-        );
-    }
-
-    #[test]
-    fn a_player_with_no_icon_saves_no_key_and_a_reset_takes_it_out() {
-        let mut level = Level::default();
-        assert!(level.player_tag().get("locator_bar_icon").is_none());
-        // The default icon on a player with no file writes nothing, not even a file.
-        Game::save_waypoint_icon(&Icon::default(), &mut level.player_extra);
-        assert!(level.player_extra.is_none());
-        Game::save_waypoint_icon(&icon("minecraft:default", Some(1)), &mut level.player_extra);
-        assert!(level.player_tag().get("locator_bar_icon").is_some());
-        // `/waypoint modify ... reset` leaves the default icon: the key goes.
-        Game::save_waypoint_icon(&Icon::default(), &mut level.player_extra);
-        assert!(level.player_tag().get("locator_bar_icon").is_none());
-    }
-
-    #[test]
-    fn a_save_without_the_key_or_with_a_broken_one_loads_the_default_icon() {
-        assert_eq!(Game::waypoint_icon_from_saved(None), None);
-        let none = Tag::compound([("Health", Tag::Float(20f32.to_bits()))]);
-        assert_eq!(Game::waypoint_icon_from_saved(Some(&none)), None);
-        // `style` is required by the codec.
-        let no_style =
-            Tag::compound([("locator_bar_icon", Tag::compound([("color", Tag::Int(5))]))]);
-        assert_eq!(Game::waypoint_icon_from_saved(Some(&no_style)), None);
-        // Invalid saved style text fails decode so loading falls back to the default icon.
-        for bad_style in ["minecraft:UPPER", "..:default", "bad style"] {
-            let bad = Tag::compound([(
-                "locator_bar_icon",
-                Tag::compound([
-                    ("style", Tag::String(bad_style.into())),
-                    ("color", Tag::Int(5)),
-                ]),
-            )]);
-            assert_eq!(
-                Game::waypoint_icon_from_saved(Some(&bad)),
-                None,
-                "invalid saved style {bad_style:?} should fall back to default"
-            );
-        }
-        // Unqualified saved style normalizes to the default namespace.
-        let unqualified = Tag::compound([(
-            "locator_bar_icon",
-            Tag::compound([("style", Tag::String("bowtie".into()))]),
-        )]);
-        assert_eq!(
-            Game::waypoint_icon_from_saved(Some(&unqualified)),
-            Some(icon("minecraft:bowtie", None))
-        );
-    }
-}
+#[path = "extra/waypoint_icon_save_tests.rs"]
+mod waypoint_icon_save_tests;
 
 #[cfg(test)]
 #[path = "spectate_tests.rs"]
@@ -1673,3 +1567,7 @@ mod perf_command_tests;
 
 #[cfg(test)]
 mod kick_selector_tests;
+
+#[cfg(test)]
+#[path = "waypoint_list_tests.rs"]
+mod waypoint_list_tests;

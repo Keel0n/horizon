@@ -155,6 +155,11 @@ pub fn in_gui<R>(draw: impl FnOnce() -> R) -> R {
     draw()
 }
 
+/// Whether this thread draws a screen's preview of an entity ([`in_gui`]).
+pub(crate) fn drawing_in_gui() -> bool {
+    IN_GUI.get()
+}
+
 /// A part an animation names: its `Poses` name and its first slot.
 struct Bound {
     name: String,

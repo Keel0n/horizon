@@ -1,0 +1,6 @@
+ids = [
+    "type:PanelEvent",
+    "type:PanelEvent.KeyOverFluid",
+]
+why = "Fluids on a mod's recipe panel now answer the player (#28538). Before, clicking a plain fluid well or pressing a key over any fluid did nothing, and a controller could not select a plain fluid well. Now the mod is told: a click on a plain fluid well is PanelEvent::SlotClicked with no stack, at an index after the slots, results and extra wells, and a key over a plain fluid well or a fluid-icon extra well is the new PanelEvent::KeyOverFluid. What then happens, such as opening the fluid's recipes, is up to the mod. Existing slot indices do not move."
+migrate = "Wasm mods built with an earlier SDK keep loading and never get KeyOverFluid, but every panel mod that shows plain fluid wells now gets SlotClicked for them: look the slot up with a bounds check and accept a stack of None. To open a fluid's recipes or uses, handle those fluid indices and KeyOverFluid."

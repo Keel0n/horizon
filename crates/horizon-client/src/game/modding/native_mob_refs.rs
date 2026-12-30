@@ -421,7 +421,7 @@ impl Game<'_> {
             Target::Mob(id) => {
                 let mob = self.mobs.iter().find(|m| m.id == id)?;
                 Some(match flag {
-                    MobFlag::Aggressive => mob.ai.aggressive,
+                    MobFlag::Aggressive => mob.is_aggressive(),
                     MobFlag::Persistent => mob.persistent,
                 })
             }
@@ -456,7 +456,7 @@ impl Game<'_> {
     }
 
     /// `Mob.isAggressive`, the synced mob flag (the dragon's reaches its
-    /// clients as `DATA_MOB_FLAGS_ID`).
+    /// clients as `DATA_MOB_FLAGS_ID`), or a panda's gene.
     pub(super) fn mob_is_aggressive(&self, mob: MobRef) -> Option<bool> {
         self.native_mob_flag(mob, MobFlag::Aggressive)
     }

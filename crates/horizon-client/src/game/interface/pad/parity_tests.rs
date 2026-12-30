@@ -107,6 +107,108 @@ fn a_keyboard_release_keeps_the_sneak_the_pad_went_on_to_hold() {
 
 #[test]
 #[ignore = "daily"]
+fn a_touch_jump_reaches_one_movement_tick_even_if_the_finger_lifted() {
+    playing(|game| {
+        let jump = |game: &mut Game, down| {
+            game.pad_action_from("key.jump", down, Source::Touch)
+                .unwrap();
+        };
+        jump(game, true);
+        jump(game, false);
+        assert!(game.jump_for_tick(true));
+        assert!(!game.jump_for_tick(true));
+
+        jump(game, true);
+        assert!(game.jump_for_tick(true));
+        assert!(game.jump_for_tick(true));
+        jump(game, false);
+        assert!(!game.jump_for_tick(true));
+
+        jump(game, true);
+        jump(game, false);
+        assert!(!game.jump_for_tick(false));
+        assert!(!game.jump_for_tick(true));
+
+        jump(game, true);
+        jump(game, false);
+        game.set_screen(Screen::Paused);
+        game.set_screen(Screen::Playing);
+        assert!(!game.jump_for_tick(true));
+
+        jump(game, true);
+        jump(game, false);
+        game.touch_yield();
+        assert!(!game.jump_for_tick(true));
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_touch_sneak_tap_lets_go_with_the_pads_toggle_sneak_on() {
+    playing(|game| {
+        // Toggle Sneak is the controller's setting: a touch tap holds
+        // sneak while the finger is down and lets go with it.
+        game.settings.controller.toggle_sneak = true;
+        game.settings.toggle_crouch = false;
+        for _ in 0..2 {
+            game.pad_action_from("key.sneak", true, Source::Touch)
+                .unwrap();
+            assert!(game.keys.held(Action::Sneak), "the finger is down");
+            game.pad_action_from("key.sneak", false, Source::Touch)
+                .unwrap();
+            assert!(
+                !game.keys.held(Action::Sneak),
+                "Shift is free once the finger lifts"
+            );
+        }
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn mixed_input_keeps_the_stick_and_jump_while_aiming_only_in_play() {
+    playing(|game| {
+        game.focused = true;
+        let mut held = PadState {
+            left: [0.0, 1.0],
+            ..PadState::default()
+        };
+        held.set(Button::South, true);
+        game.pad.feed = Some(held);
+        game.poll_pads(&NoEventLoop);
+        assert!(game.pad_move().is_some() && game.keys.held(Action::Jump));
+        // The mouse discards the first move after capture.
+        game.play_mouse_motion(&NoEventLoop, 0.0, 0.0);
+        game.play_mouse_motion(&NoEventLoop, 3.0, 0.0);
+        game.poll_pads(&NoEventLoop);
+        assert!(game.pad_move().is_none());
+        assert!(!game.keys.held(Action::Jump));
+
+        game.pad.feed = Some(PadState::default());
+        game.poll_pads(&NoEventLoop);
+        game.settings.controller.mixed_input = true;
+        game.pad.feed = Some(held);
+        game.poll_pads(&NoEventLoop);
+        let motion = |x| winit::event::WindowEvent::CursorMoved {
+            device_id: winit::event::DeviceId::dummy(),
+            position: winit::dpi::PhysicalPosition::new(x, 15.0),
+        };
+        // A window can report both the new cursor position and raw mouse deltas.
+        game.key_focus_mouse(&NoEventLoop, &motion(2.0));
+        game.play_mouse_motion(&NoEventLoop, 8.0, -4.0);
+        game.poll_pads(&NoEventLoop);
+        assert_eq!(game.mouse.accumulated(), (11.0, -4.0));
+        assert!(game.mapping("key.forward").unwrap().unwrap().down);
+        assert!(game.keys.held(Action::Jump));
+
+        game.screen = Screen::Paused;
+        game.key_focus_mouse(&NoEventLoop, &motion(4.0));
+        assert!(!game.keys.held(Action::Jump));
+    });
+}
+
+#[test]
+#[ignore = "daily"]
 fn keyboard_handoff_keeps_what_the_pad_holds() {
     playing(|game| {
         game.mapped_key(KeyCode::KeyW, true, false, KeyCode::KeyW, Source::Keyboard)

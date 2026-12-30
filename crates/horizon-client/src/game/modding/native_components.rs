@@ -711,7 +711,7 @@ impl Game<'_> {
     ) -> u32 {
         super::enchant_effects::repair_from_xp(
             &world_stations!(self).enchantments,
-            Some(world_items!(self)),
+            world_items!(self),
             stack,
             points,
             &mut self.world.random,

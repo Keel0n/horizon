@@ -549,10 +549,7 @@ impl Store {
         let mut changed = false;
         for (uuid, generation) in tombstones {
             if self.tombstones_absent_at_open.contains(&(uuid, generation))
-                && !self
-                    .data
-                    .join(format!("horizon_carrier_{uuid:032x}-{generation}.nbt"))
-                    .exists()
+                && !self.carrier_path(uuid, generation).exists()
             {
                 self.journal.tombstones.retain(|t| *t != (uuid, generation));
                 changed = true;
@@ -1343,7 +1340,6 @@ fn edit_block_entities(
     operation: &Operation,
     chunk: [i32; 2],
 ) -> Result<horizon_core::nbt::NamedTag, RecoveryRefused> {
-    use horizon_core::nbt::Tag;
     let Tag::Compound(map) = &mut root.tag else {
         return Err(RecoveryRefused::Chunk(
             "chunk root is not a compound".into(),
@@ -1399,7 +1395,7 @@ fn write_chunk_back(
         &root,
         Compression::Zlib,
         0,
-        horizon_core::nbt::Limits::saved(),
+        horizon_core::nbt::Limits::chunks(),
     )
     .map_err(|e| RecoveryRefused::Chunk(e.to_string()))?;
     let path = region_dir.join(format!("r.{}.{}.mca", position.x >> 5, position.z >> 5));

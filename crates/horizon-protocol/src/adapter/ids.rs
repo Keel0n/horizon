@@ -181,6 +181,8 @@ pub struct Quirks {
     pub simple_spell_particles: bool,
     /// Through 26.3 `current_down` and `bubble_column_up` carried no options; 26.4 gave each a float.
     pub simple_water_particles: bool,
+    /// Through 26.3 `infested` was the last potion; 26.4 added `freezing` and `long_freezing` after it.
+    pub potions_end_at_infested: bool,
 }
 impl Quirks {
     pub const NONE: Self = Self {
@@ -209,6 +211,7 @@ impl Quirks {
         vibration_source_identifier: false,
         simple_spell_particles: false,
         simple_water_particles: false,
+        potions_end_at_infested: false,
     };
 }
 
@@ -495,6 +498,12 @@ pub fn sound_event(id: i32) -> i32 {
 /// thread.
 pub fn attribute(id: i32) -> i32 {
     apply(id, |ids| ids.attribute)
+}
+/// A `minecraft:potion` id about to be written on this thread: `None` for one the other side lacks, whose
+/// decoder fails on it. The potions both have are numbered alike since 1.20.5.
+pub(crate) fn potion_down(id: i32) -> Option<i32> {
+    const INFESTED: i32 = 45;
+    (!quirks_written().potions_end_at_infested || id <= INFESTED).then_some(id)
 }
 /// An entity data serializer id as read on this thread.
 pub fn entity_data_serializer(id: i32) -> i32 {

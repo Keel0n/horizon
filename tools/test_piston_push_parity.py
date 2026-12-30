@@ -27,7 +27,6 @@ def corpus():
     def f32(v): return struct.pack('>f', float(v)).hex()
     def f64(v): return struct.pack('>d', float(v)).hex()
     def box(values): return [f64(v) for v in values]
-    step = [1.0 / 3.0, 0.25, 0.5, 0.75, 1.0]
     unit = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]
     offsets = [[0, 0, 0], [-17, -64, 30000000], [2147483647, -2147483648, -2147483648]]
     faces = [0, 1, 2, 3, 4, 5]

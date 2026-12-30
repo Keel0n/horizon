@@ -12,6 +12,11 @@ The base corpus is Unbreaking: levels 0-3 on five damageable items, the
 small/large removal paths and their seam, negative/zero/large amounts and
 several random seeds. `--no-mending` leaves out Mending's XP repair and
 reproduces the Unbreaking corpus exactly.
+
+The requirement cases give an enchantment one `match_tool` requirement on each of four
+effects that see an item (`item_damage`, `repair_with_xp`, `ammo_use`, `projectile_piercing`).
+The fifth, `block_experience`, is not covered.
+Vanilla must accept some of the stacks and refuse others for each requirement (#29078).
 """
 import argparse
 import json
@@ -51,11 +56,97 @@ def cases(mending):
                                    amount=amount, seed=0)
 
 
+def tool(**predicate):
+    return {'type': 'minecraft:match_tool', 'predicate': predicate}
+
+
+def component(**predicates):
+    return tool(predicates={f'minecraft:{key}': value for key, value in predicates.items()})
+
+
+WORN = component(damage={'damage': {'min': 100}})
+# The requirements that every stack meets, then those that some stacks meet.
+ALWAYS = [{'type': 'minecraft:match_tool'}, tool()]
+REQUIREMENTS = [
+    tool(items='minecraft:iron_axe'),
+    tool(items=['minecraft:arrow', 'minecraft:iron_axe']),
+    tool(items='#minecraft:arrows'),
+    tool(count=1),
+    tool(count={'min': 2, 'max': 3}),
+    tool(components={'minecraft:custom_name': 'Keep'}),
+    tool(components={'minecraft:max_damage': 250}),
+    WORN,
+    component(damage={'durability': {'max': 50}}),
+    component(enchantments=[{'enchantments': 'minecraft:sharpness', 'levels': {'min': 3}}]),
+    component(stored_enchantments=[{}]),
+    component(custom_data='{a:"x"}'),
+    component(potion_contents={'potions': 'minecraft:healing'}),
+    component(trim={'material': 'minecraft:gold'}),
+    component(unbreakable={}),
+    component(intangible_projectile={}),
+    tool(items='minecraft:iron_axe', count=1, components={'minecraft:custom_name': 'Keep'},
+         predicates={'minecraft:damage': {'damage': 100}}),
+    {'type': 'minecraft:inverted', 'term': WORN},
+    {'type': 'minecraft:any_of', 'terms': [WORN, tool(items='minecraft:stick', count=3)]},
+]
+EFFECTS = ['item_damage', 'repair_with_xp', 'ammo_use', 'projectile_piercing']
+
+
+def stack(name, count=1, **components):
+    return {'id': f'minecraft:{name}', 'count': count,
+            'components': {f'minecraft:{key}': value for key, value in components.items()}}
+
+
+STACKS = [
+    stack('stick'), stack('stick', 3), stack('arrow'), stack('arrow', 16), stack('arrow', custom_name='Keep'),
+    stack('arrow', intangible_projectile={}), stack('spectral_arrow', 2),
+    stack('tipped_arrow', potion_contents={'potion': 'minecraft:healing'}),
+    stack('tipped_arrow', potion_contents={'potion': 'minecraft:swiftness'}),
+    stack('iron_axe'), stack('iron_axe', damage=100), stack('iron_axe', damage=220),
+    stack('iron_axe', damage=100, custom_name='Keep'), stack('iron_axe', custom_name='Other'),
+    stack('iron_axe', enchantments={'minecraft:sharpness': 3}),
+    stack('iron_axe', enchantments={'minecraft:sharpness': 2}),
+    stack('iron_axe', custom_data={'a': 'x'}), stack('iron_axe', custom_data={'a': 'y'}), stack('iron_axe', unbreakable={}),
+    stack('enchanted_book', stored_enchantments={'minecraft:mending': 1}), stack('enchanted_book'),
+    stack('iron_chestplate', trim={'material': 'minecraft:gold', 'pattern': 'minecraft:coast'}),
+    stack('iron_chestplate', trim={'material': 'minecraft:iron', 'pattern': 'minecraft:coast'}),
+]
+
+
+def requirement_enchantments():
+    cost = {'base': 1, 'per_level_above_first': 0}
+    return {f'parity:requirement_{i}': {
+        'description': 'x', 'supported_items': 'minecraft:bow', 'weight': 1, 'max_level': 1, 'min_cost': cost,
+        'max_cost': cost, 'anvil_cost': 1, 'slots': ['any'],
+        'effects': {f'minecraft:{effect}': [{'effect': {'type': 'minecraft:add', 'value': 4},
+                                             'requirements': requirement}] for effect in EFFECTS},
+    } for i, requirement in enumerate(ALWAYS + REQUIREMENTS)}
+
+
+def requirement_cases():
+    for name in requirement_enchantments():
+        for effect in EFFECTS:
+            for item in STACKS:
+                yield dict(mode=effect, enchantment=name, stack=item)
+
+
+def check_requirements(cases, lines):
+    """Vanilla accepts and refuses a stack for each requirement, for each effect."""
+    met = {}
+    for case, line in zip(cases, lines, strict=True):
+        if 'enchantment' in case:
+            met.setdefault((case['enchantment'], case['mode']), set()).add(int(line) >= 4)
+    always = {f'parity:requirement_{i}' for i in range(len(ALWAYS))}
+    for (name, effect), seen in met.items():
+        assert seen == ({True} if name in always else {True, False}), (name, effect, seen)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--prepare', action='store_true')
+    parser.add_argument('--reference-only', action='store_true', help='run and check vanilla alone')
     parser.add_argument('--no-mending', action='store_true',
-                        help='leave out the Mending family, reproducing the Unbreaking corpus')
+                        help='leave out the Mending and requirement cases, reproducing the Unbreaking corpus')
     args = parser.parse_args()
     build = lab.LOCAL / 'enchant-durability-parity'
     build.mkdir(parents=True, exist_ok=True)
@@ -65,15 +156,16 @@ def main():
         lab.prepare()
     lock, jars, libraries = base.verify_artifacts()
     resources = lab.LOCAL / 'horizon-client' / lock['minecraft']['version']
-    all_cases = list(cases(not args.no_mending))
+    all_cases = list(cases(not args.no_mending)) + ([] if args.no_mending else list(requirement_cases()))
     inputs = build / 'cases.jsonl'
-    inputs.write_text(f'#resources {resources}\n' + ''.join(json.dumps(c) + '\n' for c in all_cases),
+    inputs.write_text(f'#resources {resources}\n#enchantments {json.dumps(requirement_enchantments())}\n' + ''.join(json.dumps(c) + '\n' for c in all_cases),
                       encoding='utf-8')
     oracle = lab.ROOT / 'mods/horizon/src/test/java/dev/horizonlab/parity/VanillaEnchantDurabilityOracle.java'
     sources = [oracle, Path(__file__), lab.ROOT / 'tools/test_rust_parity.py', lab.ROOT / 'tools/lab.py',
                lab.ROOT / 'crates/horizon-client/examples/probe/enchant_durability_fixture.rs',
                lab.ROOT / 'crates/horizon-items/src/enchant.rs',
                lab.ROOT / 'crates/horizon-items/src/items.rs',
+               lab.ROOT / 'crates/horizon-items/src/loot_functions.rs',
                lab.ROOT / 'crates/horizon-items/src/item_data.rs']
     tested = base.source_hashes(sources)
     classes = build / 'classes'
@@ -90,6 +182,9 @@ def main():
          '-cp', dependencies, '-d', classes, oracle], 'compile-java')
     run(['java', '-Xmx2g', '-cp', str(classes) + os.pathsep + dependencies,
          'dev.horizonlab.parity.VanillaEnchantDurabilityOracle', inputs, build / 'client.txt'], 'client')
+    check_requirements(all_cases, (build / 'client.txt').read_text(encoding='utf-8').split())
+    if args.reference_only:
+        return
     run(['cargo', 'build', '--profile', 'fast', '-p', 'horizon-client-lib', '--example', 'client_probe'],
         'compile-rust', timeout=3600)
     metadata = json.loads(subprocess.check_output(['cargo', 'metadata', '--no-deps', '--format-version', '1'],
@@ -103,7 +198,8 @@ def main():
         'cases': len(all_cases), 'matched': matched, 'sources_sha256': tested,
         'scope': 'EnchantmentHelper.processDurabilityChange (Unbreaking item_damage remove_binomial, '
                  'small/large paths, level scaling and seeded random draws) and '
-                 'modifyDurabilityToRepairFromXp (Mending repair_with_xp multiply) over real ItemStacks. '
+                 'modifyDurabilityToRepairFromXp (Mending repair_with_xp multiply) over real ItemStacks, and the '
+                 'match_tool requirements of these, processAmmoUse and getPiercingCount. '
                  'Other enchantment effects, the equipment slots and the Game repair loop remain separate.'})
     print(f'{len(all_cases):,} enchant durability cases match vanilla ({matched} output lines): {report_path}',
           flush=True)

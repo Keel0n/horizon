@@ -174,8 +174,10 @@ fn join(host: &mut Host, data: &Arc<ItemData>) -> BTreeMap<(i32, i32), Vec<u8>> 
     );
     let mut columns = BTreeMap::new();
     let deadline = Instant::now() + Duration::from_secs(30);
-    let mut idle = Instant::now();
-    while columns.is_empty() || idle.elapsed() < Duration::from_secs(2) {
+    // At view distance three even the four corners of this 9×9 world are tracked.
+    // A quiet socket can also mean the next batch has yet to arrive.
+    let expected = host.world.chunks.len();
+    while columns.len() < expected {
         assert!(Instant::now() < deadline, "{} columns", columns.len());
         host.tick();
         for receipt in session.poll() {
@@ -212,7 +214,6 @@ fn join(host: &mut Host, data: &Arc<ItemData>) -> BTreeMap<(i32, i32), Vec<u8>> 
                     }
                     C::LevelChunkWithLight(p) => {
                         columns.insert((p.x, p.z), C::LevelChunkWithLight(p).encode());
-                        idle = Instant::now();
                     }
                     _ => {}
                 }
@@ -221,10 +222,12 @@ fn join(host: &mut Host, data: &Arc<ItemData>) -> BTreeMap<(i32, i32), Vec<u8>> 
         std::thread::sleep(Duration::from_millis(5));
     }
     session.disconnect();
-    // The server sees the player leave, and the client's writer thread finishes.
-    for _ in 0..40 {
+    // Let the server see the disconnect before the next login with the same name.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while host.hub.online_count() != 0 {
+        assert!(Instant::now() < deadline, "guest did not disconnect");
         host.tick();
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(5));
     }
     Store::open(Path::new(""), "", 0, 0).flush();
     columns
@@ -254,7 +257,8 @@ fn a_rejoin_takes_references_and_ends_with_the_same_chunks() {
     let mut host = Host::start();
     let first = join(&mut host, &data);
     let columns = first.len() as u64;
-    assert!(columns >= 49, "{columns}");
+    assert_eq!(columns, 81);
+    assert!(first.keys().all(|key| host.world.chunks.contains_key(key)));
     assert_eq!(taken(), (0, 0));
     assert_eq!(cached_files(&cache).len() as u64, columns);
 

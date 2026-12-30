@@ -23,6 +23,16 @@ use std::ops::Range;
 #[path = "native_projectiles/impact_probe.rs"]
 pub(in crate::game) mod impact_probe;
 
+/// Resolve local entity slots in the impact region before handing the
+/// event to the thrower's region.
+pub(super) struct PearlImpact {
+    pearl: u32,
+    hit_entity: Option<u32>,
+    hit_block: [i32; 3],
+    hit_face: [i32; 3],
+    hit_at: [f64; 3],
+}
+
 /// The hit target state an independent projectile decided against before a hook.
 #[derive(PartialEq)]
 pub(super) enum ImpactTarget {
@@ -274,15 +284,43 @@ impl Game<'_> {
         pearl: u32,
         from: Vec3,
         to: Vec3,
-        mut damage: f32,
+        damage: f32,
         hit: Hit,
+    ) -> ([f64; 3], f32, bool) {
+        if !mod_api::__private::listened(mod_api::HookId::EnderPearlTeleport) {
+            return ([to.x, to.y, to.z], damage, false);
+        }
+        self.pearl_teleport_event(owner, self.pearl_impact(pearl, hit), from, to, damage)
+    }
+
+    pub(super) fn pearl_impact(&self, pearl: u32, hit: Hit) -> PearlImpact {
+        let (hit_entity, hit_block, hit_face, hit_at) = self.pearl_hit(hit);
+        PearlImpact {
+            pearl,
+            hit_entity,
+            hit_block,
+            hit_face,
+            hit_at,
+        }
+    }
+
+    pub(super) fn pearl_teleport_event(
+        &mut self,
+        owner: mod_api::EntityRef,
+        impact: PearlImpact,
+        from: Vec3,
+        to: Vec3,
+        mut damage: f32,
     ) -> ([f64; 3], f32, bool) {
         let mut target = [to.x, to.y, to.z];
         let mut cancel = false;
-        if !mod_api::__private::listened(mod_api::HookId::EnderPearlTeleport) {
-            return (target, damage, cancel);
-        }
-        let (hit_entity, hit_block, hit_face, hit_at) = self.pearl_hit(hit);
+        let PearlImpact {
+            pearl,
+            hit_entity,
+            hit_block,
+            hit_face,
+            hit_at,
+        } = impact;
         self.native_ender_pearl_teleport(mod_api::__private::EnderPearlTeleportCall {
             owner,
             pearl,

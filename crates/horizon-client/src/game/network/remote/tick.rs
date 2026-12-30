@@ -240,7 +240,7 @@ impl Game<'_> {
         let entity_collisions = if self.riding.is_some() {
             Vec::new()
         } else {
-            self.player_entity_collisions()
+            self.player_vanilla_collisions()
         };
         let result = horizon_client::block_contact::in_client_level(self.dim.id(), || {
             self.tick_local_player(entity_collisions, pushed, sprint_window, pre_hook_gliding)
@@ -290,13 +290,14 @@ impl Game<'_> {
             self.input_move_rest();
             (None, false, None)
         };
+        let jump = self.jump_for_tick(playing);
         let held = |action| playing && self.keys.held(action);
         let mut keys = Keys {
             forward: held(Action::Forward),
             backward: held(Action::Back),
             left: held(Action::Left),
             right: held(Action::Right),
-            jump: held(Action::Jump),
+            jump,
             shift: held(Action::Sneak),
             sprint: held(Action::Sprint),
             sprint_suppressed: false,
@@ -339,7 +340,13 @@ impl Game<'_> {
         self.rope_rot_old = (self.yaw, self.pitch);
         // Before the tick, and a rider's toggle in `remote_ride`.
         let was_flying = self.player.as_ref().is_some_and(|p| p.flying);
-        self.sync_player_body();
+        // Keep the mod part of this tick's movement snapshot distinct for wall escape.
+        let mut entity_collisions = entity_collisions;
+        let first_mod = entity_collisions.len();
+        if self.riding.is_none() {
+            self.add_player_mod_boxes(&mut entity_collisions, self.own_entity_id() as u32, None);
+        }
+        self.sync_player_body(&entity_collisions[first_mod..]);
         // A dead player stays where it died, as on the death screen: also
         // while the respawn it asked for is on its way (the server hides the
         // screen), or while another screen is still open. It must not be
@@ -356,7 +363,22 @@ impl Game<'_> {
         // An unavailable seat makes remote_ride detach and walk this tick.
         // We skipped collecting walking obstacles while still mounted.
         let entity_collisions = if had_vehicle && self.riding.is_none() {
-            self.player_entity_collisions()
+            let mut boxes = self.player_vanilla_collisions();
+            let first_mod = boxes.len();
+            self.add_player_mod_boxes(&mut boxes, self.own_entity_id() as u32, None);
+            // The unavailable seat suppressed the earlier nudge. If the player
+            // now walks inside a mod wall, escape on this tick, not the next.
+            let solids = &boxes[first_mod..];
+            if self.player.as_ref().is_some_and(|p| {
+                let nearby = p.bounds().inflate(Vec3::new(2.0, 0.0, 2.0));
+                solids.iter().any(|b| b.intersects(nearby))
+            }) {
+                let nudge = self.closest_space_nudge(solids);
+                if let Some(player) = self.player.as_mut() {
+                    player.nudge = nudge;
+                }
+            }
+            boxes
         } else {
             entity_collisions
         };
@@ -473,16 +495,7 @@ impl Game<'_> {
         self.previous_eye = self.eye;
         self.eye += (player.dimensions.eye_height - self.eye) * 0.5;
         self.play_remote_motion_events(events);
-        // A stand riding the player follows this move (tickPassenger).
-        self.seat_own_stands();
-        // Other players on this player (possibly through a plugin seat) follow this tick too;
-        // the full pass only when something rides this player.
-        if self.remote.as_ref().is_some_and(|r| {
-            let me = r.entity_id as u32;
-            r.passenger_vehicles.values().any(|seat| seat.vehicle == me)
-        }) {
-            self.position_riders();
-        }
+        self.seat_own_passengers();
         // The server owns health and hunger.
         self.apply_remote_health();
         self.tick_avatar(before, false);
@@ -525,11 +538,28 @@ impl Game<'_> {
                 self.play_remote_motion_events(events);
             }
         }
+        self.observe_local_player_moved();
         self.remote_send_state(input | u8::from(auto_jumped) << 4);
         Ok(())
     }
 
-    fn play_remote_motion_events(&mut self, events: Vec<horizon_client::motion::MotionEvent>) {
+    /// What rides the local player follows its move (`tickPassenger`).
+    pub(in crate::game) fn seat_own_passengers(&mut self) {
+        self.seat_own_stands();
+        // Other players on this player (possibly through a plugin seat) follow this tick too;
+        // the full pass only when something rides this player.
+        if self.remote.as_ref().is_some_and(|r| {
+            let me = r.entity_id as u32;
+            r.passenger_vehicles.values().any(|seat| seat.vehicle == me)
+        }) {
+            self.position_riders();
+        }
+    }
+
+    pub(in crate::game) fn play_remote_motion_events(
+        &mut self,
+        events: Vec<horizon_client::motion::MotionEvent>,
+    ) {
         let (sneaking, swimming) = self.player.as_ref().map_or((false, false), |player| {
             (
                 player.pose == horizon_client::pose::Pose::Crouching,

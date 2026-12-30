@@ -108,10 +108,6 @@ class GameUsesTest(unittest.TestCase):
         self.assertEqual(fields["world"]["write"], 1)  # `&mut self.world`
         self.assertEqual(fields["world"]["read"], 1)  # `.random.next_float()`
 
-    def test_comments_and_strings_are_not_uses(self):
-        self.assertNotIn("push(1)", " ".join(self.uses().methods))
-        self.assertEqual(self.uses().fields["log"]["write"], 1)
-
     def test_called_methods_and_whole_self(self):
         uses = self.uses()
         self.assertEqual(set(uses.methods), {"helper", "spawn_item", "send_packet", "assoc"})

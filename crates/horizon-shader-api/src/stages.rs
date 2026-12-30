@@ -1287,7 +1287,7 @@ fn trace_any_layers(origin: vec3<f32>, direction: vec3<f32>, max_distance: f32, 
 "
 );
 
-/// The light sources for a stage whose files name them (`names_lights`), with the scene.
+/// The light sources for a stage whose files name one of `LIGHT_NAMES`, with the scene.
 const RAY_LIGHTS_SCENE: &str = "\
 // The light sources (blocks that give off light) within 64 blocks or so of the camera, the
 // nearest first, and a grid of 8-block cells over them, each listing the sources that reach it.
@@ -2000,6 +2000,7 @@ impl StageKind {
                 | StageKind::BeforeWorld
         );
         self.prelude_rays(
+            false,
             tracing,
             rays,
             false,
@@ -2045,12 +2046,12 @@ impl StageKind {
     /// the selected block and its material, when a file names either one, and the biome key
     /// for packs with `[[biomes]]`.
     /// `looks`: a terrain hit reads its quad's look (`RAY_LOOKS`), for a stage that
-    /// reads one (`check::RAY_LOOK_FIELDS`). With `lights` (the pack's files name the light
-    /// functions, `names_lights`) the light sources are there. With `step` (the pack has
-    /// `[ray_tracing] step = true` and the stage's files name one of `STEP_NAMES`, `names_step`)
-    /// so is `trace_step` with its names.
+    /// reads one (`check::RAY_LOOK_FIELDS`). With `lights`, files in this stage name one of
+    /// `LIGHT_NAMES` and get the light sources. With `step`, the pack enables `ray_tracing.step`
+    /// and this stage names one of `STEP_NAMES`, so it gets `trace_step` and its names.
     fn prelude_rays(
         self,
+        vertex: bool,
         tracing: Tracing,
         rays: bool,
         kept: bool,
@@ -2096,19 +2097,23 @@ impl StageKind {
             out += &crate::kept::reasons_wgsl();
         }
         let terrain = self.terrain();
-        out += &crate::inputs::declared(
-            self.input(),
-            entity_material,
-            light_source,
-            lit,
-            shaded && terrain,
-        );
+        if self == StageKind::Vertex {
+            out += &crate::inputs::vertex_input(shaded, vertex);
+        } else {
+            out += &crate::inputs::declared(
+                self.input(),
+                entity_material,
+                light_source,
+                lit,
+                shaded && terrain,
+            );
+        }
         if matches!(self, StageKind::Material | StageKind::Entity) {
             out += &SURFACE.wgsl();
         }
         if self == StageKind::Material {
             // The vertex stage's file joins the material's module (`compose`).
-            out += &crate::inputs::shaded(&VERTEX_INPUT, shaded);
+            out += &crate::inputs::vertex_input(shaded, vertex);
             out += &DISPLACEMENT_INPUT.wgsl();
         }
         for r in self.resources() {
@@ -2292,6 +2297,8 @@ pub const POST_ALBEDO_BINDING: u32 = 12;
 /// The frontmost translucent terrain's surface in post and compute stages under `[material]
 /// translucent_surface`, past the LabPBR maps' 82 and 83 (binding 12 is `scene_albedo`'s).
 pub const POST_TRANSLUCENT_SURFACE_BINDING: u32 = 84;
+/// The nearest translucent caster's untinted sprite under `[shadow] sprite`.
+pub const POST_SHADOW_SPRITE_BINDING: u32 = 87;
 /// Where the first-person hand drew in post and compute stages under `[entity] hand = "scene"`.
 pub const POST_HAND_MASK_BINDING: u32 = 64;
 
@@ -2426,15 +2433,6 @@ fn block_at(cell: vec3<i32>) -> GridBlock {
 /// Whether `pack` has `blocks = true`.
 pub(crate) fn blocks_on(pack: &Pack) -> bool {
     pack.manifest.blocks
-}
-
-/// Whether `texts`, a stage's files, name one of `BLOCK_NAMES`.
-fn names_blocks<'a>(mut texts: impl Iterator<Item = &'a str>) -> bool {
-    texts.any(|text| {
-        identifiers(text)
-            .iter()
-            .any(|(_, n)| BLOCK_NAMES.contains(n))
-    })
 }
 
 /// The binding of a pack's first `[[resource]]` in group 3, a texture's last-frame version the
@@ -2648,7 +2646,7 @@ pub fn entry<'a>(
 }
 
 /// Advance over whitespace and WGSL comments, including nested block comments.
-fn skip_trivia(text: &str, mut at: usize) -> usize {
+pub(crate) fn skip_trivia(text: &str, mut at: usize) -> usize {
     while at < text.len() {
         let rest = text[at..].trim_start();
         at = text.len() - rest.len();
@@ -2678,22 +2676,36 @@ fn skip_trivia(text: &str, mut at: usize) -> usize {
 /// The names in WGSL `text` outside its comments (block comments nest), each with its byte
 /// offset, in order.
 pub(crate) fn identifiers(text: &str) -> Vec<(usize, &str)> {
-    let bytes = text.as_bytes();
-    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    scan_identifiers(text, true)
+}
+
+/// Omit field selections and swizzles when renaming module declarations.
+pub(crate) fn scan_identifiers(text: &str, include_members: bool) -> Vec<(usize, &str)> {
+    let mut member = false;
     let mut names = Vec::new();
     let mut at = 0;
-    while at < bytes.len() {
+    while at < text.len() {
         at = skip_trivia(text, at);
-        if at == bytes.len() {
+        let mut chars = text[at..].char_indices();
+        let Some((_, first)) = chars.next() else {
             break;
-        }
-        if word(bytes[at]) {
-            let end = at + bytes[at..].iter().take_while(|b| word(**b)).count();
-            names.push((at, &text[at..end]));
+        };
+        // Match Naga's WGSL word boundaries. Consume digit-led runs as a unit
+        // so a numeric suffix like the f in 1f cannot be renamed as a helper.
+        let ident = first == '_' || unicode_ident::is_xid_start(first);
+        if ident || first.is_ascii_digit() {
+            let end = chars
+                .find(|&(_, c)| !unicode_ident::is_xid_continue(c))
+                .map_or(text.len(), |(offset, _)| at + offset);
+            if ident && (!member || include_members) {
+                names.push((at, &text[at..end]));
+            }
+            member = false;
             at = end;
         } else {
             // A character of any width: `at` stays on a boundary.
-            at += text[at..].chars().next().map_or(1, char::len_utf8);
+            member = first == '.';
+            at += first.len_utf8();
         }
     }
     names
@@ -2706,13 +2718,7 @@ pub(crate) const TRACE_NAMES: [&str; 4] =
 /// Whether the files of `pack`, a pack with `[ray_tracing]`, name `RAY_ENTITY` anywhere outside
 /// a comment, dead code included. This determines the pack-wide `RayHit` type.
 pub fn names_ray_entity(pack: &Pack) -> bool {
-    let named = |file: &str| {
-        let text = pack.source(file).unwrap_or_default();
-        identifiers(text)
-            .iter()
-            .any(|(_, name)| *name == "RAY_ENTITY")
-    };
-    pack.manifest.ray_tracing.is_some() && pack.manifest.files().into_iter().any(named)
+    pack.manifest.ray_tracing.is_some() && files_name(pack, &["RAY_ENTITY"])
 }
 
 /// The names the light sources bring (`RAY_LIGHTS_SCENE`), taken only under
@@ -2746,40 +2752,16 @@ pub(crate) fn step_on(pack: &Pack) -> bool {
     (pack.manifest.ray_tracing.as_ref()).is_some_and(|r| r.step)
 }
 
-/// Whether `texts`, a stage's files, name one of `STEP_NAMES`.
-fn names_step<'a>(mut texts: impl Iterator<Item = &'a str>) -> bool {
-    texts.any(|text| {
-        identifiers(text)
-            .iter()
-            .any(|(_, n)| STEP_NAMES.contains(n))
-    })
-}
-
 /// Whether `pack` has `[ray_tracing] lights = true`.
 pub(crate) fn lights_on(pack: &Pack) -> bool {
     (pack.manifest.ray_tracing.as_ref()).is_some_and(|r| r.lights)
-}
-
-/// Whether `texts`, a stage's files, name one of the light functions or `RayLight`.
-fn names_lights<'a>(mut texts: impl Iterator<Item = &'a str>) -> bool {
-    texts.any(|text| {
-        identifiers(text)
-            .iter()
-            .any(|(_, n)| LIGHT_NAMES.contains(n))
-    })
 }
 
 /// Whether the files of `pack` name `shaded_tint` anywhere outside a comment, dead code
 /// included: only then do `MaterialInput`, `VertexInput` and `RayHit` have it (a false positive
 /// only declares the field).
 pub fn names_shaded_tint(pack: &Pack) -> bool {
-    let named = |file: &str| {
-        let text = pack.source(file).unwrap_or_default();
-        identifiers(text)
-            .iter()
-            .any(|(_, name)| *name == crate::inputs::SHADED_TINT.name)
-    };
-    pack.manifest.files().into_iter().any(named)
+    files_name(pack, &[crate::inputs::SHADED_TINT.name])
 }
 
 /// Where an entry point's constructor of a terrain input, or the prelude's of `RayHit`, takes
@@ -2819,13 +2801,7 @@ const LIT_TINT_STUB: &str = ", horizon_decode(in.shaded.rgb * in.lightmap)";
 /// code included: only then does its `Frame` have the fields, so a pack that doesn't is built from
 /// the WGSL it had before them.
 pub fn names_moon_phase(pack: &Pack) -> bool {
-    let named = |file: &str| {
-        let text = pack.source(file).unwrap_or_default();
-        identifiers(text)
-            .iter()
-            .any(|(_, name)| *name == "moon_phase" || *name == "day_count")
-    };
-    pack.manifest.files().into_iter().any(named)
+    files_name(pack, &["moon_phase", "day_count"])
 }
 
 /// The names of `inputs::MATERIAL_LIGHT_SOURCE`.
@@ -2835,15 +2811,22 @@ const LIGHT_SOURCE_NAMES: [&str; 3] = [
     "light_source_threshold",
 ];
 
-/// Whether the files of `pack` name one of `names` anywhere outside a comment, dead code included.
-fn files_name(pack: &Pack, names: &[&str]) -> bool {
-    let named = |file: &str| {
-        let text = pack.source(file).unwrap_or_default();
+fn texts_name<'a>(mut texts: impl Iterator<Item = &'a str>, names: &[&str]) -> bool {
+    texts.any(|text| {
         identifiers(text)
             .iter()
             .any(|(_, name)| names.contains(name))
-    };
-    pack.manifest.files().into_iter().any(named)
+    })
+}
+
+/// Whether the files of `pack` name one of `names` anywhere outside a comment, dead code included.
+fn files_name(pack: &Pack, names: &[&str]) -> bool {
+    let texts = pack
+        .manifest
+        .files()
+        .into_iter()
+        .map(|file| pack.source(file).unwrap_or_default());
+    texts_name(texts, names)
 }
 
 /// Whether the files of `pack` name `light_source_tier`, `light_source_whole` or
@@ -3031,24 +3014,22 @@ pub(crate) fn compose_traced(
             ],
         ),
         held_item: files_name(pack, &["held_item"]),
+        held_light: files_name(pack, &["held_light"]),
         selection: files_name(pack, &["selected_block", "selected_block_material"]),
         biome_key: !pack.manifest.biomes.is_empty(),
+        camera_references: files_name(pack, &["camera_minus_eye", "cloud_height"]),
         float_atomics: (m.kept.resources.iter()).any(crate::kept::Resource::is_float_atomic),
     };
     let lit = names_lit_tint(pack);
     // Only the stages whose own files name them: a pass that doesn't has no binding 80.
-    let lights = rays && lights_on(pack) && names_lights(files.iter().map(source));
-    let step = rays && step_on(pack) && names_step(files.iter().map(source));
+    let stage_names = |names: &[&str]| texts_name(files.iter().map(source), names);
+    let lights = rays && lights_on(pack) && stage_names(&LIGHT_NAMES);
+    let step = rays && step_on(pack) && stage_names(&STEP_NAMES);
     // A disabled pass can be the only file naming RAY_ENTITY. Keep the pack's
     // RayHit layout in other passes, but trace and trace_any only hit terrain.
     // Keep the bindings for layered calls even with a dynamic mask.
-    let entity_bindings = entities
-        && (step
-            || files.iter().map(source).any(|text| {
-                identifiers(text).iter().any(|(_, name)| {
-                    matches!(*name, "RAY_ENTITY" | "trace_layers" | "trace_any_layers")
-                })
-            }));
+    let entity_bindings =
+        entities && (step || stage_names(&["RAY_ENTITY", "trace_layers", "trace_any_layers"]));
     // Read off the stage as the stub builds it, which has the same files and `RayHit`.
     let looks = rays
         && tracing == Tracing::Scene
@@ -3057,6 +3038,7 @@ pub(crate) fn compose_traced(
             step,
         );
     let mut prelude = kind.prelude_rays(
+        m.vertex.is_some(),
         tracing,
         rays,
         kept,
@@ -3081,6 +3063,11 @@ pub(crate) fn compose_traced(
     ) + &texture_declarations(&pack.manifest.textures);
     if matches!(kind, StageKind::Post | StageKind::Compute) {
         prelude += &post_target_declarations(&pack.manifest);
+        if m.shadow.as_ref().is_some_and(|s| s.sprite) {
+            prelude += &format!(
+                "@group({GROUP}) @binding({POST_SHADOW_SPRITE_BINDING}) var horizon_shadow_sprite: texture_2d<f32>;\n"
+            );
+        }
         if m.post_opaque {
             prelude += &format!(
                 "@group({GROUP}) @binding({POST_OPAQUE_DEPTH_BINDING}) var opaque_depth: texture_depth_2d;\n\
@@ -3119,7 +3106,7 @@ pub(crate) fn compose_traced(
         kind,
         StageKind::Post | StageKind::Compute | StageKind::BeforeWorld
     );
-    if block_stage && blocks_on(pack) && names_blocks(files.iter().map(source)) {
+    if block_stage && blocks_on(pack) && stage_names(&BLOCK_NAMES) {
         prelude += BLOCKS;
     }
     if kind == StageKind::Entity && pack.manifest.entity_surface {
@@ -3141,7 +3128,13 @@ pub(crate) fn compose_traced(
         let material = entity_material_entries(&lit, entity_material.then_some(", 0u"));
         light_source_entries(&material, stub)
     };
-    if kind == StageKind::Material && m.displacement.is_some() {
+    if kind == StageKind::Vertex && m.vertex.is_some() {
+        // The checker packs the pass into a spare flag. The renderer specializes it.
+        let vertex = kind
+            .entries()
+            .replace(SHADED_TINT_ARGUMENT, "@shaded_tint@, (flags & 8u) != 0u");
+        push("<entries>", &entries(&vertex));
+    } else if kind == StageKind::Material && m.displacement.is_some() {
         push(
             "<entries>",
             &(entries(kind.entries()) + DISPLACEMENT_ENTRIES),

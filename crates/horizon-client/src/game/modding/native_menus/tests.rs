@@ -1117,3 +1117,46 @@ fn menu_clicks_map_to_the_inventory_below() {
     assert_eq!(native_menu_inventory_slot(54, -999), None);
     assert_eq!(native_menu_inventory_slot(9, 9), Some(9));
 }
+
+/// A block's menu opened in the guest's own turn (a mod opening it from their click) shows
+/// their inventory from its first packet on.
+#[test]
+#[ignore = "daily"]
+fn a_block_menu_opened_in_the_guests_turn_shows_their_own_items() {
+    use crate::game::lan_actions::MenuOpen;
+    with_game(|game| {
+        let rx = watched_guest(game);
+        let conn = game.lan.as_ref().unwrap().hub.guests[0].conn;
+        let barrel = game.pack.assets.registry.default_state("minecraft:barrel");
+        let mut chunk = horizon_client::chunk::Chunk::empty(0, 0);
+        chunk.set(1, 64, 1, barrel.unwrap().0);
+        game.world.chunks.insert((0, 0), std::sync::Arc::new(chunk));
+        let items = horizon_client::containers::BlockEntity::Chest(vec![None; 27]);
+        game.world.block_entities.insert((1, 64, 1), items);
+        game.inventory[5] = Some(ItemStack::new("minecraft:dirt", 4));
+        game.lan.as_mut().unwrap().hub.guests.update(0, |guest| {
+            guest.inventory[5] = Some(ItemStack::new("minecraft:stone", 9));
+        });
+        sent(&rx);
+        let opened = game.as_guest(conn, |game| {
+            game.open_block_menu(conn, (1, 64, 1)) == MenuOpen::Opened
+        });
+        assert_eq!(opened, Some(true));
+        let packets = sent(&rx);
+        let content = packets
+            .iter()
+            .find_map(|packet| match packet {
+                C::ContainerSetContent(content) if content.container != 0 => Some(content),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{packets:?}"));
+        // The barrel's 27, the inventory's 27, then the hotbar.
+        let shown = content.items[27 + 27 + 5].as_ref().map(|item| item.count);
+        assert_eq!(shown, Some(9), "their own stone, not the host's dirt");
+        assert_eq!(
+            game.inventory[5].as_ref().map(|stack| stack.count),
+            Some(4),
+            "the host has theirs back"
+        );
+    });
+}

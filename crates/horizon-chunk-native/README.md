@@ -59,12 +59,12 @@ so a future import into a live folder has to invalidate that cache.
 
 ## Converting a world (experimental)
 
-Run this on a copy of a closed 26.3 world (if the world has an older `DataVersion` or legacy
+Run this on a copy of a closed 26.4.1 world (if the world has an older `DataVersion` or legacy
 root/`DIM-1`/`DIM1` layout, open the copy in Horizon once to upgrade and migrate it first):
 
 ```sh
-horizon-client --resources /path/to/prepared/26.3 convert /path/to/world-copy --into native
-horizon-client --resources /path/to/prepared/26.3 convert /path/to/world-copy --into anvil
+horizon-client --resources /path/to/prepared/26.4.1 convert /path/to/world-copy --into native
+horizon-client --resources /path/to/prepared/26.4.1 convert /path/to/world-copy --into anvil
 ```
 
 Pass `--game-dir DIR` or `--dev-mod PATH` if the world uses mods, or run
@@ -94,6 +94,11 @@ and each dimension's matching `chunks.*.backup` directory outside the world. The
 refuses to start if a backup path it needs is occupied and tells you which path to move. Do not
 move backups when resuming an interrupted conversion; re-run the same command to finish it.
 
+When an Anvil End still has `horizon-end-gateways.json`, conversion applies its legacy exits to
+the staged chunks just as loading the End would. An exit already in the chunk wins. After verification
+the original side file moves into `chunks.anvil.backup` alongside the original regions. A later Anvil
+export reads the saved exits from the chunks.
+
 The world converter expects only files inside `region`, `entities`, `poi` and native
 store directories, including those inside a conversion backup. It stops before switching
 formats if a nested folder could hide another dimension. Inspect the reported path
@@ -105,7 +110,7 @@ Use the example on a detached dimension copied from a closed world:
 
 ```sh
 cargo run --release -p horizon-chunk-native --example convert_dimension -- \
-  --resources /path/to/prepared/26.3 --dimension /path/to/dimension-copy --into native --shape overworld
+  --resources /path/to/prepared/26.4.1 --dimension /path/to/dimension-copy --into native --shape overworld
 ```
 
 Use `--into anvil` to export back. The example infers the shape from an installed vanilla dimension's

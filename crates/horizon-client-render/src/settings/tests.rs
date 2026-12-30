@@ -620,9 +620,14 @@ fn options_txt_carries_the_graphics_api_and_the_launchers_graphics_file_wins_at_
         format!("version:{version}\npreferredGraphicsBackend:opengl\n"),
     )
     .unwrap();
-    fs::write(dir.join(crate::graphics::FILE), "graphicsApi:auto\n").unwrap();
+    fs::write(
+        dir.join(crate::graphics::FILE),
+        "graphicsApi:auto\nwatchdogApi:vulkan\n",
+    )
+    .unwrap();
     let loaded = Settings::load(&options);
     assert_eq!(loaded.horizon.api, GraphicsApi::OpenGl);
+    assert_eq!(loaded.horizon.effective_api(), GraphicsApi::OpenGl);
     assert_eq!(loaded.startup_api, GraphicsApi::OpenGl);
     fs::write(dir.join(crate::graphics::FILE), "graphicsApi:vulkan\n").unwrap();
     let loaded = Settings::load(&options);

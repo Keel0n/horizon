@@ -6,7 +6,9 @@ offline, creative so the bots can fly), waits for `Done`, lets `horizon-bots` jo
 then measures for a while:
 
 - MSPT (average, P50, P95, P99) from each server's own `/tick query`, asked every 5 seconds on the console:
-  vanilla's ServerTickRateManager numbers, which Horizon reproduces, so both measure themselves the same way;
+  weighted by game ticks since the preceding query (or measurement start). These are rolling summaries,
+  so windows can overlap and the percentile means are not pooled percentiles. With regions on,
+  these times cover only the global server thread (see region_windows for worker timings).
 - RSS and CPU of the server's whole process tree, once a second; on Linux also its anonymous memory, peak RSS and
   job pool workers (threads named `horizon-worker-*`: how many, and their CPU over the window), Horizon's own memory
   report (`memory` on the engine's control endpoint) and the resident part of the guest-sized thread stacks at the end
@@ -43,7 +45,8 @@ Two more Java servers, both dev-only downloads into .local/server-bench/jars (ne
 Both run with the same heap as vanilla (`--heap`).
 
 A copy of a real world: `--world DIR` gives every run a fresh copy of the world folder DIR (it holds `level.dat`;
-the copy is deleted after the run, and the original is never touched). The copy's server settings are the
+the copy is deleted after the run, and the original is never touched). Links in the copied tree must resolve
+inside that copy; dangling or cyclic links are refused too. The copy's server settings are the
 benchmark's own: offline mode, bound to 127.0.0.1 (unless `--bots-via` is on), automatic backups off, no Discord
 webhook or other secret (only the world folder is copied, never the server's settings). `--clone-players` gives
 `Bot0..BotN-1` the saved data of the world's N most recently active players (tools/world_players.py), so the bots
@@ -54,7 +57,9 @@ the other in the opposite order every second round; the report gives each region
 the reasons regions came home (`region_windows`).
 
 Three more load shapes for the chunk senders (`--churn`, `--slow`, `--hop`, below) run beside the main bots; with
-`HORIZON_CHUNK_STATS=10` Horizon logs how its chunk caches did (`chunk_cache` in each run), and
+`HORIZON_CHUNK_STATS=10` Horizon logs its chunk cache counters periodically. Runs record the last
+available sample before measurement (`chunk_cache_before`) and at report time, after disconnects
+and any linger (`chunk_cache`), not exact measurement-boundary snapshots.
 `HORIZON_CHUNK_CACHE=...` changes their policy (src/lan/chunk_cache.rs).
 
 `--profile[=ARGS]` has Horizon record its measure window with `horizon-report ARGS` and attaches the run's record with `horizon-perf attach` (docs/hosting.md).
@@ -90,8 +95,10 @@ import urllib.request
 import zipfile
 
 try:
+    from .bench import parse_gametime
     from . import lab, runtime, test_rust_parity as base, world_players
 except ImportError:
+    from bench import parse_gametime
     import lab
     import runtime
     import test_rust_parity as base
@@ -137,6 +144,25 @@ def cpu_seconds(text):
 
 def tree_usage(root):
     """RSS (bytes) and CPU seconds of a process and all its descendants."""
+    if os.name == 'nt':
+        ps_cmd = (
+            f"$root = {root}; "
+            "$procs = Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,WorkingSetSize,KernelModeTime,UserModeTime; "
+            "$byId = @{}; foreach ($p in $procs) { $byId[[int]$p.ProcessId] = $p }; "
+            "$tree = New-Object 'System.Collections.Generic.HashSet[int]'; [void]$tree.Add($root); "
+            "$q = New-Object 'System.Collections.Generic.Queue[int]'; $q.Enqueue($root); "
+            "while ($q.Count -gt 0) { $cur = $q.Dequeue(); foreach ($p in $procs) { "
+            "if ([int]$p.ParentProcessId -eq $cur -and $tree.Add([int]$p.ProcessId)) { $q.Enqueue([int]$p.ProcessId) } } }; "
+            "$rss = [double]0; $cpu = [double]0; "
+            "foreach ($id in $tree) { if ($byId.ContainsKey($id)) { $p = $byId[$id]; "
+            "$rss += [double]$p.WorkingSetSize; $cpu += ([double]$p.KernelModeTime + [double]$p.UserModeTime) / 1e7 } }; "
+            "Write-Output \"$rss $cpu\""
+        )
+        out = subprocess.run(['powershell', '-NoProfile', '-Command', ps_cmd], capture_output=True, text=True).stdout.strip()
+        parts = out.split()
+        if len(parts) == 2:
+            return int(float(parts[0])), float(parts[1])
+        return 0, 0.0
     out = subprocess.run(['ps', '-A', '-o', 'pid=,ppid=,rss=,time='], capture_output=True, text=True).stdout
     rows = {}
     for line in out.splitlines():
@@ -229,6 +255,8 @@ GUEST_STACK = (128 + 8) * 1024 * 1024
 def stack_rss(root):
     """The guest-sized thread stacks of the tree (horizon_guest_stack, 136 MiB reserved each) from
     /proc/<pid>/smaps: how many, and the bytes of them resident. Linux only, else None."""
+    if not Path('/proc/self/smaps').exists():
+        return None
     count = rss = 0
     for pid in tree_pids(root):
         try:
@@ -331,6 +359,10 @@ def seconds_to_98pct_unique(samples, bots):
     return next((s['t'] - first for s in online if s['unique'] >= 0.98 * plateau), None)
 
 
+# What horizon-server logs before it kills a game that does not stop (crates/horizon-server/src/supervisor.rs).
+KILLED_GAME = 'The game did not stop within'
+
+
 class Server:
     """A server with its console on stdin and its output collected."""
 
@@ -342,19 +374,27 @@ class Server:
         self.line_times = []
         self.lock = threading.Lock()
         self.log = log_path.open('w', encoding='utf-8')
-        self.process = subprocess.Popen([str(c) for c in command], cwd=directory, stdin=subprocess.PIPE,
-                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                                        encoding='utf-8', errors='replace',
-                                        env=lab.game_env(env))
-        threading.Thread(target=self._read, daemon=True).start()
+        try:
+            self.process = subprocess.Popen([str(c) for c in command], cwd=directory, stdin=subprocess.PIPE,
+                                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                            encoding='utf-8', errors='replace',
+                                            env=lab.game_env(env))
+        except BaseException:
+            self.log.close()
+            raise
+        self.reader = threading.Thread(target=self._read, daemon=True)
+        self.reader.start()
 
     def _read(self):
-        for line in self.process.stdout:
-            with self.lock:
-                self.lines.append(line.rstrip('\n'))
-                self.line_times.append(time.monotonic())
-            self.log.write(line)
-            self.log.flush()
+        # A child can keep the pipe open beyond stop()'s deadline. Only the reader closes it.
+        with self.process.stdout as output:
+            for line in output:
+                with self.lock:
+                    self.lines.append(line.rstrip('\n'))
+                    self.line_times.append(time.monotonic())
+                    if not self.log.closed:
+                        self.log.write(line)
+                        self.log.flush()
 
     def count(self):
         with self.lock:
@@ -388,14 +428,29 @@ class Server:
         self.process.stdin.flush()
 
     def stop(self):
+        """Stops the server; whether it, or the game it supervises, had to be killed for that (or still holds the
+        output, so nobody can tell)."""
+        killed = False
         if self.process.poll() is None:
             try:
                 self.console('stop')
                 self.process.wait(timeout=180)
-            except (BrokenPipeError, subprocess.TimeoutExpired):
+            except (OSError, subprocess.TimeoutExpired):
+                # With a closed console Windows can report EINVAL instead of BrokenPipeError.
+                killed = True
                 self.process.kill()
                 self.process.wait()
-        self.log.close()
+        try:
+            self.process.stdin.close()
+        except OSError:
+            # Closing can retry a buffered stop after the console went away.
+            pass
+        # The last lines can still be on their way after the process has ended.
+        self.reader.join(timeout=10)
+        unread = self.reader.is_alive()
+        with self.lock:
+            self.log.close()
+        return killed or unread or any(KILLED_GAME in line for line in self.since(0))
 
 
 # The line every server logs once it is up: vanilla, Fabric and Horizon `[time] [Server thread/INFO]: Done (`,
@@ -589,6 +644,83 @@ def tick_query(server):
     return result
 
 
+class TickSampler:
+    """Pair each rolling tick query with a game clock reading. Sample: 100 is the ring size."""
+
+    def __init__(self, server):
+        self.server = server
+        self.start = server.count()
+        server.console('time query gametime')
+        self.pending = None
+        self.samples = []
+        self.marker = None
+        self.timeouts = 0
+
+    def begin(self):
+        if self.start is not None:
+            self.previous = parse_gametime(self.server.since(self.start))
+            self.start = None
+        self.clock_start = self.server.count()
+        if self.marker:
+            self.server.console('say ' + self.marker)
+        self.server.console('time query gametime')
+        self.pending = tick_query_start(self.server)
+
+    def poll(self):
+        # After a timeout, wait for a unique console marker before accepting either
+        # reply. The previous clock and timing lines can still be queued together.
+        if self.marker:
+            for i, line in enumerate(self.server.since(self.clock_start)):
+                if self.marker in line:
+                    self.clock_start += i + 1
+                    self.pending['from'] = self.clock_start
+                    break
+            else:
+                if time.monotonic() >= self.pending['deadline']:
+                    self.finish_timeout(None)
+                return
+            self.marker = None
+        sample, done = tick_query_poll(self.server, self.pending)
+        if not done:
+            return
+        # A delayed baseline or timed-out reply may precede this query’s own reading.
+        current = parse_gametime(reversed(self.server.since(self.clock_start)))
+        if sample is None:
+            self.finish_timeout(current)
+            return
+        sample['ticks'] = current - self.previous if current is not None and self.previous is not None else None
+        self.samples.append(sample)
+        self.previous = current
+        self.pending = None
+
+    def finish_timeout(self, current):
+        self.timeouts += 1
+        self.marker = f'BENCHSYNC{self.timeouts}X'
+        # Even a timed-out query ends an interval. Never bridge a missing clock reading.
+        self.previous = current
+        self.pending = None
+
+
+def tick_report(ticks, regions_on):
+    # Keep the ordinary query mean for servers without game-time readings. Once counts
+    # are available, only intervals with positive progress contribute to the means.
+    counted = any(t.get('ticks') is not None for t in ticks)
+    rows = [t for t in ticks if not counted or (t.get('ticks') or 0) > 0]
+    weights = [t['ticks'] for t in rows] if counted else None
+    means = {k: statistics.fmean((t[k] for t in rows), weights) if rows else None
+             for k in ('average', 'p50', 'p95', 'p99')}
+    mspt = {k: round(v, 2) if v is not None else None for k, v in means.items()}
+    report = {'mspt': mspt, 'mspt_worst_p99': max((t['p99'] for t in ticks), default=None)}
+    if regions_on:
+        report['mspt_scope'] = 'global_server_thread'
+        report['tps_unavailable_reason'] = 'Region TPS is unavailable because tick query samples only the global server thread.'
+    else:
+        # /tick query reports times, so estimate 20 TPS while the average fits in 50 ms.
+        average = means['average']
+        report['tps'] = round(min(20.0, 1000 / max(average, 1e-9)), 2) if average is not None else None
+    return report
+
+
 # The server's own profile of region ticking (one line every 200 ticks), and what a problem looks like in its log.
 REGION_WINDOW = re.compile(r'regions: region ticks .*?split ticks (\d+) \(.*?; landed for: ?(.*)$')
 # The regions' own ticks in a window, on their threads (each region on its own schedule).
@@ -746,6 +878,23 @@ def copy_world(source, target):
             subprocess.run([*clone, str(source), str(target)], check=True)
         except FileNotFoundError:
             shutil.copytree(source, target, symlinks=True)
+    # The copy operations preserve nested links. Validate in the *copied* tree: even a link to
+    # an absolute path inside the original world would otherwise let the benchmark write there.
+    # Do not descend into directory symlinks; validate each entry before walking its children.
+    root = target.resolve(strict=True)
+
+    def walk_error(error):
+        raise error
+
+    for folder, dirs, files in os.walk(root, followlinks=False, onerror=walk_error):
+        for name in dirs + files:
+            path = Path(folder) / name
+            try:
+                resolved = path.resolve(strict=True)
+            except (OSError, RuntimeError) as error:
+                raise RuntimeError(f'world copy has an unresolvable path {path.relative_to(root)}') from error
+            if not resolved.is_relative_to(root):
+                raise RuntimeError(f'world copy has a path outside the copy: {path.relative_to(root)}')
     (target / 'session.lock').unlink(missing_ok=True)
     return round(time.time() - started, 1)
 
@@ -1077,11 +1226,21 @@ def start_sidecars(server, args, port, bot_lines, stop):
     return threads, procs
 
 
+def horizon_server_env(regions_on, region_profile):
+    env = lab.game_env(HORIZON_TRACE_MOVEMENT=1, HORIZON_REGIONS=int(regions_on))
+    if regions_on:
+        # The benchmark's region mode must agree with the mode the game uses.
+        env.update(HORIZON_PARALLEL_TICK='1', HORIZON_REGION_THREADS='1')
+    if region_profile:
+        env['HORIZON_REGION_PROFILE'] = '1'
+    return env
+
+
 def run_once(kind, bots, behaviour, args, out, regions=None):
     """One run. `regions` is None for a server without the setting (or when --regions is plain on or off), else
     True or False, the side of a `--regions alternate` pair."""
     label = kind if regions is None else f'{kind}-regions-{"on" if regions else "off"}'
-    args.regions_on = args.regions == 'on' if regions is None else regions
+    args.regions_on = kind == 'horizon' and (args.regions == 'on' if regions is None else regions)
     name = f'{label}-{behaviour}-{bots}'
     directory = out / name
     shutil.rmtree(directory, ignore_errors=True)
@@ -1121,9 +1280,7 @@ def run_once(kind, bots, behaviour, args, out, regions=None):
     if args.nice:
         command = ['nice', '-n', str(args.nice), *command]
     started = time.time()
-    env = lab.game_env(HORIZON_TRACE_MOVEMENT=1) if kind == 'horizon' else None
-    if env is not None and args.region_profile:
-        env['HORIZON_REGION_PROFILE'] = '1'
+    env = horizon_server_env(args.regions_on, args.region_profile) if kind == 'horizon' else None
     server = Server(command, directory, out / f'{name}.log', env=env)
     try:
         server.wait_for(PUMPKIN_READY if kind == 'pumpkin' else DONE, 600)
@@ -1189,12 +1346,13 @@ def run_once(kind, bots, behaviour, args, out, regions=None):
         args.bots_hopping = bots
         sidecars = start_sidecars(server, args, port, bot_lines, stop_sidecars) if kind == 'horizon' else ([], [])
         profiling = start_profile(server, kind, args)
-        # Horizon's chunk caches' counters as the measured window starts (the server logs them every few seconds).
+        # Last periodic cache sample before measurement; not an exact boundary snapshot.
         cache_before = chunk_cache_stats(server.since(0)) if kind == 'horizon' else None
         measure_start = time.time()
         measure_lines = server.count()
         bot_start = len(bot_lines)
-        rss, ticks, details = [], [], []
+        rss, details = [], []
+        sampler = TickSampler(server)
         _, last_cpu = tree_usage(server.process.pid)
         last_time = time.time()
         first_cpu, first_time = last_cpu, last_time
@@ -1208,11 +1366,10 @@ def run_once(kind, bots, behaviour, args, out, regions=None):
         # A `tick query` in flight, polled like the save: waiting it out blocked
         # the loop for up to five seconds, stalling both the sampler and the
         # save poll.
-        pending_query = None
         while time.time() - measure_start < args.seconds:
             # Poll pending work finely instead of waiting it out, so the
             # one-second resource sampler keeps running through it.
-            time.sleep(0.05 if pending_save or pending_query else 1)
+            time.sleep(0.05 if pending_save or sampler.pending else 1)
             now = time.time()
             if now >= next_sample:
                 r, c = tree_usage(server.process.pid)
@@ -1241,14 +1398,10 @@ def run_once(kind, bots, behaviour, args, out, regions=None):
                 begin = server.count()
                 server.console('save-all flush')
                 pending_save = (started, started + 60, begin)
-            if pending_query is not None:
-                t, done = tick_query_poll(server, pending_query)
-                if done:
-                    if t is not None:
-                        ticks.append(t)
-                    pending_query = None
+            if sampler.pending is not None:
+                sampler.poll()
             elif now >= next_query:
-                pending_query = tick_query_start(server)
+                sampler.begin()
                 next_query = now + 5
         bot_end = len(bot_lines)
         # Freeze the log before memory queries, disconnects and optional linger.
@@ -1322,10 +1475,7 @@ def run_once(kind, bots, behaviour, args, out, regions=None):
         for b in per_bot:
             by_behaviour.setdefault(b['behaviour'], []).append(b)
         result.update({
-            'mspt': {k: mean([t[k] for t in ticks]) for k in ('average', 'p50', 'p95', 'p99')},
-            'mspt_worst_p99': max((t['p99'] for t in ticks), default=None),
-            # /tick query reports times, not the rate: 20 while the average fits in 50 ms.
-            'tps': round(min(20.0, 1000 / max(statistics.fmean([t['average'] for t in ticks]), 1e-9)), 2) if ticks else None,
+            **tick_report(sampler.samples, args.regions_on),
             'rss_mb': {'mean': mean([r / 1e6 for r in rss]), 'max': round(max(rss) / 1e6, 1) if rss else None},
             # Total CPU time over total elapsed time, so samples spanning a
             # pending save (or a tick query) weigh by their span, not equally.
@@ -1366,11 +1516,12 @@ def run_once(kind, bots, behaviour, args, out, regions=None):
             'bots_bytes_in': summary.get('bytes_in'),
             'bots_bytes_out': summary.get('bytes_out'),
             'chunk_cache_before': cache_before,
+            # Last periodic sample at report time, possibly from teardown or linger.
             'chunk_cache': chunk_cache_stats(server.since(0)) if kind == 'horizon' else None,
             # From the bot's first packet to its spawn position, in ms.
             'join_ms': summary.get('join_time'),
             'bots_failed': [b for b in summary.get('per_bot', []) if b.get('error')],
-            'tick_queries': len(ticks),
+            'tick_queries': len(sampler.samples),
             **({'save_all_seconds': saves} if args.save_every else {}),
             **save_stats(server.since(0)),
         })
@@ -1390,7 +1541,8 @@ def run_once(kind, bots, behaviour, args, out, regions=None):
     except Exception as e:  # a failed run is reported, and the next one still runs
         result['error'] = str(e)
     finally:
-        server.stop()
+        if server.stop():
+            result['killed'] = True
         if args.world:
             shutil.rmtree(directory / 'world', ignore_errors=True)
     return result
@@ -1473,10 +1625,9 @@ def region_pairs(runs):
         elif not work([off, on])[0]['equal']:
             row['excluded'] = 'unequal chunk throughput'
         else:
-            for key, getter in [('cpu', lambda r: r['cpu_percent']), ('rss', lambda r: r['rss_mb']['mean']),
-                                ('mspt', lambda r: r['mspt']['average']), ('p95', lambda r: r['mspt']['p95']),
-                                ('p99', lambda r: r['mspt']['p99'])]:
-                before, after = getter(off), getter(on)
+            # Only process-wide costs cover the same work with and without region workers.
+            for key, before, after in [('cpu', off['cpu_percent'], on['cpu_percent']),
+                                       ('rss', off['rss_mb']['mean'], on['rss_mb']['mean'])]:
                 if before and after is not None:
                     row[key + '_change_pct'] = round(100 * (after / before - 1), 2)
     return rows
@@ -1632,6 +1783,8 @@ def parse_args(argv=None):
         parser.error('--spread is the side of the square in blocks, 0 (off) or more')
     if args.linger < 0:
         parser.error('--linger is seconds to measure after the bots leave, 0 (off) or more')
+    if args.clone_players and not args.world:
+        parser.error('--clone-players needs --world')
     return args
 
 
@@ -1641,8 +1794,6 @@ def main():
     out = lab.LOCAL / 'server-bench'
     out.mkdir(parents=True, exist_ok=True)
     runs = []
-    if args.clone_players and not args.world:
-        parser.error('--clone-players needs --world')
     for round_ in range(args.repeat):
         for behaviour in args.behaviour.split(','):
             for bots in [int(b) for b in args.bots.split(',')]:
@@ -1671,7 +1822,7 @@ def main():
     path = args.out or out / 'report.json'
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(report, indent=2) + '\n')
-    print(f'\n{"server":20} {"pass":8} {"bots":>4} {"start s":>8} {"MSPT":>6} {"P95":>6} {"P99":>6} {"RSS MB":>7} '
+    print(f'\n{"server":20} {"pass":8} {"bots":>4} {"start s":>8} {"scope":6} {"MSPT":>6} {"P95":>6} {"P99":>6} {"RSS MB":>7} '
           f'{"CPU %":>6} {"chunks/s":>8} {"/bot":>6} {"resent":>6} {"pulled":>6} {"joined":>6} {"join ms":>7}')
     for r in runs:
         if 'error' in r:
@@ -1679,10 +1830,13 @@ def main():
             continue
         # A mixed pass: every bot's.
         per_bot = r['chunks_per_bot'].get(r['behaviour']) or round((r['chunks_total'] or 0) / max(r['bots'], 1))
-        print(f'{r["server"]:20} {r["behaviour"]:8} {r["bots"]:>4} {r["start_seconds"]:>8} {r["mspt"]["average"]!s:>6} '
+        scope = 'global' if r.get('mspt_scope') == 'global_server_thread' else 'server'
+        print(f'{r["server"]:20} {r["behaviour"]:8} {r["bots"]:>4} {r["start_seconds"]:>8} {scope:6} {r["mspt"]["average"]!s:>6} '
               f'{r["mspt"]["p95"]!s:>6} {r["mspt"]["p99"]!s:>6} {r["rss_mb"]["mean"]!s:>7} {r["cpu_percent"]!s:>6} '
               f'{r["chunks_per_second"]!s:>8} {per_bot!s:>6} {r["resent"]!s:>6} {r["pulled_back"]!s:>6} '
               f'{r["bots_joined"]!s:>6} {(r.get("join_ms") or {}).get("p50_ms")!s:>7}')
+    if reason := next((r['tps_unavailable_reason'] for r in runs if 'tps_unavailable_reason' in r), None):
+        print(f'\n{reason} MSPT, P95 and P99 for regions-on runs describe that thread.')
     measured = [r for r in runs if (r.get('memory') or {}).get('columns')]
     if measured:
         print('\nColumns as the window ended (the game\'s census, MiB): total, blocks, light, biomes, sections, '

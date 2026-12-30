@@ -281,18 +281,12 @@ impl GraphicsApi {
     /// The APIs this system offers, in the order the setting cycles through
     /// them: DirectX 12 is Windows' third backend, and macOS has no choice.
     pub fn choices() -> &'static [GraphicsApi] {
-        const WINDOWS: [GraphicsApi; 4] = [
-            GraphicsApi::Auto,
-            GraphicsApi::Vulkan,
-            GraphicsApi::Dx12,
-            GraphicsApi::OpenGl,
-        ];
         const LINUX: [GraphicsApi; 3] =
             [GraphicsApi::Auto, GraphicsApi::Vulkan, GraphicsApi::OpenGl];
         const MACOS: [GraphicsApi; 1] = [GraphicsApi::Auto];
         if cfg!(windows) {
-            &WINDOWS
-        } else if cfg!(target_os = "macos") {
+            &Self::ALL
+        } else if cfg!(target_vendor = "apple") {
             &MACOS
         } else {
             &LINUX
@@ -690,9 +684,8 @@ impl RayTracingMode {
 static TRANSLUCENT_BATCHING_OFFERED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 /// Whether the device can batch translucent quads (`Graphics::translucent_batching`): set when
-/// the renderer starts; not without indirect multi-draw or on OpenGL, which loops over a
-/// multi-draw's entries on the CPU, nor where vanilla frames draw flat (they read the section
-/// arena's translucent quads). Where it can't, the settings grey its switch out.
+/// the renderer starts. OpenGL needs native indirect lists to avoid replaying each
+/// entry on the CPU. Where batching is unavailable the settings grey its switch out.
 pub fn offer_translucent_batching(on: bool) {
     TRANSLUCENT_BATCHING_OFFERED.store(on, std::sync::atomic::Ordering::Relaxed);
 }
@@ -996,9 +989,9 @@ impl Graphics {
             .chain(server_packs)
             .all(|id| id == "vanilla")
     }
-    /// The leaf culling the mesher may apply. Any active resource pack that
-    /// overrides or filters leaf assets (or could not be inspected) falls back
-    /// to `Off`, which draws exactly vanilla's leaves.
+    /// The leaf culling the mesher may apply. A pack that changes leaf
+    /// geometry or fails inspection forces `Off`. Texture swaps alone keep
+    /// the player's choice.
     pub fn leaf_culling_effective(&self, packs_override_leaves: bool) -> LeafCullingMode {
         if packs_override_leaves {
             LeafCullingMode::Off
@@ -1161,6 +1154,8 @@ pub struct Graphics {
     pub watchdog_api: Option<GraphicsApi>,
     /// Graphics driver on which [`Graphics::watchdog_api`] settled (`watchdogDriver`).
     pub watchdog_driver: Option<String>,
+    /// Exact backend and driver fingerprints deferred by Auto after consecutive losses.
+    pub lost_drivers: Vec<String>,
     /// Translucent quads in vertex buffers of their own (`gfx`'s translucent arena), so their
     /// back-to-front draws go out in a few calls, for a little more video memory. On by
     /// default (Translucent Batching, Advanced graphics); read when a renderer is made (start,
@@ -1239,6 +1234,7 @@ impl Default for Graphics {
             terrain_pipeline: TerrainPipelineMode::Auto,
             watchdog_api: None,
             watchdog_driver: None,
+            lost_drivers: Vec::new(),
             translucent_batching: true,
             shader_pack: String::new(),
         }
@@ -1289,13 +1285,18 @@ impl Graphics {
         }
         true
     }
-    /// The graphics API to start the renderer with: any active watchdog step-down hold
-    /// ([`Graphics::watchdog_api`]), else the player's configured [`Graphics::api`].
+    /// The graphics API to start the renderer with. A watchdog step-down hold applies while the
+    /// player leaves the API on Auto. An explicit [`Graphics::api`] choice always wins.
     pub fn effective_api(&self) -> GraphicsApi {
-        self.watchdog_api.unwrap_or(self.api)
+        if self.api == GraphicsApi::Auto {
+            self.watchdog_api.unwrap_or(self.api)
+        } else {
+            self.api
+        }
     }
     pub fn parse(text: &str) -> Self {
         let mut g = Self::default();
+        let mut settings_version = 0u32;
         // UI Brightness: `hdrUiNits`, else an older file's share of Paper White.
         let (mut ui_nits, mut ui_share) = (None, None);
         // The look: `hdrLook`, else an older file's `hdrLighting`, whose off was Vanilla.
@@ -1312,6 +1313,7 @@ impl Graphics {
             };
             let number = |d: u32| value.parse().unwrap_or(d);
             match key.trim() {
+                "settingsVersion" => settings_version = number(0),
                 "preset" => g.preset = Preset::parse(value),
                 "lodDistance" => {
                     g.lod_distance = number(g.lod_distance).min(crate::lod::MAX_CHUNKS)
@@ -1431,6 +1433,7 @@ impl Graphics {
                 "graphicsApi" => g.api = GraphicsApi::from_name(value).unwrap_or_default(),
                 "terrainPipeline" => g.terrain_pipeline = TerrainPipelineMode::parse(value),
                 "watchdogApi" => g.watchdog_api = GraphicsApi::from_name(value),
+                "lostDriver" => g.lost_drivers.push(value.to_owned()),
                 "watchdogDriver" => g.watchdog_driver = Some(value.to_owned()),
                 "pickedShaderPack" => g.shader_pack = value.to_owned(),
                 "overlay" => {
@@ -1442,6 +1445,25 @@ impl Graphics {
                 }
                 _ => {}
             }
+        }
+        // Before #27261 the six model caches defaulted off and sign text stayed on. Only that
+        // complete legacy default pattern is migrated; mixed or explicitly all-off profiles keep
+        // their choices, even when an older build removed the version marker on a downgrade.
+        if settings_version < 1
+            && !g.cache_shulker_boxes
+            && g.cache_signs
+            && !g.cache_decorated_pots
+            && !g.cache_bells
+            && !g.cache_chests
+            && !g.cache_banners
+            && !g.cache_copper_golem_statues
+        {
+            g.cache_shulker_boxes = true;
+            g.cache_decorated_pots = true;
+            g.cache_bells = true;
+            g.cache_chests = true;
+            g.cache_banners = true;
+            g.cache_copper_golem_statues = true;
         }
         // The share was 25 to 100% of Paper White. 100% is Auto, and so is any share of an
         // Auto Paper White, whose nits the file doesn't hold; another share of a Paper White set
@@ -1470,7 +1492,7 @@ impl Graphics {
     }
     pub fn serialize(&self) -> String {
         let mut text = format!(
-            "preset:{}\nlodDistance:{}\nfarDetail:{}\ncaveCulling:{}\nentityCulling:{}\nentityCullingPrecheck:{}\nparticleCulling:{}\nleafCulling:{}\nopaqueIce:{}\ngreedyMeshing:{}\nblockEntityCacheShulkerBoxes:{}\nblockEntityCacheSigns:{}\nblockEntityCacheDecoratedPots:{}\nblockEntityCacheBells:{}\nblockEntityCacheChests:{}\nblockEntityCacheBanners:{}\nblockEntityCacheCopperGolemStatues:{}\nchunkUpdates:{}\nuploadBudgetKiB:{}\ntextureBudgetMiB:{}\npbrBudgetMiB:{}\nsky:{}\nfog:{}\nweather:{}\nanimatedTextures:{}\nditherCutoutMips:{}\nsimpleDistantChunks:{}\nsimpleDistantDecorations:{}\nsimpleDistantMobs:{}\npresentMode:{}\nframePacing:{}\nworkers:{}\noverlay:{}\nresolutionScale:{}\ndynamicResolution:{}\ntargetFps:{}\nfxaa:{}\ntaa:{}\nupscaling:{}\nupscalingSharpness:{}\nscreenshotQuality:{}\nframeGeneration:{}\nhdr:{}\nhdrPaperWhite:{}\nhdrPeak:{}\nhdrBlackLevel:{}\nhdrUiNits:{}\nhdrColorBoost:{}\nhdrLook:{}\nbatteryMode:{}\nshadowCache:{}\nrayTracing:{}\ngraphicsApi:{}\npickedShaderPack:{}\nbatchTranslucent:{}\ngpuCulling:{}\nparallelTick:{}\n",
+            "settingsVersion:1\npreset:{}\nlodDistance:{}\nfarDetail:{}\ncaveCulling:{}\nentityCulling:{}\nentityCullingPrecheck:{}\nparticleCulling:{}\nleafCulling:{}\nopaqueIce:{}\ngreedyMeshing:{}\nblockEntityCacheShulkerBoxes:{}\nblockEntityCacheSigns:{}\nblockEntityCacheDecoratedPots:{}\nblockEntityCacheBells:{}\nblockEntityCacheChests:{}\nblockEntityCacheBanners:{}\nblockEntityCacheCopperGolemStatues:{}\nchunkUpdates:{}\nuploadBudgetKiB:{}\ntextureBudgetMiB:{}\npbrBudgetMiB:{}\nsky:{}\nfog:{}\nweather:{}\nanimatedTextures:{}\nditherCutoutMips:{}\nsimpleDistantChunks:{}\nsimpleDistantDecorations:{}\nsimpleDistantMobs:{}\npresentMode:{}\nframePacing:{}\nworkers:{}\noverlay:{}\nresolutionScale:{}\ndynamicResolution:{}\ntargetFps:{}\nfxaa:{}\ntaa:{}\nupscaling:{}\nupscalingSharpness:{}\nscreenshotQuality:{}\nframeGeneration:{}\nhdr:{}\nhdrPaperWhite:{}\nhdrPeak:{}\nhdrBlackLevel:{}\nhdrUiNits:{}\nhdrColorBoost:{}\nhdrLook:{}\nbatteryMode:{}\nshadowCache:{}\nrayTracing:{}\ngraphicsApi:{}\npickedShaderPack:{}\nbatchTranslucent:{}\ngpuCulling:{}\nparallelTick:{}\n",
             self.preset.name(),
             self.lod_distance,
             self.far_detail.name(),
@@ -1541,6 +1563,9 @@ impl Graphics {
         }
         if let Some(driver) = &self.safe_start {
             text += &format!("safeStart:{driver}\n");
+        }
+        for driver in &self.lost_drivers {
+            text += &format!("lostDriver:{driver}\n");
         }
         if let Some(api) = self.watchdog_api {
             text += &format!("watchdogApi:{}\n", api.name());
@@ -1797,7 +1822,7 @@ mod tests {
         let choices = GraphicsApi::choices();
         if cfg!(windows) {
             assert_eq!(choices, GraphicsApi::ALL);
-        } else if cfg!(target_os = "macos") {
+        } else if cfg!(target_vendor = "apple") {
             assert_eq!(choices, [GraphicsApi::Auto]);
         } else {
             assert_eq!(
@@ -1952,6 +1977,7 @@ mod tests {
             api: GraphicsApi::Dx12,
             terrain_pipeline: TerrainPipelineMode::Flat,
             watchdog_api: Some(GraphicsApi::OpenGl),
+            lost_drivers: vec!["Vulkan 10de:25a9 NVIDIA GPU".into(), "Gl gpu".into()],
             watchdog_driver: Some("Dx12 10de:25a9 NVIDIA GeForce RTX 2050; ; 32.0.16.2124".into()),
             translucent_batching: false,
             shader_pack: "Golden Hour".into(),
@@ -2122,6 +2148,111 @@ mod tests {
             ),
             Graphics::default()
         );
+    }
+
+    fn cache_choices(g: &Graphics) -> [bool; 7] {
+        [
+            g.cache_shulker_boxes,
+            g.cache_signs,
+            g.cache_decorated_pots,
+            g.cache_bells,
+            g.cache_chests,
+            g.cache_banners,
+            g.cache_copper_golem_statues,
+        ]
+    }
+
+    #[test]
+    fn block_entity_cache_migration_preserves_explicit_choices() {
+        let legacy = Graphics::parse(concat!(
+            "blockEntityCacheShulkerBoxes:false\n",
+            "blockEntityCacheSigns:true\n",
+            "blockEntityCacheDecoratedPots:false\n",
+            "blockEntityCacheBells:false\n",
+            "blockEntityCacheChests:false\n",
+            "blockEntityCacheBanners:false\n",
+            "blockEntityCacheCopperGolemStatues:false\n",
+        ));
+        assert_eq!(cache_choices(&legacy), [true; 7]);
+        let saved = legacy.serialize();
+        assert!(saved.starts_with("settingsVersion:1\n"));
+        assert_eq!(Graphics::parse(&saved), legacy);
+
+        let one_off = Graphics::parse("blockEntityCacheChests:false\n");
+        assert_eq!(
+            cache_choices(&one_off),
+            [true, true, true, true, false, true, true]
+        );
+
+        let mixed = Graphics::parse(concat!(
+            "blockEntityCacheShulkerBoxes:false\n",
+            "blockEntityCacheSigns:true\n",
+            "blockEntityCacheDecoratedPots:true\n",
+            "blockEntityCacheBells:false\n",
+            "blockEntityCacheChests:true\n",
+            "blockEntityCacheBanners:false\n",
+            "blockEntityCacheCopperGolemStatues:true\n",
+        ));
+        let expected = [false, true, true, false, true, false, true];
+        assert_eq!(cache_choices(&mixed), expected);
+        let versioned = mixed.serialize();
+        assert_eq!(cache_choices(&Graphics::parse(&versioned)), expected);
+        // The previous build drops the marker when it saves a versioned profile.
+        let downgraded = versioned.replace("settingsVersion:1\n", "");
+        assert_eq!(cache_choices(&Graphics::parse(&downgraded)), expected);
+
+        let all_off = Graphics::parse(concat!(
+            "blockEntityCacheShulkerBoxes:false\n",
+            "blockEntityCacheSigns:false\n",
+            "blockEntityCacheDecoratedPots:false\n",
+            "blockEntityCacheBells:false\n",
+            "blockEntityCacheChests:false\n",
+            "blockEntityCacheBanners:false\n",
+            "blockEntityCacheCopperGolemStatues:false\n",
+        ));
+        assert_eq!(cache_choices(&all_off), [false; 7]);
+    }
+
+    #[test]
+    fn block_entity_cache_migration_round_trips_through_the_file() {
+        let dir = scratch("block-entity-cache-migration");
+        fs::write(
+            dir.join(FILE),
+            concat!(
+                "blockEntityCacheShulkerBoxes:false\n",
+                "blockEntityCacheSigns:true\n",
+                "blockEntityCacheDecoratedPots:false\n",
+                "blockEntityCacheBells:false\n",
+                "blockEntityCacheChests:false\n",
+                "blockEntityCacheBanners:false\n",
+                "blockEntityCacheCopperGolemStatues:false\n",
+            ),
+        )
+        .unwrap();
+        let loaded = Graphics::load(&dir);
+        assert_eq!(cache_choices(&loaded), [true; 7]);
+        loaded.try_save(&dir).unwrap();
+        let saved = fs::read_to_string(dir.join(FILE)).unwrap();
+        assert!(saved.starts_with("settingsVersion:1\n"));
+        assert_eq!(cache_choices(&Graphics::load(&dir)), [true; 7]);
+
+        let mut mixed = Graphics::load(&dir);
+        mixed.cache_shulker_boxes = false;
+        mixed.cache_signs = true;
+        mixed.cache_decorated_pots = true;
+        mixed.cache_bells = false;
+        mixed.cache_chests = true;
+        mixed.cache_banners = false;
+        mixed.cache_copper_golem_statues = true;
+        mixed.try_save(&dir).unwrap();
+        let expected = [false, true, true, false, true, false, true];
+        assert_eq!(cache_choices(&Graphics::load(&dir)), expected);
+        let saved = fs::read_to_string(dir.join(FILE)).unwrap();
+        assert!(saved.contains("settingsVersion:1\n"));
+        // Simulate the previous build saving the profile without its new marker.
+        fs::write(dir.join(FILE), saved.replace("settingsVersion:1\n", "")).unwrap();
+        assert_eq!(cache_choices(&Graphics::load(&dir)), expected);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

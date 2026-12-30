@@ -13,7 +13,7 @@ use {
     crate::{
         fluid::FluidKind,
         heightmap::HeightmapType,
-        registry::BlockStateId,
+        registry::{BlockStateId, StateSet},
         worldgen::{
             DecodeError,
             block_feature::FeatureBlockBindings,
@@ -294,7 +294,7 @@ pub enum Processor {
     Nop,
     BlockIgnore(BTreeSet<String>),
     BlockRot {
-        rottable: Option<Arc<BTreeSet<BlockStateId>>>,
+        rottable: Option<Arc<StateSet>>,
         integrity: f32,
     },
     Gravity {
@@ -302,7 +302,7 @@ pub enum Processor {
         offset: i32,
     },
     Rule(Vec<Rule>),
-    Protected(Arc<BTreeSet<BlockStateId>>),
+    Protected(Arc<StateSet>),
     Capped {
         delegate: Box<Processor>,
         limit: IntProvider,
@@ -519,7 +519,7 @@ impl Pick {
                     Tag::String(v.as_str().into())
                 })
                 .collect();
-            nbt.get_or_insert_with(Default::default)
+            nbt.get_or_insert_default()
                 .insert(list.key.as_str().into(), Tag::List(values));
         }
         BlockInfo {
@@ -681,7 +681,7 @@ impl SpawnerMobs {
 fn holder_set(
     value: &Value,
     bindings: &FeatureBlockBindings<'_>,
-) -> Result<Arc<BTreeSet<BlockStateId>>, DecodeError> {
+) -> Result<Arc<StateSet>, DecodeError> {
     let lookup = super::super::block_feature::BlockSetLookup {
         bindings,
         unknown_tags_empty: true,
@@ -1750,12 +1750,11 @@ fn rotation_steps(rotation: Rotation) -> usize {
 
 /// A 3D data value (2 north, 3 south, 4 west, 5 east) rotated then mirrored.
 fn turn_facing_3d(f: i8, mirror: Mirror, rotation: Rotation) -> i8 {
-    if !(2..=5).contains(&f) {
-        return f;
-    }
     // Clockwise order: north (2), east (5), south (3), west (4).
     let cw = [2, 5, 3, 4];
-    let idx = cw.iter().position(|&d| d == f).unwrap_or(0);
+    let Some(idx) = cw.iter().position(|&d| d == f) else {
+        return f;
+    };
     let rotated = cw[(idx + rotation_steps(rotation)) % 4];
 
     match (mirror, rotated) {
@@ -1772,10 +1771,8 @@ fn turn_facing_2d(f: i8, mirror: Mirror, rotation: Rotation) -> i8 {
     if !(0..=3).contains(&f) {
         return f;
     }
-    // Clockwise order for 2D values: south (0), west (1), north (2), east (3).
-    let cw = [0, 1, 2, 3];
-    let idx = cw.iter().position(|&d| d == f).unwrap_or(0);
-    let rotated = cw[(idx + rotation_steps(rotation)) % 4];
+    // The 2D values are already in clockwise order.
+    let rotated = ((f as usize + rotation_steps(rotation)) % 4) as i8;
 
     match (mirror, rotated) {
         (Mirror::LeftRight, 0) => 2,
@@ -1877,7 +1874,7 @@ mod tests {
         let bindings = FeatureBlockBindings::with_tags(&registry, BTreeSet::new(), &tags).unwrap();
         assert_eq!(
             *holder_set(&json!(["#minecraft:logs", 19, false, {}]), &bindings).unwrap(),
-            BTreeSet::from([BlockStateId(3)])
+            StateSet::from([BlockStateId(3)])
         );
         assert!(
             holder_set(&json!(["#minecraft:missing", null]), &bindings)

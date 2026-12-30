@@ -8,6 +8,8 @@
 //! into entity vertices with the level's lighting.
 use horizon_assets::resource_source::{ResourceRoot, ResourceSource};
 pub mod cit;
+mod display;
+pub use display::ItemDisplayFrame;
 #[cfg(test)]
 mod core_tag_tests;
 mod glint_atlas;
@@ -64,6 +66,8 @@ pub struct ItemQuad {
     /// On an unenchanted GUI model this is instead the optional `core/item` UV
     /// in the same stitched sheet.
     pub gui_glint_uv: Option<[[f32; 2]; 4]>,
+    /// `gui_glint_uv` is on the blocks atlas's sheet, not the items one (`core/item` only).
+    pub gui_blocks: bool,
     pub normal: Vec3,
     pub color: u32,
     pub foil: Foil,
@@ -84,7 +88,7 @@ pub struct ItemQuad {
     pub entity_sprite: Option<[f32; 2]>,
 }
 /// `TextureTransform.setupGlintTexturing`'s inputs.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Glint {
     /// `options.glintSpeed` (vanilla default 0.5).
     pub speed: f32,
@@ -374,6 +378,7 @@ impl ItemRenderState {
         let mut plan = SkinPlan {
             layers: Vec::with_capacity(self.layers.len()),
             runs: Vec::new(),
+            instance: None,
         };
         let mut rects = Vec::new();
         for layer in &self.layers {
@@ -384,7 +389,10 @@ impl ItemRenderState {
                 return None;
             }
             let stored = skin.store.item(baked, skin.frame)?;
-            if renderer.sprites.any_translucent(&stored.runs, baked) {
+            if renderer
+                .sprites
+                .any_translucent(&stored.runs, baked, sprites)
+            {
                 return None;
             }
             rects.clear();
@@ -423,6 +431,28 @@ impl ItemRenderState {
 pub struct SkinPlan {
     layers: Vec<PlanLayer>,
     runs: Vec<PlanRun>,
+    instance: Option<ItemInstance>,
+}
+struct ItemInstance {
+    part: u32,
+    lights: Option<(Vec3, Vec3)>,
+    colors: [u32; 6],
+}
+impl ItemInstance {
+    fn matches(
+        &self,
+        frame: &crate::gfx::entity_skin::SkinFrame,
+        m: Mat4,
+        lights: Option<(Vec3, Vec3)>,
+    ) -> bool {
+        // A culling rollback can give the slot to a different item. Check
+        // its actual contents, including the tint (often a NaN as f32).
+        self.lights == lights
+            && frame.parts.get(self.part as usize).is_some_and(|part| {
+                part.matrix[..9] == Mat3::from_mat4(m).to_cols_array()
+                    && bytemuck::cast_slice::<f32, u32>(&part.normal[..6]) == self.colors
+            })
+    }
 }
 struct PlanLayer {
     matrix: Mat4,
@@ -437,6 +467,41 @@ struct PlanRun {
     color: u32,
 }
 impl SkinPlan {
+    /// The plain-item reader owns this plan for one frame. Copies in a
+    /// dropped stack and aligned display items commonly differ only in
+    /// translation and packed light. Both travel with the job.
+    pub fn emit_instances(
+        &mut self,
+        poses: &[Mat4],
+        sink: (u32, Option<(Vec3, Vec3)>, u8),
+        skin: &mut crate::mobs::skin::Skin,
+    ) {
+        let ([layer], [run]) = (self.layers.as_slice(), self.runs.as_slice()) else {
+            return self.emit(poses, sink, skin);
+        };
+        let (light, lights, tier) = sink;
+        let frame = &mut *skin.frame;
+        for &pose in poses {
+            let m = pose * layer.matrix;
+            if let Some(copy) = &self.instance
+                && copy.matches(frame, m, lights)
+            {
+                let job = run.job(copy.part, frame.vertices, light, tier);
+                frame.jobs.push(job.placed(m.w_axis.truncate()));
+                frame.vertices += run.count;
+            } else {
+                let part = frame.parts.len();
+                emit_skinned_layer(&self.runs, m, sink, frame);
+                self.instance = Some(ItemInstance {
+                    part: part as u32,
+                    lights,
+                    colors: std::array::from_fn(|i| frame.parts[part].normal[i].to_bits()),
+                });
+            }
+            grow_skin_bounds(&mut skin.bounds, m, layer.bounds);
+        }
+    }
+
     /// The draws of the state under each of `poses`, in order.
     pub fn emit(
         &self,
@@ -515,13 +580,30 @@ fn axis_brightness(m: Mat4, lights: (Vec3, Vec3)) -> [f32; 6] {
     brightness
 }
 
+impl PlanRun {
+    fn job(&self, part: u32, dst: u32, light: u32, tier: u8) -> crate::gfx::entity_skin::SkinJob {
+        use crate::gfx::entity_skin::SkinJob;
+        SkinJob {
+            first: self.first,
+            count: self.count,
+            part,
+            dst,
+            rect: self.rect,
+            light,
+            overlay: u32::from(tier) << 16,
+            mode: SkinJob::ITEM,
+            ..Default::default()
+        }
+    }
+}
+
 fn emit_skinned_layer(
     runs: &[PlanRun],
     m: Mat4,
     (light, lights, tier): (u32, Option<(Vec3, Vec3)>, u8),
     frame: &mut crate::gfx::entity_skin::SkinFrame,
 ) {
-    use crate::gfx::entity_skin::{SkinJob, SkinPart};
+    use crate::gfx::entity_skin::SkinPart;
     if runs.is_empty() {
         return;
     }
@@ -529,7 +611,6 @@ fn emit_skinned_layer(
     // when its tint differs from the last one's.
     let brightness = lights.map_or([1.0; 6], |lights| axis_brightness(m, lights));
     let mut last: Option<(u32, [u32; 6])> = None;
-    let overlay = u32::from(tier) << 16;
     for run in runs {
         let colors = match last {
             Some((color, colors)) if color == run.color => colors,
@@ -544,17 +625,9 @@ fn emit_skinned_layer(
             }
         };
         last = Some((run.color, colors));
-        frame.jobs.push(SkinJob {
-            first: run.first,
-            count: run.count,
-            part: frame.parts.len() as u32,
-            dst: frame.vertices,
-            rect: run.rect,
-            light,
-            overlay,
-            mode: SkinJob::ITEM,
-            ..Default::default()
-        });
+        frame
+            .jobs
+            .push(run.job(frame.parts.len() as u32, frame.vertices, light, tier));
         frame.parts.push(SkinPart::item(m, colors));
         frame.vertices += run.count;
     }
@@ -611,6 +684,17 @@ pub fn argb(color: i32) -> u32 {
     color as u32
 }
 
+/// The atlas sprite a quad of `sprite` draws: the missing one for a name the atlas doesn't have.
+/// A mod names any sprite it likes, so no table may keep a name before this.
+fn drawn_sprite<'a>(sprite: &'a str, sprites: &HashMap<String, Rect>) -> &'a str {
+    let name = sprite_name(sprite);
+    if sprites.contains_key(name) {
+        name
+    } else {
+        crate::hud::MISSING_SPRITE
+    }
+}
+
 /// `ItemFeatureRenderer.prepareMainSubmit` for one cuboid layer.
 fn submit_quads(
     renderer: &ItemRenderer,
@@ -647,7 +731,7 @@ fn submit_quads(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     });
-    let mut last_glint: Option<(&str, Option<Rect>)> = None;
+    let mut last_glint: Option<(&str, Option<(Rect, bool)>)> = None;
     for q in &baked.quads {
         let rect = match last_rect {
             Some((sprite, rect)) if sprite == q.material.sprite => rect,
@@ -682,7 +766,7 @@ fn submit_quads(
             _ => {
                 let translucent = renderer
                     .sprites
-                    .translucent(sprite_name(&q.material.sprite));
+                    .translucent(drawn_sprite(&q.material.sprite, sprites));
                 last = Some((&q.material.sprite, translucent));
                 translucent
             }
@@ -695,29 +779,30 @@ fn submit_quads(
         // dripleaf, #4855; the inside of a held hay block, #4801) and stacks a
         // jelly shell's partial alpha until it looks opaque (#4508).
         let translucent = translucent || q.material.force_translucent;
+        let gui_sprite = (atlas.is_some() || core_atlas.is_some())
+            .then(|| match last_glint {
+                Some((sprite, found)) if sprite == q.material.sprite => found,
+                _ => {
+                    let name = sprite_name(&q.material.sprite);
+                    let found = match (&core_atlas, &atlas) {
+                        (Some(core_atlas), _) => core_atlas.get(name).copied(),
+                        (None, Some(atlas)) => atlas.sprites.get(name).map(|r| (*r, false)),
+                        (None, None) => None,
+                    };
+                    last_glint = Some((&q.material.sprite, found));
+                    found
+                }
+            })
+            .flatten();
         sink.quad(ItemQuad {
             pos,
             uv,
             foil_uv: q.uv,
             nested: layer.nested,
-            gui_glint_uv: (atlas.is_some() || core_atlas.is_some())
-                .then(|| match last_glint {
-                    Some((sprite, rect)) if sprite == q.material.sprite => rect,
-                    _ => {
-                        let name = sprite_name(&q.material.sprite);
-                        let rect = match (&core_atlas, &atlas) {
-                            (Some(core_atlas), _) => core_atlas.get(name).copied(),
-                            (None, Some(atlas)) => atlas.sprites.get(name).copied(),
-                            (None, None) => None,
-                        };
-                        last_glint = Some((&q.material.sprite, rect));
-                        rect
-                    }
-                })
-                .flatten()
-                .map(|r| {
-                    q.uv.map(|[u, v]| [r.u0 + (r.u1 - r.u0) * u, r.v0 + (r.v1 - r.v0) * v])
-                }),
+            gui_glint_uv: gui_sprite.map(|(r, _)| {
+                q.uv.map(|[u, v]| [r.u0 + (r.u1 - r.u0) * u, r.v0 + (r.v1 - r.v0) * v])
+            }),
+            gui_blocks: gui_sprite.is_some_and(|(_, blocks)| blocks),
             normal: normals.face(q.facing),
             color: argb(color),
             foil,
@@ -773,18 +858,24 @@ impl FileSprites {
             return hit;
         }
         self.mask(sprite);
+        // One with no texture file (the missing sprite) is kept too, or every draw loads it again.
         self.translucent
-            .read()
-            .ok()
-            .and_then(|cache| cache.get(sprite).copied())
-            .unwrap_or(false)
+            .write()
+            .is_ok_and(|mut cache| *cache.entry(sprite.to_owned()).or_insert(false))
     }
-    fn any_translucent(&self, runs: &[crate::mobs::skin::ItemRun], baked: &BakedItemModel) -> bool {
+    fn any_translucent(
+        &self,
+        runs: &[crate::mobs::skin::ItemRun],
+        baked: &BakedItemModel,
+        sprites: &HashMap<String, Rect>,
+    ) -> bool {
+        let drawn = |run: &crate::mobs::skin::ItemRun| {
+            drawn_sprite(&baked.quads[run.quad].material.sprite, sprites)
+        };
         if let Ok(cache) = self.translucent.read() {
             let mut all_known = true;
             for run in runs {
-                let sprite = sprite_name(&baked.quads[run.quad].material.sprite);
-                match cache.get(sprite) {
+                match cache.get(drawn(run)) {
                     Some(&true) => return true,
                     Some(&false) => {}
                     None => {
@@ -797,8 +888,7 @@ impl FileSprites {
                 return false;
             }
         }
-        runs.iter()
-            .any(|run| self.translucent(sprite_name(&baked.quads[run.quad].material.sprite)))
+        runs.iter().any(|run| self.translucent(drawn(run)))
     }
     fn png(&self, sprite: &str, directory: &str) -> String {
         crate::atlas_sources::texture_resource(sprite, directory)
@@ -897,6 +987,72 @@ pub struct CachedStaticItem {
     pub bounding_box: (Vec3, Vec3),
 }
 
+/// The resolved layers of a dynamic item model (such as a compass's selected needle or a
+/// clock's dial) as a cache key: context-independent state that only changes when the model
+/// choice, transforms, tints or foil changes.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum DynamicLayerContent {
+    Model(String),
+    Sprite(String, Option<String>),
+    Missing,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct DynamicLayerKey {
+    content: DynamicLayerContent,
+    tints: Vec<i32>,
+    foil: u8,
+    matrix: [u32; 16],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct DynamicStateKey {
+    display: usize,
+    rule: Option<usize>,
+    oversized: bool,
+    layers: Vec<DynamicLayerKey>,
+}
+
+fn dynamic_foil_code(foil: FoilType) -> u8 {
+    match foil {
+        FoilType::None => 0,
+        FoilType::Standard => 1,
+        FoilType::Special => 2,
+    }
+}
+
+fn dynamic_state_key(
+    resolved: &horizon_assets::item_model::ResolvedItem,
+    display: DisplayContext,
+    rule: Option<usize>,
+) -> Option<DynamicStateKey> {
+    let mut layers = Vec::with_capacity(resolved.layers.len());
+    for layer in &resolved.layers {
+        let content = match &layer.content {
+            LayerContent::Model { model } => DynamicLayerContent::Model(model.clone()),
+            LayerContent::Sprite { sprite, mask } => {
+                DynamicLayerContent::Sprite(sprite.clone(), mask.clone())
+            }
+            LayerContent::Missing | LayerContent::Refused => DynamicLayerContent::Missing,
+            LayerContent::Special { .. } | LayerContent::Parts(_) => return None,
+        };
+        layers.push(DynamicLayerKey {
+            content,
+            tints: layer.tints.clone(),
+            foil: dynamic_foil_code(layer.foil),
+            matrix: glam_matrix(&layer.transform)
+                .to_cols_array()
+                .map(f32::to_bits),
+        });
+    }
+    Some(DynamicStateKey {
+        display: display.index(),
+        rule,
+        oversized: resolved.oversized_in_gui,
+        layers,
+    })
+}
+
 /// The baked item models and everything resolution needs.
 pub struct ItemRenderer {
     pub models: ItemModels,
@@ -922,8 +1078,12 @@ pub struct ItemRenderer {
     /// `(DisplayContext, StaticStackKey)`.
     static_component_cache: [RwLock<FxHashMap<static_cache::StaticStackKey, Arc<CachedStaticItem>>>;
         DisplayContext::COUNT],
-    /// Shared entry budget for `static_cache`, `static_component_cache`, `baked`, and `gui_drawn`,
-    /// derived from [`crate::hud::HudAtlas::ITEM_CACHE_CAPACITY`].
+    /// Resolved state of dynamic models keyed by their selected layers, so unchanged
+    /// compasses and clocks (same needle/dial step) keep their baked layers. Static-capable
+    /// items use the static caches above instead.
+    dynamic_cache: [RwLock<FxHashMap<DynamicStateKey, ItemRenderState>>; DisplayContext::COUNT],
+    /// Shared entry budget for `static_cache`, `static_component_cache`, `dynamic_cache`, `baked`,
+    /// and `gui_drawn`, derived from [`crate::hud::HudAtlas::ITEM_CACHE_CAPACITY`].
     pub(crate) cache_capacity: usize,
     /// Monotonic generation bumped on every [`ItemRenderer`] load (resource pack reload).
     generation: u64,
@@ -943,7 +1103,7 @@ pub struct ItemRenderer {
     /// without rules.
     pub cit: Option<cit::CitModels>,
     glint_atlas: Mutex<GlintAtlas>,
-    core_gui_atlas: Mutex<HashMap<String, Rect>>,
+    core_gui_atlas: Mutex<crate::hud::ItemSprites>,
     core_gui: std::sync::atomic::AtomicBool,
 }
 
@@ -1008,16 +1168,27 @@ impl ItemRenderer {
         Ok(())
     }
 
-    /// Install the GPU-side GUI item material atlas derived from the baked item sprites.
-    pub fn install_core_gui(
+    /// Prepare the GPU-side GUI atlas without changing the items the current renderer draws.
+    /// `build` gets the items atlas's layout and, for a pack with a `core/item`, the blocks one's.
+    pub fn prepare_core_gui(
         &self,
-        install: impl FnOnce(&HashMap<String, Rect>) -> HashMap<String, Rect>,
-    ) {
+        hud: &crate::hud::HudAtlas,
+        build: impl FnOnce([&HashMap<String, Rect>; 2]) -> crate::hud::ItemSprites,
+    ) -> crate::hud::ItemSprites {
         let atlas = self
             .glint_atlas
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let installed = install(&atlas.sprites);
+        let blocks = match atlas.laid_out {
+            Some((maximum, padding)) if hud.has_item_shader() => {
+                glint_atlas::blocks(&self.sprites.root, hud, padding, maximum)
+            }
+            _ => HashMap::new(),
+        };
+        build([&atlas.sprites, &blocks])
+    }
+
+    pub fn install_core_gui(&self, installed: crate::hud::ItemSprites) {
         let enabled = !installed.is_empty();
         *self
             .core_gui_atlas
@@ -1164,6 +1335,7 @@ impl ItemRenderer {
             static_component_items,
             static_cache: std::array::from_fn(|_| RwLock::default()),
             static_component_cache: std::array::from_fn(|_| RwLock::default()),
+            dynamic_cache: std::array::from_fn(|_| RwLock::default()),
             cache_capacity: crate::hud::HudAtlas::ITEM_CACHE_CAPACITY,
             generation: NEXT_RENDERER_GENERATION.fetch_add(1, Ordering::Relaxed),
             gui_drawn: Mutex::default(),
@@ -1429,6 +1601,7 @@ impl ItemRenderer {
                     geometry: entry.model,
                     extents: entry.extents,
                     tints,
+                    own_quads: 0,
                 },
                 pose,
                 item_transform,
@@ -1453,6 +1626,28 @@ impl ItemRenderer {
                 .map(|p| match &p.kind {
                     SpecialPartKind::Model(model) => {
                         model_part(model, p.tints.clone(), p.pose, p.item_transform.clone())
+                    }
+                    SpecialPartKind::Quads(quads) => {
+                        // Only the geometry is drawn: the rest of the model is `base`'s.
+                        let geometry = BakedItemModel {
+                            quads: quads.clone(),
+                            uses_block_light: false,
+                            particle: horizon_assets::model::Material {
+                                sprite: horizon_assets::item_bake::MISSING_SPRITE.to_owned(),
+                                force_translucent: false,
+                            },
+                            transforms: Default::default(),
+                        };
+                        PreparedPart {
+                            content: PreparedPartContent::Model {
+                                extents: Arc::new(corners(&geometry)),
+                                geometry: Arc::new(geometry),
+                                tints: p.tints.clone(),
+                                own_quads: quads.len(),
+                            },
+                            pose: p.pose,
+                            item_transform: p.item_transform.clone(),
+                        }
                     }
                     SpecialPartKind::Stack { stack, display } => PreparedPart {
                         content: PreparedPartContent::Stack {
@@ -1511,7 +1706,20 @@ impl ItemRenderer {
                     geometry,
                     extents,
                     tints,
+                    own_quads,
                 } => {
+                    let own_quads = NESTED_STACKS.with(|s| {
+                        s.own_quads.set(s.own_quads.get() + own_quads);
+                        s.own_quads.get()
+                    });
+                    if own_quads > mod_api::MAX_SPECIAL_MODEL_QUADS {
+                        warn_nested_stack_once(
+                            &current_stack.item,
+                            "too many renderers' quads in one draw",
+                        );
+                        refused = true;
+                        break;
+                    }
                     layers.push(LayerRender {
                         geometry: LayerGeometry::Quads(geometry.clone()),
                         tints: tints.clone(),
@@ -1636,6 +1844,35 @@ impl ItemRenderer {
         self.resolve_inner(stack, display, owner, level, seed, env, rule, layers)
             .0
     }
+    /// Return a key only for dynamic items that cannot use the existing static memo caches.
+    fn dynamic_cache_key(
+        &self,
+        stack: &StackView,
+        resolved: &horizon_assets::item_model::ResolvedItem,
+        display: DisplayContext,
+        rule: Option<usize>,
+    ) -> Option<DynamicStateKey> {
+        if NESTED_STACKS.with(|s| s.depth.get()) != 1 {
+            return None;
+        }
+        let static_model = match stack.patch.get("minecraft:item_model") {
+            Some(Some(model)) => model
+                .as_str()
+                .and_then(|model| horizon_assets::item_model::identifier(model).ok())
+                .is_some_and(|model| self.static_definitions.contains_key(&model)),
+            Some(None) => false,
+            None => {
+                self.static_items.contains(&stack.item)
+                    || self.static_component_items.contains_key(&stack.item)
+            }
+        };
+        if static_model {
+            None
+        } else {
+            dynamic_state_key(resolved, display, rule)
+        }
+    }
+
     fn resolve_inner(
         &self,
         stack: &StackView,
@@ -1656,6 +1893,26 @@ impl ItemRenderer {
             seed,
         };
         let resolved = self.models.resolve(stack, &ctx, env);
+        let cache_key = self.dynamic_cache_key(stack, &resolved, display, rule);
+        if let Some(key) = cache_key.as_ref()
+            && let Ok(cache) = self.dynamic_cache[display.index()].try_read()
+            && let Some(state) = cache.get(key)
+        {
+            // Preserve the caller's allocation on a hit, just as the miss path does.
+            layers.extend(state.layers.iter().cloned());
+            return (
+                ItemRenderState {
+                    display: state.display,
+                    layers,
+                    oversized_in_gui: state.oversized_in_gui,
+                    animated: state.animated,
+                    cit_glint: state.cit_glint.clone(),
+                    hdr_tier: state.hdr_tier,
+                    hdr_light: state.hdr_light,
+                },
+                true,
+            );
+        }
         let mut animated = false;
         let mut ok = true;
         layers.reserve(resolved.layers.len());
@@ -1744,18 +2001,25 @@ impl ItemRenderer {
                 extents,
             });
         }
-        (
-            ItemRenderState {
-                display,
-                layers,
-                oversized_in_gui: resolved.oversized_in_gui,
-                animated,
-                cit_glint: None,
-                hdr_tier: 0,
-                hdr_light: 0,
-            },
-            ok,
-        )
+        let state = ItemRenderState {
+            display,
+            layers,
+            oversized_in_gui: resolved.oversized_in_gui,
+            animated,
+            cit_glint: None,
+            hdr_tier: 0,
+            hdr_light: 0,
+        };
+        if ok
+            && let Some(key) = cache_key
+            && let Ok(mut cache) = self.dynamic_cache[display.index()].try_write()
+        {
+            if !cache.contains_key(&key) && cache.len() >= self.cache_capacity {
+                cache.clear();
+            }
+            cache.entry(key).or_insert_with(|| state.clone());
+        }
+        (state, ok)
     }
     /// `GrassColor.get` over the loaded colormap.
     pub fn grass_color(&self, temperature: f64, downfall: f64) -> i32 {
@@ -1794,11 +2058,12 @@ fn sprite_layer_key(sprite: &str, mask: Option<&str>) -> String {
 /// `CuboidItemModelWrapper.computeExtents`: the distinct quad corners.
 fn corners(baked: &BakedItemModel) -> Vec<Vec3> {
     let mut out: Vec<Vec3> = Vec::new();
+    let mut seen = FxHashSet::default();
     for q in &baked.quads {
         for p in q.positions {
-            let p = Vec3::from(p);
-            if !out.contains(&p) {
-                out.push(p);
+            // Adding 0.0 makes -0.0 and 0.0 one corner.
+            if seen.insert(p.map(|v| (v + 0.0).to_bits())) {
+                out.push(Vec3::from(p));
             }
         }
     }
@@ -1815,6 +2080,8 @@ enum PreparedPartContent {
         geometry: Arc<BakedItemModel>,
         extents: Arc<Vec<Vec3>>,
         tints: Vec<i32>,
+        /// How many of the quads the renderer made itself, not a model file.
+        own_quads: usize,
     },
     Stack {
         stack: StackView,
@@ -1831,6 +2098,8 @@ struct PreparedPart {
 struct NestedStackState {
     depth: std::cell::Cell<usize>,
     expanded: std::cell::Cell<usize>,
+    /// The quads renderers made themselves, over every nested stack.
+    own_quads: std::cell::Cell<usize>,
     active: std::cell::RefCell<Vec<(StackView, DisplayContext)>>,
 }
 thread_local! {
@@ -1838,6 +2107,7 @@ thread_local! {
         NestedStackState {
             depth: std::cell::Cell::new(0),
             expanded: std::cell::Cell::new(0),
+            own_quads: std::cell::Cell::new(0),
             active: std::cell::RefCell::new(Vec::new()),
         }
     };
@@ -1854,8 +2124,9 @@ impl Drop for ResolveDepthGuard {
         NESTED_STACKS.with(|s| {
             let next = s.depth.get().saturating_sub(1);
             s.depth.set(next);
-            if next == 0 && s.expanded.get() > 0 {
+            if next == 0 {
                 s.expanded.set(0);
+                s.own_quads.set(0);
             }
         });
     }
@@ -2000,16 +2271,20 @@ fn scaled(color: u32, brightness: f32) -> u32 {
     let c = |v: u8| (f32::from(v) * brightness) as u32;
     u32::from(a) << 24 | c(b) << 16 | c(g) << 8 | c(r)
 }
+/// LightCoordsUtil.lightCoordsWithEmission, with emission already packed
+/// in the block-light byte.
+fn with_emission(light: u32, emission: u32) -> u32 {
+    if (light & 0xff00) < emission {
+        (light & 0xff) | emission
+    } else {
+        light
+    }
+}
+
 impl ItemSink for WorldSink<'_> {
     fn quad(&mut self, q: ItemQuad) {
         let color = cutout_vertex_color(shaded(q.color, q.normal, self.lights), q.translucent);
-        // `LightCoordsUtil.lightCoordsWithEmission`: block light at least the emission.
-        let emission = u32::from(q.light_emission) * 16;
-        let light = if (self.light >> 8 & 0xFF) < emission {
-            (self.light & 0xFF) | emission << 8
-        } else {
-            self.light
-        };
+        let light = with_emission(self.light, u32::from(q.light_emission) << 12);
         let glint = if q.foil == Foil::None {
             None
         } else {
@@ -2168,6 +2443,7 @@ pub fn cluster_poses_stack(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use horizon_assets::item_model::NoEnv;
     use horizon_world::native_load_context::DataLoadOrigin;
     use std::fs;
 
@@ -2449,8 +2725,7 @@ mod tests {
                         "on_true": {"type": "minecraft:model", "model": "horizon:item/yes"},
                         "on_false": {"type": "minecraft:model", "model": "horizon:item/no"}}
                 })).unwrap());
-                let resolved =
-                    models.resolve(&view, &GUI_CONTEXT, &horizon_assets::item_model::NoEnv);
+                let resolved = models.resolve(&view, &GUI_CONTEXT, &NoEnv);
                 assert_eq!(resolved.layers.len(), 1);
                 actual.push(
                     resolved.layers[0].content
@@ -2546,11 +2821,7 @@ mod tests {
                 .insert(id.into(), serde_json::json!({"minecraft:item_model": id}));
         }
         let resolve = |stack: &crate::items::ItemStack| {
-            let resolved = models.resolve(
-                &stack_view(stack),
-                &GUI_CONTEXT,
-                &horizon_assets::item_model::NoEnv,
-            );
+            let resolved = models.resolve(&stack_view(stack), &GUI_CONTEXT, &NoEnv);
             let LayerContent::Model { model } = &resolved.layers[0].content else {
                 panic!("expected model");
             };
@@ -2840,7 +3111,6 @@ mod tests {
     }
     #[test]
     fn stack_glint_override_reaches_the_resolved_item_layers() {
-        use horizon_assets::item_model::NoEnv;
         let mut models = ItemModels::default();
         models.definitions.insert(
             "horizon:fixture".into(),
@@ -2933,6 +3203,7 @@ mod tests {
             uv: [[0.0, 0.0]; 4],
             foil_uv: [[0.0, 0.0]; 4],
             gui_glint_uv: None,
+            gui_blocks: false,
             normal: Vec3::Z,
             color: 0x00FF_FFFF,
             foil: Foil::None,
@@ -2968,7 +3239,6 @@ mod tests {
     fn items_posed_on_the_gpu_draw_what_the_cpu_draws() {
         use crate::gfx::entity_skin::{SkinFrame, expand};
         use crate::mobs::skin::{Skin, SkinModels};
-        use horizon_assets::item_model::{NoEnv, StackView};
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../.local/horizon-client")
             .join(horizon_core::VANILLA_VERSION);
@@ -3340,7 +3610,6 @@ mod tests {
 
     #[test]
     fn static_cache_matches_uncached_resolve_and_bypasses_dynamic_items() {
-        use horizon_assets::item_model::NoEnv;
         let dir = tempfile::tempdir().unwrap();
         let r = build_static_cache_pack(dir.path(), "test:item/a", false, false);
         drop(dir);
@@ -3438,10 +3707,15 @@ mod tests {
         assert_states_bit_equal(&reused, &expected, "resolve_with_rule_into");
         scratch = reused.layers;
         assert!(scratch.capacity() >= cap_before);
+        assert!(
+            r.dynamic_cache
+                .iter()
+                .all(|cache| cache.read().unwrap().is_empty()),
+            "static items must bypass the dynamic resolved-state cache"
+        );
     }
     #[test]
     fn static_cache_invalidates_on_resource_pack_reload_and_cit() {
-        use horizon_assets::item_model::NoEnv;
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
 
@@ -3488,7 +3762,6 @@ mod tests {
 
     #[test]
     fn static_cache_concurrent_cold_and_warm_reads_are_consistent() {
-        use horizon_assets::item_model::NoEnv;
         let dir = tempfile::tempdir().unwrap();
         let renderer = Arc::new(build_static_cache_pack(
             dir.path(),
@@ -3532,7 +3805,6 @@ mod tests {
 
     #[test]
     fn static_cache_cold_lookup_while_batch_guard_live_falls_back_without_deadlock() {
-        use horizon_assets::item_model::NoEnv;
         let dir = tempfile::tempdir().unwrap();
         let r = build_static_cache_pack(dir.path(), "test:item/a", false, false);
 
@@ -3824,6 +4096,40 @@ mod tests {
                 );
             }
 
+            // Exercise the reader used by frames and dropped stacks. A
+            // culled first draw can lose its slot to another tinted layer.
+            frame.clear_draws();
+            let bounds_instances = {
+                use crate::gfx::entity_skin::expand_outline;
+                let mut skin = Skin::new(models, frame);
+                let mut plan = cached.state.skin_plan(&r, sprites, &mut skin).unwrap();
+                let start = skin.frame.mark();
+                plan.emit_instances(&poses[..1], sink_args, &mut skin);
+                let mut discarded = skin.frame.parts[0];
+                discarded.normal[0] = f32::from_bits(discarded.normal[0].to_bits() ^ 1);
+                skin.frame.truncate(start);
+                skin.frame.parts.push(discarded);
+                skin.bounds = None;
+                plan.emit_instances(poses, sink_args, &mut skin);
+                if plan.layers.len() == 1 && plan.runs.len() == 1 {
+                    assert_eq!(skin.frame.parts.len(), 2);
+                    assert!(skin.frame.jobs.iter().all(|job| job.part == 1));
+                }
+                skin.frame.outline_since(0, 0xFFFEDCBA);
+                let body = expand(&skin.frame.new_model, skin.frame);
+                let outline = expand_outline(&skin.frame.new_model, skin.frame);
+                assert_eq!(body.len(), cpu_cluster.len());
+                assert_eq!(outline.len(), body.len());
+                for ((posed, edge), cpu) in body.iter().zip(&outline).zip(&cpu_cluster) {
+                    assert_eq!(bytemuck::bytes_of(posed), bytemuck::bytes_of(cpu));
+                    assert_eq!(edge.pos, posed.pos);
+                    assert_eq!(edge.color, 0xFFFEDCBA);
+                    assert_eq!(edge.normal, [0; 4]);
+                }
+                skin.bounds
+            };
+            assert_eq!(bounds_instances, bounds_poses);
+
             // Single-pose path (`submit_skinned`) across every pose in the cluster.
             frame.clear_draws();
             let bounds_single = {
@@ -3980,5 +4286,84 @@ mod tests {
         let StoredItem { runs, bounds } = stored;
         assert_eq!(runs.len(), 1);
         assert_eq!(bounds, (Vec3::ZERO, Vec3::ONE));
+    }
+
+    #[test]
+    fn dynamic_model_cache_reuses_unchanged_state_and_updates_on_model_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = build_static_cache_pack(dir.path(), "test:item/a", false, false);
+        r.set_cache_capacity(2);
+        let stack = StackView::new("test:bow", 1);
+        let geometry = |state: &ItemRenderState| match &state.layers[0].geometry {
+            LayerGeometry::Quads(model) => Arc::as_ptr(model),
+            _ => panic!("bow model has quads"),
+        };
+        let mut owner = OwnerState::default();
+        let first = r.resolve(
+            &stack,
+            DisplayContext::Ground,
+            Some(&owner),
+            None,
+            7,
+            &NoEnv,
+        );
+
+        // Evict the baked model while `first` keeps its allocation alive. A later hit must come
+        // from the resolved-state cache, not from baked_entry_with sharing the same Arc.
+        let epoch_before = r.baked_epoch();
+        for i in 0..3 {
+            let _ = r.bake(&format!("test:churn_model_{i}"));
+        }
+        assert!(
+            r.baked_epoch() > epoch_before,
+            "test setup must evict the baked model"
+        );
+
+        let scratch = Vec::with_capacity(8);
+        let cap_before = scratch.capacity();
+        let hit = r.resolve_with_rule_into(
+            &stack,
+            DisplayContext::Ground,
+            Some(&owner),
+            None,
+            7,
+            &NoEnv,
+            None,
+            scratch,
+        );
+        assert!(
+            hit.layers.capacity() >= cap_before,
+            "a dynamic-cache hit must preserve the caller's layers allocation"
+        );
+        assert_states_bit_equal(&first, &hit, "dynamic cache hit after baked eviction");
+
+        owner.using_this_item = true;
+        let changed = r.resolve(
+            &stack,
+            DisplayContext::Ground,
+            Some(&owner),
+            None,
+            7,
+            &NoEnv,
+        );
+        assert_ne!(
+            geometry(&first),
+            geometry(&changed),
+            "changing the selected dynamic model must replace the cached state"
+        );
+        owner.using_this_item = false;
+        let back = r.resolve(
+            &stack,
+            DisplayContext::Ground,
+            Some(&owner),
+            None,
+            7,
+            &NoEnv,
+        );
+        assert_eq!(
+            geometry(&first),
+            geometry(&back),
+            "the previous dynamic state is reused"
+        );
     }
 }

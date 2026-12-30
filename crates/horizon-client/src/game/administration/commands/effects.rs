@@ -454,6 +454,8 @@ impl Game<'_> {
         let Some(Arg::Resource(id)) = ctx.get("enchantment").cloned() else {
             return Ok(0);
         };
+        // EnchantCommand.register resolves the selector before enchant checks the level.
+        let targets = self.entities(ctx, "targets", false)?;
         let level = Self::int(ctx, "level").unwrap_or(1);
         let enchantments = &self.stations().enchantments;
         let Some(def) = enchantments.get(&id) else {
@@ -466,7 +468,6 @@ impl Game<'_> {
         if level > max {
             return Err(err("commands.enchant.failed.level", &[&level, &max]));
         }
-        let targets = self.entities(ctx, "targets", false)?;
         let single = targets.len() == 1;
         let mut tracker = Tracker::default();
         for t in targets {

@@ -91,7 +91,7 @@ fn parse(text: &str) -> Vec<Scenario> {
         if f.is_empty() || f[0].starts_with('#') {
             continue;
         }
-        let s = cur.get_or_insert_with(Scenario::default);
+        let s = cur.get_or_insert_default();
         match f[0] {
             "scenario" => {
                 s.name = f[1].to_owned();
@@ -305,7 +305,7 @@ fn villager_flag(m: &mut Mob, flag: &str) {
         }
         "level" => m.extra.villager_level = v.parse().unwrap(),
         "xp" => {
-            m.extra.trade.get_or_insert_with(Default::default).xp = v.parse().unwrap();
+            m.extra.trade.get_or_insert_default().xp = v.parse().unwrap();
         }
         "food" => villager::ext_mut(m).food_level = v.parse().unwrap(),
         "inv" => {
@@ -696,34 +696,15 @@ fn player_hurt(player: Option<&PlayerView>, e: &MobEvent) -> bool {
     let Some(p) = player.filter(|p| !p.creative) else {
         return false;
     };
-    match e {
-        MobEvent::AttackPlayer(amount, ..)
-        | MobEvent::CubeHurtPlayer { amount, .. }
-        | MobEvent::Sting {
-            target: Who::Player,
-            amount,
-            ..
-        }
-        | MobEvent::AttackPlayerWithEffect { amount, .. }
-        | MobEvent::DamagePlayer { amount, .. }
-        | MobEvent::IronGolemHit {
-            target: Who::Player,
-            amount,
-            ..
-        } => *amount > 0.0,
-        MobEvent::SonicBoom {
-            target: Who::Player,
-            ..
-        } => true,
-        // ServerExplosion.hurtEntities: within twice the radius every hit does damage.
-        MobEvent::Explode(at, radius, _, _) => {
-            let d = Vec3::new(at[0], at[1], at[2])
-                .distance_squared(p.position)
-                .sqrt();
-            let r = 2.0 * f64::from(*radius);
-            d / r <= 1.0 && d != 0.0
-        }
-        _ => false,
+    // ServerExplosion.hurtEntities: within twice the radius every hit does damage.
+    if let MobEvent::Explode(at, radius, _, _) = e {
+        let d = Vec3::new(at[0], at[1], at[2])
+            .distance_squared(p.position)
+            .sqrt();
+        let r = 2.0 * f64::from(*radius);
+        d / r <= 1.0 && d != 0.0
+    } else {
+        player_damage(e) > 0.0
     }
 }
 
@@ -1277,6 +1258,7 @@ pub fn main() -> horizon_client::Result<()> {
                 legs: None,
                 feet: None,
                 armor_cover: 0.0,
+                mob_visibility: Vec::new(),
                 invisible: false,
                 spectator: false,
                 hidden: false,
@@ -1359,6 +1341,7 @@ pub fn main() -> horizon_client::Result<()> {
                     species_slots: None,
                     others_solid: None,
                     solid_entities: &[],
+                    vehicles: None,
                     daylight: (world.day_time.rem_euclid(24000)) < 12000,
                     monsters_burn: !(12542..23460).contains(&world.day_time.rem_euclid(24000)),
                     entity_tags: None,

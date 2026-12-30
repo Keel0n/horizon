@@ -225,7 +225,12 @@ impl EntityOcclusion {
     ) -> bool {
         self.sync.as_ref().is_some_and(|culler| {
             let mut occluder = sync_occluder(scene);
-            culler.hidden_camera_bounds(lo.to_array(), hi.to_array(), |pos| occluder.ready(pos))
+            let (lo, hi) = (lo.to_array(), hi.to_array());
+            if scene.world.ghosts.is_empty() {
+                culler.hidden_camera_bounds(lo, hi, |pos| occluder.ready::<false>(pos))
+            } else {
+                culler.hidden_camera_bounds(lo, hi, |pos| occluder.ready::<true>(pos))
+            }
         })
     }
 
@@ -370,11 +375,21 @@ impl EntityOcclusion {
     ) -> bool {
         self.sync.as_ref().is_some_and(|culler| {
             let mut occluder = sync_occluder(scene);
-            match bounds {
-                Some(bounds) => culler.hidden_bounds(bounds, |pos| occluder.ready(pos)),
-                None => vertices.is_some_and(|vertices| {
-                    culler.hidden(vertices, start, |pos| occluder.ready(pos))
-                }),
+            let ghosts = !scene.world.ghosts.is_empty();
+            match (bounds, vertices) {
+                (Some(bounds), _) if ghosts => {
+                    culler.hidden_bounds(bounds, |pos| occluder.ready::<true>(pos))
+                }
+                (Some(bounds), _) => {
+                    culler.hidden_bounds(bounds, |pos| occluder.ready::<false>(pos))
+                }
+                (None, Some(vertices)) if ghosts => {
+                    culler.hidden(vertices, start, |pos| occluder.ready::<true>(pos))
+                }
+                (None, Some(vertices)) => {
+                    culler.hidden(vertices, start, |pos| occluder.ready::<false>(pos))
+                }
+                (None, None) => false,
             }
         })
     }
@@ -400,7 +415,9 @@ impl EntityOcclusion {
         self.section_camera = at[1]
             .checked_sub(scene.world.bottom_y())
             .map(|y| (at[0] >> 4, y >> 4, at[2] >> 4));
-        let camera_facts = scene.facts.get(scene.world.block(at[0], at[1], at[2]));
+        let camera_facts = scene
+            .facts
+            .get(scene.world.drawn_block(at[0], at[1], at[2]));
         if opaque(camera_facts) {
             self.sync = None;
             self.asynchronous = None;
@@ -512,11 +529,7 @@ pub fn cull_box_with_dims(
         height,
         mob.extra.head_id() == Some("minecraft:dragon_head"),
     );
-    let pos = glam::DVec3::new(
-        mob.previous.x + (mob.position.x - mob.previous.x) * alpha,
-        mob.previous.y + (mob.position.y - mob.previous.y) * alpha,
-        mob.previous.z + (mob.position.z - mob.previous.z) * alpha,
-    );
+    let pos = mob.presentation_pose().feet(alpha as f32);
     grown_box(pos, width, height, grow)
 }
 

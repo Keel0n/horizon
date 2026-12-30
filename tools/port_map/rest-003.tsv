@@ -6,11 +6,11 @@ PlayerInteractTrigger.TriggerInstance.equipmentSheared	skip:data		criterion fact
 PlayerInteractTrigger.TriggerInstance.matches	port	crates/horizon-client/src/game/interface/advancements/mod.rs::Game::trigger_item_entity	item and entity predicates
 PlayerTrigger.TriggerInstance.located	skip:data		criterion factory
 PlayerTrigger.TriggerInstance.walkOnBlockWithEquipment	skip:data		criterion factory
-RecipeCraftedTrigger.trigger	port	crates/horizon-client/src/game/blocks/machines/crafter.rs::Game::crafter_eject	gap: player: only the crafter block fires; player crafting never fires recipe_crafted, so the trim and decorated pot advancements are not granted
+RecipeCraftedTrigger.trigger	port	crates/horizon-client/src/game/interface/advancements/mod.rs::Game::trigger_recipe_crafted	player crafts, furnace output and the crafter
 RecipeCraftedTrigger.TriggerInstance.craftedItem	skip:data		criterion factory
-RecipeCraftedTrigger.TriggerInstance.matches	port	crates/horizon-client/src/game/blocks/machines/crafter.rs::recipe_matches	gap: minor: recipe id only; ingredient predicates are not checked
+RecipeCraftedTrigger.TriggerInstance.matches	port	crates/horizon-client/src/advancements.rs::recipe_crafted	the recipe and one used stack per ingredient predicate
 RecipeUnlockedTrigger.unlocked	skip:data		criterion factory
-RecipeUnlockedTrigger.TriggerInstance.matches	port	crates/horizon-client/src/game/interface/advancements/mod.rs::Game::recipe_unlocked	matched by recipe id
+RecipeUnlockedTrigger.TriggerInstance.matches	port	crates/horizon-client/src/advancements/player_triggers.rs::recipe_unlocked	the player and the recipe id
 ShotCrossbowTrigger.TriggerInstance.shotCrossbow	skip:data		criterion factory
 ShotCrossbowTrigger.TriggerInstance.matches	port	crates/horizon-client/src/game/interface/advancements/mod.rs::Game::trigger_item	fired from crossbow.rs with the shot item
 SlideDownBlockTrigger.TriggerInstance.slidesDownBlock	skip:data		criterion factory

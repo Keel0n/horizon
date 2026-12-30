@@ -15,7 +15,7 @@ Rust function with its line span.
 ## Use
 
 ```sh
-python3 tools/port_ledger.py build                                   # about 20 s; again after pulling
+python3 tools/port_ledger.py build                                   # about 40 s, then 20 s; again after pulling
 python3 tools/port_ledger.py where KineticWeapon.damageEntities       # its ports, callees, callers, gaps
 python3 tools/port_ledger.py where ShulkerBulletRenderer              # every method of a class, with status
 python3 tools/port_ledger.py what crates/horizon-client/src/game/items/spear.rs:150
@@ -37,6 +37,10 @@ picks one, `--no-jar` skips it) and the lab's decompiled sources (`.local/minecr
 {client,server}`, from `python3 tools/lab.py decompile`; `--sources DIR` takes any directory of decompiled
 Java). The jar's bytecode gives the exact call targets, constants and ids; the sources give line numbers and
 the cases the bytecode can't name. Nothing from either is written outside `.local/`.
+
+`build` keeps what it read out of each file in `.local/port-ledger/parsed/`, by content, and reads only changed
+files again. Changing `port_ledger.py`, its class reader or the Python version starts over, and deleting the folder
+is always safe.
 
 `report` writes `report.md` and `report.html`, a single offline page with a search over every method (by class,
 method, Rust function or file), the gaps by kind, and coverage by package.
@@ -121,9 +125,12 @@ a class row `home` with the class's files. `where` names a fn by file, impl type
 survive edits around them; a row whose class, method or fn doesn't exist shows up as a `map` gap.
 
 `python3 tools/port_ledger.py map-check --rust-only` checks the Rust side of `tools/port_map/*.tsv`
-standalone, without a built ledger: every `port`/`inline` row's file must exist and declare the named
-function (respecting the `Owner::fn` impl or trait owner when given; `file::fn` matches any function of that
-name in the file), and every `home` file must exist. CI runs it on every PR. Existing stale rows that have
+without a built ledger. The full map must contain rows. Verdicts for the same key must agree. Numbered
+entries in `callee-batch-*.tsv` describe separate call sites, so each site gets its own verdict.
+Every `home`, `port` and `inline` target must be a tracked Rust source inside the checkout. The named
+function must have a body at file, module, impl or trait scope. The scan skips test and disabled items
+such as `#[cfg(test)]` and `#[cfg(any())]`, macro bodies and nested functions. An explicit `Owner::fn`
+must match the impl or trait, while `file::fn` allows any owner. CI runs it on every PR. Existing stale rows that have
 not been repointed yet live in `tools/port_map/known-stale.txt`, which only shrinks: listed rows warn and
 pass, unlisted failures exit non-zero, and baseline entries that now pass or were removed fail too so fixed
 rows are removed from the list.

@@ -1,0 +1,2 @@
+# Entity predicates read a mob's colour, sound variant and villager type, using prepared resources.
+horizon-client game::advancements::tests::mob_components_read_colours_sounds_and_types lib daily resources

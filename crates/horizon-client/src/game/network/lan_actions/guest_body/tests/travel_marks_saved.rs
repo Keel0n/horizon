@@ -11,7 +11,7 @@ fn vec3(at: [f64; 3]) -> Tag {
 }
 
 /// A server with one guest whose file was saved in the Nether, mid-launch.
-fn scene(resources: &mut Option<Arc<crate::game::Resources>>) -> Game<'_> {
+pub(super) fn scene(resources: &mut Option<Arc<crate::game::Resources>>) -> Game<'_> {
     let mut g = crate::game::game_tests::tests::server_game(resources);
     g.lan_host(
         crate::game::lan::LanSettings {

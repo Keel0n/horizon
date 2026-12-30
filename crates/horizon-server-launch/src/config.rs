@@ -14,7 +14,7 @@ pub use horizon_platform::server_files::mob_spawning::{
 };
 use horizon_platform::server_files::mod_http::ModHttp;
 use horizon_platform::server_files::properties::{
-    DIFFICULTIES, GAME_MODES, ServerProperties, SystemEntropy,
+    DIFFICULTIES, GAME_MODES, ServerProperties, SystemEntropy, parse_permission_level,
 };
 use horizon_platform::server_files::virtual_operator::VirtualOperatorConfig;
 use serde::{Deserialize, Serialize};
@@ -1306,12 +1306,16 @@ impl Config {
     /// that is `server.properties` with this configuration's keys written over it (as
     /// [`Config::write_properties`] does). 4, vanilla's default, when the keys cannot be read.
     pub fn op_permission_level(&self, dir: &Path) -> i32 {
-        let mut properties = read_properties(&dir.join(PROPERTIES)).unwrap_or_default();
-        for (key, value) in self.vanilla() {
-            properties.put(&key, value);
+        // This untyped key comes directly from [properties] or the file. Building all
+        // server settings here could turn a credential error into a level 4 grant.
+        const KEY: &str = "op-permission-level";
+        if let Some(value) = self.properties.get(KEY) {
+            return parse_permission_level(&property_text(value)).unwrap_or(4);
         }
-        ServerProperties::new(properties, &mut SystemEntropy::default())
-            .map_or(4, |p| p.op_permission_level)
+        read_properties(&dir.join(PROPERTIES))
+            .ok()
+            .and_then(|file| file.get(KEY).and_then(parse_permission_level))
+            .unwrap_or(4)
     }
 
     /// A key as the game reads it at its next start: `server.properties` with this configuration's keys
@@ -1541,16 +1545,13 @@ fn replace_with(path: &Path, text: &str, mut before_publish: impl FnMut()) -> st
                 publish_new(&tmp, path)
             }
         });
-        if !matches!(published, Ok(true)) {
-            let _ = std::fs::remove_file(&tmp);
+        if matches!(published, Ok(true)) {
+            return Ok(());
         }
-        match published {
-            Ok(true) => return Ok(()),
-            // A file appeared at the path while this one was staged (another initializer, an admin):
-            // it is not clobbered with the default mode; the next attempt replaces it keeping its mode.
-            Ok(false) => continue,
-            Err(e) => return Err(e),
-        }
+        let _ = std::fs::remove_file(&tmp);
+        published?;
+        // A file appeared at the path while this one was staged (another initializer, an admin):
+        // it is not clobbered with the default mode; the next attempt replaces it keeping its mode.
     }
 }
 
@@ -1570,9 +1571,19 @@ fn publish_new(tmp: &Path, path: &Path) -> io::Result<bool> {
 
     // Some filesystems lack hard links. The fallback must still introduce the complete file in
     // one step, since even a briefly empty server.toml can be read as defaults.
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
     let published = rename_new(tmp, path);
-    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    )))]
     let published: io::Result<()> = Err(link_error);
 
     match published {
@@ -1586,6 +1597,33 @@ fn publish_new(tmp: &Path, path: &Path) -> io::Result<bool> {
 fn rename_new(tmp: &Path, path: &Path) -> io::Result<()> {
     use rustix::fs::{CWD, RenameFlags, renameat_with};
     renameat_with(CWD, tmp, CWD, path, RenameFlags::NOREPLACE).map_err(io::Error::from)
+}
+
+/// FreeBSD has `renameat2` with `RENAME_NOREPLACE`, so the staged file is introduced in one step.
+#[cfg(target_os = "freebsd")]
+fn rename_new(tmp: &Path, path: &Path) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let c = |p: &Path| {
+        CString::new(p.as_os_str().as_bytes())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
+    };
+    let (from, to) = (c(tmp)?, c(path)?);
+    // SAFETY: both paths are NUL-terminated and live for the call.
+    let done = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if done == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 /// Moves between two names in the same directory, including on filesystems without hard links.
@@ -1890,7 +1928,12 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
     #[test]
     fn exclusive_rename_publishes_the_staged_file_without_clobbering() {
         let dir = std::env::temp_dir().join(format!("horizon-rename-new-{}", std::process::id()));
@@ -2966,6 +3009,16 @@ words_file = \"../a.txt\"
             Some("512")
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_unrelated_settings_error_cannot_raise_the_operator_level() {
+        let mut config = Config::parse("[properties]\nop-permission-level = 1\n").unwrap();
+        // Make full ServerProperties construction fail deterministically without
+        // changing the system random source. Only the operator setting matters here.
+        config.world.generator_settings = "[]".into();
+        let dir = std::env::temp_dir().join(format!("horizon-op-level-{}", std::process::id()));
+        assert_eq!(config.op_permission_level(&dir), 1);
     }
 
     #[test]

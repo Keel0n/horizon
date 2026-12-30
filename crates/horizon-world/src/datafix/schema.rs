@@ -278,6 +278,9 @@ impl Walker<'_> {
             Ty::EntityTree if v.get(flat::UNTYPED).is_some() => {}
             Ty::EntityTree => {
                 self.list(Ty::EntityTree, v, "Passengers");
+                if super::is_mod_entity(v) {
+                    self.list(Ty::EntityTree, v, super::MOB_PASSENGERS);
+                }
                 self.walk(Ty::Entity, v);
             }
             Ty::Entity => self.entity(v),

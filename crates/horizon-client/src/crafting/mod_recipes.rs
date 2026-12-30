@@ -3,7 +3,7 @@
 //! reads the pack files: the crafting tables, the stations, the book and the network copy agree.
 use super::{Ingredient, Items, mod_kinds};
 use crate::Result;
-use horizon_items::recipe_sources::{invalid_files, source_path};
+use horizon_items::recipe_sources::{CheckedRecipes, check_files, source_path};
 use horizon_world::loot::PackOverlay;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -37,9 +37,25 @@ impl SkippedRecipes {
         owner: impl Fn(&str, &str) -> Option<String>,
         from_mod: impl Fn(&str) -> bool,
     ) -> Result<Self> {
-        let invalid = invalid_files(root, overlay, from_mod, |id, file| {
-            check_file(id, file, items)
-        })?;
+        Self::check(root, overlay, items, owner, from_mod, None)
+    }
+
+    /// Optionally keep the accepted files for initial recipe discovery.
+    pub fn check(
+        root: &std::path::Path,
+        overlay: &PackOverlay,
+        items: &Items,
+        owner: impl Fn(&str, &str) -> Option<String>,
+        from_mod: impl Fn(&str) -> bool,
+        checked: Option<&mut CheckedRecipes>,
+    ) -> Result<Self> {
+        let invalid = check_files(
+            root,
+            overlay,
+            from_mod,
+            |id, file| check_file(id, file, items),
+            checked,
+        )?;
         Ok(Self(
             invalid
                 .into_iter()

@@ -139,6 +139,7 @@ impl PlayerMotion {
             fluids: PlayerFluids::default(),
             in_powder_snow: false,
             was_in_powder_snow: false,
+            powder_snow_contact: None,
             ticks_frozen: 0,
             leather_boots: false,
             freeze_immune: false,

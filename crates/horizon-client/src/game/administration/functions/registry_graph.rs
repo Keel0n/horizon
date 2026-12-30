@@ -13,7 +13,7 @@ use horizon_client::{
     mod_content::VANILLA_ENTRIES,
 };
 use horizon_client_core::identifier::parse_identifier;
-use horizon_world::conditions::LoadConditions;
+use horizon_world::conditions::{ItemFacts, LoadConditions};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -199,9 +199,18 @@ pub(super) struct ModData<'a> {
     pub source: &'a ResourceSource,
     /// The folder of vanilla's own files, for one a mod's invalid file replaces.
     pub root: &'a std::path::Path,
+    /// The stack's items, which an advancement's load conditions may ask about.
+    pub items: Option<&'a dyn ItemFacts>,
 }
 
 impl ModData<'_> {
+    /// Whether `value` loads. Each kind's own loader judges it the same way: of these, only
+    /// the advancements' (`Tree::load_with`) knows the items.
+    fn allows(&self, conditions: &LoadConditions, key: &Key, value: &Value) -> bool {
+        let items = (self.items).filter(|_| key.registry == Registry::Advancement);
+        conditions.allows_id_with_items(value, key.registry.directory(), &key.id, items)
+    }
+
     fn owner(&self, pack: &DataPack, path: &str) -> Option<String> {
         (pack.id == "vanilla" && self.source.contains(path))
             .then(|| self.source.owner_of(path).unwrap_or("(unknown)").to_owned())
@@ -354,12 +363,69 @@ pub(super) fn warning_lines(warnings: &BTreeSet<String>) -> Vec<String> {
     lines
 }
 
+/// One file of the registries in a pack: its key and path, whether it could be read, and what it
+/// holds.
+type RegistryFile = (Key, String, bool, Result<Value, String>);
+
+/// `pack`'s files of the registries, parsed on the helpers (there are thousands), in the
+/// listing's order.
+fn read_files(pack: &DataPack) -> Vec<RegistryFile> {
+    let mut files = Vec::new();
+    for registry in Registry::ALL {
+        let elements = registry.directory().to_owned();
+        let tags = format!("tags/{elements}");
+        for (directory, tag) in [(elements, false), (tags, true)] {
+            for path in pack.list_folder(&directory) {
+                if let Some(id) = file_id(&path, &directory) {
+                    files.push((Key { registry, id, tag }, path));
+                }
+            }
+        }
+    }
+    let lanes = horizon_client::parallel::helper_lanes().min(8);
+    horizon_client::parallel::par_map_on(&files, 64, lanes, |part, out| {
+        out.extend(part.iter().map(|(key, path)| {
+            let (read, result) = match pack.source().read(path) {
+                Ok(bytes) => (
+                    true,
+                    serde_json::from_slice::<Value>(&bytes).map_err(|error| error.to_string()),
+                ),
+                Err(error) => (false, Err(error.to_string())),
+            };
+            (key.clone(), path.clone(), read, result)
+        }));
+    })
+}
+
+/// The built-in pack's files of the registries, read while the world is prepared.
+pub(in crate::game) struct PreparedFiles {
+    source: ResourceSource,
+    files: Vec<RegistryFile>,
+}
+
+impl PreparedFiles {
+    pub(in crate::game) fn read(source: &ResourceSource) -> Self {
+        let files = read_files(&DataPack::from_source("vanilla".into(), source.clone()));
+        Self {
+            source: source.clone(),
+            files,
+        }
+    }
+
+    /// Whether these are what reading `pack` now gives.
+    fn of(&self, pack: &DataPack) -> bool {
+        self.source.same_generation(pack.source())
+    }
+}
+
 /// `RegistryDataLoader.load`: read the selected resources and bind their holders before validation.
 /// Includes the same built-in registries as the candidate function library.
 /// A content mod's invalid file is left out and logged instead of refusing the load, and so are its
-/// slot sources in `refused`, which gives why each is invalid.
+/// slot sources in `refused`, which gives why each is invalid. `prepared` stands for reading the
+/// pack it was read from.
 pub(super) fn check(
     packs: &[&DataPack],
+    mut prepared: Option<PreparedFiles>,
     registries: Registries,
     conditions: &LoadConditions,
     mod_data: &ModData<'_>,
@@ -389,31 +455,14 @@ pub(super) fn check(
             graph.mods.retain(|key, _| visible(key));
             graph.tag_mods.retain(|key, _| tag_visible(key));
         }
-        let mut files = Vec::new();
-        for registry in Registry::ALL {
-            let elements = registry.directory().to_owned();
-            let tags = format!("tags/{elements}");
-            for (directory, tag) in [(elements, false), (tags, true)] {
-                for path in pack.list_folder(&directory) {
-                    if let Some(id) = file_id(&path, &directory) {
-                        files.push((Key { registry, id, tag }, path));
-                    }
-                }
+        let files = match prepared.take() {
+            Some(prepared) if prepared.of(pack) => prepared.files,
+            other => {
+                prepared = other;
+                read_files(pack)
             }
-        }
-        // Thousands of files: read and parsed on the helpers, then taken here in the listing's
-        // order.
-        let lanes = horizon_client::parallel::helper_lanes().min(8);
-        let parsed = horizon_client::parallel::par_map_on(&files, 64, lanes, |part, out| {
-            out.extend(part.iter().map(|(_, path)| match pack.source().read(path) {
-                Ok(bytes) => (
-                    true,
-                    serde_json::from_slice::<Value>(&bytes).map_err(|error| error.to_string()),
-                ),
-                Err(error) => (false, Err(error.to_string())),
-            }));
-        });
-        for ((key, path), (supplied_bytes, result)) in files.into_iter().zip(parsed) {
+        };
+        for (key, path, supplied_bytes, result) in files {
             let owner = mod_data.owner(pack, &path);
             let registered = pack.registering_mod().is_some();
             if key.tag {
@@ -500,7 +549,7 @@ pub(super) fn check(
     // uncover a hidden declaration (including an earlier read error).
     graph
         .values
-        .retain(|key, value| conditions.allows_id(value, key.registry.directory(), &key.id));
+        .retain(|key, value| mod_data.allows(conditions, key, value));
     for (id, error) in refused {
         let key = Key::element(Registry::Slots, id.clone());
         graph.values.remove(&key);
@@ -626,7 +675,7 @@ impl Graph {
             self.errors.remove(key);
             self.values.remove(key);
             let directory = key.registry.directory();
-            let allowed = |value: &Value| conditions.allows_id(value, directory, &key.id);
+            let allowed = |value: &Value| mod_data.allows(conditions, key, value);
             // A mod's own pack gives way to what it replaced. The content mods' data is one
             // layer with vanilla's, so only vanilla's own file is under it.
             self.from.remove(key);
@@ -862,13 +911,16 @@ impl Graph {
                 &graph,
                 root,
                 &root.path(),
-                &mut BTreeSet::new(),
+                &mut BTreeMap::new(),
                 &mut acyclic,
                 &mut errors,
-                &mut |key, active| {
+                &mut |key, active, start| {
                     // One of the mods' files in the loop has to go: the one that closes it, if
                     // any, and a tag, which vanilla and other mods share, only for want of another.
-                    let files = std::iter::once(key).chain(active);
+                    let members = active
+                        .iter()
+                        .filter_map(|(key, depth)| (*depth >= start).then_some(key));
+                    let files = std::iter::once(key).chain(members);
                     let key = files
                         .filter(|key| {
                             self.mods.contains_key(key)
@@ -900,23 +952,23 @@ fn walk(
     graph: &BTreeMap<Key, Vec<Edge>>,
     key: &Key,
     path: &str,
-    active: &mut BTreeSet<Key>,
+    active: &mut BTreeMap<Key, usize>,
     acyclic: &mut BTreeSet<Key>,
     errors: &mut Vec<String>,
-    closes_loop: &mut impl FnMut(&Key, &BTreeSet<Key>),
+    closes_loop: &mut impl FnMut(&Key, &BTreeMap<Key, usize>, usize),
 ) {
     if acyclic.contains(key) {
         return;
     }
-    active.insert(key.clone());
+    active.insert(key.clone(), active.len());
     let before = errors.len();
     for edge in &graph[key] {
         if !edge.follow {
             continue;
         }
         let here = format!("{path}{}", edge.path);
-        if active.contains(&edge.target) {
-            closes_loop(key, active);
+        if let Some(&start) = active.get(&edge.target) {
+            closes_loop(key, active, start);
             errors.push(format!(
                 "Found loot table element validation problem in {here}: {} of type minecraft:{} is recursively called",
                 edge.target.display_id(), edge.target.registry.directory(),

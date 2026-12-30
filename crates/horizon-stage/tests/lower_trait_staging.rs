@@ -102,6 +102,7 @@ fn compile_lower(root: &Path) -> PathBuf {
 }
 
 #[test]
+#[ignore = "daily"]
 fn lower_trait_methods_stage_with_independent_slots() {
     let goals = r#"
 struct Tempt {
@@ -181,6 +182,7 @@ fn main() {
 }
 
 #[test]
+#[ignore = "daily"]
 fn copies_can_read_private_owner_fields_from_a_parent_or_sibling_module() {
     let declarations = r#"
 pub(crate) struct Tempt { cooldown: u32 }
@@ -254,6 +256,7 @@ fn unrelated() {}
 }
 
 #[test]
+#[ignore = "daily"]
 fn a_marker_reports_when_distinct_traits_share_its_target_key() {
     let goals = r#"
 struct Tempt;

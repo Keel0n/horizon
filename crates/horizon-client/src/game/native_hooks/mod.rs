@@ -9,8 +9,8 @@
 /// Generated dispatch entry points, not hand-written hook implementations.
 mod fire;
 pub(in crate::game) use fire::{
-    BlockDropsCall, BlockScreenEffectDrawCall, ConnectsToCall, EntityChangeBlockPreCall,
-    ItemAfterVerticalCollisionCall, OnPlaceCall, UpdateShapeCall,
+    BlockDropsCall, BlockScreenEffectDrawCall, CanBeReplacedCall, ConnectsToCall,
+    EntityChangeBlockPreCall, ItemAfterVerticalCollisionCall, OnPlaceCall, UpdateShapeCall,
 };
 use mod_api::{
     BlockEntityDataSource, BlockEntityRef, BlockSoundCause, BlockSoundType, ClockAdjustment,
@@ -77,6 +77,7 @@ use mod_api::CreativeTabEdit;
 use mod_api::ExportState;
 use mod_api::GameMode;
 use mod_api::GameTests;
+use mod_api::SweptEntity;
 pub use mod_api::game::{PhantomSpawnResult, Shake, SleepProblem};
 use mod_api::{
     self, Answered, BlockPlacement, BlockTintSources, CameraDrawContext, CauldronFluidContents,

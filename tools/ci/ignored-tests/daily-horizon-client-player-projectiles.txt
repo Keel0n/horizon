@@ -1,0 +1,4 @@
+horizon-client game::lan_pvp::player_projectile_tests::a_guest_pearl_landing_on_a_teammate_takes_only_its_thrower lib daily resources
+horizon-client game::lan_pvp::player_projectile_tests::pearls_and_wind_charges_collide_with_guests lib daily resources
+horizon-client game::lan_pvp::player_projectile_tests::returning_pearl_contacts_its_thrower_and_orphan_wind_has_no_owner lib daily resources
+horizon-client game::lan_pvp::player_projectile_tests::the_host_remembers_a_wind_charge_target_even_when_damage_is_refused lib daily resources

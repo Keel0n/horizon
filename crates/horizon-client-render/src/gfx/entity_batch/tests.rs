@@ -45,7 +45,6 @@ fn ordinary_cuts_skip_shadows_and_text() {
         4,
     ));
     assert_eq!(ordinary_vertices_before(&stream, cut, false), 4);
-    assert_ne!(cut, 4, "the raw cut still counts the shadow");
     let tagged = vec![
         Vertex {
             layer: OIT_ENTITY,

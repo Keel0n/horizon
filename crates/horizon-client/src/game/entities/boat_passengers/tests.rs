@@ -252,3 +252,33 @@ fn a_vehicle_knows_its_mob_riders_as_soon_as_they_board() {
     game.vehicles_ticking(false);
     assert_eq!(riders(&game), after);
 }
+
+/// #28900: `AbstractBoat.tick` leaves out an entity with `hasPassenger(this)`. A boat that
+/// took its carrier aboard made a ring of riders, and the entity tracker never left it.
+#[test]
+#[ignore = "daily"]
+fn a_vehicle_does_not_pick_up_the_mob_that_carries_it() {
+    use super::super::persist::PassengerSlot;
+    super::super::native_entity_refs::tests::with_game(|game| {
+        let kind = game.res.mob_types().get("minecraft:pig").unwrap().clone();
+        let at = Vec3::new(0.0, 0.86875, 0.0);
+        game.boats
+            .push(super::super::boats::Boat::new(71, "oak".into(), at, 0.0));
+        // Beside the boat's centre, where a push would move the two apart.
+        let beside = Vec3::new(0.5, 0.86875, 0.0);
+        game.mobs.push(Mob::new(72, kind.clone(), beside, 0.0));
+        game.persist
+            .passenger_slots
+            .insert(72, vec![PassengerSlot::Live(71)]);
+        assert_eq!(game.vehicle_carriers(71), [72]);
+        game.boat_contacts(0);
+        assert_eq!(game.mobs[0].extra.mount, None);
+        assert_eq!(game.mobs[0].velocity, Vec3::ZERO);
+        assert_eq!(game.boats[0].velocity, Vec3::ZERO);
+        // A pig that does not carry it still boards.
+        game.mobs.push(Mob::new(73, kind, at, 0.0));
+        game.boat_contacts(0);
+        assert_eq!(game.mobs[0].extra.mount, None);
+        assert_eq!(game.mobs[1].extra.mount, Some(71));
+    });
+}

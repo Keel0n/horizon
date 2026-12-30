@@ -157,6 +157,44 @@ fn a_hidden_players_changed_icon_shows_nobody_anything() {
 }
 
 #[test]
+fn an_icon_changed_before_admission_tracks_only_guests_who_join() {
+    let mut b = player(2, 20, [4.5, 64.0, 0.5]);
+    b.transmit_range = 0.0;
+    let mut w = Waypoints::default();
+    w.retrack(1);
+    w.retrack(2);
+    assert!(w.tracks(1) && w.tracks(2));
+    w.tick(&[b], &[], true);
+    assert!(!w.tracks(1) && w.tracks(2));
+}
+
+/// `/waypoint modify` on a hidden player: tracked at once, until its range changes back to 0.
+#[test]
+fn a_retracked_hidden_player_stays_until_its_range_changes() {
+    let (a, mut b) = (
+        player(1, 10, [0.5, 64.0, 0.5]),
+        player(2, 20, [4.5, 64.0, 0.5]),
+    );
+    b.transmit_range = 0.0;
+    let mut w = Waypoints::default();
+    w.tick(&[a.clone(), b.clone()], &[], true);
+    assert!(w.tracks(1) && !w.tracks(2));
+    w.retrack(2);
+    assert!(w.tracks(2));
+    b.position[0] += 5.0;
+    assert!(to(&w.tick(&[a.clone(), b.clone()], &[], true), 10).is_empty());
+    assert!(w.tracks(2));
+    b.transmit_range = PLAYER_RANGE;
+    w.tick(&[a.clone(), b.clone()], &[], true);
+    // The icon update and the dirty range reach the manager in a single tick.
+    b.icon.color = Some(0xFF0000);
+    w.retrack(2);
+    b.transmit_range = 0.0;
+    w.tick(&[a, b], &[], true);
+    assert!(!w.tracks(2));
+}
+
+#[test]
 fn a_player_leaving_the_level_loses_its_waypoints() {
     let (a, b) = (
         player(1, 10, [0.5, 64.0, 0.5]),

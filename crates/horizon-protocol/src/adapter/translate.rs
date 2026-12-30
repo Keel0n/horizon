@@ -377,6 +377,13 @@ pub fn clientbound(
             }
             strip_id(p.encode())
         }
+        (State::Play, cb::ADD_TRANSIENT_BLOCK) => {
+            let mut p = decode_play(ids, id, payload)?;
+            if let play::Clientbound::AddTransientBlock(b) = &mut p {
+                b.state = ids.block_state.up(b.state).unwrap_or(0);
+            }
+            strip_id(p.encode())
+        }
         (State::Play, cb::BLOCK_EVENT) => {
             let mut p = decode_play(ids, id, payload)?;
             if let play::Clientbound::BlockEvent(e) = &mut p {

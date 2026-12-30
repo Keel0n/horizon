@@ -353,13 +353,22 @@ pub(super) trait Entity: EntityRules {
     fn can_use_portal(&self, _game: &Game<'_>) -> bool {
         true
     }
-    /// A boat or minecart: the kinds whose portal pass opens the tick, before
-    /// they move (`AbstractMinecart.tick` handles its portal first).
+    /// A boat or minecart.
     fn is_vehicle(&self) -> bool {
         false
     }
+    /// The kinds that move before the others' portal pass, so theirs opens the
+    /// tick: `Entity.baseTick` handles the portal before the entity moves.
+    fn portal_opens_tick(&self) -> bool {
+        self.is_vehicle()
+    }
     /// Whether movement applies portal block effects before Entity's base tick.
     fn portal_after_move(&self) -> bool {
+        false
+    }
+    /// Whether it also handles a portal it entered right after its move, on top
+    /// of its base tick's before it (`ShulkerBullet.tick`).
+    fn portal_again_after_move(&self) -> bool {
         false
     }
     /// Where it stood at the start of its tick, for the kinds that store it
@@ -370,6 +379,11 @@ pub(super) trait Entity: EntityRules {
     /// Whether this tick's movement can have entered a portal block: a stuck
     /// arrow or a trident in the ground that did not move enters none.
     fn portal_sweeps(&self) -> bool {
+        true
+    }
+    /// Whether it enters the portals on its way, not only the ones where its
+    /// move ended.
+    fn portal_on_the_way(&self, _game: &Game<'_>) -> bool {
         true
     }
     /// `Entity.noPhysics` between ticks: its moves pass through the blocks,
@@ -433,7 +447,7 @@ impl RenderEntityBounds for Mob {
         // dimensions. Equipment and custom rendering bypass this pre-check at
         // the call site.
         let (width, height, _) = self.awake_dims();
-        let at = self.previous.lerp(self.position, f64::from(alpha as f32));
+        let at = self.presentation_pose().position(alpha as f32);
         if matches!(
             self.species(),
             Species::Guardian | Species::ElderGuardian | Species::Phantom
@@ -625,6 +639,18 @@ fn shot_alive(shot: &Projectile) -> bool {
     shot.arrow.as_ref().is_none_or(|a| !a.removed)
 }
 
+fn item_contact_body(item: &ItemEntity) -> mod_api::SweptEntity {
+    mod_api::SweptEntity::new(
+        item.position,
+        item.previous,
+        item.velocity,
+        false,
+        false,
+        item.fall_distance,
+        false,
+    )
+}
+
 /// The item's view of the shared inside walk: its box, its life, the batch's
 /// blocks, and the part's contact, fired mid-walk over a lent level. An item
 /// has no per-block vanilla arms of its own in the walk: its fire, lava and
@@ -695,17 +721,7 @@ impl horizon_client::block_contact::InsideWalk for ItemInside<'_, '_> {
             },
             precise,
             effects,
-            || {
-                mod_api::SweptEntity::new(
-                    item.position,
-                    item.previous,
-                    item.velocity,
-                    false,
-                    false,
-                    item.fall_distance,
-                    false,
-                )
-            },
+            || item_contact_body(item),
         );
         Ok(())
     }
@@ -1116,6 +1132,65 @@ impl Game<'_> {
         horizon_client::block_contact::inside_written(contact.state, contact.position, writes);
     }
 
+    /// `Block.stepOn` before `checkInsideBlocks`. The batch has lifted the item's
+    /// row, so use the moving body directly, just as the inside walk does.
+    /// Returns true if the step destroyed the item.
+    fn item_step_parts(&mut self, item: &mut ItemEntity, client: bool) -> bool {
+        use horizon_client::block_contact::{Contact, in_client_level, step_parts};
+        let position = horizon_client::entities::body_on_pos(
+            &self.world,
+            self.res.facts(),
+            Some(self.world_movement()),
+            item.position,
+            item.support.supporting_block,
+            0.2,
+        );
+        let state = self.world.block(position.x, position.y, position.z);
+        let contact = Contact {
+            entity: item.id as i32,
+            kind: "minecraft:item",
+            state,
+            position,
+        };
+        let parts = || {
+            step_parts(&self.loop_context, contact, || {
+                (item_contact_body(item), item.stuck)
+            })
+        };
+        let step = if client {
+            in_client_level(self.dim.id(), parts)
+        } else {
+            parts()
+        };
+        let Some(step) = step else { return false };
+        item.velocity = step.velocity;
+        item.stuck = step.stuck;
+        if step.damage > 0.0 {
+            use horizon_client::health::{HurtSource, Hurting};
+            let source = HurtSource {
+                damage_type: "minecraft:generic",
+                causing: 0,
+                direct: 0,
+                position: None,
+            };
+            let vanilla = self.saved_refuses_damage(item.id, source.damage_type, false);
+            if crate::game::entity::damage_level_of!(self).invulnerability_check(
+                Hurting::Entity(contact.entity, contact.kind, source),
+                vanilla,
+            ) || self.stack_can_be_hurt_by(&item.stack, source.damage_type) == Some(false)
+            {
+                return false;
+            }
+            // ItemEntity.hurtServer subtracts in float, then truncates. The
+            // owning batch spills a destroyed stack before removing the row.
+            item.health = (item.health as f32 - step.damage) as i32;
+            item.needs_sync = true;
+            self.item_damage_event(item.position, None);
+            return item.health <= 0;
+        }
+        false
+    }
+
     pub(super) fn tick_item_with_block_contacts(
         &mut self,
         item: &mut ItemEntity,
@@ -1138,10 +1213,7 @@ impl Game<'_> {
         if !client && let Some((on, distance)) = step.landed() {
             self.item_fall_on(item.id, on, distance);
         }
-        if !client {
-            // `Entity.applyEffectsFromBlocks`' checkInsideBlocks, at the batch.
-            self.sweep_item_inside(item);
-        }
+        // A landing can consume the stack without loot before a step can damage it.
         if let Some(pos) = step.vertical_contact {
             let state = self.world.block(pos.x, pos.y, pos.z);
             let position = item.position;
@@ -1171,6 +1243,18 @@ impl Game<'_> {
             if discarded || item.stack.count == 0 {
                 return (false, true, landed, step.original_movement(), Vec::new());
             }
+        }
+        if !no_physics
+            && item.on_ground
+            && item.health > 0
+            && mod_api::__private::has_scoped_hook(mod_api::HookId::StepOn)
+            && self.item_step_parts(item, client)
+        {
+            return (false, true, landed, step.original_movement(), Vec::new());
+        }
+        if !client {
+            // `Entity.applyEffectsFromBlocks`' checkInsideBlocks, at the batch.
+            self.sweep_item_inside(item);
         }
         let mut bubble_surfaces = Vec::new();
         let alive =
@@ -1345,8 +1429,14 @@ macro_rules! define_entity_handles {
                     let (next, hint, remaining) = &mut cursor.$field;
                     if *remaining > 0 {
                         if let Some((id, join)) = *next {
-                            let index = if self$(.$list)+.get(*hint).is_some_and(|e| e.id() == id && e.join_seq() == join) {
+                            // The next one is where it was, or one place down once the
+                            // caller has removed the one just visited (an item a blast
+                            // destroys): asked before the list is searched.
+                            let at = |i: usize| self$(.$list)+.get(i).is_some_and(|e| e.id() == id && e.join_seq() == join);
+                            let index = if at(*hint) {
                                 Some(*hint)
+                            } else if *hint > 0 && at(*hint - 1) {
+                                Some(*hint - 1)
                             } else {
                                 self$(.$list)+.iter().position(|e| e.id() == id && e.join_seq() == join).or_else(|| {
                                     self$(.$list)+.iter().position(|e| e.join_seq() > join && e.join_seq() < cursor.before)
@@ -1725,6 +1815,34 @@ macro_rules! load_with_transfer {
     }};
 }
 
+// Kinds with a single ID whose loaders take just the tag, UUID and optional transfer.
+macro_rules! fixed_entity_nbt {
+    ($id:literal, $save:ident, $load:ident, $transfer:ident $(,)?) => {
+        fn save_nbt(
+            game: &mut Game<'_>,
+            index: usize,
+            keys: &HashSet<ChunkKey>,
+        ) -> Option<(ChunkKey, Tag)> {
+            game.$save(index, keys)
+        }
+
+        fn load_nbt(
+            game: &mut Game<'_>,
+            kind: &str,
+            uuid: Option<[i32; 4]>,
+            _player_uuid: Option<[i32; 4]>,
+            tag: Tag,
+            transferred: &mut Option<super::entity_initialization::TransferredEntityState>,
+        ) -> Result<(), Tag> {
+            if kind != $id {
+                return Err(tag);
+            }
+            load_with_transfer!(game, transferred, $load, $transfer, tag, uuid);
+            Ok(())
+        }
+    };
+}
+
 macro_rules! load_lists {
     (($game:expr, $kind:expr, $uuid:expr, $player:expr, $tag:expr, $transferred:expr)
      $($kind_name:ident($ty:ty) $field:ident: $($list:ident).+,)*) => {{
@@ -2066,18 +2184,7 @@ impl Game<'_> {
             if !entry.saveable {
                 continue;
             }
-            let mut root = entry.id;
-            let mut steps = 0;
-            while steps < 16 {
-                let Some(parent) = self.save_vehicle_of(root) else {
-                    break;
-                };
-                if parent == root {
-                    break;
-                }
-                root = parent;
-                steps += 1;
-            }
+            let root = self.save_root(entry.id);
             if root != entry.id {
                 if self.persist.unsaved.contains(&root)
                     || self.persist.off_level.contains_key(&root)
@@ -2405,34 +2512,12 @@ impl Entity for ItemEntity {
     fn native_type(&self) -> Cow<'static, str> {
         "minecraft:item".into()
     }
-    fn save_nbt(
-        game: &mut Game<'_>,
-        index: usize,
-        keys: &HashSet<ChunkKey>,
-    ) -> Option<(ChunkKey, Tag)> {
-        game.save_item(index, keys)
-    }
-    fn load_nbt(
-        game: &mut Game<'_>,
-        kind: &str,
-        uuid: Option<[i32; 4]>,
-        _player_uuid: Option<[i32; 4]>,
-        tag: Tag,
-        transferred: &mut Option<super::entity_initialization::TransferredEntityState>,
-    ) -> Result<(), Tag> {
-        if !(kind == "minecraft:item") {
-            return Err(tag);
-        }
-        load_with_transfer!(
-            game,
-            transferred,
-            load_item,
-            load_item_transferred,
-            tag,
-            uuid
-        );
-        Ok(())
-    }
+    fixed_entity_nbt!(
+        "minecraft:item",
+        save_item,
+        load_item,
+        load_item_transferred
+    );
     stored_motion!(fall_distance, stuck);
     fn portal_size(&self) -> Option<(f32, f32)> {
         let [w, h, _] = self.dims();
@@ -2486,31 +2571,20 @@ impl Entity for ExperienceOrb {
     fn native_type(&self) -> Cow<'static, str> {
         "minecraft:experience_orb".into()
     }
-    fn save_nbt(
-        game: &mut Game<'_>,
-        index: usize,
-        keys: &HashSet<ChunkKey>,
-    ) -> Option<(ChunkKey, Tag)> {
-        game.save_orb(index, keys)
-    }
-    fn load_nbt(
-        game: &mut Game<'_>,
-        kind: &str,
-        uuid: Option<[i32; 4]>,
-        _player_uuid: Option<[i32; 4]>,
-        tag: Tag,
-        transferred: &mut Option<super::entity_initialization::TransferredEntityState>,
-    ) -> Result<(), Tag> {
-        if !(kind == "minecraft:experience_orb") {
-            return Err(tag);
-        }
-        load_with_transfer!(game, transferred, load_orb, load_orb_transferred, tag, uuid);
-        Ok(())
-    }
+    fixed_entity_nbt!(
+        "minecraft:experience_orb",
+        save_orb,
+        load_orb,
+        load_orb_transferred
+    );
     stored_motion!(fall_distance);
     fn portal_size(&self) -> Option<(f32, f32)> {
         let [w, h, _] = self.dims();
         Some((w, h))
+    }
+    /// An older one ticks before the boats and stands (`ordered_tick.rs`).
+    fn portal_opens_tick(&self) -> bool {
+        true
     }
     fn selector_target(&self) -> Option<Target> {
         Some(Target::Orb(self.id))
@@ -2680,6 +2754,11 @@ impl Entity for Minecart {
         let [w, h, _] = self.dims();
         Some((w, h))
     }
+    /// `AbstractMinecart.applyEffectsFromBlocks`: without `minecart_improvements`
+    /// only the blocks where the cart is.
+    fn portal_on_the_way(&self, game: &Game<'_>) -> bool {
+        game.minecart_improvements()
+    }
     fn can_use_portal(&self, game: &Game<'_>) -> bool {
         game.vehicle_can_use_portal(self.id)
     }
@@ -2743,34 +2822,12 @@ impl Entity for ArmorStand {
     fn native_type(&self) -> Cow<'static, str> {
         super::armor_stands::TYPE_ID.into()
     }
-    fn save_nbt(
-        game: &mut Game<'_>,
-        index: usize,
-        keys: &HashSet<ChunkKey>,
-    ) -> Option<(ChunkKey, Tag)> {
-        game.save_armor_stand(index, keys)
-    }
-    fn load_nbt(
-        game: &mut Game<'_>,
-        kind: &str,
-        uuid: Option<[i32; 4]>,
-        _player_uuid: Option<[i32; 4]>,
-        tag: Tag,
-        transferred: &mut Option<super::entity_initialization::TransferredEntityState>,
-    ) -> Result<(), Tag> {
-        if !(kind == "minecraft:armor_stand") {
-            return Err(tag);
-        }
-        load_with_transfer!(
-            game,
-            transferred,
-            load_armor_stand,
-            load_armor_stand_transferred,
-            tag,
-            uuid
-        );
-        Ok(())
-    }
+    fixed_entity_nbt!(
+        "minecraft:armor_stand",
+        save_armor_stand,
+        load_armor_stand,
+        load_armor_stand_transferred
+    );
     stored_motion!(enchantment_fall_distance, stuck);
     fn selector_target(&self) -> Option<Target> {
         Some(Target::Stand(self.id))
@@ -2858,6 +2915,9 @@ impl Entity for ArmorStand {
         let (width, height) = armor_stand_size(self);
         Some((width as f32, height as f32))
     }
+    fn portal_opens_tick(&self) -> bool {
+        true
+    }
 }
 
 impl Entity for PrimedTnt {
@@ -2923,6 +2983,10 @@ impl Entity for PrimedTnt {
     fn can_use_portal(&self, game: &Game<'_>) -> bool {
         game.tnt_can_use_portal(self.id)
     }
+    /// An older one ticks before the boats and stands (`ordered_tick.rs`).
+    fn portal_opens_tick(&self) -> bool {
+        true
+    }
     fn selector_target(&self) -> Option<Target> {
         Some(Target::Tnt(self.id))
     }
@@ -2970,34 +3034,12 @@ impl Entity for Box<FallingBlock> {
     fn native_type(&self) -> Cow<'static, str> {
         "minecraft:falling_block".into()
     }
-    fn save_nbt(
-        game: &mut Game<'_>,
-        index: usize,
-        keys: &HashSet<ChunkKey>,
-    ) -> Option<(ChunkKey, Tag)> {
-        game.save_falling(index, keys)
-    }
-    fn load_nbt(
-        game: &mut Game<'_>,
-        kind: &str,
-        uuid: Option<[i32; 4]>,
-        _player_uuid: Option<[i32; 4]>,
-        tag: Tag,
-        transferred: &mut Option<super::entity_initialization::TransferredEntityState>,
-    ) -> Result<(), Tag> {
-        if !(kind == "minecraft:falling_block") {
-            return Err(tag);
-        }
-        load_with_transfer!(
-            game,
-            transferred,
-            load_falling,
-            load_falling_transferred,
-            tag,
-            uuid
-        );
-        Ok(())
-    }
+    fixed_entity_nbt!(
+        "minecraft:falling_block",
+        save_falling,
+        load_falling,
+        load_falling_transferred
+    );
     stored_motion!(fall_distance, stuck);
     fn selector_target(&self) -> Option<Target> {
         Some(Target::Falling(self.id))
@@ -3022,6 +3064,12 @@ impl Entity for Projectile {
             self.kind,
             horizon_client::projectiles::ProjectileKind::LlamaSpit
                 | horizon_client::projectiles::ProjectileKind::ShulkerBullet { .. }
+        )
+    }
+    fn portal_again_after_move(&self) -> bool {
+        matches!(
+            self.kind,
+            horizon_client::projectiles::ProjectileKind::ShulkerBullet { .. }
         )
     }
     fn rotation(&self) -> [f32; 2] {
@@ -3116,8 +3164,13 @@ impl Entity for Projectile {
     fn portal_from(&self) -> Option<Vec3> {
         Some(self.previous)
     }
+    /// A llama's spit applies no block effects (`LlamaSpit.tick`): it flies past.
     fn portal_sweeps(&self) -> bool {
-        !super::nether_portal::is_arrow(self) || !self.stuck || self.previous != self.position
+        (!super::nether_portal::is_arrow(self) || !self.stuck || self.previous != self.position)
+            && !matches!(
+                self.kind,
+                horizon_client::projectiles::ProjectileKind::LlamaSpit
+            )
     }
     fn selector_target(&self) -> Option<Target> {
         use horizon_client::projectiles::ProjectileKind as K;
@@ -3238,6 +3291,9 @@ impl Entity for Rocket {
     fn portal_from(&self) -> Option<Vec3> {
         Some(self.previous)
     }
+    fn portal_opens_tick(&self) -> bool {
+        true
+    }
     fn selector_target(&self) -> Option<Target> {
         Some(Target::Rocket(self.id))
     }
@@ -3274,34 +3330,12 @@ impl Entity for ThrownTrident {
     fn native_type(&self) -> Cow<'static, str> {
         "minecraft:trident".into()
     }
-    fn save_nbt(
-        game: &mut Game<'_>,
-        index: usize,
-        keys: &HashSet<ChunkKey>,
-    ) -> Option<(ChunkKey, Tag)> {
-        game.save_trident(index, keys)
-    }
-    fn load_nbt(
-        game: &mut Game<'_>,
-        kind: &str,
-        uuid: Option<[i32; 4]>,
-        _player_uuid: Option<[i32; 4]>,
-        tag: Tag,
-        transferred: &mut Option<super::entity_initialization::TransferredEntityState>,
-    ) -> Result<(), Tag> {
-        if !(kind == "minecraft:trident") {
-            return Err(tag);
-        }
-        load_with_transfer!(
-            game,
-            transferred,
-            load_trident,
-            load_trident_transferred,
-            tag,
-            uuid
-        );
-        Ok(())
-    }
+    fixed_entity_nbt!(
+        "minecraft:trident",
+        save_trident,
+        load_trident,
+        load_trident_transferred
+    );
     stored_motion!(fall_distance);
     fn portal_size(&self) -> Option<(f32, f32)> {
         let [w, h, _] = self.dims();
@@ -3310,8 +3344,10 @@ impl Entity for ThrownTrident {
     fn portal_from(&self) -> Option<Vec3> {
         Some(self.previous)
     }
+    /// Nor does one that flies back to its owner (`Entity.isAffectedByBlocks`:
+    /// not with `noPhysics`).
     fn portal_sweeps(&self) -> bool {
-        !self.in_ground || self.previous != self.position
+        !self.no_physics && (!self.in_ground || self.previous != self.position)
     }
     fn selector_target(&self) -> Option<Target> {
         Some(Target::Trident(self.id))

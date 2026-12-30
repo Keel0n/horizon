@@ -263,7 +263,8 @@ pub fn arrow_bonus_in(m: &Mob, slot: usize) -> ArrowBonus {
 }
 /// Enchantment protection points of the worn armour against a damage kind
 /// (`damage_protection`: 1 per level of Protection, 2 for the specialist
-/// ones, 3 for Feather Falling), capped at 20.
+/// ones, 3 for Feather Falling), capped at 20. Vanilla's own enchantments only:
+/// a hit in a level with the registry runs `Mob::enchantment_protection`.
 pub fn protection(m: &Mob, kind: DamageKind) -> f32 {
     let Some(g) = gear(m) else { return 0.0 };
     protection_points(g, kind).min(20.0)

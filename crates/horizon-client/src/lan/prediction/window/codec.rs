@@ -482,6 +482,8 @@ pub fn put_body(w: &mut W, body: &PlayerMotion) {
         fluids,
         in_powder_snow,
         was_in_powder_snow,
+        // Only a mod listener reads this contact. Offline windows run without installed mods.
+        powder_snow_contact: _,
         ticks_frozen,
         leather_boots,
         freeze_immune,

@@ -1,7 +1,7 @@
 AbstractFish.addAdditionalSaveData	inline	crates/horizon-client/src/entity_nbt.rs::mob_to_nbt	FromBucket always written; tadpole getter is always true
 AbstractFish.removeWhenFarAway	port	crates/horizon-client/src/mobs/aquatic.rs::named_keeps_it	`!fromBucket() && !hasCustomName()`: the bucket flag is persistence in check_despawn, the name keeps it there too
 AbstractFish.readAdditionalSaveData	inline	crates/horizon-client/src/entity_nbt/mob_load.rs::mob_from_nbt	mob_from_nbt_at's read_variant sets from_bucket from FromBucket (false when absent) for cod/salmon/pufferfish/tropical fish
-AgeableWaterCreature.handleAirSupply	inline	crates/horizon-client/src/mobs/ai.rs::base_tick	the needs_water branch of base_tick; dolphins override it to nothing and refill air in aquatic.rs
+AgeableWaterCreature.handleAirSupply	inline	crates/horizon-client/src/mobs/ai.rs::decide_mob_air	the needs_water branch of decide_mob_air; dolphins override it to nothing and refill air in aquatic.rs
 AgeableWaterCreature.checkSurfaceAgeableWaterCreatureSpawnRules	port	crates/horizon-client/src/mobs/spawn_rules.rs::surface_water
 Animal.addAdditionalSaveData	port	crates/horizon-client/src/entity_nbt.rs::mob_to_nbt	Animal fields: modeled InLove and optional LoveCause, removing stale raw when absent; inherited Ageable writer separate; UUID admission gaps retained
 Animal.readAdditionalSaveData	port	crates/horizon-client/src/entity_nbt/mob_load.rs::mob_from_nbt	is_animal branch reads InLove (int, 0 default) and LoveCause UUID
@@ -130,7 +130,7 @@ Chicken.finalizeSpawn	port	crates/horizon-client/src/mobs/finalize.rs::Ctx::fina
 Chicken.defineSynchedData	port	crates/horizon-client/src/game/network/lan/mod.rs::mob_meta	gap: variant is synced, sound variant is not
 Chicken.readAdditionalSaveData	port	crates/horizon-client/src/entity_nbt/mob_load.rs::mob_from_nbt	EggLayTime on the Chicken branch, variant and sound_variant generic reads, IsChickenJockey via riders::read_nbt
 Chicken.addAdditionalSaveData	port	crates/horizon-client/src/entity_nbt.rs::mob_to_nbt
-Chicken.get	port	crates/horizon-client/src/mobs/finalize.rs::variant_component	gap: chicken/variant only, no chicken/sound_variant
+Chicken.get	port	crates/horizon-client/src/mobs/entity_components.rs::reported	chicken/variant and chicken/sound_variant, for entity predicates
 Chicken.applyImplicitComponents	port	crates/horizon-client/src/entity_nbt.rs::apply_item_components	chicken/variant and chicken/sound_variant from the stack that spawns or buckets it
 Chicken.applyImplicitComponent	port	crates/horizon-client/src/entity_nbt.rs::apply_item_components	the same fn reads both components
 Chicken.positionRider	port	crates/horizon-client/src/mobs/riders.rs::positions_living_body	the chicken's body yaw is copied to living riders including players

@@ -445,12 +445,12 @@ pub fn moved_by_client(m: &Mob) -> bool {
         s => moved_by_rider(s) && controlled(m),
     }
 }
-/// `ItemBasedSteering.boost`: 140 to 980 ticks of extra speed.
+/// `ItemBasedSteering.boost`: 140 to 700 ticks of extra speed.
 pub fn boost(m: &mut Mob) -> bool {
     if m.extra.counter2 > 0 {
         return false;
     }
-    m.extra.counter2 = m.random.next_int_bound(841).unwrap_or(0) + 140;
+    m.extra.counter2 = m.random.next_int_between_inclusive(140, 700).unwrap_or(140);
     m.extra.counter = 0;
     true
 }
@@ -613,9 +613,9 @@ pub fn make_mad(m: &mut Mob, events: &mut Vec<MobEvent>) {
     };
     m.voice(sound, events);
 }
-/// What `Horse`, `AbstractChestedHorse` (donkeys, mules, llamas) and
-/// `ZombieHorse.mobInteract` do with a held item before
-/// `AbstractHorse.mobInteract`.
+/// What `Horse`, `AbstractChestedHorse` (donkeys, mules, llamas),
+/// `ZombieHorse` and `Camel.mobInteract` do with a held item before the click
+/// goes on to the saddle, armour and seat.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HeldItem {
     /// `isFood`: `fedFood`, whether it eats or not.
@@ -626,7 +626,8 @@ pub enum HeldItem {
 /// That branch for a click with `item` (empty for none): no rider, not
 /// opening a tamed adult's inventory (`sneaking`), not a baby while the
 /// player holds a golden dandelion (`dandelion`; zombie horses skip that
-/// check). An untamed mount is made mad here.
+/// check). An untamed mount is made mad here. `Camel.mobInteract` checks
+/// neither the rider nor the dandelion, and refuses nothing.
 pub fn held_item(
     m: &mut Mob,
     item: &str,
@@ -634,15 +635,33 @@ pub fn held_item(
     dandelion: bool,
     events: &mut Vec<MobEvent>,
 ) -> Option<HeldItem> {
+    match hand_item(m, item, sneaking, dandelion) {
+        Some(HeldItem::Refused) => {
+            make_mad(m, events);
+            Some(HeldItem::Refused)
+        }
+        answer => answer,
+    }
+}
+
+/// Whether [`held_item`] answers [`HeldItem::Feed`] for the click: the hand
+/// holds the mount's food and nothing keeps the click from the food branch.
+pub fn offers_food(m: &Mob, item: &str, sneaking: bool, dandelion: bool) -> bool {
+    hand_item(m, item, sneaking, dandelion) == Some(HeldItem::Feed)
+}
+
+/// [`held_item`]'s answer, without the sound of a mount made mad.
+fn hand_item(m: &Mob, item: &str, sneaking: bool, dandelion: bool) -> Option<HeldItem> {
     let species = m.species();
+    let camel = matches!(species, Species::Camel | Species::CamelHusk);
     let checks_dandelion = match species {
         Species::Horse | Species::Donkey | Species::Mule => true,
         Species::Llama | Species::TraderLlama => true,
-        Species::ZombieHorse => false,
+        Species::ZombieHorse | Species::Camel | Species::CamelHusk => false,
         _ => return None,
     };
     let open_inventory = !m.is_baby() && m.extra.tame && sneaking;
-    if m.rider.is_some()
+    if (m.rider.is_some() && !camel)
         || open_inventory
         || (checks_dandelion && m.is_baby() && dandelion)
         || item.is_empty()
@@ -658,10 +677,9 @@ pub fn held_item(
     if food {
         return Some(HeldItem::Feed);
     }
-    if m.extra.tame {
+    if camel || m.extra.tame {
         return None;
     }
-    make_mad(m, events);
     Some(HeldItem::Refused)
 }
 /// `RandomStandGoal`.
@@ -985,6 +1003,14 @@ pub fn ridden_step(m: &mut Mob, context: &LoopContext, w: Option<&MobWorld>) {
             rider.jump = 0.0;
         }
     }
+}
+/// After a ridden mount's travel: `travelRidden` hands the rider's input to `travel` and leaves the
+/// mob's own alone, save the forward one `Mob.setSpeed` sets. Kept, it went on moving the mount
+/// after its rider got off: the move control of a mob standing still clears the forward input only.
+pub(super) fn drop_ridden_input(m: &mut Mob) {
+    m.ai.xxa = 0.0;
+    m.ai.yya = 0.0;
+    m.ai.zza = m.ai.speed;
 }
 /// `AbstractHorse.aiStep`'s `moveTail` (one in 200 ticks) and the counter's
 /// step in `tick` (it runs to 8, then stops). A client runs it on its own
@@ -1375,7 +1401,7 @@ mod bolt_pos_tests;
 mod goal_timing_tests {
     use super::*;
     use crate::mobs::sensor_scan_tests::kind;
-    use horizon_core::random::{EntityRandom, LegacyRandom, RandomSource};
+    use horizon_core::random::{EntityRandom, LegacyRandom};
 
     /// `RunAroundLikeCrazyGoal` has no `requiresUpdateEveryTick`, so its `tick`
     /// runs on the full selector updates only, and the roll there is

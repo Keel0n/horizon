@@ -134,6 +134,7 @@ impl Game<'_> {
         let (stand_width, stand_height, _) = rider.dims_in_pose(mod_api::Pose::Standing);
         let (position, standing) = horizon_gameplay::vehicle_teleport::cart_dismount(
             cart,
+            self.minecart_improvements(),
             stand_width,
             stand_height,
             |pos| self.block_collision_shape(pos),
@@ -252,11 +253,20 @@ impl Game<'_> {
         motion: TeleportMotion,
     ) -> horizon_client::Result<Option<bool>> {
         if let Target::General(id) = target {
-            return Ok(Some(self.teleport_general_tree_across(
-                id,
-                destination,
-                at,
-            )?));
+            // The command source can be in a different level from the selected
+            // entity. Only a genuinely same-level request may fall through to
+            // placement; a refused transfer must never move the source row.
+            return self
+                .in_target_level(target, |game| {
+                    if game.dim == destination {
+                        return Ok(Some(false));
+                    }
+                    if !game.teleport_general_tree_across(id, destination, at)? {
+                        return Err("cannot change the level of a general passenger".into());
+                    }
+                    Ok(Some(true))
+                })
+                .unwrap_or_else(|| Err("general entity is no longer in its level".into()));
         }
         if let Some(moved) = self.teleport_lone_across(target, destination, at, rotation, motion)? {
             return Ok(Some(moved));
@@ -602,6 +612,8 @@ impl Game<'_> {
             if self.mob_object(id).is_none() {
                 // A rider that is not a mob: moved by its own kind's writer.
                 if let Some(target) = self.level_entity(id as i32)
+                    && (!matches!(target, Target::General(_))
+                        || self.native_vehicle_id(target) == Some(vehicle))
                     && let Some(at) = self.target_position(target)
                 {
                     let at = passenger_destination(old, new, Vec3::new(at[0], at[1], at[2]));
@@ -734,6 +746,8 @@ impl Game<'_> {
             [c.yaw, c.pitch]
         } else if let Some(m) = self.mob_object(id) {
             [m.yaw, m.head_pitch]
+        } else if let Some(row) = self.general_row(id) {
+            row.rotation
         } else {
             [0.0, 0.0]
         }
@@ -982,6 +996,7 @@ impl Game<'_> {
                     if let Some(pitch) = pitch {
                         row.rotation[1] = pitch;
                     }
+                    row.previous_rotation = row.rotation;
                 }
             }
             Target::Painting(id) => {
@@ -1053,6 +1068,10 @@ mod tests {
         game.set_allow_commands(true);
         assert!(game.run_command("summon minecraft:experience_orb 0.5 100 0.5 {NoGravity:1b}"));
         assert!(game.run_command("summon minecraft:arrow 2.5 100 0.5 {NoGravity:1b,inGround:1b}"));
+        assert!(game.run_command(
+            "summon minecraft:item 4.5 100 0.5 {NoGravity:1b,Item:{id:\"minecraft:stone\",count:1}}"
+        ));
+        assert!(game.run_command("rotate @e[type=minecraft:item,limit=1] 90 -45"));
         assert!(game.run_command("rotate @e[type=minecraft:experience_orb,limit=1] 90 -45"));
         assert!(game.run_command("rotate @e[type=minecraft:arrow,limit=1] 90 -45"));
         let orb_id = game.orbs.last().expect("the orb is in the level").id;
@@ -1078,6 +1097,15 @@ mod tests {
             horizon_client::entity_nbt::rotation(&arrow_tag),
             [90.0, -45.0]
         );
+        // `/execute at` and a relative turn read the same slots back.
+        let item_id = game.dropped.last().expect("the item is in the level").id;
+        for target in [
+            Target::Item(item_id),
+            Target::Orb(orb_id),
+            Target::Projectile(shot_id),
+        ] {
+            assert_eq!(game.target_rotation(target), [90.0, -45.0], "{target:?}");
+        }
     }
     /// `/rotate` is `Entity.forceSetRotation` on every entity: the remaining
     /// kinds take the turn in the slot their save reads `Rotation` from. A
@@ -1195,6 +1223,8 @@ mod tests {
             game.target_rotation(Target::Painting(painting)),
             [0.0, -45.0]
         );
+        // Facing 2 (north), as the save above has it (#28902).
+        assert_eq!(game.target_rotation(Target::Frame(frame)), [180.0, 0.0]);
         assert_eq!(game.target_rotation(Target::Dragon(dragon_id)), [90.0, 0.0]);
         // A relative turn under `at @s` keeps the turned angles, and the
         // rotation selector arguments match them.

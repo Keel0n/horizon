@@ -149,6 +149,7 @@ fn check(current: Vec3, cells: &[([i32; 3], u32)], target: [i32; 3], face: u8) -
         registry: &registry,
         facts: &facts,
         binding: &binding,
+        loop_context: crate::test_resources::server_loop_context(),
         powder_walkable: false,
     }
     .can_stay_at(&mob, target, face)
