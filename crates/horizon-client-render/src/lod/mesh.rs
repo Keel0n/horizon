@@ -805,6 +805,7 @@ fn mesh_columns_with_edges<L: Look>(
         material,
     )
 }
+#[cfg(test)]
 fn mesh_columns_with_ao<L: Look>(
     key: TileKey,
     columns: &[&[Span]],
