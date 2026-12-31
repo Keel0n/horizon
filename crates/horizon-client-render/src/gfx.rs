@@ -12588,7 +12588,9 @@ impl Renderer {
                 // and omitted from `visible` (`SectionGpu::listed`).
                 let chunk_cutout = {
                     let from = resident::camera_column(camera);
-                    let gpu_opaque = if gpu_frame {
+                    let reach_covers_bottom =
+                        !culling || self.occlusion.reach().is_none_or(|r| r.y0 <= 0);
+                    let gpu_opaque = if gpu_frame && reach_covers_bottom {
                         self.lod_detail_columns()
                             .filter(|&(x, z)| {
                                 crate::streaming::in_view_distance(from, radius, x, z)
@@ -15619,6 +15621,13 @@ impl Renderer {
         self.voxel_lod
             .as_mut()
             .map_or_else(Vec::new, voxel_lod::VoxelLodRenderer::poll_octree_readback)
+    }
+
+    /// Drains brand-new `(key, mesh_id)` uploads that failed `quad_buffer` allocation.
+    pub fn take_voxel_lod_failed_upserts(&mut self) -> Vec<(horizon_voxel_lod::BrickKey, u32)> {
+        self.voxel_lod
+            .as_mut()
+            .map_or_else(Vec::new, voxel_lod::VoxelLodRenderer::take_failed_upserts)
     }
 
     /// Returns `(used_bytes, capacity_bytes)` for the GPU voxel LOD geometry quad arena.

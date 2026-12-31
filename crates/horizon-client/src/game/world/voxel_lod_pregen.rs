@@ -1150,10 +1150,66 @@ fn generate_real_l0_parent_bricks(
     let is_veg = |v: PackedVoxel| ctx.lut.is_vegetation_mat(v.block_id());
     let skirt_voxel = |v: PackedVoxel| ctx.lut.skirt_voxel(v);
 
-    let mut edge_sunlit: HashMap<(i32, i32), [EdgeSunlitStrip; 4]> = HashMap::with_capacity(16);
+    let mut edge_sunlit: HashMap<(i32, i32), [EdgeSunlitStrip; 4]> = HashMap::with_capacity(32);
     let mut pending_borders: HashMap<(i32, i32), [Vec<horizon_voxel_lod::BorderCell>; 4]> =
         HashMap::with_capacity(16);
     let mut bricks: HashMap<BrickKey, Brick32> = HashMap::with_capacity(12);
+
+    // Seed `edge_sunlit` from the 16 already-generated halo chunks bordering the
+    // 4x4 inner block so outer 64x64 tile seams seal steep underwater trenches and
+    // cliffs identically to interior 16x16 chunk seams.
+    const HALO_BORDER: [(usize, usize); 16] = [
+        (0, 1),
+        (0, 2),
+        (0, 3),
+        (0, 4),
+        (5, 1),
+        (5, 2),
+        (5, 3),
+        (5, 4),
+        (1, 0),
+        (2, 0),
+        (3, 0),
+        (4, 0),
+        (1, 5),
+        (2, 5),
+        (3, 5),
+        (4, 5),
+    ];
+    for (gx, gz) in HALO_BORDER {
+        if cancel.load(Ordering::Acquire) {
+            return Some(Vec::new());
+        }
+        let Some(halo_chunk) = grid[gz * GRID + gx].take() else {
+            continue;
+        };
+        let cx = base_cx + gx as i32 - 1;
+        let cz = base_cz + gz as i32 - 1;
+        let dense_sections = proto_chunk_to_dense_sections_bfs(
+            &halo_chunk,
+            gx,
+            gz,
+            min_y,
+            height,
+            &open,
+            &sky,
+            ctx,
+        );
+        drop(halo_chunk);
+        if dense_sections.is_empty() {
+            continue;
+        }
+        let (_filtered, _stats, halo_profile) = extract_chunk_surface_with_neighbors(
+            &dense_sections,
+            cfg,
+            [None, None, None, None],
+            is_water,
+            is_lava,
+            is_veg,
+            skirt_voxel,
+        );
+        edge_sunlit.insert((cx, cz), halo_profile.sunlit);
+    }
 
     for gz in 1..=4 {
         for gx in 1..=4 {

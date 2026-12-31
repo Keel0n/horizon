@@ -387,10 +387,14 @@ fn vs_main(
         let pre_top = 64.0 - top_raw_indent;
         let target_top = 63.0 - top_raw_indent;
         let base_world_y = (f32(pos_lvl.y * 32) + qy) * scale_f;
+        let cam_y_origin = f32(u.cam_sec_bias.y * 32);
         // Coarse fluid side walls use full bounds and reach Y=64 while the top
-        // face sits at 64-indent; clamp them onto the top plane before mapping.
-        let pre_y = min(world_rel.y, pre_top);
-        world_rel.y = 62.0 + (pre_y - base_world_y) * ((target_top - 62.0) / (pre_top - base_world_y));
+        // face sits at 64-indent; clamp them onto the top plane in world Y before
+        // mapping, then return to camera-relative Y (`cam_sec_bias.y * 32`).
+        let pre_y = min(world_rel.y + cam_y_origin, pre_top);
+        let mapped_world_y =
+            62.0 + (pre_y - base_world_y) * ((target_top - 62.0) / (pre_top - base_world_y));
+        world_rel.y = mapped_world_y - cam_y_origin;
     }
 
     var clip = u.view_proj * vec4<f32>(world_rel, 1.0);

@@ -315,11 +315,11 @@ fn cs_traverse(@builtin(global_invocation_id) gid: vec3<u32>) {
                 emit_render_mesh(mesh_id);
             }
         }
-    } else if has_mesh {
+    } else if can_draw_mesh {
         last_render_frame[node_id] = frame_id;
-        if can_draw_mesh {
-            emit_render_mesh(mesh_id);
-        }
+        emit_render_mesh(mesh_id);
+    } else if child_ptr == EMPTY_CHILDREN {
+        last_render_frame[node_id] = frame_id;
     } else {
         try_enqueue_request(node_id, w0, w1, flags_lo);
         if lvl != 0u && has_children {

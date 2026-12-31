@@ -568,6 +568,13 @@ impl Brick32 {
         out
     }
 
+    /// Returns `true` if an encoded `HVB2`/`HVB1` brick frame represents an empty brick
+    /// without decompressing its payload.
+    #[inline]
+    pub fn encoded_is_empty(bytes: &[u8]) -> bool {
+        bytes.len() >= HEADER_LEN && bytes[6] == StorageKind::Empty as u8
+    }
+
     /// Decodes either an `HVB2` frame or a legacy `HVB1` frame transparently.
     pub fn decode(bytes: &[u8]) -> Result<Self, BrickError> {
         if bytes.len() < HEADER_LEN {

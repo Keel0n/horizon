@@ -127,5 +127,8 @@ fn cs_ssao_filter(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let lit_rgb = textureLoad(lod_color, px, 0).rgb;
     let ao = clamp(sum_ao / max(sum_w, 1e-6), 0.42, 1.0);
-    textureStore(out_color, px, vec4<f32>(lit_rgb * ao, 1.0));
+    // Preserve the Phase 1/6 SSAO metadata byte (`face:3 | lod:3 | has_ao:1 | 0x80`,
+    // always >= 128/255 > 0.49) in alpha so Phase 9 composite knows the exact face
+    // normal and AO eligibility without an extra texture binding.
+    textureStore(out_color, px, vec4<f32>(lit_rgb * ao, raw_c.g));
 }

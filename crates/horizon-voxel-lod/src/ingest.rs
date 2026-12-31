@@ -334,10 +334,121 @@ impl VoxelLodWorld {
             .is_some_and(|s| s.contains_brick(key).unwrap_or(false))
     }
 
+    /// Inspects child-level (`parent.level - 1`) coverage under `parent` without
+    /// decompressing `.hvxl` payloads.
+    ///
+    /// Returns `(populated_cols_4bit, direct_octants_8bit)`:
+    /// - `populated_cols_4bit`: bit `(oz << 1) | ox` is set if any non-empty brick
+    ///   (at any vertical slice `cy in -4..=12`) exists in RAM or disk store for
+    ///   that child column.
+    /// - `direct_octants_8bit`: bit `(oy << 2) | (oz << 1) | ox` is set if the
+    ///   exact direct child octant exists and is non-empty in RAM or disk store.
+    pub fn inspect_parent_children(&mut self, parent: BrickKey) -> (u8, u8) {
+        if parent.level == 0 {
+            return (0, 0);
+        }
+        let child_level = parent.level - 1;
+        let mut populated_cols = 0u8;
+        let mut direct_octants = 0u8;
+
+        for oy in 0..2 {
+            let cy = parent.y * 2 + oy;
+            for oz in 0..2 {
+                let cz = parent.z * 2 + oz;
+                for ox in 0..2 {
+                    let cx = parent.x * 2 + ox;
+                    let ck = BrickKey::new(child_level, cx, cy, cz);
+                    let exists = match self.bricks.get(&ck) {
+                        Some(b) => !b.is_empty(),
+                        None => self
+                            .store
+                            .as_mut()
+                            .is_some_and(|s| s.contains_non_empty_brick(ck).unwrap_or(false)),
+                    };
+                    if exists {
+                        let q = ((oz as u8) << 1) | (ox as u8);
+                        let oct = ((oy as u8) << 2) | q;
+                        populated_cols |= 1u8 << q;
+                        direct_octants |= 1u8 << oct;
+                    }
+                }
+            }
+        }
+
+        for oz in 0..2 {
+            let cz = parent.z * 2 + oz;
+            for ox in 0..2 {
+                let q = ((oz as u8) << 1) | (ox as u8);
+                if (populated_cols & (1u8 << q)) != 0 {
+                    continue;
+                }
+                let cx = parent.x * 2 + ox;
+                for cy in -4..=12 {
+                    if cy == parent.y * 2 || cy == parent.y * 2 + 1 {
+                        continue;
+                    }
+                    let sk = BrickKey::new(child_level, cx, cy, cz);
+                    let exists = match self.bricks.get(&sk) {
+                        Some(b) => !b.is_empty(),
+                        None => {
+                            self.pregen_bricks.contains(&sk)
+                                || self
+                                    .store
+                                    .as_mut()
+                                    .is_some_and(|s| {
+                                        s.contains_non_empty_brick(sk).unwrap_or(false)
+                                    })
+                        }
+                    };
+                    if exists {
+                        populated_cols |= 1u8 << q;
+                        break;
+                    }
+                }
+            }
+        }
+
+        (populated_cols, direct_octants)
+    }
+
+    /// Bitmask `[u32; 32]` (`1 << x` in `mask[z]`) of `(x, z)` columns already
+    /// populated by real (non-pregen) voxels in any resident vertical sibling brick
+    /// `(level, bx, other_by, bz)`. Prevents late pregen arrivals from backfilling
+    /// buried ghost terrain/water into `by = 0` underneath a real `by = 1` seabed.
+    fn real_column_mask(&self, level: u8, bx: i32, bz: i32) -> [u32; BRICK_SIZE] {
+        let mut mask = [0u32; BRICK_SIZE];
+        for other_by in -4..=12 {
+            let ok = BrickKey::new(level, bx, other_by, bz);
+            if self.pregen_bricks.contains(&ok) {
+                continue;
+            }
+            let Some(ob) = self.bricks.get(&ok) else {
+                continue;
+            };
+            if ob.is_empty() {
+                continue;
+            }
+            for (z, row) in mask.iter_mut().enumerate() {
+                if *row == u32::MAX {
+                    continue;
+                }
+                for x in 0..BRICK_SIZE {
+                    let bit = 1u32 << x;
+                    if (*row & bit) == 0 && (0..BRICK_SIZE).any(|y| ob.get(x, y, z).is_non_empty())
+                    {
+                        *row |= bit;
+                    }
+                }
+            }
+        }
+        mask
+    }
+
     /// Fills **only** completely empty columns of an existing brick at any level
     /// from `pregen`, strictly preserving every column that already contains a
-    /// non-empty voxel. This lets accurate `L0`/`L1` pregen backfill partially
-    /// populated real bricks without mixing pregen voxels into real columns.
+    /// non-empty voxel (in this brick or any vertical real sibling brick). This lets
+    /// accurate `L0`/`L1` pregen backfill partially populated real bricks without
+    /// mixing pregen voxels into real columns.
     ///
     /// Returns `true` if at least one voxel was filled and the brick was queued
     /// for re-meshing; filling `L0` columns also marks their pyramid ancestors dirty.
@@ -355,12 +466,16 @@ impl VoxelLodWorld {
             };
             let _ = self.insert_cached(key, existing, false);
         }
+        let vertical_real = self.real_column_mask(key.level, key.x, key.z);
         let Some(existing) = self.bricks.get_mut(&key) else {
             return false;
         };
         let mut any_filled = false;
-        for z in 0..BRICK_SIZE {
+        for (z, &vrow) in vertical_real.iter().enumerate() {
             for x in 0..BRICK_SIZE {
+                if (vrow & (1u32 << x)) != 0 {
+                    continue;
+                }
                 let col_has_real = (0..BRICK_SIZE).any(|y| existing.get(x, y, z).is_non_empty());
                 if col_has_real {
                     continue;
@@ -427,6 +542,25 @@ impl VoxelLodWorld {
                 return PregenInsertResult::MergedIntoExisting;
             }
             return PregenInsertResult::HydratedFromStore;
+        }
+
+        let vertical_real = self.real_column_mask(key.level, key.x, key.z);
+        if vertical_real.iter().any(|&r| r != 0) {
+            for (z, &vrow) in vertical_real.iter().enumerate() {
+                if vrow == 0 {
+                    continue;
+                }
+                for x in 0..BRICK_SIZE {
+                    if (vrow & (1u32 << x)) != 0 {
+                        for y in 0..BRICK_SIZE {
+                            brick.set(x, y, z, PackedVoxel::AIR);
+                        }
+                    }
+                }
+            }
+            if brick.is_empty() {
+                return PregenInsertResult::AlreadyResident;
+            }
         }
 
         brick.compact();
@@ -1878,5 +2012,39 @@ mod tests {
         assert_eq!(world.take_dirty_mesh_nearest(8, (72, 101)), vec![l1_key]);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pregen_does_not_backfill_underneath_higher_real_brick_columns() {
+        let mut world = VoxelLodWorld::new(64);
+        let real_seabed = PackedVoxel::new(60, 0, 1, 0, OpacityClass::Opaque, ShapeHint::FullCube);
+        let ghost_water =
+            PackedVoxel::new(52, 0, 0, 0, OpacityClass::Translucent, ShapeHint::FullCube);
+
+        // Ingest real seabed in quadrant x=0..16, z=0..16 at section_y=2 (by=1, Y=32..47).
+        let mut sec_y2 = DenseSection::empty();
+        for z in 0..SECTION_SIZE {
+            for x in 0..SECTION_SIZE {
+                sec_y2.set(x, 2, z, real_seabed); // Y=34
+            }
+        }
+        world.ingest_section(0, 2, 0, &sec_y2);
+
+        // Late pregen arrives for lower brick by=0 (Y=0..31) with water everywhere:
+        // quadrant x=0..16, z=0..16 MUST stay empty (real seabed already exists above at Y=34),
+        // while unpopulated quadrant x=16..32, z=16..32 MUST still be filled!
+        let lower_key = BrickKey::new(0, 0, 0, 0);
+        let res = world.insert_pregen_brick(lower_key, Brick32::uniform(ghost_water));
+        assert_eq!(res, PregenInsertResult::InsertedNew);
+        let lower = world.get_brick(lower_key).expect("lower brick");
+        assert!(
+            lower.get(5, 25, 5).is_air(),
+            "buried column under real by=1 seabed must not receive ghost pregen voxels"
+        );
+        assert_eq!(
+            lower.get(20, 25, 20),
+            ghost_water,
+            "unvisited quadrant column must still be populated by pregen"
+        );
     }
 }

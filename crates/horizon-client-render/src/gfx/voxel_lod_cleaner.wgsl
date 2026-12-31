@@ -1,14 +1,17 @@
 // GPU LRU candidate scanner for VRAM-pressure node cleaning (spec §7.3).
 //
-// Scans `last_render_frame[node_id]` and writes up to 256 oldest visible leaf
-// or collapsible-parent candidates `(node_id, last_render_frame)` to a compact
-// readback buffer. Zero 64-bit integer usage.
+// Scans collapsible parent nodes (parents with a real drawable fallback mesh
+// whose direct children are all leaves) and computes each child block's most
+// recent render frame `max(last_render_frame[child])`. Never-rendered child
+// blocks (`children_last_frame == 0u`, e.g. background-uploaded L0 bricks) are
+// prioritized first so active on-screen subtrees are never collapsed. Zero
+// 64-bit integer usage.
 
-const NULL_MESH: u32 = 0x00FFFFFFu;
+const EMPTY_MESH: u32 = 0x00FFFFFEu;
 const NO_CHILDREN: u32 = 0x00FFFFFFu;
 const EMPTY_CHILDREN: u32 = 0x00FFFFFEu;
 const NODE_PTR_MASK: u32 = 0x00FFFFFFu;
-const NODE_FLAG_IS_ROOT: u32 = 1u << 1u;
+const NODE_CHILD_COUNT_MASK: u32 = 0x7u;
 
 struct CleanerUniforms {
     node_count: u32,
@@ -43,36 +46,48 @@ fn cs_collect_lru(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let node = nodes[node_id];
     let mesh_id = node.z & NODE_PTR_MASK;
-    let flags_lo = node.z >> 24u;
     let child_ptr = node.w & NODE_PTR_MASK;
-    let is_root = (flags_lo & NODE_FLAG_IS_ROOT) != 0u;
     let has_children = child_ptr != NO_CHILDREN && child_ptr != EMPTY_CHILDREN;
 
-    // Skip unused slots.
-    if node.x == 0u && node.y == 0u && mesh_id == NULL_MESH && !has_children {
-        return;
-    }
-    // Never propose root nodes without children for freeing.
-    if is_root && !has_children {
-        return;
-    }
-    // Keep only collapsible inner nodes or non-root leaf nodes with valid mesh slots.
-    if !has_children && mesh_id == NULL_MESH {
+    // Emit only collapsible parent nodes that carry their own drawable fallback
+    // mesh (never collapse a placeholder parent into an invisible hole).
+    if !has_children || mesh_id >= EMPTY_MESH {
         return;
     }
 
-    let last_frame = last_render_frame[node_id];
-    if last_frame == 0u {
-        return;
-    }
-    let age = params.current_frame - last_frame;
-    if age < params.min_idle_frames {
-        return;
+    let child_count = ((node.w >> 24u) & NODE_CHILD_COUNT_MASK) + 1u;
+    var children_last_frame = 0u;
+    for (var c = 0u; c < child_count; c = c + 1u) {
+        let cid = child_ptr + c;
+        if cid >= params.node_count {
+            return;
+        }
+        let c_child_ptr = nodes[cid].w & NODE_PTR_MASK;
+        if c_child_ptr != NO_CHILDREN && c_child_ptr != EMPTY_CHILDREN {
+            // Active grandchildren exist: wait until lower tier collapses first.
+            return;
+        }
+        children_last_frame = max(children_last_frame, last_render_frame[cid]);
     }
 
-    atomicMin(&header.oldest_frame, last_frame);
+    var age = 0u;
+    if children_last_frame == 0u {
+        // Children were never rendered on screen (e.g. background L0 upload):
+        // treat as oldest possible so they are reclaimed first under pressure.
+        age = max(params.current_frame, params.min_idle_frames);
+    } else {
+        if params.current_frame < children_last_frame {
+            return;
+        }
+        age = params.current_frame - children_last_frame;
+        if age < params.min_idle_frames {
+            return;
+        }
+    }
 
-    if age < params.age_threshold {
+    atomicMin(&header.oldest_frame, children_last_frame);
+
+    if children_last_frame != 0u && age < params.age_threshold {
         return;
     }
     let cap = min(params.max_candidates, arrayLength(&candidates));
@@ -81,6 +96,6 @@ fn cs_collect_lru(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let slot = atomicAdd(&header.count, 1u);
     if slot < cap {
-        candidates[slot] = vec2<u32>(node_id, last_frame);
+        candidates[slot] = vec2<u32>(node_id, children_last_frame);
     }
 }

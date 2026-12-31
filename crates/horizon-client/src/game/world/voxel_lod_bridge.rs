@@ -328,6 +328,7 @@ enum WorkerCmd {
     ReemitAll,
     ResyncOctree,
     OctreeRequests(Vec<BrickKey>),
+    UploadFailed(Vec<(BrickKey, u32)>),
     CleanerCandidates {
         candidates: Vec<(u32, u32)>,
         frame_id: u32,
@@ -444,6 +445,11 @@ struct WorkerState {
     deferred_requests: HashSet<BrickKey>,
     request_backoff: HashMap<BrickKey, BackoffEntry>,
     unresolvable_requests: HashSet<BrickKey>,
+    /// Bricks that were explicitly meshed and produced zero quads (e.g. solid
+    /// buried underground stone/water with all faces occluded). Excluded from
+    /// parent `required_octants` so parents never deadlock waiting for a
+    /// drawable mesh on an empty-meshed child.
+    empty_meshed_bricks: HashSet<BrickKey>,
     pregen_inserted: u64,
     pregen_merged: u64,
     pregen_duplicates: u64,
@@ -497,6 +503,7 @@ impl WorkerState {
             deferred_requests: HashSet::new(),
             request_backoff: HashMap::new(),
             unresolvable_requests: HashSet::new(),
+            empty_meshed_bricks: HashSet::new(),
             pregen_inserted: 0,
             pregen_merged: 0,
             pregen_duplicates: 0,
@@ -681,6 +688,71 @@ impl WorkerState {
         }
     }
 
+    /// Synchronizes `parent`'s authoritative 8-bit required octant mask once all
+    /// required horizontal child columns exist at `parent.level - 1`.
+    ///
+    /// - Returns `Some(direct_octants)` when all required child columns are populated:
+    ///   - If `direct_octants != 0`, updates `NodeManager::set_required_octants` so
+    ///     3-quadrant shorelines complete instead of staying stuck at `L1`, while
+    ///     ocean `L1(by = 0)` waits for all `by = 1` water octants too.
+    ///   - If `direct_octants == 0` (e.g. `L1(bx, -1, bz)` underwater border skirt
+    ///     overshoot where real `L0` sits in `py ± 1`), retires `parent` cleanly.
+    /// - Returns `None` while child columns are still missing.
+    fn sync_parent_octant_requirements(&mut self, parent: BrickKey, epoch: u64) -> Option<u8> {
+        if parent.level == 0 || self.node_manager.node_id(parent).is_none() {
+            return None;
+        }
+        let horiz_req = self.node_manager.required_quad_mask(parent);
+        if horiz_req == 0 {
+            return Some(0);
+        }
+        let (populated_cols, mut direct_octants) = self.world.inspect_parent_children(parent);
+        if (populated_cols & horiz_req) != horiz_req {
+            return None;
+        }
+        // Exclude direct children that already meshed to 0 quads (e.g. buried
+        // underground stone/water with all faces occluded) so the parent does
+        // not deadlock waiting for a drawable mesh on an invisible child.
+        if direct_octants != 0
+            && let Some(children) = parent.children()
+        {
+            for ck in children {
+                if !self.world.is_dirty_mesh(ck) && self.empty_meshed_bricks.contains(&ck) {
+                    let oct = ((ck.y.rem_euclid(2) as u8) << 2)
+                        | ((ck.z.rem_euclid(2) as u8) << 1)
+                        | (ck.x.rem_euclid(2) as u8);
+                    direct_octants &= !(1u8 << oct);
+                }
+            }
+        }
+        if direct_octants != 0 {
+            self.node_manager.set_required_octants(parent, direct_octants);
+            Some(direct_octants)
+        } else {
+            self.empty_meshed_bricks.insert(parent);
+            let old_id = self.free_mesh_id(parent);
+            if old_id.is_some() {
+                self.pending_out.push_back(WorkerOut::Remove {
+                    epoch,
+                    key: parent,
+                    mesh_id: old_id,
+                });
+            }
+            let _ = self.node_manager.set_node_mesh(parent, EMPTY_MESH);
+            let _ = self.node_manager.set_children(parent, &[]);
+            self.node_manager.fulfill_request(parent);
+            self.clear_request_tracking(parent);
+            if let Some(grandparent) = parent.parent() {
+                let _ = self.sync_parent_octant_requirements(grandparent, epoch);
+                if self.node_manager.is_children_complete(grandparent) {
+                    self.clear_request_tracking(grandparent);
+                    self.node_manager.fulfill_request(grandparent);
+                }
+            }
+            Some(0)
+        }
+    }
+
     fn schedule_backoff(&mut self, key: BrickKey, prev_retries: u8) {
         self.pending_refinements.remove(&key);
         self.deferred_requests.remove(&key);
@@ -841,6 +913,7 @@ impl WorkerState {
                     self.deferred_requests.clear();
                     self.request_backoff.clear();
                     self.unresolvable_requests.clear();
+                    self.empty_meshed_bricks.clear();
                     self.preloaded_center = None;
                 }
                 self.world = VoxelLodWorld::with_store(self.config.max_cached_bricks, store);
@@ -906,6 +979,7 @@ impl WorkerState {
         self.deferred_requests.clear();
         self.request_backoff.clear();
         self.unresolvable_requests.clear();
+        self.empty_meshed_bricks.clear();
         self.pregen_inserted = 0;
         self.pregen_merged = 0;
         self.pregen_duplicates = 0;
@@ -1043,7 +1117,35 @@ impl WorkerState {
             .take_dirty_mesh_nearest(WORKER_MESH_BRICKS_PER_TICK, self.center);
         if !dirty_keys.is_empty() {
             did_work = true;
+            let cx_b = i64::from(self.center.0) * SECTION_SIZE as i64;
+            let cz_b = i64::from(self.center.1) * SECTION_SIZE as i64;
+            let near_l0_radius_sq = (44 * SECTION_SIZE as i64).pow(2);
+            let mut parents_to_sync = HashSet::new();
             for key in dirty_keys {
+                if key.level == 0 && !self.mesh_ids.contains_key(&key) {
+                    let aabb = key.world_aabb();
+                    let px = cx_b.clamp(aabb.min[0], aabb.max[0]);
+                    let pz = cz_b.clamp(aabb.min[2], aabb.max[2]);
+                    let near_l0_upload = (px - cx_b).pow(2) + (pz - cz_b).pow(2) <= near_l0_radius_sq;
+                    let explicitly_requested = self.zoom_active
+                        || self.node_manager.is_request_in_flight(key)
+                        || key.parent().is_some_and(|p| {
+                            self.pending_refinements.contains_key(&p)
+                                || self.node_manager.is_request_in_flight(p)
+                        });
+                    if !near_l0_upload && !explicitly_requested {
+                        // Keep distant background L0 bricks persisted on disk (.hvxl) and
+                        // represented via L1..L4 pyramid without flooding GPU quad VRAM;
+                        // they hydrate on-demand via `handle_octree_requests` when viewed.
+                        continue;
+                    }
+                }
+                if key.level >= 1 {
+                    parents_to_sync.insert(key);
+                }
+                if let Some(parent) = key.parent() {
+                    parents_to_sync.insert(parent);
+                }
                 let mut mesh_opt = match self.model_table.as_deref() {
                     Some(models) => self.world.mesh_brick_with_models(key, models),
                     None => self.world.mesh_brick(key),
@@ -1071,6 +1173,7 @@ impl WorkerState {
                         .map_or(0x0F, |b| b.occupied_quadrant_mask());
                     let had_drawable = self.mesh_ids.contains_key(&key);
                     let mesh_id = if mesh.is_empty() {
+                        self.empty_meshed_bricks.insert(key);
                         if let Some(old_id) = self.free_mesh_id(key) {
                             self.pending_out.push_back(WorkerOut::Remove {
                                 epoch,
@@ -1087,6 +1190,7 @@ impl WorkerState {
                         }
                         EMPTY_MESH
                     } else {
+                        self.empty_meshed_bricks.remove(&key);
                         let mesh_id = self.alloc_mesh_id(key);
                         self.register_octree_mesh(key, mesh_id);
                         if key.level >= 1 {
@@ -1133,6 +1237,13 @@ impl WorkerState {
                         key: parent,
                         mask,
                     });
+                }
+            }
+            for parent in parents_to_sync {
+                let _ = self.sync_parent_octant_requirements(parent, epoch);
+                if self.node_manager.is_children_complete(parent) {
+                    self.clear_request_tracking(parent);
+                    self.node_manager.fulfill_request(parent);
                 }
             }
             let batch = self.node_manager.take_update_batch();
@@ -1247,7 +1358,7 @@ impl WorkerState {
             if let Some(diag) = self.diag_log.as_mut() {
                 let gpu_total: usize = self.gpu_by_level.iter().sum();
                 diag.write_line(&format!(
-                    "tick center={:?} gpu={} (L4:{} L3:{} L2:{} L1:{} L0:{}) ram={}/{} nodes={} cleaner_collapsed={} req_pend={} retry={} def={} dirty_mesh={} out_q={}",
+                    "tick center={:?} gpu={} (L4:{} L3:{} L2:{} L1:{} L0:{}) ram={}/{} nodes={} cleaner_collapsed={} req_pend={} retry={} def={} unr={} empty_m={} dirty_mesh={} out_q={}",
                     self.center,
                     gpu_total,
                     self.gpu_by_level[4],
@@ -1262,9 +1373,94 @@ impl WorkerState {
                     self.pending_refinements.len(),
                     self.request_backoff.len(),
                     self.deferred_requests.len(),
+                    self.unresolvable_requests.len(),
+                    self.empty_meshed_bricks.len(),
                     self.world.dirty_mesh_len(),
                     self.pending_out.len(),
                 ));
+                // Log nearest incomplete L1..L3 nodes within 320 blocks so any
+                // stuck coarse LOD is immediately traceable in voxel-lod-diag.log.
+                let cx_b = i64::from(self.center.0) * SECTION_SIZE as i64;
+                let cz_b = i64::from(self.center.1) * SECTION_SIZE as i64;
+                let mut near_stuck: Vec<(i64, BrickKey)> = self
+                    .mesh_ids
+                    .keys()
+                    .copied()
+                    .filter(|&k| {
+                        k.level >= 1
+                            && k.level <= 3
+                            && k.y >= 0
+                            && !self.node_manager.is_children_complete(k)
+                    })
+                    .filter_map(|k| {
+                        let aabb = k.world_aabb();
+                        let px = cx_b.clamp(aabb.min[0], aabb.max[0]);
+                        let pz = cz_b.clamp(aabb.min[2], aabb.max[2]);
+                        let d2 = (px - cx_b).pow(2) + (pz - cz_b).pow(2);
+                        (d2 <= 320 * 320).then_some((d2, k))
+                    })
+                    .collect();
+                near_stuck.sort_unstable_by_key(|&(d2, k)| (d2, k.level, k.x, k.y, k.z));
+                let l1_sample: Vec<(i64, BrickKey)> = near_stuck
+                    .iter()
+                    .copied()
+                    .filter(|&(_, k)| k.level == 1)
+                    .take(4)
+                    .collect();
+                let coarse_sample: Vec<(i64, BrickKey)> = near_stuck
+                    .iter()
+                    .copied()
+                    .filter(|&(_, k)| k.level >= 2)
+                    .take(4)
+                    .collect();
+                for (d2, k) in l1_sample.into_iter().chain(coarse_sample) {
+                    let hreq = self.node_manager.required_quad_mask(k);
+                    let roct = self.node_manager.required_octant_mask(k);
+                    let coct = self.node_manager.covered_octant_mask(k);
+                    let cquad = self.node_manager.covered_quad_mask(k);
+                    let (pop, doct) = self.world.inspect_parent_children(k);
+                    let inf = self.node_manager.is_request_in_flight(k);
+                    let bo = self.request_backoff.contains_key(&k);
+                    let unr = self.unresolvable_requests.contains(&k);
+                    let def = self.deferred_requests.contains(&k);
+                    let pend = self.pending_refinements.contains_key(&k);
+                    let mut child_empty = 0u8;
+                    let mut child_mesh = 0u8;
+                    if let Some(ch) = k.children() {
+                        for ck in ch {
+                            let oct = ((ck.y.rem_euclid(2) as u8) << 2)
+                                | ((ck.z.rem_euclid(2) as u8) << 1)
+                                | (ck.x.rem_euclid(2) as u8);
+                            if self.empty_meshed_bricks.contains(&ck) {
+                                child_empty |= 1u8 << oct;
+                            }
+                            if self.mesh_ids.contains_key(&ck) {
+                                child_mesh |= 1u8 << oct;
+                            }
+                        }
+                    }
+                    diag.write_line(&format!(
+                        "  stuck L{}({},{},{}) d={}b hreq={:#x} cquad={:#x} roct={:#04x} coct={:#04x} pop={:#x} doct={:#04x} cmesh={:#04x} cempty={:#04x} inf={} pend={} bo={} def={} unr={}",
+                        k.level,
+                        k.x,
+                        k.y,
+                        k.z,
+                        (d2 as f64).sqrt().round() as i64,
+                        hreq,
+                        cquad,
+                        roct,
+                        coct,
+                        pop,
+                        doct,
+                        child_mesh,
+                        child_empty,
+                        inf as u8,
+                        pend as u8,
+                        bo as u8,
+                        def as u8,
+                        unr as u8,
+                    ));
+                }
             }
         }
     }
@@ -1398,14 +1594,19 @@ impl WorkerState {
             let aabb = key.world_aabb();
             let px = cx_b.clamp(aabb.min[0], aabb.max[0]);
             let pz = cz_b.clamp(aabb.min[2], aabb.max[2]);
-            let near_player = (px - cx_b).pow(2) + (pz - cz_b).pow(2) <= near_radius_sq;
-            // Allow L1 -> L0 refinement when cache has headroom, within 32 chunks of the
-            // player, or whenever the player is actively zooming (e.g. spyglass).
-            let min_parent_level = if allow_l0_global || near_player || self.zoom_active {
-                1
-            } else {
-                2
-            };
+            let dist_sq = (px - cx_b).pow(2) + (pz - cz_b).pow(2);
+            let near_player = dist_sq <= near_radius_sq;
+            let near_l0_cap_sq = (44 * SECTION_SIZE as i64).pow(2);
+            // Allow L1 -> L0 refinement within 32 chunks, up to 44 chunks when cache
+            // has headroom (matching `step_work`'s L0 GPU upload radius so requests
+            // never hydrate and drop in a loop), or anywhere while zooming.
+            let min_parent_level =
+                if near_player || (allow_l0_global && dist_sq <= near_l0_cap_sq) || self.zoom_active
+                {
+                    1
+                } else {
+                    2
+                };
             if key.level < min_parent_level {
                 // Policy-deferred far L1 -> L0 refinement: keep `REQUEST_SUBMITTED = 1` on GPU
                 // until the player moves within near range or cache headroom opens up.
@@ -1414,14 +1615,26 @@ impl WorkerState {
                 continue;
             }
 
-            let required_mask = self.node_manager.required_quad_mask(key);
-            let covered_mask = self.node_manager.covered_quad_mask(key);
-            let mut queued_mask = 0u8;
+            let exact_octants = self.sync_parent_octant_requirements(key, epoch);
+            if exact_octants == Some(0) || self.node_manager.is_children_complete(key) {
+                self.req_already_complete = self.req_already_complete.saturating_add(1);
+                self.clear_request_tracking(key);
+                self.node_manager.fulfill_request(key);
+                continue;
+            }
+
+            let mut queued_quads = 0u8;
+            let mut queued_octants = 0u8;
+            let mut found_empty_child = false;
 
             if let Some(children) = key.children() {
                 for ck in children {
                     let q = ((ck.z.rem_euclid(2) as u8) << 1) | (ck.x.rem_euclid(2) as u8);
-                    if self.mesh_ids.contains_key(&ck) {
+                    let oct = ((ck.y.rem_euclid(2) as u8) << 2) | q;
+                    if self.mesh_ids.contains_key(&ck)
+                        || (!self.world.is_dirty_mesh(ck)
+                            && self.empty_meshed_bricks.contains(&ck))
+                    {
                         continue;
                     }
                     match self.world.hydrate_brick_from_store(ck) {
@@ -1429,22 +1642,48 @@ impl WorkerState {
                             self.hydrated_bricks = self.hydrated_bricks.saturating_add(1);
                             self.req_hydrated = self.req_hydrated.saturating_add(1);
                             self.world.mark_mesh_dirty(ck);
-                            queued_mask |= 1u8 << q;
+                            queued_quads |= 1u8 << q;
+                            queued_octants |= 1u8 << oct;
                         }
                         StoreHydrateResult::AlreadyResident => {
                             if self.world.mark_mesh_dirty(ck) {
                                 self.req_hydrated = self.req_hydrated.saturating_add(1);
                             }
-                            queued_mask |= 1u8 << q;
+                            queued_quads |= 1u8 << q;
+                            queued_octants |= 1u8 << oct;
                         }
-                        StoreHydrateResult::Empty | StoreHydrateResult::NotFound => {}
+                        StoreHydrateResult::Empty => {
+                            self.empty_meshed_bricks.insert(ck);
+                            found_empty_child = true;
+                        }
+                        StoreHydrateResult::NotFound => {}
                     }
                 }
             }
 
-            let missing_quads = required_mask & !(covered_mask | queued_mask);
-            if missing_quads == 0 {
-                // All required child quadrants are either on GPU or queued for meshing.
+            let exact_octants = if found_empty_child {
+                self.sync_parent_octant_requirements(key, epoch)
+            } else {
+                exact_octants.or_else(|| self.sync_parent_octant_requirements(key, epoch))
+            };
+            if exact_octants == Some(0) || self.node_manager.is_children_complete(key) {
+                self.req_already_complete = self.req_already_complete.saturating_add(1);
+                self.clear_request_tracking(key);
+                self.node_manager.fulfill_request(key);
+                continue;
+            }
+
+            let all_queued_or_covered = if let Some(oct_req) = exact_octants {
+                let covered_oct = self.node_manager.covered_octant_mask(key);
+                (oct_req & !(covered_oct | queued_octants)) == 0
+            } else {
+                let required_mask = self.node_manager.required_quad_mask(key);
+                let covered_mask = self.node_manager.covered_quad_mask(key);
+                (required_mask & !(covered_mask | queued_quads)) == 0
+            };
+
+            if all_queued_or_covered {
+                // All required child octants/quadrants are either on GPU or queued for meshing.
                 // Keep `REQUEST_SUBMITTED = 1` until `step_work` finishes registering them.
                 self.pending_refinements.insert(
                     key,
@@ -1453,7 +1692,7 @@ impl WorkerState {
                         retries: prev_retries,
                     },
                 );
-            } else if key.y >= 0 && self.pregen_pool.is_some() {
+            } else if key.y >= -1 && self.pregen_pool.is_some() {
                 self.pending_refinements.insert(
                     key,
                     PendingRefinement {
@@ -1463,7 +1702,7 @@ impl WorkerState {
                 );
                 missing_parents.push(key);
             } else {
-                // Unservable right now (e.g. underground negative-Y or pregen disabled):
+                // Unservable right now (e.g. deep underground or pregen disabled):
                 // park with bounded backoff so GPU stops re-requesting every frame.
                 self.schedule_backoff(key, prev_retries);
             }
@@ -1526,18 +1765,20 @@ impl WorkerState {
             let cx_b = i64::from(self.center.0) * SECTION_SIZE as i64;
             let cz_b = i64::from(self.center.1) * SECTION_SIZE as i64;
             let near_radius_sq = (32 * SECTION_SIZE as i64).pow(2);
+            let near_l0_cap_sq = (44 * SECTION_SIZE as i64).pow(2);
             let wake: Vec<BrickKey> = self
                 .deferred_requests
                 .iter()
                 .copied()
                 .filter(|&k| {
-                    if allow_l0_global || self.zoom_active {
+                    if self.zoom_active {
                         return true;
                     }
                     let aabb = k.world_aabb();
                     let px = cx_b.clamp(aabb.min[0], aabb.max[0]);
                     let pz = cz_b.clamp(aabb.min[2], aabb.max[2]);
-                    (px - cx_b).pow(2) + (pz - cz_b).pow(2) <= near_radius_sq
+                    let d2 = (px - cx_b).pow(2) + (pz - cz_b).pow(2);
+                    d2 <= near_radius_sq || (allow_l0_global && d2 <= near_l0_cap_sq)
                 })
                 .collect();
             for key in wake {
@@ -1567,8 +1808,20 @@ impl WorkerState {
             });
             let mut completed = Vec::new();
             let mut timed_out = Vec::new();
-            for (&key, &entry) in &self.pending_refinements {
-                if self.node_manager.is_children_complete(key) {
+            let pending_snapshot: Vec<(BrickKey, PendingRefinement)> = self
+                .pending_refinements
+                .iter()
+                .map(|(&k, &e)| (k, e))
+                .collect();
+            for (key, entry) in pending_snapshot {
+                let _ = self.sync_parent_octant_requirements(key, epoch);
+                let retired_empty = !self.mesh_ids.contains_key(&key)
+                    && self
+                        .node_manager
+                        .node_id(key)
+                        .and_then(|id| self.node_manager.node(id))
+                        .is_some_and(|n| n.child_ptr() == horizon_voxel_lod::EMPTY_CHILDREN);
+                if self.node_manager.is_children_complete(key) || retired_empty {
                     completed.push(key);
                     continue;
                 }
@@ -1581,7 +1834,7 @@ impl WorkerState {
                 }
                 let elapsed = now.duration_since(entry.started_at);
                 let stalled = (pregen_idle && elapsed >= Duration::from_millis(500))
-                    || elapsed >= Duration::from_secs(6);
+                    || elapsed >= Duration::from_secs(20);
                 if stalled {
                     timed_out.push((key, entry.retries));
                 }
@@ -1592,6 +1845,48 @@ impl WorkerState {
             }
             for (key, retries) in timed_out {
                 self.schedule_backoff(key, retries);
+            }
+        }
+
+        // 4. Proactively refine near-player coarse nodes (L1..=L3 within 384 blocks)
+        // that are still incomplete and have no active request tracking, so near-camera
+        // geometry never stays stuck on L1/L2/L3 even if a GPU request was throttled.
+        if self.center_known {
+            let cx_b = i64::from(self.center.0) * SECTION_SIZE as i64;
+            let cz_b = i64::from(self.center.1) * SECTION_SIZE as i64;
+            let near_refine_sq = (24 * SECTION_SIZE as i64).pow(2);
+            let mut near_incomplete: Vec<(i64, u8, BrickKey)> = self
+                .mesh_ids
+                .keys()
+                .copied()
+                .filter(|&k| {
+                    k.level >= 1
+                        && k.level <= 3
+                        && k.y >= 0
+                        && !self.node_manager.is_children_complete(k)
+                        && !self.node_manager.is_request_in_flight(k)
+                        && !self.pending_refinements.contains_key(&k)
+                        && !self.request_backoff.contains_key(&k)
+                        && !self.deferred_requests.contains(&k)
+                        && !self.unresolvable_requests.contains(&k)
+                })
+                .filter_map(|k| {
+                    let aabb = k.world_aabb();
+                    let px = cx_b.clamp(aabb.min[0], aabb.max[0]);
+                    let pz = cz_b.clamp(aabb.min[2], aabb.max[2]);
+                    let d2 = (px - cx_b).pow(2) + (pz - cz_b).pow(2);
+                    (d2 <= near_refine_sq).then_some((d2, std::cmp::Reverse(k.level).0, k))
+                })
+                .collect();
+            if !near_incomplete.is_empty() {
+                // Prioritize coarser levels first (L3 -> L2 -> L1), then nearest distance.
+                near_incomplete.sort_unstable_by_key(|&(d2, lvl, k)| (std::cmp::Reverse(lvl), d2, k));
+                let keys: Vec<BrickKey> = near_incomplete
+                    .into_iter()
+                    .take(32)
+                    .map(|(_, _, k)| k)
+                    .collect();
+                self.handle_octree_requests(&keys, epoch);
             }
         }
 
@@ -1775,22 +2070,125 @@ fn parse_mca_coords(stem: &str) -> Option<(i32, i32)> {
 
 /// Decodes `sections[*].block_states` from a chunk root NBT compound without
 /// allocating a full gameplay `Chunk` or touching world state.
+///
+/// Traverses sections top-down carrying `above_sky` across `16x16x16` section
+/// boundaries (matching [`extract_chunk_sections`]) so underwater seabeds at
+/// `Y = 46..47`, single-palette deep-water sections, and sections with omitted
+/// `"SkyLight"` stay properly attenuated instead of glowing at sky light `15`.
 fn decode_anvil_sections(root: &Tag, lut: &MaterialLut) -> Vec<(i32, DenseSection)> {
+    static ZERO_LIGHT: [u8; 2048] = [0u8; 2048];
+
+    #[inline]
+    fn read_nibble(bytes: &[u8], idx: usize) -> u8 {
+        let raw_b = bytes[idx >> 1];
+        if (idx & 1) == 0 {
+            raw_b & 0x0F
+        } else {
+            raw_b >> 4
+        }
+    }
+
+    struct RawAnvilSection<'a> {
+        sy: i32,
+        tag: &'a Tag,
+        sky_bytes: Option<&'a [u8]>,
+        block_bytes: Option<&'a [u8]>,
+        has_nonzero_sky: bool,
+    }
+
+    // Skip unfinished proto-chunks (`minecraft:terrain`, `minecraft:features`,
+    // `minecraft:noise`, etc.) saved by the integrated server at the outer
+    // ticket border: they lack final trees/decoration and/or baked skylight.
+    if let Some(Tag::String(status)) = root.get("status").or_else(|| root.get("Status")) {
+        let s = status.to_string_lossy();
+        if !matches!(
+            s.as_str(),
+            "minecraft:full" | "full" | "postprocessed" | "mobs_spawned"
+        ) {
+            return Vec::new();
+        }
+    }
+
     let Some(Tag::List(sec_list)) = root.get("sections") else {
         return Vec::new();
     };
-    let mut out = Vec::new();
+    let is_light_on = match root.get("isLightOn") {
+        Some(Tag::Byte(b)) => *b != 0,
+        _ => true,
+    };
+
+    let mut raw_sections = Vec::with_capacity(sec_list.len());
     for sec_tag in sec_list {
-        let Some(Tag::Byte(sy)) = sec_tag.get("Y") else {
+        let Some(Tag::Byte(sy_b)) = sec_tag.get("Y") else {
             continue;
         };
-        let Some(bs) = sec_tag.get("block_states") else {
+        let sky_bytes = match sec_tag.get("SkyLight") {
+            Some(Tag::ByteArray(b)) if b.len() >= 2048 => Some(b.as_slice()),
+            _ => None,
+        };
+        let block_bytes = match sec_tag.get("BlockLight") {
+            Some(Tag::ByteArray(b)) if b.len() >= 2048 => Some(b.as_slice()),
+            _ => None,
+        };
+        let has_nonzero_sky =
+            sky_bytes.is_some_and(|b| b[..2048].iter().any(|&byte| byte != 0));
+        raw_sections.push(RawAnvilSection {
+            sy: i32::from(*sy_b),
+            tag: sec_tag,
+            sky_bytes,
+            block_bytes,
+            has_nonzero_sky,
+        });
+    }
+    raw_sections.sort_by_key(|s| s.sy);
+
+    let top_sky_sy = if is_light_on {
+        raw_sections
+            .iter()
+            .rev()
+            .find(|s| s.has_nonzero_sky)
+            .map(|s| s.sy)
+    } else {
+        None
+    };
+
+    let mut above_sky = [15u8; SECTION_SIZE * SECTION_SIZE];
+    let mut above_blk = [0u8; SECTION_SIZE * SECTION_SIZE];
+    let mut in_water_col = [false; SECTION_SIZE * SECTION_SIZE];
+    let mut out = Vec::with_capacity(raw_sections.len());
+
+    for sec_idx in (0..raw_sections.len()).rev() {
+        let sec = &raw_sections[sec_idx];
+        let has_lit_sky = top_sky_sy.is_some_and(|top| sec.sy <= top);
+
+        let update_air_or_skipped = |above_sky: &mut [u8; SECTION_SIZE * SECTION_SIZE],
+                                     above_blk: &mut [u8; SECTION_SIZE * SECTION_SIZE],
+                                     in_water_col: &mut [bool; SECTION_SIZE * SECTION_SIZE]| {
+            if has_lit_sky && let Some(bytes) = sec.sky_bytes {
+                for (col, slot) in above_sky.iter_mut().enumerate() {
+                    *slot = read_nibble(bytes, col);
+                }
+            }
+            if let Some(bbytes) = sec.block_bytes {
+                for (col, slot) in above_blk.iter_mut().enumerate() {
+                    *slot = read_nibble(bbytes, col);
+                }
+            } else {
+                above_blk.fill(0);
+            }
+            in_water_col.fill(false);
+        };
+
+        let Some(bs) = sec.tag.get("block_states") else {
+            update_air_or_skipped(&mut above_sky, &mut above_blk, &mut in_water_col);
             continue;
         };
         let Some(Tag::List(palette_tags)) = bs.get("palette") else {
+            update_air_or_skipped(&mut above_sky, &mut above_blk, &mut in_water_col);
             continue;
         };
         if palette_tags.is_empty() {
+            update_air_or_skipped(&mut above_sky, &mut above_blk, &mut in_water_col);
             continue;
         }
         let mut palette = Vec::with_capacity(palette_tags.len());
@@ -1830,12 +2228,14 @@ fn decode_anvil_sections(root: &Tag, lut: &MaterialLut) -> Vec<(i32, DenseSectio
             palette.push(class);
         }
         if !any_solid {
+            update_air_or_skipped(&mut above_sky, &mut above_blk, &mut in_water_col);
             continue;
         }
 
         // Resolve dominant section biome from `biomes.palette[0]`, falling back to plains
         // (biome ID 0 is sorted alphabetically and can be badlands/desert).
-        let section_biome = match sec_tag
+        let section_biome = match sec
+            .tag
             .get("biomes")
             .and_then(|b| b.get("palette"))
             .and_then(|p| match p {
@@ -1867,104 +2267,231 @@ fn decode_anvil_sections(root: &Tag, lut: &MaterialLut) -> Vec<(i32, DenseSectio
         }
         .min(511);
 
-        // Decode real per-voxel SkyLight when present so open sunlit caves/ravines
-        // keep their shells while dark enclosed underground caves remain stripped.
-        // Fall back to `PackedVoxel::AIR` (sky 0) when SkyLight is missing so buried
-        // pockets are not mistaken for sunlit air; solid blocks still receive sky 15.
-        let sky_light_bytes = match sec_tag.get("SkyLight") {
-            Some(Tag::ByteArray(b)) if b.len() >= 2048 => Some(b.as_slice()),
-            _ => None,
-        };
-        let mut dense = DenseSection::empty();
-        if palette.len() == 1 {
-            let c = palette[0];
-            let block_light = if c.is_lava { 15 } else { 0 };
-            let v = PackedVoxel::new(
-                u32::from(c.mat_id),
-                section_biome,
-                15,
-                block_light,
-                c.opacity,
-                c.shape,
-            );
-            dense = DenseSection::filled(v);
-            out.push((i32::from(*sy), dense));
-            continue;
-        }
+        let (data_slice, bits, per_long, mask): (Option<&[i64]>, usize, usize, u64) =
+            if palette.len() == 1 {
+                (None, 0, 0, 0)
+            } else {
+                let Some(Tag::LongArray(data)) = bs.get("data") else {
+                    update_air_or_skipped(&mut above_sky, &mut above_blk, &mut in_water_col);
+                    continue;
+                };
+                let bits = (usize::BITS - (palette.len() - 1).leading_zeros()).max(4) as usize;
+                let per_long = 64 / bits;
+                if per_long == 0 {
+                    update_air_or_skipped(&mut above_sky, &mut above_blk, &mut in_water_col);
+                    continue;
+                }
+                let mask = (1u64 << bits) - 1;
+                (Some(data.as_slice()), bits, per_long, mask)
+            };
 
-        let Some(Tag::LongArray(data)) = bs.get("data") else {
-            continue;
-        };
-        let bits = (usize::BITS - (palette.len() - 1).leading_zeros()).max(4) as usize;
-        let per_long = 64 / bits;
-        if per_long == 0 {
-            continue;
-        }
-        let mask = (1u64 << bits) - 1;
-        for idx in 0..(SECTION_SIZE * SECTION_SIZE * SECTION_SIZE) {
+        let decode_class = |idx: usize| -> BlockLodClass {
+            let Some(data) = data_slice else {
+                return palette[0];
+            };
             let long_idx = idx / per_long;
             let bit_off = (idx % per_long) * bits;
             let Some(&raw_long) = data.get(long_idx) else {
-                break;
+                return BlockLodClass::default();
             };
             let pal_idx = ((raw_long as u64 >> bit_off) & mask) as usize;
-            let c = palette.get(pal_idx).copied().unwrap_or_default();
-            let x = idx & 15;
-            let z = (idx >> 4) & 15;
-            let y = idx >> 8;
-            if c.mat_id == 0 || c.opacity == OpacityClass::Air {
-                if let Some(bytes) = sky_light_bytes {
-                    let raw_b = bytes[idx >> 1];
-                    let sky = if (idx & 1) == 0 {
-                        raw_b & 0x0F
-                    } else {
-                        raw_b >> 4
-                    };
-                    if sky > 0 {
-                        dense.set(x, y, z, PackedVoxel::air_with_light(sky, 0));
-                    }
-                }
-                continue;
-            }
-            let block_light = if c.is_lava { 15 } else { 0 };
-            let eff_sky = if let Some(bytes) = sky_light_bytes {
-                // Opaque blocks store 0 skylight in Minecraft; sample the cell directly
-                // above (e.g. water column attenuation) so underwater seabeds stay properly dark.
-                let read_sky = |i: usize| -> u8 {
-                    let raw_b = bytes[i >> 1];
-                    if (i & 1) == 0 {
-                        raw_b & 0x0F
-                    } else {
-                        raw_b >> 4
-                    }
-                };
-                let self_sky = read_sky(idx);
-                if self_sky > 0 {
-                    self_sky
-                } else if y + 1 < SECTION_SIZE {
-                    read_sky(idx + SECTION_SIZE * SECTION_SIZE).max(1)
-                } else {
-                    15
-                }
+            palette.get(pal_idx).copied().unwrap_or_default()
+        };
+
+        let mut dense = DenseSection::empty();
+        let mut any_non_air = false;
+
+        if has_lit_sky {
+            let bytes = sec.sky_bytes.unwrap_or(&ZERO_LIGHT);
+            let below_sky_bytes = if sec_idx > 0 && raw_sections[sec_idx - 1].sy == sec.sy - 1 {
+                Some(raw_sections[sec_idx - 1].sky_bytes.unwrap_or(&ZERO_LIGHT))
             } else {
-                15
+                None
             };
-            dense.set(
-                x,
-                y,
-                z,
-                PackedVoxel::new(
-                    u32::from(c.mat_id),
-                    section_biome,
-                    eff_sky,
-                    block_light,
-                    c.opacity,
-                    c.shape,
-                ),
-            );
+            let below_blk_bytes = if sec_idx > 0 && raw_sections[sec_idx - 1].sy == sec.sy - 1 {
+                raw_sections[sec_idx - 1].block_bytes
+            } else {
+                None
+            };
+            let mut next_above_sky = [0u8; SECTION_SIZE * SECTION_SIZE];
+            let mut next_above_blk = [0u8; SECTION_SIZE * SECTION_SIZE];
+
+            for ly in (0..SECTION_SIZE).rev() {
+                for lz in 0..SECTION_SIZE {
+                    for lx in 0..SECTION_SIZE {
+                        let col = (lz << 4) | lx;
+                        let idx = (ly << 8) | col;
+                        let c = decode_class(idx);
+                        let self_sky = read_nibble(bytes, idx);
+                        let self_blk = sec.block_bytes.map_or(0, |bb| read_nibble(bb, idx));
+                        if ly == 0 {
+                            next_above_sky[col] = self_sky;
+                            next_above_blk[col] = self_blk;
+                            in_water_col[col] =
+                                c.mat_id != 0 && lut.is_water_mat(u32::from(c.mat_id));
+                        }
+                        if c.mat_id == 0 || c.opacity == OpacityClass::Air {
+                            if self_sky != 0 || self_blk != 0 {
+                                dense.set(
+                                    lx,
+                                    ly,
+                                    lz,
+                                    PackedVoxel::air_with_light(self_sky, self_blk),
+                                );
+                            }
+                            continue;
+                        }
+                        any_non_air = true;
+                        let mut eff_sky = self_sky;
+                        let mut eff_blk = if c.is_lava { 15 } else { self_blk };
+                        if eff_sky == 0 {
+                            let mut nbr_sky = 0u8;
+                            if lx > 0 {
+                                nbr_sky = nbr_sky.max(read_nibble(bytes, idx - 1));
+                            }
+                            if lx + 1 < SECTION_SIZE {
+                                nbr_sky = nbr_sky.max(read_nibble(bytes, idx + 1));
+                            }
+                            if lz > 0 {
+                                nbr_sky = nbr_sky.max(read_nibble(bytes, idx - SECTION_SIZE));
+                            }
+                            if lz + 1 < SECTION_SIZE {
+                                nbr_sky = nbr_sky.max(read_nibble(bytes, idx + SECTION_SIZE));
+                            }
+                            if ly > 0 {
+                                nbr_sky = nbr_sky
+                                    .max(read_nibble(bytes, idx - SECTION_SIZE * SECTION_SIZE));
+                            } else if let Some(bb) = below_sky_bytes {
+                                nbr_sky = nbr_sky.max(read_nibble(bb, (15 << 8) | col));
+                            }
+                            if ly + 1 < SECTION_SIZE {
+                                nbr_sky = nbr_sky
+                                    .max(read_nibble(bytes, idx + SECTION_SIZE * SECTION_SIZE));
+                            } else {
+                                nbr_sky = nbr_sky.max(above_sky[col]);
+                            }
+                            eff_sky = nbr_sky;
+                        }
+                        if eff_blk == 0
+                            && let Some(bbytes) = sec.block_bytes
+                        {
+                            let mut nbr_blk = 0u8;
+                            if lx > 0 {
+                                nbr_blk = nbr_blk.max(read_nibble(bbytes, idx - 1));
+                            }
+                            if lx + 1 < SECTION_SIZE {
+                                nbr_blk = nbr_blk.max(read_nibble(bbytes, idx + 1));
+                            }
+                            if lz > 0 {
+                                nbr_blk = nbr_blk.max(read_nibble(bbytes, idx - SECTION_SIZE));
+                            }
+                            if lz + 1 < SECTION_SIZE {
+                                nbr_blk = nbr_blk.max(read_nibble(bbytes, idx + SECTION_SIZE));
+                            }
+                            if ly > 0 {
+                                nbr_blk = nbr_blk
+                                    .max(read_nibble(bbytes, idx - SECTION_SIZE * SECTION_SIZE));
+                            } else if let Some(bb) = below_blk_bytes {
+                                nbr_blk = nbr_blk.max(read_nibble(bb, (15 << 8) | col));
+                            }
+                            if ly + 1 < SECTION_SIZE {
+                                nbr_blk = nbr_blk
+                                    .max(read_nibble(bbytes, idx + SECTION_SIZE * SECTION_SIZE));
+                            } else {
+                                nbr_blk = nbr_blk.max(above_blk[col]);
+                            }
+                            eff_blk = nbr_blk;
+                        }
+                        dense.set(
+                            lx,
+                            ly,
+                            lz,
+                            PackedVoxel::new(
+                                u32::from(c.mat_id),
+                                section_biome,
+                                eff_sky,
+                                eff_blk,
+                                c.opacity,
+                                c.shape,
+                            ),
+                        );
+                    }
+                }
+            }
+            above_sky = next_above_sky;
+            above_blk = next_above_blk;
+        } else {
+            // Unlit proto-chunk (`isLightOn == 0` / no stored `SkyLight`) or section
+            // above `top_sky_sy`: propagate `above_sky` top-down with water/leaf
+            // attenuation and opaque occlusion.
+            for ly in (0..SECTION_SIZE).rev() {
+                for lz in 0..SECTION_SIZE {
+                    for lx in 0..SECTION_SIZE {
+                        let col = (lz << 4) | lx;
+                        let idx = (ly << 8) | col;
+                        let c = decode_class(idx);
+                        let incoming = above_sky[col];
+                        let self_blk = sec.block_bytes.map_or(0, |bb| read_nibble(bb, idx));
+                        if c.mat_id == 0 || c.opacity == OpacityClass::Air {
+                            in_water_col[col] = false;
+                            if incoming != 0 || self_blk != 0 {
+                                dense.set(
+                                    lx,
+                                    ly,
+                                    lz,
+                                    PackedVoxel::air_with_light(incoming, self_blk),
+                                );
+                            }
+                            continue;
+                        }
+                        any_non_air = true;
+                        let (eff_sky, next_col_sky) = if lut.is_water_mat(u32::from(c.mat_id)) {
+                            in_water_col[col] = true;
+                            let s = incoming.saturating_sub(1);
+                            (s, s)
+                        } else if c.opacity == OpacityClass::Translucent {
+                            let s = incoming.saturating_sub(1);
+                            (s, s)
+                        } else if c.opacity == OpacityClass::Transparent {
+                            if in_water_col[col] {
+                                let s = incoming.saturating_sub(1);
+                                (s, s)
+                            } else if c.shape == ShapeHint::FullCube {
+                                (incoming, incoming.saturating_sub(1))
+                            } else {
+                                (incoming, incoming)
+                            }
+                        } else {
+                            in_water_col[col] = false;
+                            (incoming, 0)
+                        };
+                        above_sky[col] = next_col_sky;
+                        let eff_blk = if c.is_lava { 15 } else { self_blk };
+                        dense.set(
+                            lx,
+                            ly,
+                            lz,
+                            PackedVoxel::new(
+                                u32::from(c.mat_id),
+                                section_biome,
+                                eff_sky,
+                                eff_blk,
+                                c.opacity,
+                                c.shape,
+                            ),
+                        );
+                    }
+                }
+            }
+            above_blk.fill(0);
         }
-        out.push((i32::from(*sy), dense));
+
+        if any_non_air {
+            out.push((sec.sy, dense));
+        }
     }
+
+    out.reverse();
     out
 }
 
@@ -2030,6 +2557,15 @@ fn handle_cmd(state: &mut WorkerState, cmd: WorkerCmd, epoch: u64) -> bool {
                         report.by_level[4],
                     );
                 }
+                // Release previously unresolvable / backed-off requests when the player
+                // moves into a new area so coarse nodes that timed out earlier can
+                // cleanly refine now that they are near the camera.
+                if !state.unresolvable_requests.is_empty() {
+                    let wake: Vec<BrickKey> = state.unresolvable_requests.drain().collect();
+                    for key in wake {
+                        state.node_manager.reject_request(key);
+                    }
+                }
             }
             if let Some(scanner) = state.anvil_scanner.as_mut() {
                 scanner.recenter(state.center);
@@ -2087,6 +2623,28 @@ fn handle_cmd(state: &mut WorkerState, cmd: WorkerCmd, epoch: u64) -> bool {
         }
         WorkerCmd::OctreeRequests(keys) => {
             state.handle_octree_requests(&keys, epoch);
+        }
+        WorkerCmd::UploadFailed(failed) => {
+            for (key, failed_id) in failed {
+                if state.mesh_ids.get(&key) == Some(&failed_id) {
+                    let _ = state.free_mesh_id(key);
+                    if state.node_manager.node_id(key).is_some() {
+                        let _ = state.node_manager.set_node_mesh(key, EMPTY_MESH);
+                    }
+                    if let Some(parent) = key.parent()
+                        && !state.node_manager.is_children_complete(parent)
+                    {
+                        state.schedule_backoff(parent, 0);
+                    }
+                }
+            }
+            let batch = state.node_manager.take_update_batch();
+            if !batch.is_empty() {
+                state.pending_out.push_back(WorkerOut::OctreeBatch {
+                    epoch,
+                    batch: Box::new(batch),
+                });
+            }
         }
         WorkerCmd::CleanerCandidates {
             candidates,
@@ -2319,6 +2877,9 @@ pub(super) struct VoxelLodBridge {
     ingested_chunks: horizon_client::fast_hash::FxHashSet<(i32, i32)>,
     dirty_reingest: VecDeque<(i32, i32)>,
     dirty_reingest_set: horizon_client::fast_hash::FxHashSet<(i32, i32)>,
+    /// GPU octree requests whose `try_send_cmd` bounced on a full channel;
+    /// buffered so `NODE_FLAG_REQUEST_SUBMITTED` is never orphaned on GPU.
+    pending_octree_requests: Vec<BrickKey>,
     classes: Vec<BlockLodClass>,
     materials_uploaded: bool,
     biome_lut_uploaded: bool,
@@ -2408,6 +2969,7 @@ impl VoxelLodBridge {
             ingested_chunks: Default::default(),
             dirty_reingest: VecDeque::new(),
             dirty_reingest_set: Default::default(),
+            pending_octree_requests: Vec::new(),
             classes: Vec::new(),
             materials_uploaded: false,
             biome_lut_uploaded: false,
@@ -2565,6 +3127,7 @@ impl VoxelLodBridge {
         self.ingested_chunks.clear();
         self.dirty_reingest.clear();
         self.dirty_reingest_set.clear();
+        self.pending_octree_requests.clear();
         self.biome_lut_uploaded = false;
         self.models_uploaded = false;
         self.model_bake_in_flight = false;
@@ -3250,15 +3813,21 @@ impl VoxelLodBridge {
         let (used_bytes, capacity_bytes) = renderer.voxel_lod_geometry_arena_usage_bytes();
         for rb in renderer.poll_voxel_lod_octree_readback() {
             if !rb.requests.is_empty() {
-                let _ = self.try_send_cmd(WorkerCmd::OctreeRequests(rb.requests));
+                self.pending_octree_requests.extend(rb.requests);
             }
-            if rb.cleaner_ran && !rb.cleaner_candidates.is_empty() {
+            if rb.cleaner_ran {
                 let _ = self.try_send_cmd(WorkerCmd::CleanerCandidates {
                     candidates: rb.cleaner_candidates,
                     frame_id: rb.frame_id,
                     used_bytes,
                     capacity_bytes,
                 });
+            }
+        }
+        if !self.pending_octree_requests.is_empty() {
+            let batch = std::mem::take(&mut self.pending_octree_requests);
+            if !self.try_send_cmd(WorkerCmd::OctreeRequests(batch.clone())) {
+                self.pending_octree_requests = batch;
             }
         }
 
@@ -3342,6 +3911,11 @@ impl VoxelLodBridge {
                 }
                 Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
             }
+        }
+
+        let failed_upserts = renderer.take_voxel_lod_failed_upserts();
+        if !failed_upserts.is_empty() {
+            let _ = self.try_send_cmd(WorkerCmd::UploadFailed(failed_upserts));
         }
 
         let live_chunks_pending = world
@@ -3900,5 +4474,493 @@ mod tests {
             lod_opacity_shape(false, false, false, false, false, false),
             (OpacityClass::Opaque, ShapeHint::FullCube)
         );
+    }
+
+    fn test_anvil_material_lut() -> MaterialLut {
+        let mut name_to_class = HashMap::new();
+        let air = BlockLodClass::default();
+        let water = BlockLodClass {
+            mat_id: 52,
+            opacity: OpacityClass::Translucent,
+            shape: ShapeHint::FullCube,
+            is_lava: false,
+        };
+        let kelp = BlockLodClass {
+            mat_id: 440,
+            opacity: OpacityClass::Transparent,
+            shape: ShapeHint::Cross,
+            is_lava: false,
+        };
+        let gravel = BlockLodClass {
+            mat_id: 60,
+            opacity: OpacityClass::Opaque,
+            shape: ShapeHint::FullCube,
+            is_lava: false,
+        };
+        let stone = BlockLodClass {
+            mat_id: 1,
+            opacity: OpacityClass::Opaque,
+            shape: ShapeHint::FullCube,
+            is_lava: false,
+        };
+        let grass = BlockLodClass {
+            mat_id: 2,
+            opacity: OpacityClass::Opaque,
+            shape: ShapeHint::FullCube,
+            is_lava: false,
+        };
+        let leaves = BlockLodClass {
+            mat_id: 18,
+            opacity: OpacityClass::Transparent,
+            shape: ShapeHint::FullCube,
+            is_lava: false,
+        };
+        name_to_class.insert("minecraft:air".to_string(), air);
+        name_to_class.insert("minecraft:water".to_string(), water);
+        name_to_class.insert("minecraft:kelp_plant".to_string(), kelp);
+        name_to_class.insert("minecraft:gravel".to_string(), gravel);
+        name_to_class.insert("minecraft:stone".to_string(), stone);
+        name_to_class.insert("minecraft:grass_block".to_string(), grass);
+        name_to_class.insert("minecraft:oak_leaves".to_string(), leaves);
+
+        let mut water_mat_ids = HashSet::new();
+        water_mat_ids.insert(water.mat_id);
+        let mut vegetation_mat_ids = HashSet::new();
+        vegetation_mat_ids.insert(kelp.mat_id);
+        vegetation_mat_ids.insert(leaves.mat_id);
+
+        MaterialLut {
+            name_to_class,
+            snowy_name_to_class: HashMap::new(),
+            state_to_class: Arc::new(Vec::new()),
+            stone_class: stone,
+            default_water_class: water,
+            biome_name_to_id: HashMap::new(),
+            biome_id_to_name: Arc::new(Vec::new()),
+            canopy: super::voxel_lod_pregen::CanopyPalette::default(),
+            trunks: super::voxel_lod_pregen::TrunkPalette::default(),
+            winter: super::voxel_lod_pregen::WinterPalette::default(),
+            default_biome_id: 0,
+            water_mat_ids: Arc::new(water_mat_ids),
+            lava_mat_ids: HashSet::new(),
+            vegetation_mat_ids,
+            grassy_surface_mat_ids: HashSet::new(),
+            dirt_mat_id: None,
+        }
+    }
+
+    fn pack_test_block_states(palette_len: usize, indices: &[usize; 4096]) -> Vec<i64> {
+        let bits = (usize::BITS - (palette_len - 1).leading_zeros()).max(4) as usize;
+        let per_long = 64 / bits;
+        let long_count = 4096usize.div_ceil(per_long);
+        let mut longs = vec![0i64; long_count];
+        for (idx, &pal) in indices.iter().enumerate() {
+            let li = idx / per_long;
+            let bo = (idx % per_long) * bits;
+            longs[li] |= ((pal as u64) << bo) as i64;
+        }
+        longs
+    }
+
+    fn make_test_sky_bytes(fill_fn: impl Fn(usize, usize, usize) -> u8) -> Vec<u8> {
+        let mut bytes = vec![0u8; 2048];
+        for ly in 0..SECTION_SIZE {
+            for lz in 0..SECTION_SIZE {
+                for lx in 0..SECTION_SIZE {
+                    let idx = (ly << 8) | (lz << 4) | lx;
+                    let v = fill_fn(lx, ly, lz) & 0x0F;
+                    if (idx & 1) == 0 {
+                        bytes[idx >> 1] |= v;
+                    } else {
+                        bytes[idx >> 1] |= v << 4;
+                    }
+                }
+            }
+        }
+        bytes
+    }
+
+    fn make_test_section(
+        sy: i8,
+        palette_names: &[&str],
+        indices: Option<&[usize; 4096]>,
+        sky_light: Option<Vec<u8>>,
+    ) -> Tag {
+        use horizon_core::nbt::{Compound, JavaString};
+        let mut bs = Compound::new();
+        bs.insert(
+            JavaString::from("palette"),
+            Tag::List(
+                palette_names
+                    .iter()
+                    .map(|&n| Tag::String(JavaString::from(n)))
+                    .collect(),
+            ),
+        );
+        if let Some(arr) = indices {
+            bs.insert(
+                JavaString::from("data"),
+                Tag::LongArray(pack_test_block_states(palette_names.len(), arr)),
+            );
+        }
+        let mut sec = Compound::new();
+        sec.insert(JavaString::from("Y"), Tag::Byte(sy));
+        sec.insert(JavaString::from("block_states"), Tag::Compound(bs));
+        if let Some(sl) = sky_light {
+            sec.insert(JavaString::from("SkyLight"), Tag::ByteArray(sl));
+        }
+        Tag::Compound(sec)
+    }
+
+    fn make_test_chunk(is_light_on: i8, sections: Vec<Tag>) -> Tag {
+        use horizon_core::nbt::{Compound, JavaString};
+        let mut root = Compound::new();
+        root.insert(JavaString::from("isLightOn"), Tag::Byte(is_light_on));
+        root.insert(JavaString::from("sections"), Tag::List(sections));
+        Tag::Compound(root)
+    }
+
+    #[test]
+    fn decode_anvil_sections_attenuates_ocean_across_section_boundary() {
+        let lut = test_anvil_material_lut();
+
+        // sy = 4 (Y = 64..79): open air, SkyLight = 15.
+        let sec4 = make_test_section(4, &["minecraft:air"], None, Some(vec![0xFF; 2048]));
+
+        // sy = 3 (Y = 48..63): air at ly=15 (Y=63, sky=15), water at ly=14..0 (sky=14..0).
+        let mut idx3 = [1usize; 4096];
+        for col in 0..256 {
+            idx3[(15 << 8) | col] = 0; // air at Y=63
+        }
+        let sky3 = make_test_sky_bytes(|_, ly, _| ly as u8);
+        let sec3 = make_test_section(
+            3,
+            &["minecraft:air", "minecraft:water"],
+            Some(&idx3),
+            Some(sky3),
+        );
+
+        // sy = 2 (Y = 32..47): water + kelp at ly=15 (Y=47), gravel at ly=14 (Y=46), stone below.
+        // SkyLight is all 0 (15 blocks of water above already absorbed all skylight).
+        let mut idx2 = [3usize; 4096]; // stone
+        for col in 0..256 {
+            idx2[(15 << 8) | col] = 0; // water at Y=47
+            idx2[(14 << 8) | col] = 2; // gravel seabed at Y=46
+        }
+        idx2[(15 << 8) | (5 << 4) | 5] = 1; // kelp at (5, Y=47, 5)
+        let sec2 = make_test_section(
+            2,
+            &[
+                "minecraft:water",
+                "minecraft:kelp_plant",
+                "minecraft:gravel",
+                "minecraft:stone",
+            ],
+            Some(&idx2),
+            Some(vec![0u8; 2048]),
+        );
+
+        // Lit chunk (`isLightOn = 1`)
+        let root_lit = make_test_chunk(1, vec![sec2.clone(), sec3.clone(), sec4.clone()]);
+        let decoded = decode_anvil_sections(&root_lit, &lut);
+        let s3 = &decoded.iter().find(|(sy, _)| *sy == 3).expect("sy=3").1;
+        let s2 = &decoded.iter().find(|(sy, _)| *sy == 2).expect("sy=2").1;
+        assert_eq!(s3.get(4, 14, 4).sky_light(), 14, "Y=62 water");
+        assert_eq!(s3.get(4, 1, 4).sky_light(), 1, "Y=49 water");
+        assert_eq!(
+            s2.get(4, 15, 4).sky_light(),
+            0,
+            "Y=47 water must not jump to sky=15"
+        );
+        assert_eq!(
+            s2.get(5, 15, 5).sky_light(),
+            0,
+            "Y=47 kelp must not jump to sky=15"
+        );
+        assert_eq!(
+            s2.get(4, 14, 4).sky_light(),
+            0,
+            "Y=46 gravel seabed must stay dark"
+        );
+
+        // Unlit fallback (`isLightOn = 0`, no SkyLight): top-down water attenuation also reaches 0 at Y=46..47.
+        let sec4_u = make_test_section(4, &["minecraft:air"], None, None);
+        let sec3_u = make_test_section(
+            3,
+            &["minecraft:air", "minecraft:water"],
+            Some(&idx3),
+            None,
+        );
+        let sec2_u = make_test_section(
+            2,
+            &[
+                "minecraft:water",
+                "minecraft:kelp_plant",
+                "minecraft:gravel",
+                "minecraft:stone",
+            ],
+            Some(&idx2),
+            None,
+        );
+        let root_unlit = make_test_chunk(0, vec![sec2_u, sec3_u, sec4_u]);
+        let decoded_u = decode_anvil_sections(&root_unlit, &lut);
+        let s3_u = &decoded_u.iter().find(|(sy, _)| *sy == 3).expect("sy=3").1;
+        let s2_u = &decoded_u.iter().find(|(sy, _)| *sy == 2).expect("sy=2").1;
+        assert_eq!(s3_u.get(4, 14, 4).sky_light(), 14);
+        assert_eq!(s2_u.get(4, 15, 4).sky_light(), 0);
+        assert_eq!(s2_u.get(5, 15, 5).sky_light(), 0);
+        assert_eq!(s2_u.get(4, 14, 4).sky_light(), 0);
+    }
+
+    #[test]
+    fn decode_anvil_sections_uniform_single_palette_deep_water_is_dark() {
+        let lut = test_anvil_material_lut();
+
+        let mut idx3 = [1usize; 4096];
+        for col in 0..256 {
+            idx3[(15 << 8) | col] = 0;
+        }
+        let sky3 = make_test_sky_bytes(|_, ly, _| ly as u8);
+        let sec3 = make_test_section(
+            3,
+            &["minecraft:air", "minecraft:water"],
+            Some(&idx3),
+            Some(sky3),
+        );
+        // Single-entry palette (no `data` LongArray) for deep water at sy=2 (Y=32..47).
+        let sec2 = make_test_section(2, &["minecraft:water"], None, Some(vec![0u8; 2048]));
+
+        let root = make_test_chunk(1, vec![sec2, sec3]);
+        let decoded = decode_anvil_sections(&root, &lut);
+        let s2 = &decoded.iter().find(|(sy, _)| *sy == 2).expect("sy=2").1;
+        for ly in 0..SECTION_SIZE {
+            assert_eq!(
+                s2.get(7, ly, 7).sky_light(),
+                0,
+                "single-palette deep water at ly={ly} must stay dark"
+            );
+        }
+    }
+
+    #[test]
+    fn decode_anvil_sections_lights_y47_land_surface_without_lighting_buried_caves() {
+        let lut = test_anvil_material_lut();
+
+        let sec3 = make_test_section(3, &["minecraft:air"], None, Some(vec![0xFF; 2048]));
+        let mut idx2 = [2usize; 4096]; // stone
+        for col in 0..256 {
+            idx2[(15 << 8) | col] = 1; // grass_block at Y=47
+        }
+        idx2[(5 << 8) | (8 << 4) | 8] = 0; // enclosed dark cave air at Y=37
+
+        for sky2 in [Some(vec![0u8; 2048]), None] {
+            let sec2 = make_test_section(
+                2,
+                &["minecraft:air", "minecraft:grass_block", "minecraft:stone"],
+                Some(&idx2),
+                sky2,
+            );
+            let root = make_test_chunk(1, vec![sec2, sec3.clone()]);
+            let decoded = decode_anvil_sections(&root, &lut);
+            let s2 = &decoded.iter().find(|(sy, _)| *sy == 2).expect("sy=2").1;
+            assert_eq!(
+                s2.get(8, 15, 8).sky_light(),
+                15,
+                "Y=47 grass surface under open sky must receive sky=15"
+            );
+            assert_eq!(
+                s2.get(8, 14, 8).sky_light(),
+                0,
+                "buried stone at Y=46 must stay dark"
+            );
+            assert_eq!(
+                s2.get(8, 5, 8).sky_light(),
+                0,
+                "enclosed cave air at Y=37 must stay dark"
+            );
+        }
+    }
+
+    #[test]
+    fn shoreline_partial_l0_completes_and_overshoot_negative_y_l1_retires() {
+        let dir = std::env::temp_dir().join(format!(
+            "hvxl-bridge-shoreline-overshoot-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp world dir");
+
+        let stone = PackedVoxel::new(1, 0, 15, 0, OpacityClass::Opaque, ShapeHint::FullCube);
+        let full_brick = horizon_voxel_lod::Brick32::uniform(stone);
+
+        // Shoreline L1(47, 0, 86) (Y=0..63): L1 lod_grid has all 4 quadrants occupied (0x0F),
+        // while real L0 only has 3 by=1 water/shore octants and quadrant (1,1) sits inland above Y=64 (by=2).
+        let shore_l1 = BrickKey::new(1, 47, 0, 86);
+        let overshoot_l1 = BrickKey::new(1, 47, -1, 86);
+        let shore_l0_children = [
+            BrickKey::new(0, 94, 1, 172),
+            BrickKey::new(0, 95, 1, 172),
+            BrickKey::new(0, 94, 1, 173),
+        ];
+        let inland_l0_upper = BrickKey::new(0, 95, 2, 173);
+
+        {
+            let mut store = VoxelLodStore::open(&dir).expect("open store");
+            store.put_brick(shore_l1, &full_brick).unwrap();
+            store.put_brick(overshoot_l1, &full_brick).unwrap();
+            for &ck in &shore_l0_children {
+                store.put_brick(ck, &full_brick).unwrap();
+            }
+            store.put_brick(inland_l0_upper, &full_brick).unwrap();
+            store.flush().expect("flush");
+        }
+
+        let mut state = WorkerState::new();
+        handle_cmd(&mut state, WorkerCmd::OpenStore(dir.clone()), 1);
+        // Position player near L1(47, 0, 86) -> chunk (188, 344).
+        state.center = (188, 344);
+        state.center_known = true;
+        state.preloaded_center = Some((188, 344));
+
+        // Load and mesh only the two L1 parents on GPU first.
+        for parent in [shore_l1, overshoot_l1] {
+            assert_eq!(
+                state.world.hydrate_brick_from_store(parent),
+                StoreHydrateResult::Hydrated
+            );
+            state.world.mark_mesh_dirty(parent);
+        }
+        while state.world.dirty_mesh_len() > 0 {
+            state.step_work(1);
+        }
+        assert!(state.mesh_ids.contains_key(&shore_l1));
+        assert!(
+            !state.mesh_ids.contains_key(&overshoot_l1),
+            "L1(47,-1,86) overshoot should retire as soon as step_work syncs its empty direct octants"
+        );
+        let ov_node = state
+            .node_manager
+            .node(state.node_manager.node_id(overshoot_l1).expect("overshoot node"))
+            .expect("node");
+        assert_eq!(ov_node.child_ptr(), horizon_voxel_lod::EMPTY_CHILDREN);
+        assert!(state.request_backoff.is_empty());
+
+        // Request refinement of shore_l1: all 3 existing L0(by=1) octants hydrate and complete shore_l1.
+        state.handle_octree_requests(&[shore_l1], 1);
+        assert_eq!(state.req_hydrated, 3);
+        while state.world.dirty_mesh_len() > 0 {
+            state.step_work(1);
+        }
+        assert!(
+            state.node_manager.is_children_complete(shore_l1),
+            "shoreline L1(47,0,86) must complete with 3 L0(by=1) octants when quadrant (1,1) is populated at by=2"
+        );
+        assert_eq!(state.node_manager.required_octant_mask(shore_l1), 0b0111_0000);
+        assert!(state.request_backoff.is_empty());
+        assert!(state.unresolvable_requests.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_meshed_buried_child_does_not_deadlock_parent_refinement() {
+        let dir = std::env::temp_dir().join(format!(
+            "horizon_voxel_lod_empty_meshed_child_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp world dir");
+
+        let parent_l1 = BrickKey::new(1, 23, 0, 65);
+        let stone = PackedVoxel::new(1, 0, 15, 0, OpacityClass::Opaque, ShapeHint::FullCube);
+        let solid_brick = horizon_voxel_lod::Brick32::uniform(stone);
+        let mut surface_brick = horizon_voxel_lod::Brick32::empty();
+        for z in 0..32 {
+            for x in 0..32 {
+                surface_brick.set(x, 0, z, stone);
+                surface_brick.set(x, 1, z, stone);
+            }
+        }
+
+        {
+            let mut store = VoxelLodStore::open(&dir).expect("open store");
+            store.put_brick(parent_l1, &surface_brick).unwrap();
+            // 4 surface L0(by=1) octants (drawable) + 1 buried solid L0(by=0) octant
+            // surrounded on all 6 sides so greedy meshing produces 0 quads (EMPTY_MESH).
+            let buried = BrickKey::new(0, 46, 0, 130);
+            store.put_brick(buried, &solid_brick).unwrap();
+            for (dx, dy, dz) in [
+                (-1, 0, 0),
+                (1, 0, 0),
+                (0, -1, 0),
+                (0, 1, 0),
+                (0, 0, -1),
+                (0, 0, 1),
+            ] {
+                let nb = BrickKey::new(0, buried.x + dx, buried.y + dy, buried.z + dz);
+                store.put_brick(nb, &solid_brick).unwrap();
+            }
+            for oz in 0..2 {
+                for ox in 0..2 {
+                    let ck = BrickKey::new(0, 46 + ox, 1, 130 + oz);
+                    store.put_brick(ck, &surface_brick).unwrap();
+                }
+            }
+            store.flush().expect("flush");
+        }
+
+        let mut state = WorkerState::new();
+        handle_cmd(&mut state, WorkerCmd::OpenStore(dir.clone()), 1);
+        state.center = (94, 260);
+        state.center_known = true;
+        state.preloaded_center = Some((94, 260));
+
+        // Hydrate parent L1 and neighbors of buried L0(by=0) so buried meshes to 0 quads.
+        assert_eq!(
+            state.world.hydrate_brick_from_store(parent_l1),
+            StoreHydrateResult::Hydrated
+        );
+        state.world.mark_mesh_dirty(parent_l1);
+        let buried = BrickKey::new(0, 46, 0, 130);
+        for (dx, dy, dz) in [
+            (-1, 0, 0),
+            (1, 0, 0),
+            (0, -1, 0),
+            (0, 1, 0),
+            (0, 0, -1),
+            (0, 0, 1),
+        ] {
+            let nb = BrickKey::new(0, buried.x + dx, buried.y + dy, buried.z + dz);
+            let _ = state.world.hydrate_brick_from_store(nb);
+        }
+        while state.world.dirty_mesh_len() > 0 {
+            state.step_work(1);
+        }
+        assert!(state.mesh_ids.contains_key(&parent_l1));
+
+        // Request refinement of parent_l1: buried L0(by=0) meshes to 0 quads and must be
+        // excluded from required_octants so parent_l1 completes with the 4 L0(by=1) octants.
+        state.handle_octree_requests(&[parent_l1], 1);
+        while state.world.dirty_mesh_len() > 0 {
+            state.step_work(1);
+        }
+        assert!(
+            state.empty_meshed_bricks.contains(&buried),
+            "buried solid L0(by=0) brick should be recorded in empty_meshed_bricks"
+        );
+        assert!(
+            state.node_manager.is_children_complete(parent_l1),
+            "L1 parent must complete even when a buried L0(by=0) child meshes to 0 quads"
+        );
+        // Bit 0 (buried L0(46,0,130)) was excluded; its drawable in-parent neighbors
+        // (bits 1 and 2) and all 4 by=1 surface octants (bits 4..7) remain required.
+        assert_eq!(
+            state.node_manager.required_octant_mask(parent_l1),
+            0b1111_0110
+        );
+        assert!(state.request_backoff.is_empty());
+        assert!(state.unresolvable_requests.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -72,7 +72,7 @@ pub const MAT_FLAG_EMISSIVE: u32 = 1 << 5;
 /// Initial octree GPU node capacity (65k nodes = 1 MiB, grows up to 2^21 = 32 MiB).
 const OCTREE_INITIAL_NODE_CAPACITY: u32 = 65_536;
 /// Initial ping-pong traversal queue capacity (node indices per queue).
-const OCTREE_INITIAL_QUEUE_CAPACITY: u32 = 65_536;
+const OCTREE_INITIAL_QUEUE_CAPACITY: u32 = 262_144;
 /// Initial top-level `L4` root ID buffer capacity.
 const OCTREE_INITIAL_ROOT_CAPACITY: u32 = 4096;
 /// Candidate render-queue capacity (`mesh_id` values emitted by traversal).
@@ -895,6 +895,21 @@ impl VoxelLodOctreeGpu {
             self.node_buffer = new_nodes;
             self.last_render_frame_buffer = new_frames;
             self.node_capacity = new_cap;
+            if new_cap > self.queue_capacity {
+                self.queue_a_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("voxel_lod_queue_a"),
+                    size: u64::from(new_cap) * 4,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                self.queue_b_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("voxel_lod_queue_b"),
+                    size: u64::from(new_cap) * 4,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                self.queue_capacity = new_cap;
+            }
             grew = true;
             let _ = encoder;
         }
@@ -965,12 +980,25 @@ impl VoxelLodOctreeGpu {
             None => {}
         }
 
+        // Check whether a free staging readback slot is available BEFORE encoding
+        // traversal. If all readback slots are busy, disable GPU request enqueuing
+        // for this frame (`request_queue_limit = 0`) so traversal never sets
+        // `NODE_FLAG_REQUEST_SUBMITTED` on GPU nodes whose requests would be
+        // discarded without ever reaching the CPU worker.
+        let free_slot_idx = self
+            .readback_slots
+            .iter()
+            .position(|s| s.state.load(Ordering::Acquire) == READBACK_FREE);
+
         // Write 5 dynamic-offset uniform slices (`pass_idx = 0..=4`).
         let mut uniform_slab = [0u8; OCTREE_QUEUE_META_SLOTS * TRAVERSE_UNIFORM_STRIDE as usize];
         for pass in 0..OCTREE_QUEUE_META_SLOTS {
             let mut u = base_uniforms;
             u.cam_sec[3] = pass as i32;
             u.frame_params[1] = u32::from(pass == 0);
+            if free_slot_idx.is_none() {
+                u.frame_params[2] = 0;
+            }
             u.frame_params[3] = OCTREE_RENDER_QUEUE_CAPACITY;
             u.misc_params[0] = u32::from(hiz_view.is_some());
             u.misc_params[1] = self.root_count;
@@ -1051,12 +1079,9 @@ impl VoxelLodOctreeGpu {
             false
         };
 
-        // Schedule non-blocking staging readback on the first FREE slot.
-        if let Some(slot) = self
-            .readback_slots
-            .iter_mut()
-            .find(|s| s.state.load(Ordering::Acquire) == READBACK_FREE)
-        {
+        // Schedule non-blocking staging readback on the pre-selected FREE slot.
+        if let Some(slot_idx) = free_slot_idx {
+            let slot = &mut self.readback_slots[slot_idx];
             encoder.copy_buffer_to_buffer(&self.counters_buffer, 0, &slot.buffer, 0, 16);
             encoder.copy_buffer_to_buffer(
                 &self.request_queue_buffer,
@@ -1204,6 +1229,12 @@ impl VoxelLodOctreeGpu {
     #[inline]
     pub fn root_count(&self) -> u32 {
         self.root_count
+    }
+
+    /// High-water node slot count currently uploaded to GPU.
+    #[inline]
+    pub fn high_water(&self) -> u32 {
+        self.high_water
     }
 
     /// Estimated GPU memory used by octree node, traversal queue, and readback buffers.
@@ -1530,6 +1561,8 @@ pub struct VoxelLodRenderer {
     quad_alloc: QuadSlabAllocator,
     max_quad_capacity: u32,
     quad_cap_warned: bool,
+    cleaner_oldest_frame: u32,
+    failed_upserts: Vec<(BrickKey, u32)>,
 
     brick_free_slots: Vec<u32>,
     brick_next_slot: u32,
@@ -1604,6 +1637,8 @@ impl VoxelLodRenderer {
             quad_alloc: QuadSlabAllocator::new(initial_cap),
             max_quad_capacity,
             quad_cap_warned: false,
+            cleaner_oldest_frame: 0,
+            failed_upserts: Vec::new(),
             brick_free_slots: Vec::new(),
             brick_next_slot: 0,
             resident: HashMap::new(),
@@ -1700,20 +1735,36 @@ impl VoxelLodRenderer {
 
     /// Polls completed non-blocking octree readback slots (never waits on GPU).
     pub fn poll_octree_readback(&mut self) -> Vec<OctreeReadbackData> {
-        self.octree_gpu.poll_readback()
+        let items = self.octree_gpu.poll_readback();
+        for rb in &items {
+            if rb.cleaner_ran && rb.oldest_frame != u32::MAX {
+                self.cleaner_oldest_frame = rb.oldest_frame;
+            }
+        }
+        items
     }
 
-    /// Geometry quad arena usage `(used_bytes, max_capacity_bytes)` for `NodeCleaner`.
+    /// Drains brand-new `(key, mesh_id)` uploads that could not fit into `quad_buffer`
+    /// so the worker can roll back `NodeManager` instead of leaving invisible nodes.
+    pub fn take_failed_upserts(&mut self) -> Vec<(BrickKey, u32)> {
+        std::mem::take(&mut self.failed_upserts)
+    }
+
+    /// Geometry quad arena usage `(used_bytes, soft_capacity_bytes)` for `NodeCleaner`.
     ///
-    /// Reports against `max_quad_capacity` (the hardware storage-buffer binding cap)
-    /// so `NodeCleaner` triggers VRAM pressure and collapses old subtrees before
-    /// `quad_buffer` can ever approach the 2 GiB binding limit.
+    /// Caps the soft target below the 2 GiB hardware storage-buffer binding ceiling
+    /// (`1.25 GiB` on desktop GPUs) so `NodeCleaner` trims unused subtrees around
+    /// `~1.0 GiB` with ample slab headroom before fragmentation can reject uploads.
     #[inline]
     pub fn geometry_arena_usage_bytes(&self) -> (u64, u64) {
-        (
-            u64::from(self.quad_alloc.allocated()) * 8,
-            u64::from(self.max_quad_capacity) * 8,
-        )
+        let used = u64::from(self.quad_alloc.allocated()) * 8;
+        let hard = u64::from(self.max_quad_capacity) * 8;
+        let soft_cap = if hard >= 1536 * 1024 * 1024 {
+            (hard * 5 / 8).max(1280 * 1024 * 1024)
+        } else {
+            hard
+        };
+        (used, soft_cap)
     }
 
     /// Estimated total GPU memory currently allocated for the 3D voxel LOD renderer, in bytes.
@@ -1759,6 +1810,12 @@ impl VoxelLodRenderer {
 
     /// Uploads or replaces a brick's compacted 8-byte quads and writes its 32-byte
     /// [`SectionMeta`] directly at `mesh_id` (matching `GpuNode::mesh_id`).
+    ///
+    /// Non-destructive on allocation failure: if an already-resident brick cannot
+    /// grow into a larger slab, its previous GPU geometry and `SectionMeta` stay
+    /// intact instead of being wiped to `EMPTY_AABB_PACKED`. If a brand-new brick
+    /// cannot fit, its `(key, mesh_id)` is recorded in `failed_upserts` so the
+    /// worker reverts `NodeManager` until `NodeCleaner` frees slabs.
     pub fn upsert_brick_at(
         &mut self,
         device: &wgpu::Device,
@@ -1773,7 +1830,16 @@ impl VoxelLodRenderer {
             self.remove_brick_at(encoder, queue, key, Some(mesh_id));
             return;
         }
-        if let Some(prev) = self.resident.remove(&key) {
+
+        let quad_len = mesh.quad_count() as u32;
+        let prev_fits_inplace = self
+            .resident
+            .get(&key)
+            .is_some_and(|p| p.quads.len >= quad_len);
+
+        if prev_fits_inplace
+            && let Some(prev) = self.resident.remove(&key)
+        {
             for (i, c) in prev.bucket_counts.iter().enumerate() {
                 if *c > 0 {
                     self.active_bucket_counts[i] = self.active_bucket_counts[i].saturating_sub(1);
@@ -1782,7 +1848,6 @@ impl VoxelLodRenderer {
             self.quad_alloc.free(prev.quads);
         }
 
-        let quad_len = mesh.quad_count() as u32;
         let alloc = match self.quad_alloc.alloc(quad_len) {
             Some(a) => a,
             None => {
@@ -1807,12 +1872,25 @@ impl VoxelLodRenderer {
                                 (u64::from(self.max_quad_capacity) * 8) / (1024 * 1024),
                             );
                         }
-                        self.nine_phase.clear_section_meta(queue, mesh_id);
+                        if !self.resident.contains_key(&key) {
+                            self.nine_phase.clear_section_meta(queue, mesh_id);
+                            self.failed_upserts.push((key, mesh_id));
+                        }
                         return;
                     }
                 }
             }
         };
+        if !prev_fits_inplace
+            && let Some(prev) = self.resident.remove(&key)
+        {
+            for (i, c) in prev.bucket_counts.iter().enumerate() {
+                if *c > 0 {
+                    self.active_bucket_counts[i] = self.active_bucket_counts[i].saturating_sub(1);
+                }
+            }
+            self.quad_alloc.free(prev.quads);
+        }
         self.quad_cap_warned = false;
 
         let raw_quads: Vec<[u32; 2]> = mesh.quads.iter().map(|q| q.to_words()).collect();
@@ -1916,6 +1994,9 @@ impl VoxelLodRenderer {
     pub fn clear(&mut self, queue: &wgpu::Queue) {
         self.octree_gpu.clear();
         self.nine_phase.clear(queue);
+        self.cleaner_oldest_frame = 0;
+        self.failed_upserts.clear();
+        self.quad_cap_warned = false;
         if self.resident.is_empty() {
             return;
         }
@@ -1932,10 +2013,31 @@ impl VoxelLodRenderer {
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         queue: &wgpu::Queue,
-        frame: NinePhaseFrame<'_>,
+        mut frame: NinePhaseFrame<'_>,
     ) {
         if self.resident.is_empty() || self.octree_gpu.root_count() == 0 {
             return;
+        }
+        if frame.cleaner.is_none() && self.octree_gpu.high_water() > 0 {
+            let (used_bytes, soft_cap) = self.geometry_arena_usage_bytes();
+            if self.quad_cap_warned || (soft_cap > 0 && used_bytes * 100 >= soft_cap * 75) {
+                let cur_frame = self.nine_phase.current_frame_id();
+                let age_threshold = if self.cleaner_oldest_frame == 0 {
+                    4
+                } else if self.cleaner_oldest_frame < cur_frame {
+                    ((cur_frame - self.cleaner_oldest_frame) / 2).max(4)
+                } else {
+                    4
+                };
+                frame.cleaner = Some(CleanerUniforms {
+                    node_count: self.octree_gpu.high_water(),
+                    current_frame: cur_frame,
+                    min_idle_frames: 4,
+                    max_candidates: OCTREE_CLEANER_CANDIDATE_CAP,
+                    age_threshold,
+                    _pad: [0; 3],
+                });
+            }
         }
         self.nine_phase.execute(
             device,

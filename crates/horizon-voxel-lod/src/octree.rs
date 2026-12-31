@@ -545,6 +545,7 @@ pub struct NodeManager {
     nodes: Vec<GpuNode>,
     parents: Vec<u32>,
     required_quads: Vec<u8>,
+    required_octants: Vec<u8>,
     key_to_node: HashMap<BrickKey, u32>,
     top_level_roots: Vec<u32>,
     root_positions: HashMap<u32, usize>,
@@ -570,6 +571,7 @@ impl NodeManager {
             nodes: Vec::new(),
             parents: Vec::new(),
             required_quads: Vec::new(),
+            required_octants: Vec::new(),
             key_to_node: HashMap::new(),
             top_level_roots: Vec::new(),
             root_positions: HashMap::new(),
@@ -712,6 +714,53 @@ impl NodeManager {
         }
     }
 
+    /// Returns the authoritative 8-bit required octant mask for `key` (`0` = unset,
+    /// fall back to 4-bit `required_quad_mask`).
+    #[inline]
+    pub fn required_octant_mask(&self, key: BrickKey) -> u8 {
+        self.key_to_node
+            .get(&key)
+            .and_then(|&id| self.required_octants.get(id as usize))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Returns the 8-bit octant mask `((oy << 2) | (oz << 1) | ox)` currently covered
+    /// by direct children of `key` that have a drawable mesh or a complete subtree.
+    pub fn covered_octant_mask(&self, key: BrickKey) -> u8 {
+        let Some(&id) = self.key_to_node.get(&key) else {
+            return 0;
+        };
+        let Some((ptr, count)) = self.nodes[id as usize].child_range() else {
+            return 0;
+        };
+        let mut oct_mask = 0u8;
+        for i in 0..u32::from(count) {
+            let child = self.nodes[(ptr + i) as usize];
+            if child.has_drawable_mesh() || child.children_complete() {
+                let ck = child.brick_key();
+                let oct = ((ck.y.rem_euclid(2) as u8) << 2)
+                    | ((ck.z.rem_euclid(2) as u8) << 1)
+                    | (ck.x.rem_euclid(2) as u8);
+                oct_mask |= 1u8 << oct;
+            }
+        }
+        oct_mask
+    }
+
+    /// Sets the authoritative 8-bit required octant mask for `key` (`0` clears the
+    /// override and reverts to 4-bit `required_quads`) and recomputes
+    /// `NODE_FLAG_CHILDREN_COMPLETE` upward.
+    pub fn set_required_octants(&mut self, key: BrickKey, mask: u8) {
+        let Some(&id) = self.key_to_node.get(&key) else {
+            return;
+        };
+        if self.required_octants[id as usize] != mask {
+            self.required_octants[id as usize] = mask;
+            self.refresh_children_complete(id);
+        }
+    }
+
     /// Returns `true` if `key` currently has a pending `leaf -> inner` split.
     #[inline]
     pub fn has_pending_split(&self, key: BrickKey) -> bool {
@@ -723,6 +772,7 @@ impl NodeManager {
         self.nodes.clear();
         self.parents.clear();
         self.required_quads.clear();
+        self.required_octants.clear();
         self.key_to_node.clear();
         self.top_level_roots.clear();
         self.root_positions.clear();
@@ -740,6 +790,7 @@ impl NodeManager {
             self.nodes.resize(len, GpuNode::EMPTY);
             self.parents.resize(len, NO_PARENT);
             self.required_quads.resize(len, 0x0F);
+            self.required_octants.resize(len, 0);
         }
     }
 
@@ -772,6 +823,7 @@ impl NodeManager {
         self.nodes[id as usize] = GpuNode::leaf(key, mesh_id, true);
         self.parents[id as usize] = NO_PARENT;
         self.required_quads[id as usize] = 0x0F;
+        self.required_octants[id as usize] = 0;
         self.key_to_node.insert(key, id);
         let pos = self.top_level_roots.len();
         self.top_level_roots.push(id);
@@ -812,6 +864,7 @@ impl NodeManager {
         self.nodes[root_id as usize] = GpuNode::EMPTY;
         self.parents[root_id as usize] = NO_PARENT;
         self.required_quads[root_id as usize] = 0x0F;
+        self.required_octants[root_id as usize] = 0;
         self.arena.free(root_id, 1);
         self.mark_dirty(root_id);
         self.reclaimed_mesh_ids.extend_from_slice(&reclaimed);
@@ -838,6 +891,7 @@ impl NodeManager {
             self.nodes[cid as usize] = GpuNode::EMPTY;
             self.parents[cid as usize] = NO_PARENT;
             self.required_quads[cid as usize] = 0x0F;
+            self.required_octants[cid as usize] = 0;
             self.mark_dirty(cid);
         }
         self.arena.free(child_ptr, child_count);
@@ -1034,6 +1088,7 @@ impl NodeManager {
             self.nodes[cid as usize] = GpuNode::leaf(ck, mesh_id, false);
             self.parents[cid as usize] = parent_id;
             self.required_quads[cid as usize] = 0x0F;
+            self.required_octants[cid as usize] = 0;
             self.key_to_node.insert(ck, cid);
             self.in_flight_requests.remove(&ck);
             self.mark_dirty(cid);
@@ -1098,10 +1153,12 @@ impl NodeManager {
                 let new_cid = new_ptr + i;
                 let child_node = self.nodes[old_cid as usize];
                 let child_req = self.required_quads[old_cid as usize];
+                let child_oct_req = self.required_octants[old_cid as usize];
                 let ck = child_node.brick_key();
                 self.nodes[new_cid as usize] = child_node;
                 self.parents[new_cid as usize] = parent_id;
                 self.required_quads[new_cid as usize] = child_req;
+                self.required_octants[new_cid as usize] = child_oct_req;
                 self.key_to_node.insert(ck, new_cid);
                 if let Some((g_ptr, g_cnt)) = child_node.child_range() {
                     for g in 0..u32::from(g_cnt) {
@@ -1118,6 +1175,7 @@ impl NodeManager {
         self.nodes[new_leaf_id as usize] = GpuNode::leaf(child_key, mesh_id, false);
         self.parents[new_leaf_id as usize] = parent_id;
         self.required_quads[new_leaf_id as usize] = 0x0F;
+        self.required_octants[new_leaf_id as usize] = 0;
         self.key_to_node.insert(child_key, new_leaf_id);
         self.in_flight_requests.remove(&child_key);
         self.mark_dirty(new_leaf_id);
@@ -1144,8 +1202,26 @@ impl NodeManager {
         let mut cur = start_id;
         while cur != NO_PARENT && (cur as usize) < self.nodes.len() {
             let node = self.nodes[cur as usize];
+            let oct_req = self.required_octants.get(cur as usize).copied().unwrap_or(0);
             let req = self.required_quads.get(cur as usize).copied().unwrap_or(0x0F) & 0x0F;
-            let complete = if req == 0 {
+            let complete = if oct_req != 0 {
+                if let Some((ptr, count)) = node.child_range() {
+                    let mut oct_mask = 0u8;
+                    for i in 0..u32::from(count) {
+                        let child = self.nodes[(ptr + i) as usize];
+                        if child.has_drawable_mesh() || child.children_complete() {
+                            let ck = child.brick_key();
+                            let oct = ((ck.y.rem_euclid(2) as u8) << 2)
+                                | ((ck.z.rem_euclid(2) as u8) << 1)
+                                | (ck.x.rem_euclid(2) as u8);
+                            oct_mask |= 1u8 << oct;
+                        }
+                    }
+                    (oct_mask & oct_req) == oct_req
+                } else {
+                    false
+                }
+            } else if req == 0 {
                 false
             } else if let Some((ptr, count)) = node.child_range() {
                 let mut quad_mask = 0u8;
@@ -1237,8 +1313,8 @@ impl NodeManager {
         let Some((child_ptr, child_count)) = parent_node.child_range() else {
             return CollapseOutcome::default();
         };
-        // Parent must keep a valid mesh so collapsing never introduces a hole.
-        if !parent_node.has_mesh() {
+        // Parent must keep a real drawable fallback mesh so collapsing never introduces a hole.
+        if !parent_node.has_drawable_mesh() {
             return CollapseOutcome::default();
         }
         // Only collapse when all direct children are leaves (no active grandchildren).
@@ -1266,6 +1342,7 @@ impl NodeManager {
             self.nodes[cid as usize] = GpuNode::EMPTY;
             self.parents[cid as usize] = NO_PARENT;
             self.required_quads[cid as usize] = 0x0F;
+            self.required_octants[cid as usize] = 0;
             self.mark_dirty(cid);
         }
 
@@ -1587,7 +1664,8 @@ impl NodeCleaner {
             .take(self.config.max_candidates_per_pass)
             .filter(|&(node_id, last_frame)| {
                 node_id < manager.high_water() as u32
-                    && current_frame.saturating_sub(last_frame) >= self.config.min_idle_frames
+                    && (last_frame == 0
+                        || current_frame.saturating_sub(last_frame) >= self.config.min_idle_frames)
             })
             .collect();
         // Oldest `last_render_frame` first; deterministic tie-break by `node_id`.
@@ -2066,5 +2144,84 @@ mod tests {
         assert!(!mgr.is_children_complete(peak_l4));
         mgr.upsert_child(peak_l4, peak_c1, 52).unwrap();
         assert!(mgr.is_children_complete(peak_l4));
+    }
+
+    #[test]
+    fn required_octants_prevents_premature_seabed_descent_and_unblocks_3quadrant_shoreline() {
+        let mut mgr = NodeManager::new(512);
+
+        // (a) Ocean L1(0, 0, 0): 4 water octants at by=1 (0b1111_0000) + 2 seabed octants at by=0 (0b0000_0011).
+        let root_l4 = BrickKey::new(4, 0, 0, 0);
+        mgr.insert_root(root_l4, 1).unwrap();
+        let l3 = BrickKey::new(3, 0, 0, 0);
+        let l2 = BrickKey::new(2, 0, 0, 0);
+        let ocean_l1 = BrickKey::new(1, 0, 0, 0);
+        mgr.upsert_child(root_l4, l3, 2).unwrap();
+        mgr.upsert_child(l3, l2, 3).unwrap();
+        mgr.upsert_child(l2, ocean_l1, 4).unwrap();
+        mgr.set_required_octants(ocean_l1, 0b1111_0011);
+
+        // Cover all 4 horizontal quadrants ONLY at by=0 (deep seabed): must NOT mark complete
+        // because the 4 by=1 water octants are still missing.
+        for (i, &(ox, oz)) in [(0, 0), (1, 0), (0, 1), (1, 1)].iter().enumerate() {
+            mgr.upsert_child(ocean_l1, BrickKey::new(0, ox, 0, oz), 10 + i as u32)
+                .unwrap();
+        }
+        assert_eq!(mgr.covered_quad_mask(ocean_l1), 0x0F);
+        assert_eq!(mgr.covered_octant_mask(ocean_l1), 0b0000_1111);
+        assert!(
+            !mgr.is_children_complete(ocean_l1),
+            "by=0 seabed alone must not mark ocean L1 complete while by=1 water is missing"
+        );
+
+        // Adding 3 of 4 by=1 water octants still leaves octant (1,1,1) missing.
+        for (i, &(ox, oz)) in [(0, 0), (1, 0), (0, 1)].iter().enumerate() {
+            mgr.upsert_child(ocean_l1, BrickKey::new(0, ox, 1, oz), 20 + i as u32)
+                .unwrap();
+            assert!(!mgr.is_children_complete(ocean_l1));
+        }
+        // Adding the 4th by=1 water octant completes all required octants.
+        mgr.upsert_child(ocean_l1, BrickKey::new(0, 1, 1, 1), 23)
+            .unwrap();
+        assert!(mgr.is_children_complete(ocean_l1));
+
+        // (b) Shoreline L1(47, 0, 86): approximate L1 occupied all 4 quadrants (0x0F),
+        // but real L0 only has 3 by=1 water/shore octants (inland hill quadrant (1,1) is empty below Y=64).
+        let shore_l1 = BrickKey::new(1, 47, 0, 86);
+        let shore_l2 = shore_l1.parent().unwrap();
+        let shore_l3 = shore_l2.parent().unwrap();
+        let shore_l4 = shore_l3.parent().unwrap();
+        mgr.insert_root(shore_l4, 100).unwrap();
+        mgr.upsert_child(shore_l4, shore_l3, 101).unwrap();
+        mgr.upsert_child(shore_l3, shore_l2, 102).unwrap();
+        mgr.upsert_child(shore_l2, shore_l1, 103).unwrap();
+        mgr.set_required_quads(shore_l1, 0x0F);
+
+        for (i, &(ox, oz)) in [(0, 0), (1, 0), (0, 1)].iter().enumerate() {
+            mgr.upsert_child(
+                shore_l1,
+                BrickKey::new(0, 94 + ox, 1, 172 + oz),
+                110 + i as u32,
+            )
+            .unwrap();
+        }
+        assert!(!mgr.is_children_complete(shore_l1));
+        mgr.set_required_octants(shore_l1, 0b0111_0000);
+        assert!(
+            mgr.is_children_complete(shore_l1),
+            "3-quadrant shoreline L1 must complete once authoritative required_octants is set"
+        );
+
+        // (c) collapse_node must refuse to collapse a placeholder parent whose mesh_id == EMPTY_MESH.
+        let ph_root = BrickKey::new(4, 2, 0, 0);
+        let ph_id = mgr.insert_root(ph_root, EMPTY_MESH).unwrap();
+        mgr.upsert_child(ph_root, BrickKey::new(3, 4, 0, 0), 200)
+            .unwrap();
+        let outcome = mgr.collapse_node(ph_id);
+        assert!(
+            !outcome.collapsed,
+            "placeholder EMPTY_MESH parent must never collapse into an invisible leaf"
+        );
+        mgr.verify_invariants().expect("octree invariants");
     }
 }

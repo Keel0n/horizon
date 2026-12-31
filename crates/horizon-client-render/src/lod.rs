@@ -2657,7 +2657,9 @@ impl Plan {
         let mut result = Self {
             elevation,
             camera,
-            near: i64::from((detail + SEAM_CHUNKS) * 16).pow(2),
+            near: i64::from((detail + SEAM_CHUNKS) * 16)
+                .pow(2)
+                .max(inner_blocks * inner_blocks),
             first: i64::from((detail + FIRST_CHUNKS) * 16).pow(2),
             aim,
             ..Self::default()

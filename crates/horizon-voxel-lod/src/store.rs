@@ -79,6 +79,17 @@ impl VoxelLodStore {
         Ok(region.bricks.contains_key(&key))
     }
 
+    /// Returns `true` if `key` exists in the store and its encoded header is non-empty,
+    /// without decompressing the brick payload.
+    pub fn contains_non_empty_brick(&mut self, key: BrickKey) -> io::Result<bool> {
+        let region_key = key.region_key();
+        let region = self.ensure_region_loaded(region_key)?;
+        Ok(region
+            .bricks
+            .get(&key)
+            .is_some_and(|bytes| !Brick32::encoded_is_empty(bytes)))
+    }
+
     /// Loads and decodes a brick from the store, returning `Ok(None)` if absent
     /// or if the stored entry cannot be decoded cleanly.
     pub fn get_brick(&mut self, key: BrickKey) -> io::Result<Option<Brick32>> {

@@ -3855,6 +3855,14 @@ impl Game<'_> {
             .tick(self.ticks, &mut self.world.chunks, reach, swaps);
     }
     fn update_chunk_tickets(&mut self) {
+        // DIAGNOSTIC LOD-FREEZE TEST BUILD ONLY (never upstream): while
+        // `/tick freeze` holds the world, do not refresh near-world chunk
+        // tickets around the moving spectator camera. The render Frame also
+        // reports zero detail distance so already resident real chunks do not
+        // mask the 3D LOD renderer. `/tick unfreeze` restores both paths.
+        if self.clock.frozen() {
+            return;
+        }
         let rule = self
             .ui
             .rules
@@ -9780,7 +9788,11 @@ impl Game<'_> {
             shadow_scene_revision: (self.world.revision, self.world.chunks.membership_revision()),
             shadow_cache: self.settings.horizon.shadow_cache,
             distance,
-            detail_distance: (self.streaming.radius * 16) as f32,
+            detail_distance: if self.clock.frozen() {
+                0.0
+            } else {
+                (self.streaming.radius * 16) as f32
+            },
             world_warp,
             depth_far,
             underwater,

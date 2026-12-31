@@ -82,10 +82,10 @@ pub const TRANSLUCENT_HIST_BINS: u32 = 1024;
 const DRAW_INDEXED_INDIRECT_BYTES: u64 = 20;
 
 /// Default maximum indexed indirect commands per buffer (opaque, temporal, translucent).
-const MAX_DRAW_CMDS: u32 = 65_536;
+const MAX_DRAW_CMDS: u32 = 131_072;
 
 /// Default maximum translucent section items queued before scattering.
-const MAX_TRANSLUCENT_ITEMS: u32 = 32_768;
+const MAX_TRANSLUCENT_ITEMS: u32 = 65_536;
 
 /// Render-queue capacity matching `VoxelLodOctreeGpu::render_queue_buffer()`.
 const RENDER_QUEUE_CAPACITY: u32 = 131_072;
@@ -382,7 +382,7 @@ pub struct DrawStageUniforms {
 /// Defaults for the ice-family color recovery. These are overridable without a
 /// rebuild through `voxel-lod-ice-tune.txt` beside the executable; the file is
 /// re-read whenever its modification time changes.
-const ICE_TUNING_DEFAULTS: [f32; 4] = [1.16, 1.12, 1.115, 0.974];
+const ICE_TUNING_DEFAULTS: [f32; 4] = [1.05, 1.15, 1.115, 0.974];
 
 fn ice_tuning_runtime() -> [f32; 4] {
     static CACHE: OnceLock<Mutex<(Option<SystemTime>, [f32; 4])>> = OnceLock::new();
@@ -440,6 +440,86 @@ fn ice_tuning_runtime() -> [f32; 4] {
     values
 }
 
+/// Defaults for the 3D-localized ice-ground and vertical wall-base contact AO.
+/// Overridable without a rebuild through `voxel-lod-shadow-tune.txt` beside the
+/// executable; the file is re-read whenever its modification time changes.
+///
+/// Indices:
+/// 0: radius_blocks, 1: strength, 2: min_factor, 3: soft_lead_blocks,
+/// 4: min_alpha, 5: tap_pairs, 6: max_height_blocks, 7: reach_scale,
+/// 8: wall_strength, 9: wall_height_blocks.
+const ICE_CONTACT_DEFAULTS: [f32; 10] = [
+    1.05,  // radius_blocks
+    0.50,  // strength
+    0.55,  // min_factor
+    0.08,  // soft_lead_blocks
+    0.962, // min_alpha (admits single-layer ice 247/255 and ice+water 253/255)
+    128.0, // tap_pairs (256 antipodal sunflower probes)
+    1.75,  // max_height_blocks
+    1.25,  // reach_scale
+    0.32,  // wall_strength
+    1.05,  // wall_height_blocks
+];
+
+fn ice_contact_tuning_runtime() -> [f32; 10] {
+    static CACHE: OnceLock<Mutex<(Option<SystemTime>, [f32; 10])>> = OnceLock::new();
+    let path = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("voxel-lod-shadow-tune.txt")));
+    let modified = path
+        .as_ref()
+        .and_then(|p| std::fs::metadata(p).ok())
+        .and_then(|m| m.modified().ok());
+    let cache = CACHE.get_or_init(|| Mutex::new((None, ICE_CONTACT_DEFAULTS)));
+    let Ok(mut guard) = cache.lock() else {
+        return ICE_CONTACT_DEFAULTS;
+    };
+    if modified.is_none() {
+        guard.0 = None;
+        guard.1 = ICE_CONTACT_DEFAULTS;
+        return guard.1;
+    }
+    if guard.0 == modified {
+        return guard.1;
+    }
+    let mut values = ICE_CONTACT_DEFAULTS;
+    if let Some(path) = path
+        && let Ok(text) = std::fs::read_to_string(path)
+    {
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((key, raw)) = line.split_once('=') else {
+                continue;
+            };
+            let Ok(value) = raw.trim().parse::<f32>() else {
+                continue;
+            };
+            if !value.is_finite() {
+                continue;
+            }
+            match key.trim() {
+                "radius_blocks" => values[0] = value.clamp(0.0, 4.0),
+                "strength" => values[1] = value.clamp(0.0, 2.0),
+                "min_factor" => values[2] = value.clamp(0.1, 1.0),
+                "soft_lead_blocks" => values[3] = value.clamp(0.005, 1.0),
+                "min_alpha" => values[4] = value.clamp(0.5, 0.999),
+                "tap_pairs" => values[5] = value.clamp(1.0, 128.0),
+                "max_height_blocks" => values[6] = value.clamp(0.3, 8.0),
+                "reach_scale" => values[7] = value.clamp(0.8, 4.0),
+                "wall_strength" => values[8] = value.clamp(0.0, 1.5),
+                "wall_height_blocks" => values[9] = value.clamp(0.1, 3.0),
+                _ => {}
+            }
+        }
+    }
+    guard.0 = modified;
+    guard.1 = values;
+    values
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 pub struct SsaoUniforms {
@@ -459,6 +539,19 @@ pub struct CompositeUniforms {
     pub misc: [f32; 4],
     /// x: `1` when LOD-level debug colours bypass fog/fade; other lanes reserved.
     pub debug_params: [u32; 4],
+    /// Forward camera-relative Reverse-Z view-projection. Projects world-space
+    /// ice-ground footprint probes back into the opaque depth map.
+    pub view_proj: [[f32; 4]; 4],
+    /// Ice-ground contact AO tuning: x = footprint radius (blocks),
+    /// y = darkening strength, z = minimum factor, w = vertical focal length.
+    pub ice_contact: [f32; 4],
+    /// x = soft occlusion lead (blocks), y = camera-relative Y of the sea-level
+    /// ice plane, z = minimum near-opaque ice alpha, w = active tap pairs.
+    pub ice_contact_shape: [f32; 4],
+    /// x = max occluder height above Y=63 (blocks), y = horizontal 3D reach
+    /// scale (multiple of radius), z = vertical wall-base AO strength,
+    /// w = vertical wall-base AO height above Y=63 (blocks).
+    pub ice_contact_wall: [f32; 4],
 }
 
 /// Per-frame parameters passed into [`VoxelLodNinePhase::execute`].
@@ -1556,6 +1649,12 @@ impl VoxelLodNinePhase {
         queue.write_buffer(&self.visibility_buf, u64::from(mesh_id) * 4, &[0u8; 4]);
     }
 
+    /// Current Phase 3..9 frame ID (next frame to be executed).
+    #[inline]
+    pub fn current_frame_id(&self) -> u32 {
+        self.frame_id
+    }
+
     /// Invalidates screen-sized targets so they are recreated cleanly at the new size.
     pub fn resize(&mut self, _width: u32, _height: u32) {
         self.targets = None;
@@ -2125,6 +2224,13 @@ impl VoxelLodNinePhase {
             let fade_start = frame.lod_distance_blocks * 0.85;
             let fade_end = (frame.lod_distance_blocks * 0.98).max(fade_start + 1.0);
             let inv_view_proj = frame.view_proj.inverse();
+            // Vertical focal length in pixels for the unjittered projection.
+            let focal_px = 0.5 * h as f32 * frame.proj.y_axis.y;
+            // Camera-relative height of the sea-level ice plane (Y=63). Worked
+            // out in f64 before narrowing so high-altitude cameras keep precision.
+            let contact_plane_y = (63.0 - frame.cam_world[1]) as f32;
+            let shadow_tune = ice_contact_tuning_runtime();
+            let ao_on = self.ssao_mode == VoxelLodSsaoMode::On;
             let cu = CompositeUniforms {
                 inv_view_proj: inv_view_proj.to_cols_array_2d(),
                 fog_color: frame.fog_color,
@@ -2136,6 +2242,25 @@ impl VoxelLodNinePhase {
                     f32::from(u8::from(frame.has_far_2d_lod)),
                 ],
                 debug_params: [u32::from(frame.debug_level_colors), 0, 0, 0],
+                view_proj: frame.view_proj.to_cols_array_2d(),
+                ice_contact: [
+                    shadow_tune[0],
+                    if ao_on { shadow_tune[1] } else { 0.0 },
+                    shadow_tune[2],
+                    focal_px,
+                ],
+                ice_contact_shape: [
+                    shadow_tune[3],
+                    contact_plane_y,
+                    shadow_tune[4],
+                    shadow_tune[5],
+                ],
+                ice_contact_wall: [
+                    shadow_tune[6],
+                    shadow_tune[7],
+                    if ao_on { shadow_tune[8] } else { 0.0 },
+                    shadow_tune[9],
+                ],
             };
             queue.write_buffer(&self.composite_uniform_buf, 0, bytemuck::bytes_of(&cu));
             let cg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -2602,7 +2727,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<CmdGenUniforms>(), 144);
         assert_eq!(std::mem::size_of::<DrawStageUniforms>(), 160);
         assert_eq!(std::mem::size_of::<SsaoUniforms>(), 160);
-        assert_eq!(std::mem::size_of::<CompositeUniforms>(), 128);
+        assert_eq!(std::mem::size_of::<CompositeUniforms>(), 240);
     }
 
     #[test]
