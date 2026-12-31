@@ -135,6 +135,48 @@ fn predicate_reads_the_players_food_and_level() {
     );
 }
 
+/// `NbtPredicate.matches(Entity)`: the entity as `/data get` shows it, a player's too.
+#[test]
+#[ignore = "daily"]
+fn a_command_predicate_reads_the_entitys_nbt() {
+    let mut resources = None;
+    let mut game = game(&mut resources);
+    let nbt = |pattern: &str| {
+        serde_json::json!({
+            "type": "minecraft:entity_properties", "entity": "this", "predicate": {"nbt": pattern}
+        })
+    };
+    // A dedicated server has no player of its own to save.
+    game.options.dedicated = None;
+    crate::game::native_entity_refs::tests::bind_local_player(&mut game, 1, 99);
+    assert!(game.run_command("xp add @s 10 points"));
+    let store = &mut game.fns.store.predicates;
+    store.insert("test:tagged".into(), nbt("{Tags:[\"a\"]}"));
+    store.insert("test:scored".into(), nbt("{Score:10}"));
+    for command in [
+        "summon pig 4.5 64 4.5 {UUID:[I;273,0,0,1],NoAI:1b,NoGravity:1b,Tags:[\"a\"]}",
+        "summon marker 5.5 64 4.5 {UUID:[I;273,0,0,2],Tags:[\"a\",\"b\"]}",
+        "summon pig 6.5 64 4.5 {UUID:[I;273,0,0,3],NoAI:1b,NoGravity:1b,Tags:[\"b\"]}",
+    ] {
+        assert!(game.run_command(command), "{command}");
+    }
+    let [pig, marker, other] = [1, 2, 3].map(|n| game.target_with_uuid([273, 0, 0, n]).unwrap());
+    assert_eq!(
+        select(&mut game, "@e[predicate=test:tagged]"),
+        HashSet::from([pig, marker])
+    );
+    assert_eq!(
+        select(&mut game, "@e[type=pig,predicate=!test:tagged]"),
+        HashSet::from([other])
+    );
+    assert_eq!(
+        select(&mut game, "@a[predicate=test:scored]"),
+        HashSet::from([Target::Player])
+    );
+    assert!(game.run_command(&format!("execute if predicate {}", nbt("{Score:10}"))));
+    assert!(!game.run_command(&format!("execute if predicate {}", nbt("{Score:11}"))));
+}
+
 #[test]
 #[ignore = "daily"]
 fn type_tag_follows_nested_tags() {

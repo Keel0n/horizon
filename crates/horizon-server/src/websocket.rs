@@ -118,8 +118,19 @@ impl Link {
             }
             Self::Tls(tls) => {
                 let mut connection = tls.connection.lock().unwrap();
-                connection.writer().write_all(data)?;
-                tls.send(&mut connection)
+                // The connection holds back only so much that isn't sent yet, 64 KiB by default.
+                let mut rest = data;
+                loop {
+                    let taken = connection.writer().write(rest)?;
+                    tls.send(&mut connection)?;
+                    rest = &rest[taken..];
+                    if rest.is_empty() {
+                        return Ok(());
+                    }
+                    if taken == 0 {
+                        return Err(io::ErrorKind::WriteZero.into());
+                    }
+                }
             }
         }
     }
@@ -183,6 +194,10 @@ const PING_EVERY: Duration = Duration::from_secs(60);
 pub struct Socket {
     link: Link,
     reading: Mutex<()>,
+    /// The writer echoes this after any replies already queued, never from the reader.
+    peer_close: Mutex<Option<Vec<u8>>>,
+    /// Serialize the final Close with all writes, including keep-alive frames.
+    closed: Mutex<bool>,
     ping_every: Duration,
     idle_timeout: Duration,
     /// When the last inbound bytes arrived.
@@ -213,6 +228,8 @@ impl Socket {
         Ok(Self {
             link,
             reading: Mutex::new(()),
+            peer_close: Mutex::new(None),
+            closed: Mutex::new(false),
             ping_every,
             idle_timeout,
             last_seen: Mutex::new(Instant::now()),
@@ -359,7 +376,8 @@ impl Socket {
             }
             match opcode {
                 CLOSE => {
-                    let _ = self.send(CLOSE, &payload[..payload.len().min(2)]);
+                    payload.truncate(2);
+                    *self.peer_close.lock().unwrap() = Some(payload);
                     return Ok(None);
                 }
                 PING => self.send(0x0a, &payload)?,
@@ -390,7 +408,8 @@ impl Socket {
 
     /// Closes with a status code (1000: normal).
     pub fn close(&self, code: u16) {
-        let _ = self.send(CLOSE, &code.to_be_bytes());
+        let echo = self.peer_close.lock().unwrap().take();
+        let _ = self.send(CLOSE, echo.as_deref().unwrap_or(&code.to_be_bytes()));
         self.link.shutdown();
     }
 
@@ -408,6 +427,11 @@ impl Socket {
             }
         }
         frame.extend_from_slice(payload);
+        let mut closed = self.closed.lock().unwrap();
+        if *closed {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        *closed = opcode == CLOSE;
         self.link.write_all(&frame)
     }
 }
@@ -444,6 +468,51 @@ mod tests {
         f
     }
 
+    /// Longer than the 64 KiB rustls holds back for a connection by default.
+    #[test]
+    fn a_long_message_goes_whole_over_tls() {
+        use crate::management_tls as tls;
+        let dir = std::env::temp_dir().join(format!("horizon-wss-long-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let password = tls::generate(&dir, "").unwrap();
+        let server = tls::load(&dir, tls::GENERATED, &password).unwrap();
+        let store = std::fs::read(dir.join(tls::GENERATED)).unwrap();
+        let store = p12_keystore::KeyStore::from_pkcs12(&store, &password).unwrap();
+        let certificate = &store.private_key_chain().unwrap().1.chain()[0];
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(certificate.as_der().to_vec().into()).unwrap();
+        let client = rustls::ClientConfig::builder_with_provider(Arc::new(tls::ring_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let long = "x".repeat(300_000);
+        let sent = long.clone();
+        let sending = std::thread::spawn(move || {
+            let link = Link::tls(&listener.accept().unwrap().0, server.config).unwrap();
+            let socket = Socket::new(link).unwrap();
+            assert_eq!(socket.read_text().unwrap().as_deref(), Some("list"));
+            socket.send_text(&sent)
+        });
+        let client =
+            rustls::ClientConnection::new(Arc::new(client), "localhost".try_into().unwrap())
+                .unwrap();
+        let mut stream = rustls::StreamOwned::new(client, stream);
+        stream.write_all(&frame(true, TEXT, b"list")).unwrap();
+        let mut head = [0; 10];
+        stream.read_exact(&mut head).unwrap();
+        assert_eq!(head[..2], [0x80 | TEXT, 127]);
+        assert_eq!(head[2..], (long.len() as u64).to_be_bytes());
+        let mut body = vec![0; long.len()];
+        let whole = stream.read_exact(&mut body);
+        sending.join().unwrap().unwrap();
+        whole.unwrap();
+        assert!(body == long.as_bytes());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     #[ignore = "daily"]
     fn messages_come_whole_and_pings_get_pongs() {
@@ -461,15 +530,14 @@ mod tests {
         assert_eq!(socket.read_text().unwrap().as_deref(), Some("{\"a\":1}"));
         assert_eq!(socket.read_text().unwrap(), Some(long));
         assert_eq!(socket.read_text().unwrap(), None);
+        // A pipelined Close must follow the outstanding reply and be the final frame.
         socket.send_text("ok").unwrap();
-        let mut got = [0u8; 8];
-        client.read_exact(&mut got).unwrap();
-        // The pong, then the close's echo; the text after it.
-        assert_eq!(&got[..4], &[0x8a, 2, b'h', b'i']);
-        assert_eq!(&got[4..8], &[0x88, 2, 0x03, 0xe8]);
-        let mut text = [0u8; 4];
-        client.read_exact(&mut text).unwrap();
-        assert_eq!(&text, &[0x81, 2, b'o', b'k']);
+        socket.close(1001);
+        assert!(socket.send_text("late").is_err());
+        assert_eq!(server_frame(&mut client), (0x0a, b"hi".to_vec()));
+        assert_eq!(server_frame(&mut client), (TEXT, b"ok".to_vec()));
+        assert_eq!(server_frame(&mut client), (CLOSE, vec![0x03, 0xe8]));
+        assert_eq!(client.read(&mut [0]).unwrap(), 0);
     }
 
     #[test]

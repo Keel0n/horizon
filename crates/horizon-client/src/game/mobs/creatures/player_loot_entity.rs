@@ -10,19 +10,31 @@ impl Game<'_> {
         guest: Option<u32>,
     ) -> horizon_world::loot::LootEntity {
         // `FillPlayerHeadFunction`'s source is the acting player's profile
-        // in its saved form (name and uuid; no authlib properties are
-        // carried for the acting player). The pair is resolved from one
-        // player record and handed to `own`, never assembled from the
-        // host's name and a guest's uuid.
+        // in its saved form, with the skin the player list gives them. The
+        // name and uuid are resolved from one player record and handed to
+        // `own`, never assembled from the host's name and a guest's uuid.
         let own = |g: &Self, profile: Option<(String, Option<[i32; 4]>)>| {
             let mut e = horizon_world::loot::LootEntity::new("minecraft:player");
             if let Some((name, uuid)) = profile {
-                let mut fields =
-                    vec![("name", horizon_core::nbt::Tag::String(name.as_str().into()))];
-                if let Some(uuid) = uuid {
-                    fields.push(("id", horizon_core::nbt::Tag::IntArray(uuid.to_vec())));
-                }
-                e.profile = Some(horizon_core::nbt::Tag::compound(fields));
+                // A guest may already be acting when the caller uses the in-place player.
+                let holder = if guest.is_some() {
+                    name.as_str()
+                } else {
+                    g.acting_player_name()
+                };
+                e.scores = g.holder_scores(holder);
+                let properties = guest.or(g.lan_acting).and_then(|conn| {
+                    let hub = &g.lan.as_ref()?.hub;
+                    Some(hub.listed_profile_properties(hub.guests.connection_index(conn)?))
+                });
+                e.profile = Some(horizon_client::entity_nbt::profile_nbt(
+                    &horizon_protocol::entity_data::Profile {
+                        name: Some(name),
+                        uuid: uuid.map(horizon_client::lan::playerdata::ints_uuid),
+                        properties: properties.unwrap_or_default(),
+                        ..Default::default()
+                    },
+                ));
             }
             e.on_fire = g.player.as_ref().is_some_and(|p| p.fire_ticks > 0);
             e.position = g
@@ -159,13 +171,14 @@ fn resolve_vehicle_loot_entity(
 
 #[cfg(test)]
 mod vehicle_loot_tests {
-    use super::resolve_vehicle_loot_entity;
+    use super::{resolve_vehicle_loot_entity, to_loot};
     use crate::game::{
         boats::Boat,
         minecarts::{CartKind, Minecart},
     };
     use horizon_client::mobs::{Anim, Brain, Mob, MobType, Part, Species, drops};
     use horizon_core::geometry::Vec3;
+    use horizon_items::items::ItemStack;
     use horizon_world::loot::LootData;
     use std::sync::Arc;
 
@@ -336,6 +349,40 @@ mod vehicle_loot_tests {
         assert_eq!(chest_cart.kind, "minecraft:chest_minecart");
         assert!(!chest_cart.living);
         assert!(!chest_cart.on_fire);
+    }
+
+    /// `EntityEquipmentPredicate` runs `ItemPredicate.test` on the whole held stack, a
+    /// player's and a mob's.
+    #[test]
+    fn equipment_predicates_read_the_held_stacks_components() {
+        let potion = ItemStack::new("minecraft:potion", 1).with_potion("minecraft:swiftness");
+        let mut zombie = Mob::new(
+            1,
+            test_mob_type("minecraft:zombie", Species::Zombie, false),
+            Vec3::new(1.0, 64.0, 2.0),
+            0.0,
+        );
+        let mut player = drops::loot_entity(&zombie, None);
+        player.equipment = vec![("mainhand".into(), to_loot(&potion))];
+        zombie
+            .extra
+            .set_slot_stack(horizon_items::equipment::MAINHAND, Some(potion));
+        let mob = drops::loot_entity(&zombie, None);
+        let data = empty_loot_data();
+        for (potion, holds) in [("minecraft:swiftness", true), ("minecraft:healing", false)] {
+            let predicate = serde_json::json!({"minecraft:equipment": {"mainhand": {
+                "predicates": {"minecraft:potion_contents": {"potions": potion}}}}});
+            assert_eq!(
+                data.entity_matches(&predicate, Some(&player)),
+                holds,
+                "player {potion}"
+            );
+            assert_eq!(
+                data.entity_matches(&predicate, Some(&mob)),
+                holds,
+                "mob {potion}"
+            );
+        }
     }
 
     #[test]

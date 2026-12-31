@@ -147,6 +147,7 @@ fn robot_tag(uuid: i32) -> Tag {
         position: [0.5, 64.0, 0.5],
         velocity: [0.0; 3],
         rotation: [0.0, 90.0],
+        on_ground: false,
         uuid: [uuid, 0, 0, 2],
         custom_name: None,
         custom_name_visible: false,
@@ -536,6 +537,7 @@ fn a_lone_mob_or_general_row_moves_under_a_new_id_and_a_ridden_pig_keeps_its_han
         game.tickets.add_portal((0, 0));
         game.update_chunk_tickets();
         game.portals
+            .level
             .entities
             .entry(pig.id())
             .or_default()

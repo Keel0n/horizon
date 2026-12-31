@@ -336,6 +336,7 @@ pub enum ItemKind {
     DoubleHigh,
     StandingAndWall,
     Scaffolding,
+    /// `PlaceOnFluidBlockItem` uses its own source ray, including non-water fluids.
     PlaceOnWater,
     HangingSign,
     SolidBucket,
@@ -733,8 +734,9 @@ pub fn load_registry_with_flags(root: &Path) -> io::Result<(BlockRegistry, Vec<(
         return Ok(cached);
     }
     // Read whole, then parsed from the slice: see `BlockRegistry::from_facts_json_bytes`.
-    let loaded = BlockRegistry::from_facts_json_bytes(&fs::read(root.join("facts.json"))?)?;
-    cache::store_registry(root, &loaded.0, &loaded.1);
+    let (bytes, before) = cache::read_registry_source(root)?;
+    let loaded = BlockRegistry::from_facts_json_bytes(&bytes)?;
+    cache::store_registry(root, &loaded.0, &loaded.1, &before);
     Ok(loaded)
 }
 
@@ -747,70 +749,91 @@ fn exported_fluid(id: i64, amount: u8, falling: bool) -> Option<FluidState> {
 }
 
 pub(super) fn load(registry: &BlockRegistry, root: &Path) -> io::Result<Behaviours> {
-    cached(registry, root, || load_uncached(registry, root))
+    cached(registry, root, Some(&Vec::new()), || {
+        load_uncached(registry, root)
+    })
 }
 
-/// [`load`] with `block-behaviours.json` already parsed by the caller.
+/// [`load`] with `block-behaviours.json` already parsed by the caller, who
+/// doesn't say when: a snapshot is used, but none is stored.
 pub(super) fn load_with_behaviour_json(
     registry: &BlockRegistry,
     root: &Path,
     behaviour: &Value,
 ) -> io::Result<Behaviours> {
-    cached(registry, root, || {
+    cached(registry, root, None, || {
         build_with_behaviour_json(registry, root, behaviour)
     })
 }
 
 /// [`load`] with the client's typed gameplay projection. The snapshot is
-/// still tried first: on a hit the projection is not needed.
+/// still tried first: on a hit the projection is not needed. None is stored, as
+/// in [`load_with_behaviour_json`].
 pub(super) fn load_with_gameplay<G: GameplayStateSource>(
     registry: &BlockRegistry,
     root: &Path,
     behaviour: &Value,
     gameplay_states: &[G],
 ) -> io::Result<Behaviours> {
-    cached(registry, root, || {
+    cached(registry, root, None, || {
         build_with_gameplay(registry, root, behaviour, gameplay_states, None)
     })
 }
 
 /// [`load`] with the collision shapes already read by the caller: the game's
-/// collision registry resolved `cached-collision.nbt` before this load.
+/// collision registry resolved `cached-collision.nbt` before this load. `read`
+/// is that file's stamp from before it was read; without it no snapshot is
+/// stored.
 pub(super) fn load_with_shapes(
     registry: &BlockRegistry,
     root: &Path,
-    shapes: &CachedCollisionRegistry<'_>,
+    shapes: &CachedCollisionRegistry,
+    read: Option<&cache::shared::SourceStamps>,
 ) -> io::Result<Behaviours> {
-    cached(registry, root, || {
+    cached(registry, root, read, || {
         let behaviour = crate::json_file::read(&root.join("block-behaviours.json"))?;
         build_with_behaviour_json_and_shapes(registry, root, &behaviour, Some(shapes))
     })
 }
 
-/// [`load_with_gameplay`] with the collision shapes already read by the caller.
+/// [`load_with_gameplay`] with the collision shapes already read by the caller
+/// too, and `read`, the stamps from before any of it was, to store a snapshot.
 pub(super) fn load_with_gameplay_and_shapes<G: GameplayStateSource>(
     registry: &BlockRegistry,
     root: &Path,
     behaviour: &Value,
     gameplay_states: &[G],
-    shapes: &CachedCollisionRegistry<'_>,
+    shapes: &CachedCollisionRegistry,
+    read: Option<&cache::shared::SourceStamps>,
 ) -> io::Result<Behaviours> {
-    cached(registry, root, || {
+    cached(registry, root, read, || {
         build_with_gameplay(registry, root, behaviour, gameplay_states, Some(shapes))
     })
 }
 
-/// The snapshot when it matches, else `build` and refresh the snapshot.
+/// The snapshot when it matches, else `build` and refresh the snapshot. `read`
+/// stamps the sources the caller read for `build`, from before it did; `None`
+/// when it can't tell, and nothing is stored.
 fn cached(
     registry: &BlockRegistry,
     root: &Path,
+    read: Option<&cache::shared::SourceStamps>,
     build: impl FnOnce() -> io::Result<Behaviours>,
 ) -> io::Result<Behaviours> {
-    if let Some(behaviours) = cache::load(registry, root) {
-        return Ok(behaviours);
-    }
-    let behaviours = build()?;
-    cache::store(registry, root, &behaviours);
+    let mut behaviours = match cache::load(registry, root) {
+        Some(behaviours) => behaviours,
+        None => {
+            let before = read.and_then(|read| cache::stamps_before_load(root, read));
+            let behaviours = build()?;
+            if let Some(before) = before {
+                cache::store(registry, root, &behaviours, &before);
+            }
+            behaviours
+        }
+    };
+    behaviours.fluid_interactions = crate::fluid_interactions::with_declared(|declared| {
+        super::fluid_interactions::FluidInteractions::resolve(&behaviours, declared)
+    });
     Ok(behaviours)
 }
 
@@ -831,7 +854,7 @@ fn build_with_behaviour_json_and_shapes(
     registry: &BlockRegistry,
     root: &Path,
     behaviour: &Value,
-    shapes: Option<&CachedCollisionRegistry<'_>>,
+    shapes: Option<&CachedCollisionRegistry>,
 ) -> io::Result<Behaviours> {
     crate::gameplay_facts::with_states(root, false, |states| {
         build_with_gameplay(registry, root, behaviour, states, shapes)
@@ -871,7 +894,7 @@ fn build_with_gameplay<G: GameplayStateSource>(
     root: &Path,
     behaviour: &Value,
     gameplay_states: &[G],
-    shared_shapes: Option<&CachedCollisionRegistry<'_>>,
+    shared_shapes: Option<&CachedCollisionRegistry>,
 ) -> io::Result<Behaviours> {
     let mut table = StateTable::new(registry)?;
     let props = Props::resolve(&mut table);
@@ -1009,7 +1032,7 @@ fn build_with_gameplay<G: GameplayStateSource>(
     let mut item_definitions = TagDefinitions::default();
     let item_dir = root.join("data/minecraft/tags/item");
     if item_dir.is_dir() {
-        let mut pending = vec![(item_dir.clone(), PathBuf::new())];
+        let mut pending = vec![(item_dir, PathBuf::new())];
         while let Some((dir, relative)) = pending.pop() {
             for entry in fs::read_dir(&dir)? {
                 let path = entry?.path();
@@ -1296,7 +1319,7 @@ fn build_with_gameplay<G: GameplayStateSource>(
             ItemKind::DoubleHigh
         } else if has("ScaffoldingBlockItem") {
             ItemKind::Scaffolding
-        } else if has("PlaceOnWaterBlockItem") {
+        } else if has("PlaceOnFluidBlockItem") {
             ItemKind::PlaceOnWater
         } else if has("SolidBucketItem") {
             ItemKind::SolidBucket
@@ -1358,9 +1381,11 @@ fn build_with_gameplay<G: GameplayStateSource>(
         item_tags,
         potted_by_content,
         liquid_blocks,
+        fluid_interactions: Default::default(),
         dynamic,
         occlusion_cache: Default::default(),
         growth: Default::default(),
+        quiet_shapes: Default::default(),
         block_maps: Default::default(),
     })
 }

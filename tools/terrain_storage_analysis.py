@@ -8,13 +8,8 @@ The numbers in docs/performance/terrain-storage.md come from it.
 
 Needs Python 3.14 (`compression.zstd`) and `pip install lz4`. Dev tool only.
 """
-import os, random, struct, sys, zlib, math
+import os, random, struct, sys, zlib, math, time
 from multiprocessing import Pool
-from compression import zstd
-import lz4.block, time
-
-REGION = sys.argv[1]
-N = int(sys.argv[2]) if len(sys.argv) > 2 else 12
 
 
 def nbt(buf, i, t):
@@ -49,7 +44,8 @@ def nbt(buf, i, t):
 
 
 def chunks(path):
-    f = open(path, 'rb').read()
+    with open(path, 'rb') as stream:
+        f = stream.read()
     for k in range(1024):
         o = int.from_bytes(f[k * 4:k * 4 + 3], 'big')
         if not o: continue
@@ -60,7 +56,7 @@ def chunks(path):
             d, _ = nbt(raw, 3 + struct.unpack_from('>H', raw, 1)[0], 10)
         except Exception:
             continue
-        if d.get('Status') != 'minecraft:full': continue
+        if d.get('status', d.get('Status')) != 'minecraft:full': continue
         yield d
 
 
@@ -111,6 +107,8 @@ def brick_sparse(arr):
 
 
 def ydelta_zstd(arr, c):
+    from compression import zstd
+
     out = bytearray(arr[:128])
     for i in range(128, 2048): out.append(arr[i] ^ arr[i - 128])
     return len(c.compress(bytes(out), zstd.ZstdCompressor.FLUSH_FRAME))
@@ -126,6 +124,9 @@ def rows_pow2(arr):
 
 
 def analyze(path):
+    from compression import zstd
+    import lz4.block
+
     zc = zstd.ZstdCompressor(level=1)
     st = dict(chunks=0, light_arrays=0, light_raw=0, light_zstd=0, light_zlib=0, light_row=0, light_layer=0,
               light_layerdd=0, light_brick=0, light_ydz=0, light_rowdistinct=0, light_best_direct=0,
@@ -195,6 +196,8 @@ def analyze(path):
 
 
 if __name__ == '__main__':
+    REGION = sys.argv[1]
+    N = int(sys.argv[2]) if len(sys.argv) > 2 else 12
     files = sorted(f for f in os.listdir(REGION) if f.endswith('.mca') and os.path.getsize(os.path.join(REGION, f)) > 2 << 20)
     if not files:
         print(f'error: no qualifying region files in {REGION}', file=sys.stderr)
@@ -216,10 +219,16 @@ if __name__ == '__main__':
     raw = tot['light_raw']
     print('sections with light arrays', tot['sections_lit'], 'both channels vary', tot['both_vary'])
     for k in ('light_raw', 'light_zstd', 'light_zlib', 'light_lz4', 'light_ydz', 'light_row', 'light_rowp2', 'light_layer', 'light_layerdd', 'light_brick', 'light_best_direct'):
-        print(f'{k:20} {tot[k] / MB:9.1f} MiB  {100 * (1 - tot[k] / raw):5.1f}% saved')
-    print('avg distinct rows per light array', tot['light_rowdistinct'] / max(1, tot['light_arrays']))
+        savings = f'{100 * (1 - tot[k] / raw):5.1f}% saved' if raw else 'n/a (no samples)'
+        print(f'{k:20} {tot[k] / MB:9.1f} MiB  {savings}')
+    print('avg distinct rows per light array',
+          tot['light_rowdistinct'] / tot['light_arrays'] if tot['light_arrays'] else 'n/a (no samples)')
     raw = tot['blk_raw']
-    print('decompress us/section (python incl. call overhead): zstd %.2f lz4 %.2f' % (1e6 * tot['t_zstd_d'] / tot['n_d'], 1e6 * tot['t_lz4_d'] / tot['n_d']))
+    if tot['n_d']:
+        print('decompress us/section (python incl. call overhead): zstd %.2f lz4 %.2f' % (1e6 * tot['t_zstd_d'] / tot['n_d'], 1e6 * tot['t_lz4_d'] / tot['n_d']))
+    else:
+        print('decompress us/section (python incl. call overhead): n/a (no samples)')
     for k in ('blk_raw', 'blk_zstd', 'blk_zstd3', 'blk_zlib', 'blk_lz4', 'blk_row', 'blk_minbits'):
-        print(f'{k:20} {tot[k] / MB:9.1f} MiB  {100 * (1 - tot[k] / raw):5.1f}% saved')
+        savings = f'{100 * (1 - tot[k] / raw):5.1f}% saved' if raw else 'n/a (no samples)'
+        print(f'{k:20} {tot[k] / MB:9.1f} MiB  {savings}')
     print('block bits histogram', {i: n for i, n in enumerate(tot['blk_bits']) if n})

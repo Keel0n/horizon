@@ -377,6 +377,64 @@ fn a_scaled_upside_down_mob_flips_by_its_scaled_height() {
     }
 }
 
+/// A player or mannequin lies down by `Pose.SLEEPING` alone: along its body
+/// yaw with no bed (`ints[1]` 0, or 5 for a sleeping position that is no
+/// bed), along the bed when there is one, and never by the bed without the
+/// pose. The points are what the pinned client's own
+/// `AvatarRenderer.submit` gives for the model's feet (0, 1.501, 0), the
+/// point one above them and the one at their side, with the eyes at 1.62.
+#[test]
+fn an_avatar_lies_down_by_its_pose_as_vanilla_submits_it() {
+    use crate::pose::Pose::{Sleeping, Standing};
+    use horizon_core::geometry::Vec3;
+    const ALIVE: (i32, bool) = (0, false);
+    const DYING: (i32, bool) = (10, false);
+    const SPINNING: (i32, bool) = (0, true);
+    #[rustfmt::skip]
+    let cases = [
+        (Standing, 0, 30.0, ALIVE, [[0.0, 0.0, 0.0], [0.0, 0.9375, 0.0], [0.8119, 0.0, 0.4688]]),
+        (Standing, 1, 30.0, ALIVE, [[0.0, 0.0, 0.0], [0.0, 0.9375, 0.0], [0.8119, 0.0, 0.4688]]),
+        (Standing, 1, 30.0, DYING, [[0.0, 0.0, 0.0], [0.8008, 0.1548, 0.4623], [0.1340, -0.9246, 0.0774]]),
+        (Sleeping, 0, 0.0, ALIVE, [[0.0, 0.0, 0.0], [-0.9375, 0.0, 0.0], [0.0, 0.0, -0.9375]]),
+        (Sleeping, 0, 30.0, ALIVE, [[0.0, 0.0, 0.0], [-0.8119, 0.0, 0.4688], [-0.4688, 0.0, -0.8119]]),
+        (Sleeping, 5, 200.0, ALIVE, [[0.0, 0.0, 0.0], [0.8810, 0.0, -0.3206], [0.3206, 0.0, 0.8810]]),
+        (Sleeping, 1, 30.0, ALIVE, [[0.0, 0.0, 1.52], [0.0, 0.0, 0.5825], [0.9375, 0.0, 1.52]]),
+        (Sleeping, 2, 30.0, ALIVE, [[0.0, 0.0, -1.52], [0.0, 0.0, -0.5825], [-0.9375, 0.0, -1.52]]),
+        (Sleeping, 3, 30.0, ALIVE, [[1.52, 0.0, 0.0], [0.5825, 0.0, 0.0], [1.52, 0.0, -0.9375]]),
+        (Sleeping, 4, 30.0, ALIVE, [[-1.52, 0.0, 0.0], [-0.5825, 0.0, 0.0], [-1.52, 0.0, 0.9375]]),
+        (Sleeping, 0, 30.0, DYING, [[0.0, 0.0, 0.0], [-0.9246, 0.1548, 0.0], [-0.1548, -0.9246, 0.0]]),
+        (Sleeping, 1, 30.0, DYING, [[0.0, 0.0, 1.52], [-0.9246, 0.1548, 1.52], [-0.1548, -0.9246, 1.52]]),
+        (Sleeping, 0, 30.0, SPINNING, [[0.0, 0.0, 0.0], [0.0, 0.0, -0.9375], [0.2426, -0.9056, 0.0]]),
+    ];
+    for id in ["minecraft:player", "minecraft:mannequin"] {
+        let mut kind = (*crate::mobs::sensor_scan_tests::kind()).clone();
+        kind.id = id.into();
+        kind.eye_height = 1.62;
+        let kind = std::sync::Arc::new(kind);
+        for (pose, bed, body, (death_time, spin), want) in cases {
+            let mut m = Mob::new(1, kind.clone(), Vec3::ZERO, 0.0);
+            (m.body_yaw, m.previous_body_yaw) = (body, body);
+            m.extra.avatar_pose = pose;
+            m.extra.ints[1] = bed;
+            m.death_time = death_time;
+            m.extra.auto_spin_attack = spin;
+            m.age = 10;
+            let drawn = base_transform_at(&m, 1.0, glam::Mat4::IDENTITY);
+            for (point, want) in [[0.0, 1.501, 0.0], [0.0, 0.501, 0.0], [1.0, 1.501, 0.0]]
+                .into_iter()
+                .zip(want)
+            {
+                let got = drawn.transform_point3(point.into());
+                assert!(
+                    got.abs_diff_eq(want.into(), 2.0e-4),
+                    "{id} {pose:?}, bed {bed}, body {body}, death {death_time}, spin {spin}: \
+                     {point:?} at {got}, not {want:?}"
+                );
+            }
+        }
+    }
+}
+
 /// `setupRotations` checks `Pose.SLEEPING` ahead of `isUpsideDown`, so a
 /// sleeping mob named Dinnerbone keeps its bed pose: it draws exactly as
 /// the same sleeper unnamed, while an awake namesake still flips.
@@ -410,6 +468,308 @@ fn a_sleeping_upside_down_mob_is_not_flipped() {
         !same(&sleeping_named, &awake_unnamed),
         "the sleeper is laid down, not standing"
     );
+}
+
+/// Armour covers the 3D skin layers' extruded outer layer as it covers the
+/// flat one in vanilla (#30811): a part a worn piece is drawn over leaves the
+/// extruded body but is drawn flat instead, from the flat model, so the
+/// armour's depth and cutouts decide whether it shows. Boots alone already
+/// draw both pants parts flat. The flat body (no `skin_3d`) keeps every
+/// part under the same armour.
+#[test]
+fn armour_draws_the_covered_outer_layer_flat_instead_of_extruded() {
+    let (zombie, data) = humanoid_zombie();
+    let atlas = |_: &str| Some([0.0, 0.0, 1.0, 1.0]);
+    let cube = |x: f32| serde_json::json!({ "pose": [x, 0.0, 0.0], "polygons": [[[x, 0.0, 0.0, 0.0, 0.0], [x + 1.0, 0.0, 0.0, 1.0, 0.0], [x + 1.0, 1.0, 0.0, 1.0, 1.0], [x, 1.0, 0.0, 0.0, 1.0]]] });
+    // An outer part with two faces, standing in for the extruded slabs: more
+    // geometry than the one flat face it falls back to.
+    let cube2 = |x: f32| {
+        let mut part = cube(x);
+        let face = part["polygons"][0].clone();
+        part["polygons"].as_array_mut().unwrap().push(face);
+        part
+    };
+    let with_child = |x: f32, child: &str, child_part: serde_json::Value| {
+        let mut part = cube(x);
+        part["children"] = serde_json::json!({ child: child_part });
+        part
+    };
+    // A flat outer part: its face's vertices at a marker offset. The marker
+    // lives in the vertices, not the pose: the flat draw reuses the extruded
+    // body's poses (`flat_fallback_poses` copies them, keyed by part name),
+    // exactly as in real data, where the flat model and its extrusion share
+    // every part's pose and differ only in polygons (`skin_layers::extrude`
+    // replaces polygons and keeps poses). A marker carried by the flat
+    // part's own pose would be overwritten by the extruded part's pose, so
+    // the drawn vertices land at the marker plus the parent's pose and the
+    // shared outer part's pose (the sleeves' and pants' poses repeat their
+    // parent's -5..5 / -2..2, the hat's and jacket's are 0), clear of every
+    // base and extruded vertex.
+    let flat_cube = |x: f32| serde_json::json!({ "pose": [0.0, 0.0, 0.0], "polygons": [[[x, 0.0, 0.0, 0.0, 0.0], [x + 1.0, 0.0, 0.0, 1.0, 0.0], [x + 1.0, 1.0, 0.0, 1.0, 1.0], [x, 1.0, 0.0, 0.0, 1.0]]] });
+    // Every base part carrying its outer part. The flat model's outer parts
+    // sit at marker offsets (100..600, clear of every base and extruded
+    // part at -5..5), so a vertex drawn flat is told from an extruded one
+    // by its position; the extruded model's outer parts carry two faces
+    // each where the flat ones carry one.
+    let model = serde_json::json!({ "children": {
+        "head": with_child(0.0, "hat", flat_cube(100.0)), "body": with_child(0.0, "jacket", flat_cube(200.0)),
+        "right_arm": with_child(-5.0, "right_sleeve", flat_cube(300.0)), "left_arm": with_child(5.0, "left_sleeve", flat_cube(400.0)),
+        "right_leg": with_child(-2.0, "right_pants", flat_cube(500.0)), "left_leg": with_child(2.0, "left_pants", flat_cube(600.0)),
+    }});
+    let extruded = serde_json::json!({ "children": {
+        "head": with_child(0.0, "hat", cube2(0.0)), "body": with_child(0.0, "jacket", cube2(0.0)),
+        "right_arm": with_child(-5.0, "right_sleeve", cube2(-5.0)), "left_arm": with_child(5.0, "left_sleeve", cube2(5.0)),
+        "right_leg": with_child(-2.0, "right_pants", cube2(-2.0)), "left_leg": with_child(2.0, "left_pants", cube2(2.0)),
+    }});
+    // The mob's own model is the flat one the extrusion was built from; its
+    // `skin_3d` is the extruded body.
+    let mut kind = (*zombie.kind).clone();
+    kind.model = std::sync::Arc::new(Part::parse("root", &model));
+    let mut mob = Mob::new(
+        1,
+        std::sync::Arc::new(kind),
+        horizon_core::geometry::Vec3::ZERO,
+        0.0,
+    );
+    mob.age = zombie.age;
+    mob.skin_3d = Some(std::sync::Arc::new(Part::parse("root", &extruded)));
+    // A worn piece per slot (`equipment::ARMOR`'s order); the kind has no
+    // armour models, so the armour itself draws nothing here and only the
+    // body's change is measured. Each piece carries one non-dyeable layer:
+    // a piece covers only through a base layer that would be drawn, and a
+    // non-dyeable layer is never tinted away (`armor_tint(None, _)` is
+    // white), so it always survives.
+    let one_layer: &[(String, Option<u32>)] = &[("texture".to_string(), None)];
+    // A fn, not a closure: the returned `WornArmor` borrows `layers`, and a
+    // closure cannot name that lifetime tie.
+    fn worn_with<'a>(layers: &'a [(String, Option<u32>)], slots: [bool; 4]) -> WornArmor<'a> {
+        WornArmor {
+            armor: std::array::from_fn(|i| slots[i].then_some(WornPiece { layers, trim: None })),
+            body: None,
+        }
+    }
+    let worn = |slots: [bool; 4]| worn_with(one_layer, slots);
+    let draw_out = |mob: &Mob, worn: &WornArmor| {
+        let mut out = Vec::new();
+        render_with_hidden(
+            mob,
+            0.5,
+            glam::DVec3::ZERO,
+            &atlas,
+            0xf0f0,
+            &data,
+            worn,
+            &[],
+            Default::default(),
+            None,
+            &mut out,
+        );
+        out
+    };
+    let draw = |mob: &Mob, worn: &WornArmor| draw_out(mob, worn).len();
+    // The vertices a draw gave the flat outer parts in the marker window
+    // `lo..=hi` (model units, either way round): flat geometry is the only
+    // geometry out there.
+    let flat_in = |mob: &Mob, worn: &WornArmor, lo: f32, hi: f32| {
+        draw_out(mob, worn)
+            .iter()
+            .filter(|v| {
+                let x = (v.pos[0] * 16.0).abs();
+                (lo..=hi).contains(&x)
+            })
+            .count()
+    };
+    let flat_anywhere = |mob: &Mob, worn: &WornArmor| flat_in(mob, worn, 50.0, 700.0);
+    // Which outer parts the mods' post hooks are told are visible: a
+    // covered part is drawn (flat), so it still reports visible, exactly
+    // like an uncovered one.
+    let shown = |mob: &Mob, worn: &WornArmor| {
+        let (mut out, mut parts) = (Vec::new(), None);
+        render_with_hidden(
+            mob,
+            0.5,
+            glam::DVec3::ZERO,
+            &atlas,
+            0xf0f0,
+            &data,
+            worn,
+            &[],
+            Default::default(),
+            Some(&mut parts),
+            &mut out,
+        );
+        let parts = parts.expect("a humanoid");
+        use mod_api::HumanoidPart as P;
+        [
+            P::Hat,
+            P::Jacket,
+            P::LeftSleeve,
+            P::RightSleeve,
+            P::LeftPants,
+            P::RightPants,
+        ]
+        .map(|part| parts.get(part).is_some_and(|p| p.visible))
+    };
+    let all_shown = [true; 6];
+    assert_eq!(shown(&mob, &worn([false; 4])), all_shown);
+    assert_eq!(
+        shown(&mob, &worn([true, false, false, false])),
+        all_shown,
+        "the helmet's hat is drawn flat, so the snapshot still shows it"
+    );
+    assert_eq!(
+        shown(&mob, &worn([true; 4])),
+        all_shown,
+        "a full set draws every outer part flat, so all stay shown"
+    );
+    // A piece whose only layer is dyeable with no fallback colour, on an
+    // undyed stack (this mob wears no stack in the slot, so there is no dye
+    // colour either), is skipped at draw time: it covers nothing.
+    let dyeable_no_colour: &[(String, Option<u32>)] = &[("texture".to_string(), Some(0))];
+    assert_eq!(
+        shown(
+            &mob,
+            &worn_with(dyeable_no_colour, [true, false, false, false])
+        ),
+        all_shown,
+        "a dyeable helmet layer with no colour when undyed covers nothing"
+    );
+    // A spectator draws no armour at all, so a worn helmet covers nothing
+    // and the hat stays extruded.
+    let mut spectator_kind = (*mob.kind).clone();
+    spectator_kind.id = "minecraft:player".into();
+    let mut spectator = Mob::new(
+        1,
+        std::sync::Arc::new(spectator_kind),
+        horizon_core::geometry::Vec3::ZERO,
+        0.0,
+    );
+    spectator.age = mob.age;
+    spectator.skin_3d = mob.skin_3d.clone();
+    spectator.extra.spectator = true;
+    // Compare the drawn geometry, not the hooks' visible parts: a covered
+    // part is drawn flat, so it reports visible either way, and only the
+    // vertices show whether the `layers_shown` check kept the spectator's
+    // hat extruded.
+    assert_eq!(
+        draw(&spectator, &worn([true, false, false, false])),
+        draw(&spectator, &worn([false; 4])),
+        "a spectator's helmet covers nothing, so its hat stays extruded"
+    );
+    assert_eq!(
+        flat_in(&spectator, &worn([true, false, false, false]), 90.0, 110.0),
+        0,
+        "no flat hat is drawn under a spectator's helmet"
+    );
+    assert_eq!(
+        flat_anywhere(&spectator, &worn([true, false, false, false])),
+        0,
+        "a spectator draws nothing flat under its armour"
+    );
+    let face = 4;
+    // Six base parts at one face, six outer parts extruded at two faces.
+    let whole = draw(&mob, &worn([false; 4]));
+    assert_eq!(
+        whole,
+        18 * face,
+        "six base parts and six extruded outer parts"
+    );
+    assert_eq!(
+        flat_anywhere(&mob, &worn([false; 4])),
+        0,
+        "nothing is flat without armour"
+    );
+    assert_eq!(
+        draw(
+            &mob,
+            &worn_with(dyeable_no_colour, [true, false, false, false])
+        ),
+        whole,
+        "the undyed dyeable helmet leaves the whole outer layer extruded"
+    );
+    assert_eq!(
+        flat_anywhere(
+            &mob,
+            &worn_with(dyeable_no_colour, [true, false, false, false])
+        ),
+        0,
+        "the undyed dyeable helmet draws nothing flat"
+    );
+    // A covered part swaps its two extruded faces for its one flat face.
+    assert_eq!(
+        draw(&mob, &worn([true, false, false, false])),
+        whole - face,
+        "the helmet draws the hat flat"
+    );
+    assert_eq!(
+        flat_in(&mob, &worn([true, false, false, false]), 90.0, 110.0),
+        face,
+        "the flat face under the helmet is the hat's"
+    );
+    assert_eq!(
+        flat_anywhere(&mob, &worn([true, false, false, false])),
+        face,
+        "the helmet draws only the hat flat"
+    );
+    assert_eq!(
+        draw(&mob, &worn([false, true, false, false])),
+        whole - 3 * face,
+        "the chestplate draws the jacket and both sleeves flat"
+    );
+    assert_eq!(
+        flat_anywhere(&mob, &worn([false, true, false, false])),
+        3 * face,
+        "the chestplate's flat parts are the jacket and both sleeves"
+    );
+    assert_eq!(
+        draw(&mob, &worn([false, false, true, false])),
+        whole - 2 * face,
+        "the leggings draw both pants flat"
+    );
+    // Boots only: the extruded trousers poke past the boots, so both pants
+    // parts draw flat and everything else stays extruded.
+    assert_eq!(
+        draw(&mob, &worn([false, false, false, true])),
+        whole - 2 * face,
+        "boots alone draw both pants flat"
+    );
+    assert_eq!(
+        flat_in(&mob, &worn([false, false, false, true]), 490.0, 510.0)
+            + flat_in(&mob, &worn([false, false, false, true]), 595.0, 615.0),
+        2 * face,
+        "the flat faces under the boots are both pants parts'"
+    );
+    assert_eq!(
+        flat_anywhere(&mob, &worn([false, false, false, true])),
+        2 * face,
+        "boots draw only the pants flat"
+    );
+    assert_eq!(
+        draw(&mob, &worn([true; 4])),
+        whole - 6 * face,
+        "a full set draws the whole outer layer flat over the base parts"
+    );
+    assert_eq!(
+        flat_anywhere(&mob, &worn([true; 4])),
+        6 * face,
+        "a full set's flat draw is the whole outer layer, pants listed once"
+    );
+
+    // The flat body under the same armour: the layer sits under the armour
+    // on its own, so nothing is swapped out.
+    let mut flat = Mob::new(
+        1,
+        std::sync::Arc::new((*mob.kind).clone()),
+        horizon_core::geometry::Vec3::ZERO,
+        0.0,
+    );
+    flat.age = mob.age;
+    assert_eq!(
+        draw(&flat, &worn([false; 4])),
+        12 * face,
+        "the flat body's own draw"
+    );
+    assert_eq!(draw(&flat, &worn([true; 4])), 12 * face);
 }
 
 #[test]
@@ -598,7 +958,7 @@ fn living_model_posed_edits_and_resets_parts_refuses_bad_edits_and_skips_when_un
                 .take_while(|part| part.name != name)
                 .map(count)
                 .sum::<usize>();
-            glam::Mat4::from_cols_array(&frame.parts[frame.jobs[0].part as usize + index].matrix)
+            frame.parts[frame.jobs[0].part as usize + index].transform()
         };
         assert!(submitted("head").abs_diff_eq(expected_head, 1e-5));
         assert!(submitted("right_arm").abs_diff_eq(expected_arm, 1e-5));

@@ -6,10 +6,11 @@
 use super::Game;
 use horizon_client::{
     block_entity_anim::{
-        BellEntity, ConduitServer, ConduitTarget, EndGateway, Shulker, ShulkerStatus, Ticker,
-        closer_to_center_than,
+        BellEntity, BlockEntityAnims, ConduitServer, ConduitTarget, EndGateway, Shulker,
+        ShulkerStatus, Ticker, closer_to_center_than,
     },
     block_entity_render::{AnimKind, BlockAnim},
+    chunk::block_entity::SignData,
     collisions::{SceneCollisions, no_collision_empty},
     containers::BlockEntity,
     effects::EffectInstance,
@@ -239,9 +240,11 @@ impl Game<'_> {
             ),
         );
         let mut out = Vec::new();
-        if self
-            .player_view()
-            .is_some_and(|p| p.bounds.intersects(area))
+        if !self.lan_acting_fake
+            && self
+                .player
+                .as_ref()
+                .is_some_and(|p| p.bounds().intersects(area))
         {
             out.push(PLAYER);
         }
@@ -337,15 +340,16 @@ impl Game<'_> {
 
     /// `BellBlockEntity.tick` and `makeRaidersGlow`, using live entity/tag state.
     fn tick_bell(&mut self, pos: [i32; 3], raiders: &std::collections::HashSet<String>) {
-        let player = self.player_view().map(|p| BellEntity {
-            position: [p.position.x, p.position.y, p.position.z],
-            alive: p.alive,
-            raider: false,
-        });
         let mobs = &self.mobs;
         let entity = |h: u64| {
             if h == PLAYER {
-                return player;
+                // A full player_view would scan scoreboard allies for every loaded bell.
+                let p = self.player.as_ref().filter(|_| !self.lan_acting_fake)?;
+                return Some(BellEntity {
+                    position: [p.position.x, p.position.y, p.position.z],
+                    alive: !p.health.dead_or_dying(),
+                    raider: false,
+                });
             }
             let m = mobs.iter().find(|m| u64::from(m.id) == h)?;
             Some(BellEntity {
@@ -490,7 +494,7 @@ impl Game<'_> {
                     let target = self.conduit_target(pos);
                     let world = &self.world;
                     let facts = self.res.facts();
-                    let registry = self.pack.assets.registry;
+                    let registry = &self.pack.assets.registry;
                     let is_water = |p: [i32; 3]| {
                         facts.get(world.block(p[0], p[1], p[2])).fluid
                             == horizon_client::blocks::Fluid::Water
@@ -590,21 +594,26 @@ impl Game<'_> {
             self.be_anims.conduit_servers.remove(&pos);
             return;
         }
+        let viewers = self.alias_viewers();
         if !self.tickets.levels().block_ticking_at(pos[0], pos[2])
-            || !self.border.contains(f64::from(pos[0]), f64::from(pos[2]))
+            || !self.border_holds(&viewers, pos[0], pos[2])
         {
             return;
         }
         let time = self.world.game_time;
+        // The conduit is kept at its stored position and acts at its alias nearest the players.
+        let stored = pos;
+        let (x, y, z) = self.in_view(&viewers, (pos[0], pos[1], pos[2]));
+        let pos = [x, y, z];
         let mut conduit = self
             .be_anims
             .conduit_servers
-            .remove(&pos)
+            .remove(&stored)
             .unwrap_or_default();
         let check = {
             let world = &self.world;
             let facts = self.res.facts();
-            let registry = self.pack.assets.registry;
+            let registry = &self.pack.assets.registry;
             let frames = self
                 .res
                 .items()
@@ -654,10 +663,10 @@ impl Game<'_> {
                 1.0,
             );
         }
-        self.be_anims.conduit_servers.insert(pos, conduit);
+        self.be_anims.conduit_servers.insert(stored, conduit);
     }
     /// `ConduitBlockEntity.applyEffects`: conduit power for every player
-    /// in water or rain within `frames / 7 * 16` blocks.
+    /// in water or rain within `frames / 7 * 16` blocks, each measured to the alias nearest them.
     fn conduit_apply_effects(&mut self, pos: [i32; 3], frames: usize) {
         let range = (frames / 7 * 16) as i64;
         self.for_each_player(|g| {
@@ -670,11 +679,12 @@ impl Game<'_> {
             let at = p.position;
             let in_water = p.fluids.was_touching_water;
             let top = at.y + f64::from(p.dimensions.height);
+            let (x, y, z) = g.in_view(&[[at.x, at.z]], (pos[0], pos[1], pos[2]));
             // BlockPos.closerThan: the squared distance under range squared.
             let d = [at.x, at.y, at.z]
                 .map(|v| v.floor_i64())
                 .iter()
-                .zip(pos)
+                .zip([x, y, z])
                 .map(|(a, b)| (a - i64::from(b)).pow(2))
                 .sum::<i64>();
             if d >= range * range || !(in_water || g.in_rain(at, top)) {
@@ -927,7 +937,17 @@ impl Game<'_> {
     }
     /// Block-entity animation state for a known render `kind`, avoiding `world.block()`,
     /// `BlockFacts` lookup, and unrelated animation map probes per block entity.
+    /// A client mod's ghost block is at rest, whatever the server's under it does.
     pub(super) fn block_anim_for(&self, pos: [i32; 3], kind: AnimKind, partial: f32) -> BlockAnim {
+        if self.world.ghost_at(pos).is_some() {
+            return BlockEntityAnims::default().block_anim_for(
+                pos,
+                kind,
+                self.world.game_time,
+                partial,
+                Default::default(),
+            );
+        }
         let sherds = if kind == AnimKind::DecoratedPot {
             self.pot_sherds(pos)
         } else {
@@ -941,17 +961,40 @@ impl Game<'_> {
         self.be_anims.chests.entry(pos).or_default().tick();
     }
     /// `ChestLidController.getOpenness(partial)` at `pos`.
-    pub(super) fn chest_lid(&self, pos: [i32; 3], partial: f32) -> f32 {
+    pub(in crate::game) fn chest_lid(&self, pos: [i32; 3], partial: f32) -> f32 {
         self.be_anims.lid(pos, partial)
+    }
+    /// The block entity whose data the model drawn at `pos` shows: none for a client mod's ghost
+    /// block, which is drawn blank over the server's.
+    pub(super) fn drawn_block_entity(&self, pos: [i32; 3]) -> Option<&BlockEntity> {
+        let entity = self.world.block_entities.get(&(pos[0], pos[1], pos[2]))?;
+        self.world.ghost_at(pos).is_none().then_some(entity)
+    }
+    /// What the sign drawn at `pos` says.
+    pub(in crate::game) fn drawn_sign(&self, pos: [i32; 3]) -> Option<&SignData> {
+        match self.drawn_block_entity(pos) {
+            Some(BlockEntity::Sign(sign)) => Some(sign),
+            _ => None,
+        }
+    }
+    /// Which profile the player head at `pos` draws, for the kept still heads: one value
+    /// for every head that [`Self::skull_skin_at`] answers alike. None without a profile.
+    pub(in crate::game) fn skull_profile_at(&self, pos: [i32; 3]) -> Option<u64> {
+        let Some(BlockEntity::Skull(skull)) = self.drawn_block_entity(pos) else {
+            return None;
+        };
+        let skin = skull.skin.as_ref()?;
+        Some(std::hash::BuildHasher::hash_one(
+            &horizon_client::fast_hash::FxBuild::default(),
+            skin,
+        ))
     }
     /// `SkullBlockRenderer.getPlayerSkin`: the skin sprite of the profile of
     /// the player head at `pos`. The skin download is started here; while it
     /// is in flight (or when it cannot be got) the profile's default skin
     /// stands in. A head with no profile answers None: `SKIN_BY_TYPE`.
     pub(super) fn skull_skin_at(&self, pos: [i32; 3]) -> Option<String> {
-        let Some(BlockEntity::Skull(skull)) =
-            self.world.block_entities.get(&(pos[0], pos[1], pos[2]))
-        else {
+        let Some(BlockEntity::Skull(skull)) = self.drawn_block_entity(pos) else {
             return None;
         };
         let skin = skull.skin.as_ref()?;
@@ -969,15 +1012,7 @@ impl Game<'_> {
         // `Dynamic` (name- or id-only) profile.
         let download = skin.download.clone().or_else(|| {
             let key = skin.dynamic.as_ref()?;
-            let skins::Resolve::Done(Some(profile)) =
-                self.skin_profiles.borrow_mut().state_for_game(key)
-            else {
-                return None;
-            };
-            let (value, signature) = profile.textures(skins::profile_property_keys())?;
-            let url = skins::unpack(&value, signature, skins::texture_uris()).skin?;
-            let location = skins::skin_location(&skins::texture_hash(&url)?);
-            Some((url, location))
+            self.skin_profiles.borrow_mut().skin_for_game(key)
         });
         if let Some((url, location)) = download {
             let mut downloads = self.skin_downloads.borrow_mut();
@@ -1213,6 +1248,23 @@ mod bell_ownership_tests {
     }
 }
 
+/// Gives a test's `world` an alias that repeats every four chunks along X, keeping its columns:
+/// a map takes its alias while it is empty.
+#[cfg(test)]
+pub(in crate::game) fn repeat_every_4_chunks(world: &mut crate::game::World) {
+    let alias = horizon_core::chunk_alias::LevelAlias::new(Some(std::sync::Arc::new(
+        horizon_core::chunk_alias::RepeatX(4),
+    )));
+    let columns: Vec<_> = world.chunks.iter().map(|(k, c)| (*k, c.clone())).collect();
+    world.chunks.clear();
+    world.set_alias(alias.clone());
+    for (key, column) in columns {
+        if alias.chunk(key.0, key.1) == key {
+            world.chunks.insert(key, column);
+        }
+    }
+}
+
 #[cfg(test)]
 mod conduit_target_tests {
     //! `ConduitBlockEntity.selectNewTarget` picks `Enemy`s only, and its
@@ -1341,6 +1393,22 @@ mod conduit_target_tests {
         );
         let zombie = summon(&mut game, "zombie");
         assert_eq!(game.conduit_new_target(CONDUIT), Some(zombie));
+    }
+
+    /// With a chunk alias the conduit is stored once, and its power reaches a player in the water
+    /// at any alias of the place (128 blocks on: past the 96 the power reaches from the stored one).
+    #[test]
+    #[ignore = "daily"]
+    fn a_conduit_reaches_a_player_at_another_alias() {
+        let mut resources = None;
+        let mut game = game(&mut resources);
+        repeat_every_4_chunks(&mut game.world);
+        let at = Vec3::new(128.0 + 4.5, 100.0, 8.5);
+        let mut player = horizon_client::motion::PlayerMotion::new(game.motion, at).unwrap();
+        player.fluids.was_touching_water = true;
+        game.player = Some(player);
+        game.conduit_apply_effects(CONDUIT, 42);
+        assert!(game.potions.effects.get("conduit_power").is_some());
     }
 
     /// `updateAndAttackTarget` puts the target in the block entity's `Target`
@@ -1552,7 +1620,7 @@ mod content_chest_tests {
                 .chunks
                 .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
             let level = game.level("minecraft:overworld").unwrap();
-            let registry = game.pack.assets.registry;
+            let registry = &game.pack.assets.registry;
             let crate_state = registry.default_state(CRATE).unwrap();
             let copper_state = registry.default_state(COPPER).unwrap();
             for (pos, state) in [([1, 64, 1], crate_state), ([2, 64, 1], copper_state)] {

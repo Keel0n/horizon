@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from tests.environment import patched_environment
 from tools import parity_fuzz as fuzz
 from tools import parity_fuzz_scenarios as families
 
@@ -96,6 +97,49 @@ class SnbtDiffTests(unittest.TestCase):
         self.assertEqual(fuzz.compare(vanilla, vanilla), [])
         self.assertEqual(fuzz.compare(vanilla, horizon), [('OnGround', '1b', '0b')])
 
+    def test_quoted_compound_keys_keep_quote_characters_inside_delimiters(self):
+        # TextComponentTagVisitor prints the opposite quote delimiter for a key
+        # containing a quote. Stripping both quote characters loses the real key.
+        for label, left, right, expected in (
+                ('ordinary key next to apostrophe',
+                 '{owner: 1, "owner\'": 2}', '{owner: 9, "owner\'": 2}',
+                 [('owner', '1', '9')]),
+                ('trailing apostrophe key',
+                 '{owner: 1, "owner\'": 2}', '{owner: 1, "owner\'": 9}',
+                 [("owner'", '2', '9')]),
+                ('lost apostrophe key',
+                 '{owner: 1, "owner\'": 2}', '{owner: 2}',
+                 [('owner', '1', '2'), ("owner'", '2', None)]),
+                ('leading apostrophe key',
+                 '{owner: 2, "\'owner": 1}', '{owner: 2, "\'owner": 9}',
+                 [("'owner", '1', '9')]),
+                ('ordinary key next to double quote',
+                 '{owner: 1, \'owner"\': 2}', '{owner: 9, \'owner"\': 2}',
+                 [('owner', '1', '9')]),
+                ('trailing double quote key',
+                 '{owner: 1, \'owner"\': 2}', '{owner: 1, \'owner"\': 9}',
+                 [('owner"', '2', '9')]),
+                ('leading double quote key',
+                 '{owner: 2, \'"owner\': 1}', '{owner: 2, \'"owner\': 9}',
+                 [('"owner', '1', '9')]),
+                ('nested compound',
+                 '{outer: {owner: 1, "owner\'": 2}}', '{outer: {owner: 9, "owner\'": 2}}',
+                 [('outer.owner', '1', '9')]),
+                ('canonical escaped backslash',
+                 '{owner: 1, "owner\\\\": 3, "owner\'": 2}', '{owner: 1, "owner\\\\": 9, "owner\'": 2}',
+                 [('owner\\\\', '3', '9')]),
+                ('identical quoted keys',
+                 '{owner: 1, "owner\'": 2}', '{owner: 1, "owner\'": 2}',
+                 []),
+                ('ordinary key control',
+                 '{owner: 2}', '{owner: 7}',
+                 [('owner', '2', '7')]),
+        ):
+            with self.subTest(case=label):
+                self.assertEqual(fuzz.compare(
+                    record('Pig has the following entity data: ' + left),
+                    record('Pig has the following entity data: ' + right)), expected)
+
     def test_list_lengths_names_and_missing_data_differ(self):
         self.assertEqual(fuzz.diff({'Items': ['1', '2']}, {'Items': ['1']}), [('Items[#]', 2, 1)])
         self.assertEqual(fuzz.diff({'a': {'b': '1s'}}, {'a': {}}), [('a.b', '1s', None)])
@@ -168,6 +212,29 @@ class FamilyTests(unittest.TestCase):
                 self.assertEqual(scenario, family(random.Random(seed), seed))
                 self.assertTrue(fuzz.runnable(scenario), (name, seed))
                 self.assertTrue(any(op.get('read') for op in fuzz.render(scenario, 1)), (name, seed))
+
+
+class TransitionTests(unittest.TestCase):
+    def test_freezing_samples_both_sides_of_leaving_snow(self):
+        for seed in range(50):
+            ops = fuzz.render(families.freeze(random.Random(seed), seed), 0)
+            snow = next(i for i, op in enumerate(ops) if op.get('cmd', '').endswith(' powder_snow'))
+            air = next(i for i, op in enumerate(ops) if op.get('cmd', '').endswith(' air'))
+            for phase in (ops[snow + 1:air], ops[air + 1:]):
+                tick = next(i for i, op in enumerate(phase) if op['op'] == 'tick')
+                self.assertTrue(any(op.get('cmd', '').endswith(' TicksFrozen') for op in phase[tick + 1:]))
+
+    def test_the_rider_that_leaves_is_read_on_both_sides_of_dismount(self):
+        for seed in range(50):
+            ops = fuzz.render(families.ride(random.Random(seed), seed), 0)
+            commands = [op['cmd'] for op in ops if 'cmd' in op]
+            leave = next(cmd for cmd in commands if cmd.endswith(' dismount'))
+            rider = leave.split()[1]
+            before, after = commands[:commands.index(leave)], commands[commands.index(leave) + 1:]
+            self.assertTrue(any(cmd.startswith(f'/ride {rider} mount ') for cmd in before))
+            for phase in (before, after):
+                for path in ('Pos', 'Motion'):
+                    self.assertIn(f'/data get entity {rider} {path}', phase)
 
 
 class StackTests(unittest.TestCase):
@@ -438,41 +505,32 @@ class StackTests(unittest.TestCase):
                 'print("given", sorted(name for name in os.environ if name.startswith("GITHUB_")))\n'
                 'if seed != "72":\n'
                 '    open(os.path.join(work, "found.json"), "w").write(\'FOUND\')\n').replace('FOUND', FOUND)
-        before = dict(os.environ)
         with stand_in(stub) as (probe, folder):
-            real_staged = probe.staged
             output, out = folder / 'step-output', folder / 'out'
             output.touch()
             # As on a runner: the five files a step speaks to the runner through, and what only describes the run.
-            for name in [name for name in os.environ if name.startswith('GITHUB_')]:
-                del os.environ[name]
-            os.environ.update({name: str(folder / name.lower()) for name in probe.STEP_FILES},
-                              GITHUB_OUTPUT=str(output), GITHUB_ACTIONS='true', GITHUB_REPOSITORY='horizon-rust/horizon')
+            env = {k: v for k, v in os.environ.items() if not k.startswith('GITHUB_')}
+            env.update({name: str(folder / name.lower()) for name in probe.STEP_FILES},
+                       GITHUB_OUTPUT=str(output), GITHUB_ACTIONS='true', GITHUB_REPOSITORY='horizon-rust/horizon')
             self.assertEqual(sorted(probe.STEP_FILES), ['GITHUB_ENV', 'GITHUB_OUTPUT', 'GITHUB_PATH', 'GITHUB_STATE',
                                                         'GITHUB_STEP_SUMMARY'])
             arguments = argparse.Namespace(family='commands', seed=1, count=1, slices=1, seeds=[71, 72], shrink_rounds=0,
                                            ordinary=True, binary=folder / 'game', limit=60, out=out)
-            try:
+            with patched_environment(env, clear=True):
                 # It stops while staging, and a file of an allowed name was in the results folder before it began.
                 (out / 'slice-71').mkdir(parents=True)
                 (out / 'slice-71' / 'found.json').write_text(FOUND, encoding='utf-8')
 
                 def stops(*parts, **more):
                     raise RuntimeError('stopped while staging')
-                probe.staged = stops
-                with self.assertRaises(RuntimeError):
+                with patch.object(probe, 'staged', stops), self.assertRaises(RuntimeError):
                     probe.slices(arguments)
                 self.assertEqual(output.read_text(encoding='utf-8'), '')
                 self.assertEqual(list(out.rglob('*.json')), [])
                 # It stages, one slice lost: it fails, and has said what it staged.
-                probe.staged = real_staged
                 with self.assertRaises(SystemExit) as lost:
                     probe.slices(arguments)
                 self.assertIn('[72]', str(lost.exception.code))
-            finally:
-                probe.staged = real_staged
-                os.environ.clear()
-                os.environ.update(before)
             self.assertEqual(output.read_text(encoding='utf-8'), f'staged={probe.digest(out)}\n')
             self.assertRegex(probe.digest(out), r'^[0-9a-f]{64}$')
             self.assertEqual(sorted(path.relative_to(out).as_posix() for path in out.rglob('*') if path.is_file()),
@@ -548,7 +606,6 @@ class StackTests(unittest.TestCase):
 
     def test_a_slices_found_file_is_kept_only_whole_and_a_merge_counts_no_other(self):
         import argparse
-        import os
         # A stand-in fuzzer whose found.json is not JSON (seed 61), a list (62), a link to a file elsewhere (63), whole
         # (64), or an object that lacks what a merge counts (65, 66); each leaves a report.json that is an object.
         stub = ('import json, os, sys\n'
@@ -572,14 +629,11 @@ class StackTests(unittest.TestCase):
             (folder / 'shapes.json').write_text(json.dumps({
                 '61': '{not json', '62': '[1]', '64': json.dumps(whole), '65': '{"scenarios": 1}',
                 '66': json.dumps(partly)}), encoding='utf-8')
-            os.environ.update(ELSEWHERE=str(elsewhere), SHAPES=str(folder / 'shapes.json'))
-            try:
+            with patched_environment(ELSEWHERE=str(elsewhere), SHAPES=str(folder / 'shapes.json')):
                 with self.assertRaises(SystemExit) as lost:
                     probe.slices(argparse.Namespace(family='commands', seed=1, count=1, slices=1, shrink_rounds=0,
                                                     seeds=[61, 62, 63, 64, 65, 66], ordinary=True,
                                                     binary=folder / 'game', limit=60, out=folder / 'out'))
-            finally:
-                del os.environ['ELSEWHERE'], os.environ['SHAPES']
             self.assertIn('[61, 62, 63, 65, 66]', str(lost.exception.code))
             out = folder / 'out'
             self.assertEqual(sorted(path.relative_to(out).as_posix() for path in out.rglob('found.json')),
@@ -801,6 +855,58 @@ class ShulkerHitTests(unittest.TestCase):
         ticks = [i for i, op in enumerate(ops) if op['op'] == 'tick']
         self.assertLess(ops.index(player_modes[0]), min(ticks))
         self.assertGreater(ops.index(player_modes[1]), max(ticks))
+
+
+class PlayerTests(unittest.TestCase):
+    scenario = {'family': 'player', 'seed': 1, 'player_at': [7.5, 0, 4.5], 'look': [0, 30], 'steps': [
+        {'k': 'use', 'at': [7, 0, 7], 'face': 1, 'cursor': [0.5, 1.0, 0.5]},
+        {'k': 'states', 'from': [6, 0, 6], 'to': [8, 1, 8], 'subject': 'use pot'},
+        {'k': 'read_player', 'path': 'Inventory', 'subject': 'use pot>player'}]}
+
+    def test_the_player_looks_at_the_block_and_leaves_nothing_for_the_next_scenario(self):
+        ops = fuzz.render(self.scenario, 0)
+        teleport = next(op['cmd'] for op in ops if op.get('cmd', '').startswith('/tp'))
+        use = next(i for i, op in enumerate(ops) if op['op'] == 'use_block')
+        x, y, z = ops[use]['pos']
+        self.assertEqual(teleport, f'/tp @a {x + 0.5} {y} {z - 2.5} 0 30')
+        after = [op.get('cmd', op['op']) for op in ops[use:]]
+        self.assertLess(after.index('close_menu'), after.index('/clear @s'))
+        self.assertIn('/ride @s dismount', after)
+        # `/item replace` stops after its one stack of air; `fill` empties every slot.
+        self.assertIn('/item fill entity @s enderchest.* with minecraft:air', after)
+
+    def test_every_player_action_is_in_the_family(self):
+        kinds = {step['k'] for seed in range(100) for step in families.FAMILIES['player'](random.Random(seed), seed)['steps']}
+        self.assertLessEqual({'use', 'break', 'interact', 'click', 'close'}, kinds)
+
+    def test_a_changed_block_state_is_a_divergence_at_its_place(self):
+        states = [{'cmd': '#block_states', 'messages': [], 'results': [], 'state': {'1 0 1': state}}
+                  for state in ('minecraft:comparator[powered=true]', 'minecraft:comparator[powered=false]')]
+        self.assertEqual(fuzz.compare(states[0], states[0]), [])
+        (path, vanilla, horizon), = fuzz.compare(*states)
+        self.assertIn('1 0 1', path)
+        self.assertNotEqual(vanilla, horizon)
+
+    def test_a_scenario_that_reads_only_block_states_still_shrinks(self):
+        only = {**self.scenario, 'steps': [{'k': 'tick', 'n': 3}, *self.scenario['steps'][:2]]}
+        self.assertTrue(fuzz.runnable(fuzz.reduce(only, {('drop', 0)})))
+        self.assertFalse(fuzz.runnable(fuzz.reduce(only, {('drop', 2)})))
+
+    def test_an_ender_chest_and_what_dropped_are_read_after_the_ticks_too(self):
+        for seed in range(400):
+            steps = families.FAMILIES['player'](random.Random(seed), seed)['steps']
+            tick = max(i for i, step in enumerate(steps) if step['k'] == 'tick')
+            after = steps[tick + 1:]
+            self.assertTrue(any(step['k'] == 'read_near' for step in after), seed)
+            if any(step.get('subject') == 'menu ender_chest' for step in steps):
+                self.assertTrue(any(step.get('path') == 'EnderItems' for step in after), seed)
+
+    def test_shrinking_keeps_where_the_player_looks(self):
+        reduced = fuzz.reduce(self.scenario, {('drop', 2)})
+        self.assertEqual((reduced['look'], len(reduced['steps'])), ([0, 30], 2))
+        self.assertEqual(fuzz.strip_scenario({**self.scenario, 'commands': []}), self.scenario)
+        with self.assertRaises(ValueError):
+            fuzz.validate_scenario({**self.scenario, 'look': [0]})
 
 
 class ReloadWitnessTests(unittest.TestCase):

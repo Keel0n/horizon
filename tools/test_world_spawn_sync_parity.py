@@ -40,13 +40,19 @@ def main():
     source = lab.ROOT / 'mods/horizon/src/test/java/dev/horizonlab/parity/VanillaWorldSpawnPacketOracle.java'
     sources = [Path(__file__), source, lab.ROOT / 'Cargo.lock',
                lab.ROOT / 'crates/horizon-client/src/game/administration/commands/mod.rs',
+               lab.ROOT / 'crates/horizon-client/src/game/administration/commands/player_state.rs',
                lab.ROOT / 'crates/horizon-client/src/game/network/lan_actions/mod.rs',
                lab.ROOT / 'crates/horizon-client/src/game/network/lan_actions/packets.rs',
                lab.ROOT / 'crates/horizon-client/src/game/network/lan_actions/respawn.rs',
                lab.ROOT / 'crates/horizon-client/src/game/network/lan_actions/shared.rs',
                lab.ROOT / 'crates/horizon-client/src/lan/hub.rs',
                lab.ROOT / 'crates/horizon-client/src/game/network/lan/mod.rs',
-               lab.ROOT / 'crates/horizon-client/src/game/world/server_travel.rs']
+               lab.ROOT / 'crates/horizon-client/src/game/network/lan/lifecycle.rs',
+               lab.ROOT / 'crates/horizon-client/src/game/network/lan/sync_tests.rs',
+               lab.ROOT / 'crates/horizon-client/src/game/world/server_travel.rs',
+               lab.ROOT / 'crates/horizon-client/src/game/world/server_travel/arrival.rs',
+               lab.ROOT / 'crates/horizon-client/src/game/world/server_travel/portals.rs',
+               lab.ROOT / 'crates/horizon-client/src/game/world/server_travel/trips.rs']
     hashes = base.source_hashes(sources)
     lab.write_json(build / 'input.json', dict(sources_sha256=hashes))
 

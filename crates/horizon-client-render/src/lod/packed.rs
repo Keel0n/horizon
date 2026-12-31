@@ -16,7 +16,7 @@
 //! - word 3: the rectangle's low edge along the face's first axis, as an `i32`;
 //! - word 4: its low edge along the second, as an `i32`;
 //! - word 5: the plane's axis, whether the corners are reversed, the
-//!   rectangle's width and height, and `FULL` clear.
+//!   rectangle's width and height, a reflected texture (bit 25) and `FULL` clear.
 //!
 //! Nothing here reasons about which record is right for a quad: `pack` builds
 //! one, rebuilds the four vertices from it with the same code the shader
@@ -25,7 +25,26 @@
 //! UVs were scaled down to fit (`lod::mesh::MAX_PIECES`) -- is kept as its four
 //! vertices, exactly as `mesher::packed` keeps one.
 
+use std::cell::RefCell;
+
 use crate::mesher::{TerrainVertex, packed};
+
+// Each worker keeps only temporary records. The packed slots travel with the mesh.
+struct Scratch {
+    records: Vec<Option<[u32; 6]>>,
+    picks: Vec<Option<[u32; 3]>>,
+    indirect: Vec<[u32; 6]>,
+}
+
+thread_local! {
+    static SCRATCH: RefCell<Scratch> = const {
+        RefCell::new(Scratch {
+            records: Vec::new(),
+            picks: Vec::new(),
+            indirect: Vec::new(),
+        })
+    };
+}
 
 /// Word 5's bit of a quad kept as four vertices; word 0 is then the slots from
 /// the record to its first vertex. The same bit `mesher::packed` uses, so the
@@ -79,7 +98,7 @@ const MAX_EXTENT: i64 = (1 << 11) - 1;
 
 /// Which axis a face's plane lies on, and what `lod::mesh::emit_quad` makes of
 /// the other two. The names are that function's: `u` is the rectangle's first
-/// axis and `v` its second, and the UV of a corner is `[u, -v]` of it.
+/// axis and `v` its second. Without reflection the UV is `[u, -v]`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Axis {
     /// Up and Down: the plane is y, u is x and v is z.
@@ -114,6 +133,8 @@ struct Face {
     /// Whether the corners go round the other way, as they do for Down, South
     /// and East (that function's `points.reverse()`).
     reversed: bool,
+    /// Reflect V on horizontal faces, U on vertical faces. Winding is unchanged.
+    mirror: bool,
     plane: i32,
     u0: i32,
     v0: i32,
@@ -142,6 +163,9 @@ impl Face {
             points.reverse();
         }
         let uvs = points.map(|pos| match self.axis {
+            Axis::Y if self.mirror => [pos[0], pos[2]],
+            Axis::Z if self.mirror => [-pos[0], -pos[1]],
+            Axis::X if self.mirror => [-pos[2], -pos[1]],
             Axis::Y => [pos[0], -pos[2]],
             Axis::Z => [pos[0], -pos[1]],
             Axis::X => [pos[2], -pos[1]],
@@ -169,7 +193,11 @@ impl Face {
             self.plane as u32,
             self.u0 as u32,
             self.v0 as u32,
-            self.axis.bits() | u32::from(self.reversed) << 2 | self.du << 3 | self.dv << 14,
+            self.axis.bits()
+                | u32::from(self.reversed) << 2
+                | self.du << 3
+                | self.dv << 14
+                | u32::from(self.mirror) << 25,
         ]
     }
 
@@ -183,6 +211,7 @@ impl Face {
         Some(Self {
             axis: Axis::from_bits(w[5] & 3)?,
             reversed: (w[5] >> 2) & 1 != 0,
+            mirror: w[5] & (1 << 25) != 0,
             plane: w[2] as i32,
             u0: w[3] as i32,
             v0: w[4] as i32,
@@ -242,9 +271,16 @@ pub fn pack(quad: &[TerrainVertex; 4]) -> Option<[u32; 6]> {
             continue;
         }
         for reversed in [false, true] {
+            // Reversing the corners swaps the top and bottom edges.
+            // The X plane walks the first edge in the opposite direction.
+            let mirror = match axis {
+                Axis::Y => (quad[0].uv[1] > quad[2].uv[1]) != reversed,
+                _ => (quad[0].uv[0] > quad[1].uv[0]) != (axis == Axis::X),
+            };
             let face = Face {
                 axis,
                 reversed,
+                mirror,
                 plane,
                 u0,
                 v0,
@@ -283,7 +319,7 @@ pub fn lay_out(mesh: &mut crate::mesher::SectionMesh) {
         return;
     }
     let quads = mesh.solid.len() / 4;
-    mesh.packed = layout(&mesh.solid);
+    layout_into(&mesh.solid, &mut mesh.packed);
     mesh.packed_far = !mesh.packed.is_empty();
     mesh.narrow = mesh.packed_far && far_narrowing() && narrow(&mut mesh.packed, quads);
 }
@@ -294,7 +330,7 @@ pub fn lay_out(mesh: &mut crate::mesher::SectionMesh) {
 ///
 /// - `w0`: `color` (exact RGBA8)
 /// - `w1`: `layer` (bits 0..16) | `light8` (bits 16..24, requires `light & 0x0f0f == 0`)
-///   | `shift` (bits 24..29, `0..=22`) | `tag` (bits 29..32, `(axis << 1) | reversed`,
+///   | `shift` (bits 24..28) | `mirror` (bit 28) | `tag` (bits 29..32, `(axis << 1) | reversed`,
 ///   with `7` reserved for `INDIRECT`)
 /// - `w2`:
 ///   - `Axis::Y`: `(u0 >> shift)` (0..4) | `(v0 >> shift)` (4..8)
@@ -331,7 +367,7 @@ fn pack_narrow_record(w: [u32; 6]) -> Option<[u32; 3]> {
             return None;
         }
         let (u0, v0) = (u0 as u32, v0 as u32);
-        let shift = (u0 | v0 | du | dv).trailing_zeros().min(22);
+        let shift = (u0 | v0 | du | dv).trailing_zeros();
         let (uc, vc) = (u0 >> shift, v0 >> shift);
         let (duc, dvc) = (du >> shift, dv >> shift);
         if uc >= 16 || vc >= 16 || duc == 0 || duc > 16 || dvc == 0 || dvc > 16 {
@@ -348,7 +384,7 @@ fn pack_narrow_record(w: [u32; 6]) -> Option<[u32; 3]> {
             return None;
         }
         let (plane, u0) = (plane as u32, u0 as u32);
-        let shift = (plane | u0 | du).trailing_zeros().min(22);
+        let shift = (plane | u0 | du).trailing_zeros();
         let (pc, uc, duc) = (plane >> shift, u0 >> shift, du >> shift);
         if pc > 16 || uc >= 16 || duc == 0 || duc > 16 {
             return None;
@@ -360,7 +396,10 @@ fn pack_narrow_record(w: [u32; 6]) -> Option<[u32; 3]> {
             | ((dv - 1) << 23);
         (shift, w2)
     };
-    let w1 = layer | (light8 << 16) | (shift << 24) | (tag << 29);
+    // Both shifts include the nonzero 11-bit width, so four bits suffice.
+    // Use the remaining bit for the reflection even on 12-byte records.
+    let mirror = (w[5] & (1 << 25)) << 3;
+    let w1 = layer | (light8 << 16) | (shift << 24) | mirror | (tag << 29);
     Some([w[0], w1, w2])
 }
 
@@ -372,8 +411,16 @@ pub fn narrow(layout: &mut Vec<[u32; 6]>, quads: usize) -> bool {
     if quads == 0 || layout.len() < quads {
         return false;
     }
-    let mut picks: Vec<Option<[u32; 3]>> = Vec::with_capacity(quads);
-    let mut indirect: Vec<[u32; 6]> = Vec::new();
+    SCRATCH.with_borrow_mut(|scratch| narrow_with(layout, quads, scratch))
+}
+
+fn narrow_with(layout: &mut Vec<[u32; 6]>, quads: usize, scratch: &mut Scratch) -> bool {
+    let Scratch {
+        picks, indirect, ..
+    } = scratch;
+    picks.clear();
+    picks.reserve(quads);
+    indirect.clear();
     for &w in &layout[..quads] {
         let p = pack_narrow_record(w);
         if p.is_none() {
@@ -422,7 +469,7 @@ pub fn narrow(layout: &mut Vec<[u32; 6]>, quads: usize) -> bool {
         words[3 * i..3 * i + 3].copy_from_slice(&rec);
     }
     words[3 * quads..6 * wide].fill(0);
-    layout[wide..wide + indirect.len()].copy_from_slice(&indirect);
+    layout[wide..wide + indirect.len()].copy_from_slice(indirect);
     layout[wide + indirect.len()..moved].fill([0; 6]);
     layout.copy_within(tail.., moved);
     layout.truncate(len);
@@ -443,7 +490,8 @@ pub fn wide_record(layout: &[[u32; 6]], q: usize) -> ([u32; 6], usize) {
     }
     let axis = tag >> 1;
     let rev = tag & 1;
-    let shift = (w1 >> 24) & 0x1f;
+    let shift = (w1 >> 24) & 0xf;
+    let mirror = (w1 >> 3) & (1 << 25);
     let light = ((w1 >> 12) & 0x00f0) | ((w1 >> 8) & 0xf000);
     let lo_y = (w1 & 0xffff) | (light << 16);
     let (plane, u0, v0, du, dv) = if axis == 0 {
@@ -461,7 +509,7 @@ pub fn wide_record(layout: &[[u32; 6]], q: usize) -> ([u32; 6], usize) {
         let dv = ((w2 >> 23) & 0x1ff) + 1;
         (plane, u0, v0, du, dv)
     };
-    let hi_z = axis | (rev << 2) | (du << 3) | (dv << 14);
+    let hi_z = axis | (rev << 2) | (du << 3) | (dv << 14) | mirror;
     ([w0, lo_y, plane, u0, v0, hi_z], slot)
 }
 
@@ -469,9 +517,18 @@ pub fn wide_record(layout: &[[u32; 6]], q: usize) -> ([u32; 6], usize) {
 /// then the vertices of the quads no record fits. Empty where that would not
 /// be smaller than the vertices.
 pub fn layout(solid: &[TerrainVertex]) -> Vec<[u32; 6]> {
+    let mut out = Vec::new();
+    layout_into(solid, &mut out);
+    out
+}
+
+fn layout_into(solid: &[TerrainVertex], out: &mut Vec<[u32; 6]>) {
     let quads = solid.as_chunks::<4>().0;
-    let records: Vec<Option<[u32; 6]>> = quads.iter().map(pack).collect();
-    packed::place(&records, quads)
+    SCRATCH.with_borrow_mut(|scratch| {
+        scratch.records.clear();
+        scratch.records.extend(quads.iter().map(pack));
+        packed::place_into(&scratch.records, quads, out);
+    });
 }
 
 #[cfg(test)]
@@ -488,6 +545,7 @@ mod tests {
         Face {
             axis: Axis::Y,
             reversed: false,
+            mirror: false,
             plane: 71,
             u0: -48,
             v0: 112,
@@ -668,6 +726,7 @@ mod tests {
                     let f = Face {
                         axis,
                         reversed,
+                        mirror: false,
                         plane,
                         u0,
                         v0,
@@ -678,6 +737,7 @@ mod tests {
                         color: 0xFE_11_22_33u32.wrapping_add(level * 0x01_05_03_01),
                     };
                     solid.extend(f.vertices());
+                    solid.extend(Face { mirror: true, ..f }.vertices());
                 }
             }
         }
@@ -705,6 +765,7 @@ mod tests {
             Face {
                 axis: Axis::Y,
                 reversed: false,
+                mirror: false,
                 plane: i32::from(i16::MIN),
                 u0: 15 << 4,
                 v0: 15 << 4,
@@ -717,6 +778,7 @@ mod tests {
             Face {
                 axis: Axis::Y,
                 reversed: true,
+                mirror: false,
                 plane: i32::from(i16::MAX),
                 u0: 0,
                 v0: 0,
@@ -730,6 +792,7 @@ mod tests {
             Face {
                 axis: Axis::Z,
                 reversed: false,
+                mirror: false,
                 plane: 16 << 4,
                 u0: 15 << 4,
                 v0: -XZ_V0_BIAS,
@@ -742,6 +805,7 @@ mod tests {
             Face {
                 axis: Axis::X,
                 reversed: true,
+                mirror: false,
                 plane: 0,
                 u0: 0,
                 v0: 1023 - XZ_V0_BIAS,
@@ -755,6 +819,7 @@ mod tests {
             Face {
                 axis: Axis::Y,
                 reversed: false,
+                mirror: false,
                 plane: 64,
                 u0: 16,
                 v0: 32,
@@ -938,6 +1003,10 @@ mod tests {
             let f = Face {
                 axis,
                 reversed,
+                mirror: matches!(
+                    (axis, reversed),
+                    (Axis::Y | Axis::Z, false) | (Axis::X, true)
+                ),
                 plane,
                 u0,
                 v0,
@@ -953,7 +1022,8 @@ mod tests {
             assert_ne!(tag, 7);
             let dec_axis = tag >> 1;
             let dec_rev = tag & 1;
-            let shift = (w[1] >> 24) & 0x1f;
+            let shift = (w[1] >> 24) & 0xf;
+            let mirror = (w[1] >> 3) & 0x0200_0000;
             let light = ((w[1] >> 12) & 0x00f0) | ((w[1] >> 8) & 0xf000);
             let lo_y = (w[1] & 0xffff) | (light << 16);
             let (dec_plane, dec_u0, dec_v0, dec_du, dec_dv) = if dec_axis == 0 {
@@ -974,7 +1044,7 @@ mod tests {
                     ((w[2] >> 23) & 0x1ff) + 1,
                 )
             };
-            let hi_z = dec_axis | (dec_rev << 2) | (dec_du << 3) | (dec_dv << 14);
+            let hi_z = dec_axis | (dec_rev << 2) | (dec_du << 3) | (dec_dv << 14) | mirror;
             assert_eq!(
                 [w[0], lo_y, dec_plane, dec_u0, dec_v0, hi_z],
                 f.words(),

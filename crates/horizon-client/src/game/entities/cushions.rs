@@ -244,7 +244,8 @@ impl Game<'_> {
     }
 
     /// `CushionItem.useOn`: spawn the cushion where `cushion_spawn` allows,
-    /// unless another cushion is in the way.
+    /// unless another cushion is in the way. Either refusal is its FAIL, which
+    /// ends the click, so the off hand gets no turn.
     pub(super) fn place_cushion(&mut self, hit: &Hit, stack: &ItemStack) -> bool {
         let Some(info) = self.items().get(&stack.item).cloned() else {
             return false;
@@ -261,7 +262,8 @@ impl Game<'_> {
             });
         let color = dye_index(color_override.as_deref().unwrap_or(default_color));
         let Some((position, bounds)) = self.cushion_spawn(hit) else {
-            return false;
+            self.use_failed = true;
+            return true;
         };
         // `getEntitiesOfClass(Cushion.class, spawnAABB).isEmpty()`.
         if self
@@ -269,7 +271,8 @@ impl Game<'_> {
             .iter()
             .any(|c| overlaps(aabb(c.bounds()), bounds))
         {
-            return false;
+            self.use_failed = true;
+            return true;
         }
         self.next_entity += 1;
         let id = self.next_entity;
@@ -501,7 +504,7 @@ impl Game<'_> {
             return;
         }
         let stack = c.item_stack_with_data();
-        self.spawn_item(stack, [p.x, p.y, p.z], [0.0; 3], 10);
+        self.spawn_item_own(stack, [p.x, p.y, p.z], 10);
     }
 
     /// `Player.hasInfiniteMaterials` of a hurt's cause: the mode of the body in

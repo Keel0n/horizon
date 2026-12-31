@@ -6,7 +6,7 @@
     python3 tools/release_train.py notes --kind game --tag v2026.10.15 --out dist/notes
     python3 tools/release_train.py gate --kind game --smoke dist/smoke-test.json [--blockers]   # before publishing
 
-The game ships only the Nightly since 2026-10-28 (Ludovic): when `decide --kind game` says so, release.yml starts
+The game ships only the Nightly since 2026-10-28: when `decide --kind game` says so, release.yml starts
 `nightly build` on the commit it decided (tools/ci/nightly.py), and "the last release" is the published Nightly.
 A kind releases when a pull request merged into main since its last published release changed one of its
 player-facing paths (GAME_PATHS, LAUNCHER_RELEASE_PATHS), once BATCH of them are waiting and the newest merged at least
@@ -34,6 +34,7 @@ Prints the decision as JSON and writes it to $GITHUB_OUTPUT when set. Needs git 
 import argparse
 import datetime as dt
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -42,8 +43,6 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 REPO = os.environ.get("GITHUB_REPOSITORY", "horizon-rust/horizon")
-# The maintainer, left out of the notes' thanks (the repository's owner is the horizon-rust organization).
-MAINTAINER = "ludovic111"
 # Releases ship in batches, so players get a few releases a day rather than one per merge: BATCH player-facing pull
 # requests, settled for DEBOUNCE, or whatever is waiting once the oldest has waited MAX_WAIT.
 BATCH = 5
@@ -94,6 +93,7 @@ LAUNCHER_PATHS = [
     "crates/horizon-mod-source/",
     "crates/horizon-mod-surface/",
     "crates/horizon-mod-vocab/",
+    "crates/horizon-modrinth/",
     "crates/horizon-perf-format/",
     "crates/horizon-platform/",
     "crates/horizon-port-pack/",
@@ -300,13 +300,17 @@ def changed_paths(commit):
     return [os.fsdecode(path) for path in raw.split(b"\0") if path]
 
 
-def merged_pull_request_metadata():
-    """Repository-owned merge identities and note fields, without one network call per PR."""
+def merged_pull_request_metadata(wanted):
+    """Repository-owned merge identities and note fields of at least the `wanted` (number, merge commit) pairs this
+    repository has, without one network call per PR. Newest pull requests first, and no further than the last wanted
+    one: a release's are recent, and reading all 14,852 took 113 s of every decision (2026-12-24). A pair another
+    repository's history brought is found nowhere, so it reads them all. By creation: a pull request updated between
+    two pages can't move past the reader."""
     owner, name = REPO.split("/")
     query = """
     query($owner: String!, $name: String!, $endCursor: String) {
       repository(owner: $owner, name: $name) {
-        pullRequests(first: 100, states: MERGED, after: $endCursor) {
+        pullRequests(first: 100, states: MERGED, after: $endCursor, orderBy: {field: CREATED_AT, direction: DESC}) {
           nodes {
             number title url mergedAt mergeCommit { oid } author { login }
             labels(first: 100) { nodes { name } }
@@ -317,11 +321,12 @@ def merged_pull_request_metadata():
       }
     }
     """
-    pages = gh_json("api", "graphql", "--paginate", "--slurp",
-                    "-F", f"owner={owner}", "-F", f"name={name}", "-f", f"query={query}")
-    owned = {}
-    for page in pages:
-        for data in page["data"]["repository"]["pullRequests"]["nodes"]:
+    owned, cursor = {}, None
+    while True:
+        after = ("-f", f"endCursor={cursor}") if cursor else ()
+        page = gh_json("api", "graphql", "-F", f"owner={owner}", "-F", f"name={name}", *after, "-f", f"query={query}")
+        found = page["data"]["repository"]["pullRequests"]
+        for data in found["nodes"]:
             # A historical merge commit can have been removed by a force-push. It cannot
             # match a reachable candidate; GraphQL explicitly permits a null commit.
             if data["mergeCommit"] is None:
@@ -335,6 +340,9 @@ def merged_pull_request_metadata():
                 "author": (data["author"] or {}).get("login", ""),
                 "merged_at": dt.datetime.fromisoformat(data["mergedAt"].replace("Z", "+00:00")),
             }
+        if owned.keys() >= wanted or not found["pageInfo"]["hasNextPage"]:
+            break
+        cursor = found["pageInfo"]["endCursor"]
     return owned
 
 
@@ -351,14 +359,66 @@ def open_blockers():
     return sorted(issue["number"] for page in issues for issue in page if "pull_request" not in issue)
 
 
+def smoke_report(text):
+    """A smoke report parsed as strict JSON: no duplicate keys (at any depth), and no NaN/Infinity or numbers
+    that overflow a float, which Python's json otherwise accepts and the game (serde_json) never writes.
+    Raises ValueError on anything else malformed."""
+    def no_duplicates(pairs):
+        report = {}
+        for key, value in pairs:
+            if key in report:
+                raise ValueError(f"duplicate key {key!r}")
+            report[key] = value
+        return report
+
+    def finite_float(value):
+        number = float(value)
+        if not math.isfinite(number):
+            raise ValueError(f"number out of range: {value}")
+        return number
+
+    def no_constant(name):
+        raise ValueError(f"not a JSON number: {name}")
+
+    try:
+        report = json.loads(text, object_pairs_hook=no_duplicates, parse_float=finite_float,
+                            parse_constant=no_constant)
+    except RecursionError:
+        raise ValueError("nested too deeply") from None
+    if not isinstance(report, dict):
+        raise ValueError("not a JSON object")
+    return report
+
+
+def _finite(number):
+    try:
+        return math.isfinite(number)
+    except OverflowError:  # an int too large for a float is not a coordinate the game writes
+        return False
+
+
 def smoke_problem(report):
-    """Why a release smoke test's report (the game's --smoke-report) fails, or None when the game drew a world."""
+    """Why a release smoke test's report (the game's --smoke-report) fails, or None when the game drew a world.
+
+    The game writes frames/chunks/meshed_sections as unsigned counters, player as [x, y, z] or null, and error
+    as a string or null (write_report in resource_loader.rs); anything of another shape did not come from a
+    smoke run that drew a world, however truthy it is. An absent error is taken as none, as before."""
     if report is None:
         return "no smoke-test.json: the release smoke test did not run"
-    if report.get("error") is not None:
-        return f"the smoke run failed: {report['error']}"
-    if report.get("frames", 0) < 1500 or not report.get("chunks") or not report.get("meshed_sections") \
-            or not report.get("player"):
+    if not isinstance(report, dict):
+        return "the smoke run did not draw a world"
+    error = report.get("error")
+    if error is not None:
+        return f"the smoke run failed: {error}" if isinstance(error, str) and error \
+            else "the smoke run did not draw a world"
+    # type(...) is int, not isinstance: True is an int, and "81" and 1500.0 are not counts the game writes.
+    # The cap is the counters' own width (u64, and chunks a usize), so a count past it is not one either.
+    counts = [report.get(name) for name in ("frames", "chunks", "meshed_sections")]
+    if any(type(count) is not int or not 0 < count <= 2**64 - 1 for count in counts) or counts[0] < 1500:
+        return "the smoke run did not draw a world"
+    player = report.get("player")
+    if not isinstance(player, list) or len(player) != 3 or any(
+            type(axis) not in (int, float) or not _finite(axis) for axis in player):
         return "the smoke run did not draw a world"
     return None
 
@@ -520,7 +580,7 @@ def notes(kind, version, prs, issues, previous=None):
         parts.append("### Fixed\n" + "\n".join(map(bullet, fixed)))
     if issues and kind == "game":
         parts.append("### Known issues\n" + "\n".join(issues))
-    contributors = sorted({pr["author"] for pr in shown if pr["author"] and pr["author"] != MAINTAINER})
+    contributors = sorted({pr["author"] for pr in shown if pr["author"]})
     if contributors:
         parts.append("### Contributors\nThanks to " + ", ".join(f"@{name}" for name in contributors) + ".")
     if kind == "launcher":
@@ -605,8 +665,8 @@ def merged_between(kind, base, head):
     if not candidates:
         return []
     # Merge subjects survive imports and PR numbers are repository-local. Fetch this
-    # repository's merge identities AND note fields in one fully paginated query.
-    owned = merged_pull_request_metadata()
+    # repository's merge identities AND note fields in one paginated query.
+    owned = merged_pull_request_metadata(set(candidates))
     prs = []
     for number, commit in candidates:
         if (number, commit) not in owned:
@@ -634,14 +694,14 @@ def parity_gate():
     return gate
 
 
-def green_main_head(parity=False):
+def green_main_head(parity=False, going=False):
     """The newest commit on main whose checks passed: what an automatic release builds. With parity (game
     releases), the newest commit the vanilla harnesses passed on (tools/parity_gate.py) whose checks passed too. They
     don't run on every commit: one they skipped is covered by the next run. A later run that failed holds only the
     merges after that commit, which the green one doesn't contain (2026-11-02: no Nightly for 30 h while main had a
-    green commit)."""
+    green commit). With going, a commit whose harnesses still run counts too (nightly-build.yml's `parity` waits)."""
     if parity:
-        return parity_gate().newest_green(also=lambda sha: passed_on("checks", sha))
+        return parity_gate().newest_green(also=lambda sha: passed_on("checks", sha), going=going)
     # 50, not 10: a busy hour of merges cancels many runs, which pushes the last finished one out of a short window.
     runs = gh_json("run", "list", "--repo", REPO, "--workflow", "checks", "--branch", "main", "--event", "push",
                    "--limit", "50", "--json", "headSha,status,conclusion")
@@ -673,8 +733,14 @@ def main():
     now = dt.datetime.fromisoformat(args.now) if args.now else dt.datetime.now(dt.timezone.utc)
 
     if args.command == "gate":
-        report = json.loads(args.smoke.read_text()) if args.smoke and args.smoke.exists() else None
-        problem = gate(report, open_blockers() if args.blockers else [])
+        blockers = open_blockers() if args.blockers else []
+        try:
+            report = smoke_report(args.smoke.read_text()) if args.smoke and args.smoke.exists() else None
+            problem = gate(report, blockers)
+        except (OSError, ValueError) as error:
+            report = None
+            problem = "; ".join([f"smoke-test.json is not a valid smoke report: {error}"]
+                                 + [f"release-blocker #{number} is open" for number in blockers])
         line = f"Not publishing: {problem}" if problem else "Ready to publish: the smoke test passed" + (
             " and no release-blocker is open" if args.blockers else "")
         print(json.dumps(report) if report else "", line, sep="\n")

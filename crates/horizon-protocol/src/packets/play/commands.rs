@@ -2,7 +2,7 @@
 //! argument types and their parser properties.
 use crate::{
     Result,
-    buf::{Codec, Reader, Writer},
+    buf::{Codec, Nbt, Opt, Reader, Writer},
 };
 use horizon_core::nbt::Tag;
 
@@ -282,7 +282,7 @@ impl ArgumentProperties {
             },
             "minecraft:pattern" => Self::Pattern {
                 pattern: r.string(32767)?,
-                error_message: if r.bool()? { Some(r.nbt()?) } else { None },
+                error_message: Opt::<Nbt>::read(r)?,
             },
             name if Self::uses_context(name) => Self::Context(r.varint()?),
             _ => Self::None,
@@ -505,7 +505,8 @@ impl Commands {
 }
 
 // Generated retained-allocation traversals; regenerate with protocol-retained-gen.
-impl crate::retained::OwnedHeap for CommandNode {
+use crate::retained::OwnedHeap;
+impl OwnedHeap for CommandNode {
     fn owned_heap_bytes(&self) -> usize {
         let Self {
             kind,
@@ -517,79 +518,66 @@ impl crate::retained::OwnedHeap for CommandNode {
             parser,
             suggestions,
         } = self;
-        0usize
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(kind))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(executable))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(restricted))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(children))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(redirect))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(name))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(parser))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(suggestions))
+        OwnedHeap::owned_heap_bytes(kind)
+            .saturating_add(OwnedHeap::owned_heap_bytes(executable))
+            .saturating_add(OwnedHeap::owned_heap_bytes(restricted))
+            .saturating_add(OwnedHeap::owned_heap_bytes(children))
+            .saturating_add(OwnedHeap::owned_heap_bytes(redirect))
+            .saturating_add(OwnedHeap::owned_heap_bytes(name))
+            .saturating_add(OwnedHeap::owned_heap_bytes(parser))
+            .saturating_add(OwnedHeap::owned_heap_bytes(suggestions))
     }
 }
-impl crate::retained::OwnedHeap for NodeSuggestions {
+impl OwnedHeap for NodeSuggestions {
     fn owned_heap_bytes(&self) -> usize {
         match self {
-            Self::Provider(field_0) => {
-                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
-            }
-            Self::Literal(field_0) => {
-                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
-            }
+            Self::Provider(field_0) => OwnedHeap::owned_heap_bytes(field_0),
+            Self::Literal(field_0) => OwnedHeap::owned_heap_bytes(field_0),
         }
     }
 }
-impl crate::retained::OwnedHeap for ArgumentProperties {
+impl OwnedHeap for ArgumentProperties {
     fn owned_heap_bytes(&self) -> usize {
         match self {
             Self::None => 0usize,
-            Self::Integer { min, max } => 0usize
-                .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(min))
-                .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(max)),
-            Self::Long { min, max } => 0usize
-                .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(min))
-                .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(max)),
-            Self::Float { min, max } => 0usize
-                .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(min))
-                .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(max)),
-            Self::Double { min, max } => 0usize
-                .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(min))
-                .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(max)),
+            Self::Integer { min, max } => {
+                OwnedHeap::owned_heap_bytes(min).saturating_add(OwnedHeap::owned_heap_bytes(max))
+            }
+            Self::Long { min, max } => {
+                OwnedHeap::owned_heap_bytes(min).saturating_add(OwnedHeap::owned_heap_bytes(max))
+            }
+            Self::Float { min, max } => {
+                OwnedHeap::owned_heap_bytes(min).saturating_add(OwnedHeap::owned_heap_bytes(max))
+            }
+            Self::Double { min, max } => {
+                OwnedHeap::owned_heap_bytes(min).saturating_add(OwnedHeap::owned_heap_bytes(max))
+            }
             Self::Entity {
                 single,
                 players_only,
-            } => 0usize
-                .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(single))
-                .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(players_only)),
-            Self::ScoreHolder { multiple } => {
-                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(multiple))
+            } => OwnedHeap::owned_heap_bytes(single)
+                .saturating_add(OwnedHeap::owned_heap_bytes(players_only)),
+            Self::ScoreHolder { multiple } => OwnedHeap::owned_heap_bytes(multiple),
+            Self::Time { min, max } => {
+                OwnedHeap::owned_heap_bytes(min).saturating_add(OwnedHeap::owned_heap_bytes(max))
             }
-            Self::Time { min, max } => 0usize
-                .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(min))
-                .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(max)),
             Self::Context(_) => 0,
-            Self::Registry(field_0) => {
-                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
-            }
+            Self::Registry(field_0) => OwnedHeap::owned_heap_bytes(field_0),
             Self::Vec2 { center_correct } | Self::Vec3 { center_correct } => {
-                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(center_correct))
+                OwnedHeap::owned_heap_bytes(center_correct)
             }
             Self::Pattern {
                 pattern,
                 error_message,
-            } => 0usize
-                .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(pattern))
-                .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(error_message)),
+            } => OwnedHeap::owned_heap_bytes(pattern)
+                .saturating_add(OwnedHeap::owned_heap_bytes(error_message)),
         }
     }
 }
-impl crate::retained::OwnedHeap for Commands {
+impl OwnedHeap for Commands {
     fn owned_heap_bytes(&self) -> usize {
         let Self { nodes, root } = self;
-        0usize
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(nodes))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(root))
+        OwnedHeap::owned_heap_bytes(nodes).saturating_add(OwnedHeap::owned_heap_bytes(root))
     }
 }
 // End generated retained traversals.

@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Compare feature chains, shared resident chunks and live heightmap mutations."""
 import argparse
-from collections import Counter
 import json
 import os
 from pathlib import Path

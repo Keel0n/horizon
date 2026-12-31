@@ -22,17 +22,19 @@ fn replace_regenerated_in_world(world: &mut World, mut chunk: Chunk) {
     let key = (chunk.x, chunk.z);
     world.inhabited.remove(&key);
     world.install_chunk_block_entities(&mut chunk);
+    world.block_names.retain(|p, _| (p.0 >> 4, p.2 >> 4) != key);
     world
         .block_names
         .extend(std::mem::take(&mut chunk.block_names));
     // The entities of the old column are alive in the world; the new column's own (a structure's mobs) would
     // be a second set.
     chunk.entities.clear();
+    chunk.entity_read = world.chunks[&key].entity_read;
     world.chunks.insert(key, Arc::new(chunk));
     world.mark_dirty(key);
     for dz in -1..=1 {
         for dx in -1..=1 {
-            let n = (key.0 + dx, key.1 + dz);
+            let n = world.chunks.canonical((key.0 + dx, key.1 + dz));
             if world.chunks.contains_key(&n) {
                 world.dirty_light.insert(n);
             }
@@ -50,6 +52,26 @@ fn replace_regenerated_in_world(world: &mut World, mut chunk: Chunk) {
 mod tests {
     use super::*;
     use horizon_world::registry::BlockStateId;
+
+    #[test]
+    fn regeneration_keeps_only_fresh_names_in_the_replaced_column() {
+        use horizon_core::nbt::Tag;
+
+        let mut world = World::new(BlockStateId(0), 0);
+        world.chunks.insert((-1, 0), Arc::new(Chunk::empty(-1, 0)));
+        let old = Tag::String("Old".into());
+        let fresh = Tag::String("Fresh".into());
+        world.block_names.insert((-1, 64, 0), old.clone());
+        world.block_names.insert((0, 64, 0), old.clone());
+        let mut chunk = Chunk::empty(-1, 0);
+        chunk.block_names.push(((-2, 64, 0), fresh.clone()));
+
+        replace_regenerated_in_world(&mut world, chunk);
+
+        assert!(!world.block_names.contains_key(&(-1, 64, 0)));
+        assert_eq!(world.block_names.get(&(-2, 64, 0)), Some(&fresh));
+        assert_eq!(world.block_names.get(&(0, 64, 0)), Some(&old));
+    }
 
     #[test]
     fn regenerating_a_chunk_clears_its_inhabited_time() {

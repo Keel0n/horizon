@@ -2,6 +2,7 @@
 //! breezes shoot, and the burst they make (`ServerExplosion` with
 //! `TRIGGER_BLOCK`: no damage, only knockback and the blocks that react).
 use super::Game;
+use super::dragon::{CRYSTAL_IDS, Crystal};
 use super::entity::{Blast, Entity as _, finite_velocity_add, for_each_entity_mut};
 use horizon_client::advancements::EntityView;
 use horizon_client::chunk::LevelShape;
@@ -63,30 +64,50 @@ fn exposure_region(center: [f64; 3], radius: f32) -> impl Iterator<Item = [i32; 
 }
 
 /// The wind charges that met a boat or a minecart in a tick's projectile pass,
-/// as they were before it: one whose vehicle an earlier charge of the tick
-/// breaks ticks again without it (`Game::broken_vehicle_retick`).
+/// and the pearls that met an End crystal, as they were before it: one whose
+/// target an earlier hit of the tick breaks ticks again without it
+/// (`Game::broken_vehicle_retick`).
 pub(super) struct VehicleWinds {
     vehicles: Vec<u32>,
     before: Vec<Projectile>,
+    /// Each projectile that met a crystal, and that crystal's own id: the
+    /// hit names its slot, which moves when an earlier hit destroys one.
+    crystals: Vec<(u32, u32)>,
 }
 impl VehicleWinds {
     /// `p` before its tick, when it may come to need a second one.
-    pub(super) fn before(&self, p: &Projectile) -> Option<Projectile> {
+    pub(super) fn before(&self, p: &Projectile, crystals: &[Crystal]) -> Option<Projectile> {
         let wind = matches!(
             p.kind,
             ProjectileKind::WindCharge | ProjectileKind::BreezeWindCharge
         );
-        (wind && p.guest.is_none() && !self.vehicles.is_empty()).then(|| p.clone())
+        let pearl = matches!(p.kind, ProjectileKind::EnderPearl);
+        (wind && p.guest.is_none() && !self.vehicles.is_empty() || pearl && !crystals.is_empty())
+            .then(|| p.clone())
     }
-    /// Keeps `before` when the tick's `hit` is a boat or a minecart.
-    pub(super) fn met(&mut self, before: Option<Projectile>, hit: Hit) {
-        if let Hit::Entity {
+    /// Keeps `before` when the `hit` of `projectile`'s tick is a boat, a
+    /// minecart or a crystal.
+    pub(super) fn met(
+        &mut self,
+        projectile: u32,
+        before: Option<Projectile>,
+        hit: Hit,
+        crystals: &[Crystal],
+    ) {
+        let Hit::Entity {
             who: Who::Mob(id), ..
         } = hit
-            && self.vehicles.contains(&id)
-            && let Some(before) = before
-        {
-            self.before.push(before);
+        else {
+            return;
+        };
+        let crystal = id
+            .checked_sub(CRYSTAL_IDS)
+            .and_then(|slot| crystals.get(slot as usize));
+        if let Some(crystal) = crystal {
+            self.crystals.push((projectile, crystal.id));
+        }
+        if crystal.is_some() || self.vehicles.contains(&id) {
+            self.before.extend(before);
         }
     }
 }
@@ -383,7 +404,10 @@ impl Game<'_> {
         };
         // The charge owner is the indirect source of the explosion.
         let owner = match p.owner {
-            Some(Who::Player) => Some(self.own_entity_id() as u32),
+            Some(Who::Player) => self.combat.enchantment_projectile_attacker.or_else(|| {
+                self.player_entity_id_by_connection(p.guest)
+                    .map(|id| id as u32)
+            }),
             Some(Who::Mob(id)) => self.mobs.iter().any(|m| m.id == id).then_some(id),
             None => None,
         };
@@ -416,6 +440,7 @@ impl Game<'_> {
                 .chain(self.carts.iter().map(|c| c.id))
                 .collect(),
             before: Vec::new(),
+            crystals: Vec::new(),
         }
     }
     /// The hit to resolve for `p`. Vanilla ticks its entities one after the
@@ -424,19 +449,30 @@ impl Game<'_> {
     /// it flies on to the next one in its way, or past. Here the tick's hits
     /// were all found first, so such a charge (`winds` holds it as it was
     /// before the tick) ticks again now, without the broken vehicle. None: it
-    /// met nothing this time and flies on.
+    /// met nothing this time and flies on. A pearl and an End crystal are the
+    /// same; any other projectile on a crystal that is gone hits nothing there.
     pub(super) fn broken_vehicle_retick(
         &mut self,
         p: Projectile,
-        hit: Hit,
+        mut hit: Hit,
         winds: &mut VehicleWinds,
     ) -> Option<(Projectile, Hit)> {
         let Hit::Entity {
-            who: Who::Mob(id), ..
+            who: Who::Mob(id),
+            at,
         } = hit
         else {
             return Some((p, hit));
         };
+        if let Some(&(_, crystal)) = winds.crystals.iter().find(|(met, _)| *met == p.id) {
+            let slot = self.crystals.iter().position(|c| c.id == crystal);
+            // A slot no crystal has: `hit_special` refuses it.
+            let who = Who::Mob(slot.map_or(u32::MAX, |slot| CRYSTAL_IDS + slot as u32));
+            hit = Hit::Entity { who, at };
+            if slot.is_some() {
+                return Some((p, hit));
+            }
+        }
         let Some(k) = winds.before.iter().position(|w| w.id == p.id) else {
             return Some((p, hit));
         };
@@ -462,7 +498,10 @@ impl Game<'_> {
         again.take_shoot_event();
         again.bubble_surfaces.clear();
         // AbstractWindCharge.tick: above the world's top it bursts.
-        if keep && above_the_top(self.world.shape, again.position.y) {
+        if keep
+            && !matches!(again.kind, ProjectileKind::EnderPearl)
+            && above_the_top(self.world.shape, again.position.y)
+        {
             keep = false;
             hit = Hit::Block {
                 pos: [0; 3],
@@ -884,7 +923,7 @@ impl Game<'_> {
         );
         let power = (1.0 - dist) * f64::from(exposure) * f64::from(multiplier) * (1.0 - resistance);
         let l = (eye[0] * eye[0] + eye[1] * eye[1] + eye[2] * eye[2]).sqrt();
-        let mut push = if l < 1.0e-5 {
+        let mut push = if flying || l < 1.0e-5 {
             [0.0; 3]
         } else {
             eye.map(|d| d / l * power)
@@ -903,7 +942,20 @@ impl Game<'_> {
         // ServerPlayer.onExplosionHit: a wind charge's burst cancels the
         // fall; any other burst ends the grace of the last impulse.
         let at = p.position;
-        p.impulse.set_ignore_fall_damage(src.wind_charge, Some(at));
+        // The moves accepted before a burst are checked after it here.
+        let guest = self.lan_acting.zip(self.lan.as_mut());
+        let waits = guest.and_then(|(conn, host)| {
+            host.hub.update_guest(conn, |g| {
+                let waits = !g.moves.is_empty();
+                if waits {
+                    g.bursts_after_moves.push((src.wind_charge, at));
+                }
+                waits
+            })
+        });
+        if waits != Some(true) {
+            p.impulse.set_ignore_fall_damage(src.wind_charge, Some(at));
+        }
         // The cause is the charge that burst (`ServerExplosion.source`); a mace's
         // burst has none.
         let cause = if src.wind_charge {
@@ -1239,10 +1291,10 @@ mod tests {
         &'static horizon_world::level::Behaviours,
     ) {
         static DATA: std::sync::OnceLock<(
-            &'static horizon_world::registry::BlockRegistry,
-            &'static horizon_world::level::Behaviours,
+            horizon_world::registry::BlockRegistry,
+            horizon_world::level::Behaviours,
         )> = std::sync::OnceLock::new();
-        *DATA.get_or_init(|| {
+        let (registry, behaviours) = DATA.get_or_init(|| {
             let root = std::env::var_os("HORIZON_TEST_RESOURCES")
                 .map(std::path::PathBuf::from)
                 .unwrap_or_else(|| {
@@ -1255,11 +1307,12 @@ mod tests {
                 root.display()
             );
             let assets = horizon_client::assets::Assets::load(&root).expect("load assets");
-            let registry = assets.registry;
+            let registry = &assets.registry;
             let behaviours =
                 horizon_world::level::Behaviours::load(registry, &root).expect("load behaviours");
-            (registry, Box::leak(Box::new(behaviours)))
-        })
+            (assets.registry, behaviours)
+        });
+        (registry, behaviours)
     }
 
     /// A burst's block list is the block's class: a door or trapdoor asks its
@@ -1339,30 +1392,7 @@ mod tests {
         assert!(!push_waits_for_tick(true, 9, Some(7)), "joined after");
         assert!(!push_waits_for_tick(false, 3, Some(7)), "ticks before it");
         assert!(!push_waits_for_tick(true, 3, None), "not a charge's burst");
-        let tnt = crate::game::tnt::PrimedTnt {
-            ticks: 0,
-            attachment_lifetime: Default::default(),
-            rotation: [0.0, 0.0],
-            id: 1,
-            position: Vec3::ZERO,
-            previous: Vec3::ZERO,
-            velocity: Vec3::ZERO,
-            fuse: 80,
-            on_ground: false,
-            support: Default::default(),
-            fall_distance: 0.0,
-            stuck: Vec3::ZERO,
-            in_water: false,
-            owner: None,
-            guest: None,
-            primer: None,
-            no_gravity: false,
-            power: 4.0,
-            used_portal: false,
-            block_state: None,
-            join: Default::default(),
-            size_answer: None,
-        };
+        let (tnt, _) = crate::game::tnt::PrimedTnt::new_with_uuid(1, Vec3::ZERO);
         assert!(Entity::ticks_after_projectiles(&tnt));
         let arrow = Projectile::new(ProjectileKind::Snowball, Vec3::ZERO, None);
         assert!(!Entity::ticks_after_projectiles(&arrow));

@@ -418,6 +418,7 @@ mod tests {
                     state: note,
                     a: 0,
                     b: 0,
+                    run_local: true,
                 }],
                 "the note block's triggerEvent handled it once, for its players"
             );
@@ -644,7 +645,7 @@ mod tests {
                 seed: 0,
                 max_players: 2,
                 integrated: true,
-                levels: game.level_shapes,
+                levels: game.level_shapes.clone(),
                 level_seeds: game.levels.runtime.seeds(),
             };
             let settings = LanSettings {

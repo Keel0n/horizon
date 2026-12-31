@@ -1,6 +1,9 @@
 use super::*;
 use mod_api::__private::game::BackendRefOf;
-use mod_api::{Backend, BackendRef, BlockKey, ClientHost, EffectKey, Host, ServerHost};
+use mod_api::{
+    Backend, BackendRef, BlockKey, ClientHost, EffectKey, Host, Identifier, RegistryEntry,
+    ServerHost,
+};
 
 struct Registry;
 impl Host for Registry {
@@ -15,6 +18,9 @@ impl mod_api::prelude::KeysHost for Registry {
     }
     fn effect_key(&self, id: &str) -> Option<EffectKey> {
         mod_api::__private::effect_key(id)
+    }
+    fn registry_entry_key_slot(&self, entry: &RegistryEntry) -> Option<u32> {
+        mod_api::__private::registry_entry_key_slot(entry)
     }
 }
 impl Backend for Registry {}
@@ -46,6 +52,20 @@ fn assert_keys(host: &dyn Host, complete: bool) {
         assert_eq!(host.block_key("minecraft:stone"), None);
         assert_eq!(host.effect_key("minecraft:speed"), None);
     }
+    let entry = |registry, id| {
+        RegistryEntry::new(
+            Identifier::parse(registry).unwrap(),
+            Identifier::parse(id).unwrap(),
+        )
+    };
+    let stone = entry("minecraft:block", "minecraft:stone");
+    assert_eq!(stone.as_block_key(host), host.block_key("minecraft:stone"));
+    assert_eq!(stone.as_effect_key(host), None);
+    let speed = entry("minecraft:mob_effect", "minecraft:speed");
+    assert_eq!(
+        speed.as_effect_key(host),
+        host.effect_key("minecraft:speed")
+    );
     assert_eq!(host.block_key("test:missing_block"), None);
     assert_eq!(host.effect_key("test:missing_effect"), None);
 }

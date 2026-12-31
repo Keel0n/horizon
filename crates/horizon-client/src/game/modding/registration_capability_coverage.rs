@@ -278,7 +278,17 @@ mod tests {
         ));
         assert!(builtin(
             ProvidedBy::Item,
+            mod_api::ITEM_STORAGE.name,
+            "minecraft:shulker_box"
+        ));
+        assert!(builtin(
+            ProvidedBy::Item,
             mod_api::ITEM_ITEMS.name,
+            "minecraft:red_shulker_box"
+        ));
+        assert!(builtin(
+            ProvidedBy::Item,
+            mod_api::ITEM_STORAGE.name,
             "minecraft:red_shulker_box"
         ));
         assert!(!builtin(
@@ -288,7 +298,17 @@ mod tests {
         ));
         assert!(!builtin(
             ProvidedBy::Item,
+            mod_api::ITEM_STORAGE.name,
+            "minecraft:stone"
+        ));
+        assert!(!builtin(
+            ProvidedBy::Item,
             mod_api::ITEM_ITEMS.name,
+            "mymod:shulker_box"
+        ));
+        assert!(!builtin(
+            ProvidedBy::Item,
+            mod_api::ITEM_STORAGE.name,
             "mymod:shulker_box"
         ));
         assert!(!builtin(
@@ -299,6 +319,11 @@ mod tests {
         assert!(!builtin(
             ProvidedBy::Item,
             mod_api::ITEM_ITEMS.name,
+            "minecraft:bundle"
+        ));
+        assert!(!builtin(
+            ProvidedBy::Item,
+            mod_api::ITEM_STORAGE.name,
             "minecraft:bundle"
         ));
         assert!(!builtin(

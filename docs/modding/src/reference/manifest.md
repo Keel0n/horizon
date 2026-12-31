@@ -109,7 +109,8 @@ Without it, `unload_world` is refused with `NotPermitted`, whatever other mods d
 
 Set `http` in the `[native]` section (default off) to let the mod fetch URLs with `host.http_get`. On a server it is
 half of the permission: the server admin's `[mod_http.<mod id>] hosts` in `server.toml` must also list each host, and
-by default none does. On a client it reaches public hosts only. See
+by default none does. On a client it reaches public hosts only, and `host.http_get_with_limit` can ask for a larger
+body. See
 [HTTP requests](../how-to/world/http-requests.md) and [WebSockets](../how-to/world/websockets.md).
 
 ```toml
@@ -119,6 +120,25 @@ websocket = true
 ```
 
 `websocket` (default off) allows `host.websocket_open` on a client; it reaches public `ws`/`wss` hosts only.
+
+`session_join` (default off) allows `host.session_join` on a client, after a question to the player that names the
+mod. See [Confirm a player's account](../how-to/client/networking.md#confirm-a-players-account).
+
+```toml
+[native]
+session_join = true
+```
+
+Set `saved_servers` in the `[native]` section (default off) to let the mod read the names and addresses on the player's
+Multiplayer list with `host.saved_servers()`, and change the list with `add_saved_server` and `remove_saved_server`:
+
+```toml
+[native]
+saved_servers = true
+```
+
+Without it, the three calls are refused with `NotPermitted`, whatever other mods declare. See
+[Reading and changing the saved servers](../how-to/client/screens.md#reading-and-changing-the-saved-servers).
 
 A wasm mod adds `[wasm]` instead, written by `cargo horizon-mod build --wasm`
 ([Building to `mod.wasm`](../how-to/wasm-mods.md)):
@@ -353,7 +373,7 @@ Code and content use the same top-level resource trees; there is no separate nat
 
 `icon.png` is optional for both kinds. It has no manifest key. The package reader fully validates it once:
 a PNG, nonzero square dimensions, at most 512 × 512 pixels and 256 KiB encoded. The launcher shows it in
-the mod list. The scaffold does not create a default icon.
+the mod list, the game on the Mods screen. The scaffold does not create a default icon.
 
 ## Limits
 

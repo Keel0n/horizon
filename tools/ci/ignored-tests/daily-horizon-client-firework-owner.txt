@@ -1,0 +1,7 @@
+horizon-client game::fireworks::hit_attempt_tests::a_crossbow_rocket_respects_friendly_fire lib daily resources
+horizon-client game::fireworks::hit_attempt_tests::a_crossbow_rocket_credits_its_shooter lib daily resources
+horizon-client game::fireworks::hit_attempt_tests::a_rocket_ignored_during_cooldown_does_not_take_the_next_kill lib daily resources
+horizon-client game::fireworks::hit_attempt_tests::a_saved_rocket_identifies_its_shooter_by_uuid lib daily resources
+horizon-client game::fireworks::hit_attempt_tests::absorption_credits_the_shooter_for_the_criterion_only_once lib daily resources
+horizon-client game::fireworks::hit_attempt_tests::a_blocked_rocket_credits_its_shooter_without_health_loss lib daily resources
+horizon-client game::fireworks::hit_attempt_tests::an_ownerless_rocket_cannot_take_the_next_shooters_credit lib daily resources

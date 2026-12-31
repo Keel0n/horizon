@@ -18,6 +18,11 @@ impl Game<'_> {
     }
     /// `/tick` (TickCommand) over the game clock.
     pub(super) fn cmd_tick(&mut self, id: &str, ctx: &Context) -> R<i32> {
+        if id == "tick.query"
+            && let Some(scope) = crate::game::health::tick_query_scope()
+        {
+            self.feedback_unbroadcast(scope);
+        }
         horizon_gameplay::commands::misc::tick(self, id, ctx)
     }
     /// The report `/tick sprint` prints when a sprint ends. Each caller then
@@ -54,12 +59,11 @@ impl Game<'_> {
                     Ok(n as i32)
                 }
                 (None, Some(salt)) => {
-                    self.rand_sequences.set_defaults(
+                    let n = self.rand_sequences.reset_all(
                         salt,
                         flag("includeWorldSeed"),
                         flag("includeSequenceId"),
                     );
-                    let n = self.rand_sequences.clear();
                     self.feedback(Text::translate(
                         "commands.random.reset.all.success",
                         &[Text::literal(n.to_string())],

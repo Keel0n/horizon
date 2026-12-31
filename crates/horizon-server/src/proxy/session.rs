@@ -63,13 +63,13 @@ impl ClientWriter {
         sent
     }
 
-    fn send_batch_framed(
+    fn forward_batch(
         &mut self,
-        items: &[(&[u8], Option<&[u8]>)],
-        scratch: &mut Vec<u8>,
+        items: &[super::wire::Framed],
+        scratch: &mut super::wire::ForwardScratch,
     ) -> Result<(), super::wire::Error> {
         *self.since.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
-        let sent = self.inner.send_batch_framed(items, scratch);
+        let sent = self.inner.forward_batch(items, scratch);
         *self.since.lock().unwrap_or_else(|e| e.into_inner()) = None;
         sent
     }
@@ -102,6 +102,8 @@ pub struct Session {
     intent: i32,
     /// Keep the original routing ID when rejoining a restarted backend.
     connection_id: Option<String>,
+    /// The older release the client is on, told to the game at each login.
+    older_client: Option<horizon_platform::protocol::adapter::ServerVersion>,
     /// Shuts the client's socket without taking the writer's lock, which a stuck send may hold.
     client_closer: Closer,
     /// Every write to the client goes through this lock, and a packet from a game is written only while
@@ -154,6 +156,7 @@ pub(super) fn run(
     connection_id: Option<String>,
     deadline: Deadline,
 ) {
+    let older_client = client.older_client();
     let identity = Identity {
         address: peer,
         uuid: who.uuid,
@@ -161,6 +164,7 @@ pub(super) fn run(
         intent,
         connection_id: connection_id.as_deref(),
         properties: &who.properties,
+        older_client,
     };
     // A game that is up is logged into first, so that its refusal (a ban, a full server) is what the player
     // sees, as without the proxy. A game that is down (or going down) holds the player at once.
@@ -215,6 +219,7 @@ pub(super) fn run(
         identity: (peer, who.uuid, who.properties.clone()),
         intent,
         connection_id,
+        older_client,
         client_closer,
         client: Mutex::new(ClientWriter {
             inner: client_writer,
@@ -464,12 +469,11 @@ impl Session {
         let _ = reader.set_read_timeout(Some(SILENCE));
         let mut next_packet: Option<super::wire::Framed> = None;
         let mut batch: Vec<super::wire::Framed> = Vec::new();
-        let mut bodies: Vec<Vec<u8>> = Vec::new();
-        let mut scratch: Vec<u8> = Vec::new();
+        let mut scratch = super::wire::ForwardScratch::new(&reader, &self.client().inner);
         loop {
             let first = match next_packet.take() {
                 Some(p) => p,
-                None => match reader.recv_framed() {
+                None => match scratch.recv(&mut reader) {
                     Ok(p) => p,
                     Err(_) => {
                         // The game's connection ended without a word: it died, or was stopped.
@@ -522,7 +526,7 @@ impl Session {
             let mut broken = false;
             if can_coalesce {
                 while batch.len() < MAX_BATCH_PACKETS && batch_bytes < MAX_BATCH_BYTES {
-                    match reader.buffered_framed() {
+                    match scratch.buffered(&mut reader) {
                         Ok(Some(pkt)) => {
                             let special = pkt.id == ids::play::clientbound::START_CONFIGURATION
                                 || pkt.id == ids::play::clientbound::LOGIN
@@ -545,26 +549,7 @@ impl Session {
                     }
                 }
             }
-            let same_framing = reader.framing() == client.inner.framing();
-            bodies.clear();
-            for pkt in &batch {
-                bodies.push(body(pkt.id, &pkt.payload));
-            }
-            let items: Vec<(&[u8], Option<&[u8]>)> = batch
-                .iter()
-                .zip(bodies.iter())
-                .map(|(pkt, b)| {
-                    (
-                        b.as_slice(),
-                        if same_framing {
-                            pkt.compressed.as_deref()
-                        } else {
-                            None
-                        },
-                    )
-                })
-                .collect();
-            if let Err(err) = client.send_batch_framed(&items, &mut scratch) {
+            if let Err(err) = client.forward_batch(&batch, &mut scratch) {
                 drop(replaying);
                 drop(client);
                 self.end_on_send_error("packet", &err);
@@ -574,10 +559,7 @@ impl Session {
             if broken {
                 return self.game_lost(generation);
             }
-            if scratch.capacity() > 256 << 10 {
-                scratch.clear();
-                scratch.shrink_to(64 << 10);
-            }
+            scratch.release_large_buffers();
             if first_disconnect {
                 self.end();
                 return;
@@ -609,7 +591,8 @@ impl Session {
 
     /// The client's packets: noted for a later replay, then to the game, or swallowed while held.
     fn read_client(self: &Arc<Self>, mut reader: ConnReader) {
-        while let Ok((id, payload)) = reader.recv() {
+        let mut payload = Vec::new();
+        while let Ok(id) = reader.recv_into(&mut payload) {
             // Fast path: do NOT acquire `self.client()` while reading client packets, so outbound
             // TCP backpressure in `read_game` can never freeze inbound `Pong`, `TickEnd`,
             // `AcceptTeleportation`, `ChunkBatchReceived`, or `KeepAlive` packets.
@@ -844,6 +827,7 @@ impl Session {
             intent: self.intent,
             connection_id: self.connection_id.as_deref(),
             properties,
+            older_client: self.older_client,
         };
         // The port may accept before the game is ready to log anyone in: try again until the hold runs out,
         // and give up at once only when the game turns the player away.

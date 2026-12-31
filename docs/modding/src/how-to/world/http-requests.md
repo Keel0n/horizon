@@ -18,12 +18,15 @@ http = true
 ```
 
 On a **client**, the declaration alone allows any public `http`/`https` host: a request to a local address, or to a
-name that resolves to a local address, fails without connecting. Redirects are not followed, the body limit is 1 MiB, the
-deadline is 10 seconds, and answers arrive at the start of a later client tick through `client_http_response` with the
+name that resolves to a local address, fails without connecting. Redirects are not followed, the body limit is 1 MiB
+unless the mod asks for another with `http_get_with_limit` (at most 8 MiB), the deadline is 10 seconds, and answers arrive at the start of a later client tick through `client_http_response` with the
 same `HttpTicket`, token and `HttpOutcome` fields. A client mod cannot reach a local service.
 
-On a **server**, the admin lists the hosts in `server.toml`, one table per mod id. A mod with no table, or with both
-`hosts` and `local_hosts` empty, reaches nothing; either list alone grants what it names.
+On a **server**, list the requested hosts in `server.toml`, one table per mod id. A mod with no table or two empty
+lists reaches nothing. When starting through `horizon-server`, the owner runs `horizon-server permissions review`
+and `horizon-server permissions allow REQUEST` for each destination they trust. The owner can also delegate a
+request to an administrator in the local panel. Restart the engine to apply decisions. Review again after an
+engine or mod code change. These controls apply to the HTTP API and do not restrict a native library's own sockets.
 
 ```toml
 [mod_http.my_mod]
@@ -46,7 +49,7 @@ means IPv4 outside the special-purpose ranges, and IPv6 in global unicast space 
 blocks that are not globally reachable (documentation, benchmarking, ORCHID, Teredo and the like). To let a mod reach a
 local service, list its literal address in `hosts` (`127.0.0.1:8080`, `[::1]:8080`), or its name in `local_hosts`.
 
-`local_hosts` is a grant of its own, written like `hosts`: a name there is reached, at the port its entry names, at
+`local_hosts` is a separate request, written like `hosts`. An approved name there is reached at the port its entry names, at
 whatever addresses its DNS returns, local or public. Listing a name there trusts that name's DNS to choose where the
 request goes.
 
@@ -81,6 +84,7 @@ impl Hooks for MyMod {
 | Call | Meaning |
 | --- | --- |
 | `host.http_get(url, token) -> Result<HttpTicket, HttpRefusal>` | Starts a GET and returns at once. |
+| `host.http_get_with_limit(url, token, max_body_kib) -> Result<HttpTicket, HttpRefusal>` | Client only: `http_get` with a body limit in KiB, brought into 1 to 8192 (`http_get` uses 1024). |
 | `Hooks::http_response(host, event)` | Server-side answer; `event.owner`, `event.ticket`, `event.token`, `event.outcome`; only the asking mod hears it. |
 | `Hooks::client_http_response(host, event)` | Client-side answer with the same fields at the start of a later client tick. |
 
@@ -98,7 +102,10 @@ the tick that asked: each tick hands over what had arrived by the end of the pre
 answers (fewer once 8 MiB of bodies are handed over), and leaves the rest for the next tick. The answer is dropped, not
 delayed, when the world closes. A request still running then keeps its place among the server's 32 until it ends.
 
-**Limits.** The body limit and the time limit come from the admin's table, never above 8 MiB and 30 seconds. The time
+**Limits.** On a server, the body limit and the time limit come from the admin's table, never above 8 MiB and 30
+seconds. On a client, the time limit is always 10 seconds and the body limit is 1 MiB, or what the mod passes to
+`http_get_with_limit`, never above 8 MiB; a public feed of a few megabytes needs it
+(`host.http_get_with_limit(url, token, 6 * 1024)` accepts up to 6 MiB). The time
 limit is one deadline for the whole request: resolving the name, connecting, the TLS handshake and reading the body.
 By then the request is over, as a `Timeout` failure at worst; a transfer still running at the deadline keeps its place
 among the server's 32 until it ends. The deadline is the request's, not the hook's: the answer is handed over at a later

@@ -3249,7 +3249,7 @@ impl VoxelLodBridge {
             return;
         }
         let reload_gen = self.model_reload_gen;
-        let registry = pack.assets.registry;
+        let assets = Arc::clone(&pack.assets);
         let render = Arc::clone(&pack.render);
         let tables = Arc::clone(&pack.context.tables);
         let biome_table =
@@ -3259,7 +3259,7 @@ impl VoxelLodBridge {
             .name("voxel-lod-bake".into())
             .spawn(move || {
                 let catalog = horizon_client::gfx::voxel_lod_models::bake_models_from_render_assets(
-                    registry,
+                    &assets.registry,
                     &render,
                     &tables,
                     &biome_table,
@@ -3288,7 +3288,7 @@ impl VoxelLodBridge {
         if self.materials_uploaded {
             return;
         }
-        let registry = pack.assets.registry;
+        let registry = &pack.assets.registry;
         let lookup = horizon_client::block_sprites::Lookup::new(
             &pack.context,
             renderer.sprite_split(),

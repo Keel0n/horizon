@@ -231,3 +231,60 @@ fn a_tick_criterion_tests_the_players_movement() {
         assert!(granted(game, "still"));
     });
 }
+
+/// `EntityEquipmentPredicate.matches` tests `LivingEntity.getItemBySlot`, which is
+/// `ItemStack.EMPTY` for an empty slot: a predicate can ask for an empty hand or a bare head, of
+/// the player and of a mob.
+#[test]
+#[ignore = "daily"]
+fn an_empty_slot_matches_a_predicate_for_no_item() {
+    let equipment = |slot: &str, item: Value| {
+        let mut slots = serde_json::Map::new();
+        slots.insert(slot.to_owned(), item);
+        json!({"type": "minecraft:entity_properties", "entity": "this",
+            "predicate": {"minecraft:equipment": slots}})
+    };
+    let criteria = [(
+        "empty_hand",
+        "minecraft:tick",
+        json!({"player": equipment("mainhand", json!({"count": 0}))}),
+    )];
+    let at = Vec3::new(0.5, 64.0, 0.5);
+    with_criteria("criterion-empty-slot", &criteria, at, |game| {
+        let hand = game.selected;
+        game.inventory[hand] = Some(ItemStack::new("minecraft:stick", 1));
+        game.tick_advancements();
+        assert!(!granted(game, "empty_hand"), "it holds a stick");
+        game.inventory[hand] = None;
+        game.tick_advancements();
+        assert!(granted(game, "empty_hand"));
+
+        let kind = game.res.mob_types()["minecraft:zombie"].clone();
+        let mut zombie = horizon_client::mobs::Mob::new(12500, kind, at, 0.0);
+        let feet = horizon_items::equipment::FEET;
+        zombie.extra.equipment[feet] = Some(ItemStack::new("minecraft:stone", 1));
+        let mob = game.mob_entity(&zombie);
+        for view in [&game.player_entity_looking(true, true), &mob] {
+            let holds = |slot: &str, item: Value| {
+                game.conditions_hold(&equipment(slot, item), Some(view), view.position)
+            };
+            for slot in ["mainhand", "offhand", "head", "chest", "legs", "body"] {
+                for item in [json!({}), json!({"count": 0}), json!({"items": "air"})] {
+                    assert!(holds(slot, item.clone()), "{} {slot} {item}", view.kind);
+                }
+                for item in [
+                    json!({"count": 1}),
+                    json!({"items": "minecraft:stone"}),
+                    json!({"predicates": {"minecraft:custom_data": "{a:1}"}}),
+                ] {
+                    assert!(!holds(slot, item.clone()), "{} {slot} {item}", view.kind);
+                }
+            }
+        }
+        // The slot that does hold something.
+        let holds =
+            |item: Value| game.conditions_hold(&equipment("feet", item), Some(&mob), mob.position);
+        assert!(holds(json!({"items": "minecraft:stone"})));
+        assert!(!holds(json!({"count": 0})));
+    });
+}

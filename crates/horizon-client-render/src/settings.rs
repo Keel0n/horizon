@@ -251,6 +251,8 @@ pub struct Settings {
     pub horizon: crate::graphics::Graphics,
     /// The graphics API the game started with: `Options.preferredGraphicsBackendFromStartup`.
     pub startup_api: crate::graphics::GraphicsApi,
+    /// Previous launch's loss, handed to the window when the game takes over from loading.
+    pub device_loss_proof: crate::gfx::safe_start::Proof,
     /// `Monitor.videoModes` of the window's monitor, for the Video page (set by the game).
     pub video_modes: Vec<crate::window::VideoMode>,
     /// Fullbright is held off: this window plays on another's server (set by the game, not
@@ -270,9 +272,9 @@ pub struct Settings {
     /// The name of the Horizon shader pack the renderer has loaded, from its manifest (set by
     /// the game, not saved): `shader_packs` holds no titles until its page was opened.
     pub running_pack: Option<String>,
-    /// Whether the currently loaded resource packs override or filter leaf assets (set by the
+    /// Whether the currently loaded resource packs prevent leaf culling (set by the
     /// game on pack load/reload, not saved). `None` falls back to `!horizon.vanilla_models(...)`.
-    pub packs_override_leaves: Option<bool>,
+    pub leaf_culling_support: Option<crate::resource_source::LeafCullingSupport>,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -352,6 +354,7 @@ impl Default for Settings {
             ctrl_click_emulates_right_click: false,
             horizon: Default::default(),
             startup_api: Default::default(),
+            device_loss_proof: Default::default(),
             video_modes: Vec::new(),
             fullbright_held: false,
             controller: Default::default(),
@@ -360,7 +363,7 @@ impl Default for Settings {
             shader_packs: Vec::new(),
             shader_options: None,
             running_pack: None,
-            packs_override_leaves: None,
+            leaf_culling_support: None,
         }
     }
 }
@@ -640,6 +643,7 @@ impl Settings {
                 },
                 ..Default::default()
             },
+            device_loss_proof: Default::default(),
             startup_api: match f.name("preferredGraphicsBackend").as_str() {
                 "opengl" => crate::graphics::GraphicsApi::OpenGl,
                 "vulkan" => crate::graphics::GraphicsApi::Vulkan,
@@ -653,7 +657,7 @@ impl Settings {
             shader_packs: Vec::new(),
             shader_options: None,
             running_pack: None,
-            packs_override_leaves: None,
+            leaf_culling_support: None,
             auto_jump: f.bool("autoJump"),
             language: f.string("lang"),
             force_unicode: f.bool("forceUnicodeFont"),
@@ -826,6 +830,7 @@ impl Settings {
         let mut horizon = self.horizon.clone();
         if key == "preferredGraphicsBackend" {
             horizon.api = parsed.horizon.api;
+            horizon.clear_api_holds();
         }
         let mut next = Self {
             horizon,
@@ -839,7 +844,7 @@ impl Settings {
             shader_packs: self.shader_packs.clone(),
             shader_options: self.shader_options.clone(),
             running_pack: self.running_pack.clone(),
-            packs_override_leaves: self.packs_override_leaves,
+            leaf_culling_support: self.leaf_culling_support.clone(),
             ..parsed
         };
         // Horizon's own bindings aren't in options.txt.
@@ -951,161 +956,6 @@ impl Settings {
     }
 }
 
-/// One option instance.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Opt {
-    Fov,
-    RenderDistance,
-    SimulationDistance,
-    Sensitivity,
-    WheelSensitivity,
-    DiscreteScroll,
-    InvertX,
-    InvertY,
-    AllowCursorChanges,
-    Volume(usize),
-    /// Setting `.1` of the native mod in row `.0` of Options > Mods, a range on a slider.
-    ModSetting(u16, u16),
-    SoundDevice,
-    GuiScale,
-    ViewBobbing,
-    Gamma,
-    MaxFps,
-    Vsync,
-    Fullscreen,
-    SmoothLighting,
-    Clouds,
-    CloudRange,
-    Particles,
-    EntityDistance,
-    EntityShadows,
-    BetterGrass,
-    BiomeBlend,
-    Preset,
-    Mipmaps,
-    WeatherRadius,
-    ChunkFade,
-    Vignette,
-    Autosave,
-    CutoutLeaves,
-    ImprovedTransparency,
-    AttackIndicator,
-    InactivityFps,
-    ChunkBuilder,
-    MenuBlur,
-    ToggleCrouch,
-    ToggleSprint,
-    ToggleAttack,
-    ToggleUse,
-    AutoJump,
-    SprintWindow,
-    QuitShortcuts,
-    CtrlClickEmulatesRightClick,
-    OperatorItemsTab,
-    ChatVisibility,
-    ChatColors,
-    ChatLinks,
-    ChatLinksPrompt,
-    ChatOpacity,
-    TextBackgroundOpacity,
-    ChatScale,
-    ChatWidth,
-    ChatHeightFocused,
-    ChatHeightUnfocused,
-    ChatLineSpacing,
-    AutoSuggestions,
-    HideMatchedNames,
-    ReducedDebugInfo,
-    OnlySecureChat,
-    SaveChatDrafts,
-    HighContrast,
-    ShowSubtitles,
-    MusicFrequency,
-    NotificationDisplayTime,
-    Narrator,
-    TextBackground,
-    ChatDelay,
-    DistortionEffects,
-    FovEffects,
-    DarknessPulsing,
-    DamageTilt,
-    GlintSpeed,
-    GlintStrength,
-    HideLightningFlashes,
-    MonochromeLogo,
-    PanoramaSpeed,
-    HideSplashTexts,
-    AllowModScreenReplacement,
-    NarratorHotkey,
-    RotateWithMinecarts,
-    HighContrastBlockOutlines,
-    ForceUnicode,
-    JapaneseGlyphs,
-    /// Horizon's controller settings (`horizon-controller.txt`).
-    PadEnabled,
-    PadVibration,
-    /// How hard the handles (and the pad's own rumble actuators) buzz
-    /// (`PadSettings::vibration_strength`).
-    PadVibrationStrength,
-    /// How hard an Xbox pad's impulse triggers buzz (`PadSettings::impulse_strength`).
-    PadImpulseStrength,
-    PadPlayInBackground,
-    PadAdaptiveTriggers,
-    PadLightbar,
-    PadLookSensitivity,
-    /// The right stick as a compass: its angle turns the view at once and its
-    /// tilt pitches it (`flickstick`).
-    PadFlickStick,
-    /// How far a flick turns (`PadSettings::flick_stick_sensitivity`).
-    PadFlickStickSensitivity,
-    PadPointerSpeed,
-    PadScrollSpeed,
-    PadRepeatDelay,
-    PadRepeatInterval,
-    PadInvertX,
-    PadInvertY,
-    PadCraftOnServers,
-    PadToggleSneak,
-    PadMoveDeadzone,
-    PadLookDeadzone,
-    PadTriggerThreshold,
-    PadGlyphs,
-    /// A Nintendo pad's face buttons by place or by letter (`PadSettings::nintendo_letters`).
-    PadNintendoButtons,
-    PadKeyboard,
-    PadGameplayGuide,
-    /// The radial menu's opener held or pressed once (`PadSettings::radial_mode`).
-    PadRadialMode,
-    /// The stick the radial menu selects with (`PadSettings::radial_stick`).
-    PadRadialStick,
-    /// `options.modelPart.*`: one skin layer (index into `options_file::MODEL_PARTS`).
-    ModelPart(usize),
-    /// A slider of a page a crate registered (`horizon_hooks::pages`): (page, row).
-    Page(usize, usize),
-    /// 3D skin layers: the player's outer layer as extruded slabs.
-    SkinLayers3d,
-    /// Fix reversed hotbar scrolling with Shift held on macOS (MC-266429):
-    /// the value lives in `extras`, shown on Controls on macOS only.
-    MacosShiftHotbarScrollFix,
-    MainHand,
-    AllowServerListing,
-    RealmsNotifications,
-    InGameNotification,
-    SharePresence,
-    DirectionalAudio,
-    MusicToast,
-    /// `Options.exclusiveFullscreen`.
-    ExclusiveFullscreen,
-    /// VideoSettingsScreen's "Exclusive Fullscreen Mode": the monitor's mode to take.
-    ExclusiveMode,
-    /// `Options.preferredGraphicsBackend`.
-    GraphicsBackend,
-    /// `Options.textureFiltering`.
-    TextureFiltering,
-    /// `Options.maxAnisotropyBit`.
-    MaxAnisotropy,
-}
-
 impl Settings {
     /// GUI scaling inputs for this settings owner.
     pub fn gui_scale_inputs(&self) -> crate::hud::GuiScale {
@@ -1113,6 +963,15 @@ impl Settings {
             requested: self.gui_scale,
             unicode: self.force_unicode,
         }
+    }
+
+    /// The localized caption key shared by video options and F3.
+    pub fn texture_filtering_key(&self) -> &'static str {
+        [
+            "options.textureFiltering.none",
+            "options.textureFiltering.rgss",
+            "options.textureFiltering.anisotropic",
+        ][self.file.int("textureFiltering").clamp(0, 2) as usize]
     }
 }
 

@@ -1336,7 +1336,7 @@ impl PartialEq for PreparedParts {
         Arc::ptr_eq(&self.0, &other.0)
     }
 }
-/// What a [`SpecialPart`] draws: a resource model of the packs or a nested item stack.
+/// What a [`SpecialPart`] draws: a resource model of the packs, a nested item stack or quads.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SpecialPartKind {
     /// The model's id (`mymod:item/skillet_pan`), drawn as the model resource itself.
@@ -1347,8 +1347,10 @@ pub enum SpecialPartKind {
         stack: StackView,
         display: DisplayContext,
     },
+    /// The renderer's own quads.
+    Quads(Vec<crate::bake::ModelQuad>),
 }
-/// One resource model or nested item stack a mod's special model renderer draws.
+/// One resource model, list of quads or nested item stack a mod's special model renderer draws.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SpecialPart {
     /// What this part draws: a resource model of the packs or a nested item stack.
@@ -1608,6 +1610,13 @@ impl Resolve<'_> {
             || (self.stack.item == "minecraft:compass"
                 && self.component("minecraft:lodestone_tracker").is_some())
     }
+    fn standard_foil(&self) -> FoilType {
+        if self.has_foil() {
+            FoilType::Standard
+        } else {
+            FoilType::None
+        }
+    }
     fn damageable(&self) -> bool {
         self.component("minecraft:max_damage").is_some()
             && self.component("minecraft:unbreakable").is_none()
@@ -1702,10 +1711,9 @@ impl Resolve<'_> {
                         .find(|c| c.values.contains(&v))
                         .map(|c| &c.model)
                 });
-                match (chosen, fallback) {
-                    (Some(m), _) => self.node(out, m, &child),
-                    (None, Some(f)) => self.node(out, f, &child),
-                    (None, None) => self.missing(out, &child),
+                match chosen.or(fallback.as_deref()) {
+                    Some(m) => self.node(out, m, &child),
+                    None => self.missing(out, &child),
                 }
             }
             ItemModelNode::RangeDispatch {
@@ -1722,10 +1730,9 @@ impl Resolve<'_> {
                 } else {
                     last_index_less_or_equal(entries, value).map(|i| &entries[i].1)
                 };
-                match (chosen, fallback) {
-                    (Some(m), _) => self.node(out, m, &child),
-                    (None, Some(f)) => self.node(out, f, &child),
-                    (None, None) => self.missing(out, &child),
+                match chosen.or(fallback.as_deref()) {
+                    Some(m) => self.node(out, m, &child),
+                    None => self.missing(out, &child),
                 }
             }
             ItemModelNode::Special {
@@ -1741,11 +1748,7 @@ impl Resolve<'_> {
                         argument: model.argument(&|k| self.component(k).cloned()),
                     },
                     tints: Vec::new(),
-                    foil: if self.has_foil() {
-                        FoilType::Standard
-                    } else {
-                        FoilType::None
-                    },
+                    foil: self.standard_foil(),
                     transform,
                 });
             }
@@ -1765,11 +1768,7 @@ impl Resolve<'_> {
                 out.layers.push(Layer {
                     content,
                     tints: Vec::new(),
-                    foil: if self.has_foil() {
-                        FoilType::Standard
-                    } else {
-                        FoilType::None
-                    },
+                    foil: self.standard_foil(),
                     transform: compose(parent, transformation),
                 });
             }
@@ -1861,11 +1860,7 @@ impl Resolve<'_> {
                 mask: mask.map(str::to_owned),
             },
             tints,
-            foil: if self.has_foil() {
-                FoilType::Standard
-            } else {
-                FoilType::None
-            },
+            foil: self.standard_foil(),
             transform: *parent,
         });
     }

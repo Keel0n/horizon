@@ -47,6 +47,17 @@ impl Calls {
         }
     }
 
+    /// #31427: between the revision 2 hook changes and #21367, mods could only
+    /// send Misc (tag zero). The wider decoder still reads that tag and the result
+    /// is unchanged. Check both layouts so a later incompatible change fails closed.
+    /// Keep revision scoring exact: this import alone still identifies revision 1.
+    fn accepts_import(&self, call: &str, theirs: (u64, bool)) -> bool {
+        self.same(call, theirs)
+            || (call == "Registrar::declare_general_entity"
+                && theirs == (0x2b1a_4675_fb32_b762, false)
+                && self.now.get(call) == Some(&(0x2d38_2dfa_f7a9_e745, false)))
+    }
+
     fn export(&self, call: &str) -> bool {
         self.now.get(call).is_some_and(|(_, export)| *export)
     }
@@ -60,7 +71,7 @@ static GAME: std::sync::LazyLock<Calls> =
 pub(crate) enum Hashing {
     /// With the hand-written codecs each reaches.
     WithCodecs,
-    /// A mod of one of `WASM_COMPATIBLE_CORES`: without.
+    /// A mod of one of the compatible cores from before codecs in call hashes: without.
     BeforeCodecs,
 }
 
@@ -87,10 +98,15 @@ impl Hashing {
 
     /// The revision of the wire form the mod that answered `table` was built with, and the game's
     /// calls as its SDK had them: the one that has the most of its calls, the newest among equals.
-    /// A call that differs even then is one the game changed.
-    pub(crate) fn revision_of(self, table: &[(String, u64, bool)]) -> (u32, &'static Calls) {
-        let mut best = (0, REVISION);
-        for revision in (0..=REVISION).rev() {
+    /// A call that differs even then is one the game changed. `newest` is the newest revision its
+    /// core was built with; a mod of an older core cannot speak a later one.
+    pub(crate) fn revision_of(
+        self,
+        table: &[(String, u64, bool)],
+        newest: u32,
+    ) -> (u32, &'static Calls) {
+        let mut best = (0, newest);
+        for revision in (0..=newest).rev() {
             let calls = self.calls(revision);
             let same = (table.iter())
                 .filter(|(key, hash, export)| calls.same(key, (*hash, *export)))
@@ -202,15 +218,23 @@ fn shim_name(owner: &str, method: &str) -> &'static str {
         .unwrap_or_else(|| panic!("{owner}::{method} is no import"))
 }
 
-/// How a mod answering core `layout` hashes its calls, or `None` when it reads and
-/// writes other bytes than this build: neither its own core nor a published one's whose transport
-/// is the same.
-pub(crate) fn of_core(layout: u64) -> Option<Hashing> {
+/// How a mod answering core `layout` hashes its calls and the newest revision of the wire form it
+/// can speak, or `None` when it reads and writes other bytes than this build: neither its own core
+/// nor a published one's whose transport is the same.
+pub(crate) fn of_core(layout: u64) -> Option<(Hashing, u32)> {
     use horizon_mod_package::manifest::WASM_COMPATIBLE_CORES as COMPATIBLE_CORES;
     if layout == *mod_api::wire::LAYOUT {
-        return Some(Hashing::WithCodecs);
+        return Some((Hashing::WithCodecs, REVISION));
     }
-    (COMPATIBLE_CORES.iter().any(|core| core.compiled == layout)).then_some(Hashing::BeforeCodecs)
+    (COMPATIBLE_CORES.iter())
+        .find(|core| core.compiled == layout)
+        .map(|core| {
+            let hashing = match core.with_codecs {
+                true => Hashing::WithCodecs,
+                false => Hashing::BeforeCodecs,
+            };
+            (hashing, core.revision)
+        })
 }
 
 /// What the game answers differently for a mod built against an earlier version of the API.
@@ -263,7 +287,7 @@ pub(crate) fn check(
     }
     for call in imported {
         // Linking found the import under this name, so the game has it.
-        if !(mine.get(call.as_str())).is_some_and(|mine| game.same(call, *mine)) {
+        if !(mine.get(call.as_str())).is_some_and(|mine| game.accepts_import(call, *mine)) {
             tolerate(call, true)?;
             older.stale.insert(call.clone());
         }

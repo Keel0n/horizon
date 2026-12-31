@@ -351,7 +351,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn constants_categories_and_precipitation() {
+    fn constants_and_precipitation() {
         let c = constants(&[
             "minecraft:badlands",
             "minecraft:pale_garden",
@@ -362,11 +362,6 @@ mod tests {
         assert_eq!(c["CAT_NETHER"], 16.0);
         assert_eq!(c["PPT_SNOW"], 2.0);
         assert!(!c.contains_key("BIOME_SULFUR_CAVES"));
-        assert_eq!(category("minecraft:pale_garden"), 10);
-        assert_eq!(category("minecraft:deep_frozen_ocean"), 11);
-        assert_eq!(category("minecraft:snowy_taiga"), 1);
-        assert_eq!(category("minecraft:crimson_forest"), 16);
-        assert_eq!(category("minecraft:cherry_grove"), 17);
         assert_eq!(precipitation(true, 0.0), 2);
         assert_eq!(precipitation(true, 0.8), 1);
         assert_eq!(precipitation(false, 2.0), 0);

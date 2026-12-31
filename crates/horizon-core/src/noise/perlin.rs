@@ -1,9 +1,16 @@
 use super::{
     DensityError, DensityVolume, GradientTable, PERLIN_GRADIENTS, dot, lerp2, lerp3, smoothstep,
-    smoothstep_derivative, wrap,
+    smoothstep_derivative, stack::TypedLayer, wrap,
 };
-use crate::{geometry::floor_i32, random::RandomSource};
-use horizon_simd::{CpuWisdom, F32, Isa, Simd, Wisdom};
+use crate::{geometry::floor_i32, jmath::floor_i32_in_range, random::RandomSource};
+use horizon_simd::{CpuWisdom, F32, Isa, Simd, Wisdom, lut256::PerlinVbmiDispatch};
+use std::sync::{Arc, OnceLock};
+
+#[inline]
+fn vbmi_dispatch() -> Option<PerlinVbmiDispatch> {
+    static VBMI: OnceLock<Option<PerlinVbmiDispatch>> = OnceLock::new();
+    *VBMI.get_or_init(PerlinVbmiDispatch::try_new)
+}
 
 /// Constant X-, Y-, and Z-components (`PERLIN_GRADIENTS[g][axis]`) for all 16 Perlin gradients,
 /// pre-packed as contiguous 64-byte tables so AVX-512 / AVX2 / NEON keep them hot in SIMD regs.
@@ -64,8 +71,9 @@ const Z_GRADS_16: [f32; 16] = [
     PERLIN_GRADIENTS[15][2],
 ];
 
-pub(super) fn perlin_wisdom_isa() -> Isa {
-    PERLIN_VOLUME_WISDOM.isa()
+/// The instruction set for the kernels that evaluate single points rather than volumes.
+pub(super) fn perlin_point_isa() -> Isa {
+    PERLIN_POINT_WISDOM.isa()
 }
 
 static PERLIN_VOLUME_WISDOM: Wisdom = Wisdom::new(calibrate_perlin_volume);
@@ -106,6 +114,34 @@ fn calibrate_perlin_volume() -> CpuWisdom {
     })
 }
 
+/// Apart from the volumes: the point kernels are vector code only where `HAS_FAST_LUT16` is
+/// set, so a narrower instruction set that wins the volumes would turn them scalar.
+static PERLIN_POINT_WISDOM: Wisdom = Wisdom::new(calibrate_perlin_points);
+
+fn calibrate_perlin_points() -> CpuWisdom {
+    let mut random = crate::random::LegacyRandom::new(0x5eed_4321);
+    // Four octaves of a normal noise, two layers each.
+    let layers: [TypedLayer<PerlinNoise>; 8] = std::array::from_fn(|i| TypedLayer {
+        noise: Arc::new(PerlinNoise::new(&mut random)),
+        frequency: [0.015_625, 0.031_25, 0.062_5, 0.125][i / 2],
+        amplitude: 0.5,
+    });
+    let xs: [f64; 64] = std::array::from_fn(|i| (i as f64 - 32.0) * 5.375);
+    let ys: [f64; 64] = std::array::from_fn(|i| (i as f64 - 16.0) * 0.25);
+    let zs: [f64; 64] = std::array::from_fn(|i| (32.0 - i as f64) * 3.375);
+    let mut out = [0.0_f32; 64];
+    horizon_simd::select_best_isa(|isa| {
+        let mut sum = 0.0_f32;
+        for (&x, &z) in xs.iter().zip(&zs) {
+            sum += sum_layers_y0(isa, &layers, x, z);
+        }
+        let noise = &layers[0].noise;
+        noise.add_points_y0_with_isa(&xs, &zs, 0.25, 0.5, &mut out, isa);
+        noise.add_points_with_isa(&xs, &ys, &zs, 0.25, 0.5, &mut out, isa);
+        std::hint::black_box((sum, out[0]));
+    })
+}
+
 #[derive(Clone, Debug)]
 pub struct PerlinNoise {
     table: GradientTable,
@@ -114,6 +150,8 @@ pub struct PerlinNoise {
     perm: [u8; 257],
     /// `perm[i] & 15`, avoiding the final gradient mask on every corner lookup.
     perm_grad: [u8; 257],
+    /// `perm_grad[i] | (perm_grad[i + 1] << 4)` for 256-entry AVX-512VBMI LUTs.
+    perm_grad_pair: [u8; 256],
     /// Precomputed X-to-Y permutation tables for `shifted_y0 = 0.0 + offsets[1]`
     /// (valid for `y == +0.0`, and for `y == -0.0` unless `offsets[1]` is also `-0.0`).
     perm_y0_lo: [u8; 257],
@@ -130,6 +168,8 @@ impl PerlinNoise {
         let raw = &table.permutations;
         let perm: [u8; 257] = std::array::from_fn(|i| raw[i & 255]);
         let perm_grad: [u8; 257] = std::array::from_fn(|i| perm[i] & 15);
+        let perm_grad_pair: [u8; 256] =
+            std::array::from_fn(|i| perm_grad[i] | (perm_grad[i + 1] << 4));
         let shifted_y0 = 0.0 + table.offsets[1];
         let cell_y0 = floor_i32(shifted_y0);
         let dy0 = (shifted_y0 - f64::from(cell_y0)) as f32;
@@ -149,6 +189,7 @@ impl PerlinNoise {
             table,
             perm,
             perm_grad,
+            perm_grad_pair,
             perm_y0_lo,
             perm_y0_hi,
             y0_gy_dy,
@@ -493,17 +534,28 @@ impl PerlinNoise {
         }
         let [size_x, size_y, size_z] = volume.sizes();
         let columns = size_x * size_z;
-        let needed = needed.filter(|needed| size_y <= 64 && needed.len() >= columns);
-        if needed.is_some_and(|mask| {
+        let needed = if let Some(mask) = needed.filter(|m| size_y <= 64 && m.len() >= columns) {
             let valid_mask = if size_y == 64 {
                 u64::MAX
             } else {
                 (1_u64 << size_y) - 1
             };
-            mask[..columns].iter().all(|&m| m & valid_mask == 0)
-        }) {
-            return Ok(());
-        }
+            // Valid volumes have at least one column. Only homogeneous, empty or full masks
+            // need a scan: mixed masks keep the masked path without a second pass.
+            let rest = &mask[1..columns];
+            match mask[0] & valid_mask {
+                0 if rest.iter().all(|&m| m & valid_mask == 0) => return Ok(()),
+                first
+                    if first == valid_mask
+                        && rest.iter().all(|&m| m & valid_mask == valid_mask) =>
+                {
+                    None
+                }
+                _ => Some(mask),
+            }
+        } else {
+            None
+        };
         // Every X/Z column walks the same Y coordinates, so their cells, offsets
         // and fades are computed once per volume instead of once per column.
         let mut stack = ([0_i32; STACK_Y], [0.0_f32; STACK_Y], [0.0_f32; STACK_Y]);
@@ -539,6 +591,13 @@ impl PerlinNoise {
             }
         }
         let (cells, fades, offsets) = (&*cells, &*fades, &*offsets);
+        let horizontal_cell = |axis, index| {
+            let shifted = wrap(f64::from(volume.coordinate(axis, index)) * xz_scale)
+                + self.table.offsets[axis];
+            let cell = floor_i32(shifted);
+            let delta = (shifted - f64::from(cell)) as f32;
+            (cell, delta, smoothstep(delta))
+        };
         // Every Z row walks the same X coordinates, so compute their cells,
         // fades and X permutes once per volume instead of once per Z row.
         let mut x_stack = (
@@ -553,12 +612,9 @@ impl PerlinNoise {
         let x_p = scratch_slice(&mut x_stack.2, &mut x_heap.2, size_x, 0);
         let x_q = scratch_slice(&mut x_stack.3, &mut x_heap.3, size_x, 0);
         for x in 0..size_x {
-            let shifted_x =
-                wrap(f64::from(volume.coordinate(0, x)) * xz_scale) + self.table.offsets[0];
-            let cell_x = floor_i32(shifted_x);
-            let dx = (shifted_x - f64::from(cell_x)) as f32;
+            let (cell_x, dx, fade_x) = horizontal_cell(0, x);
             x_dx[x] = dx;
-            x_fade[x] = smoothstep(dx);
+            x_fade[x] = fade_x;
             let cx = (cell_x & 255) as usize;
             x_p[x] = self.perm[cx];
             x_q[x] = self.perm[cx + 1];
@@ -609,13 +665,7 @@ impl PerlinNoise {
                 let z_dz = scratch_slice(&mut z_stack.1, &mut z_heap.1, size_z, 0.0);
                 let z_fade = scratch_slice(&mut z_stack.2, &mut z_heap.2, size_z, 0.0);
                 for z in 0..size_z {
-                    let shifted_z =
-                        wrap(f64::from(volume.coordinate(2, z)) * xz_scale) + self.table.offsets[2];
-                    let cz = floor_i32(shifted_z);
-                    let dz = (shifted_z - f64::from(cz)) as f32;
-                    z_cell[z] = cz;
-                    z_dz[z] = dz;
-                    z_fade[z] = smoothstep(dz);
+                    (z_cell[z], z_dz[z], z_fade[z]) = horizontal_cell(2, z);
                 }
                 // The kernel runs along contiguous X rows (Z outermost); the volume's flat
                 // layout is X outermost (vanilla 26.4), so it works on a transposed copy.
@@ -631,6 +681,7 @@ impl PerlinNoise {
                     isa,
                     Surface2dCtx {
                         perm_grad: &self.perm_grad,
+                        perm_grad_pair: &self.perm_grad_pair,
                         buffer: plane,
                         amplitude,
                         size_x,
@@ -661,12 +712,8 @@ impl PerlinNoise {
                 let fade_x = x_fade[x];
                 let [r00, r10, r01, r11] = xy_rows[x];
                 for z in 0..size_z {
-                    let shifted_z =
-                        wrap(f64::from(volume.coordinate(2, z)) * xz_scale) + self.table.offsets[2];
-                    let cell_z = floor_i32(shifted_z);
-                    let dz = (shifted_z - f64::from(cell_z)) as f32;
+                    let (cell_z, dz, fade_z) = horizontal_cell(2, z);
                     let dz1 = dz - 1.0;
-                    let fade_z = smoothstep(dz);
                     let wanted = needed.map(|needed| needed[z + x * size_z]);
                     if wanted == Some(0) {
                         index += size_y;
@@ -731,13 +778,7 @@ impl PerlinNoise {
             let z_dz = scratch_slice(&mut z_stack.1, &mut z_heap.1, size_z, 0.0);
             let z_fade = scratch_slice(&mut z_stack.2, &mut z_heap.2, size_z, 0.0);
             for z in 0..size_z {
-                let shifted_z =
-                    wrap(f64::from(volume.coordinate(2, z)) * xz_scale) + self.table.offsets[2];
-                let cz = floor_i32(shifted_z);
-                let dz = (shifted_z - f64::from(cz)) as f32;
-                z_cell[z] = cz;
-                z_dz[z] = dz;
-                z_fade[z] = smoothstep(dz);
+                (z_cell[z], z_dz[z], z_fade[z]) = horizontal_cell(2, z);
             }
             let mut xy_stack = [[0_u8; 4]; STACK_XY_PERM];
             let mut xy_heap = Vec::new();
@@ -781,11 +822,7 @@ impl PerlinNoise {
             let p = i32::from(x_p[x]);
             let q = i32::from(x_q[x]);
             for z in 0..size_z {
-                let shifted_z =
-                    wrap(f64::from(volume.coordinate(2, z)) * xz_scale) + self.table.offsets[2];
-                let cell_z = floor_i32(shifted_z);
-                let dz = (shifted_z - f64::from(cell_z)) as f32;
-                let fade_z = smoothstep(dz);
+                let (cell_z, dz, fade_z) = horizontal_cell(2, z);
                 // The Ys of this column the caller reads, if not all of them.
                 let wanted = needed.map(|needed| needed[z + x * size_z]);
                 if wanted == Some(0) {
@@ -1412,6 +1449,29 @@ horizon_simd::kernel! {
                     i32::from(ctx.x_q[x]),
                 );
             }
+            if S::ISA == Isa::Avx512F
+                && size_y >= 16
+                && let Some(vbmi) = vbmi_dispatch()
+            {
+                vbmi.add_full_volume_16(
+                    &ctx.noise.perm_grad_pair,
+                    &Y_GRADS_16,
+                    ctx.buffer,
+                    ctx.size_x,
+                    size_y,
+                    ctx.size_z,
+                    ctx.offsets,
+                    ctx.fades,
+                    ctx.x_dx,
+                    ctx.x_fade,
+                    ctx.z_cell,
+                    ctx.z_dz,
+                    ctx.z_fade,
+                    ctx.xy_perm,
+                    ctx.amplitude,
+                );
+                return;
+            }
         }
 
         let mut index = 0;
@@ -1588,6 +1648,11 @@ horizon_simd::kernel! {
         };
         let max_win = S::F32_LANES.max(4);
 
+        let vbmi = if S::ISA == Isa::Avx512F && ctx.size_y >= 16 {
+            vbmi_dispatch()
+        } else {
+            None
+        };
         for x in 0..ctx.size_x {
             let mut x_union = 0_u64;
             for z in 0..ctx.size_z {
@@ -1596,11 +1661,15 @@ horizon_simd::kernel! {
             if x_union == 0 {
                 continue;
             }
-            let mut x_union_ext = x_union;
-            for shift in 1..max_win {
-                x_union_ext |= x_union.wrapping_shl(shift as u32);
-            }
-            x_union_ext &= valid_mask;
+            let x_union_ext = if vbmi.is_some() {
+                x_union
+            } else {
+                let mut ext = x_union;
+                for shift in 1..max_win {
+                    ext |= x_union.wrapping_shl(shift as u32);
+                }
+                ext & valid_mask
+            };
 
             let dx = ctx.x_dx[x];
             let fade_x = ctx.x_fade[x];
@@ -1614,6 +1683,30 @@ horizon_simd::kernel! {
                 i32::from(ctx.x_q[x]),
                 x_union_ext,
             );
+
+            if let Some(vbmi) = vbmi {
+                let x_start = x * ctx.size_z * ctx.size_y;
+                let x_len = ctx.size_z * ctx.size_y;
+                vbmi.add_masked_x_slice_16(
+                    &ctx.noise.perm_grad_pair,
+                    &Y_GRADS_16,
+                    &mut ctx.buffer[x_start..x_start + x_len],
+                    ctx.size_y,
+                    ctx.size_z,
+                    ctx.offsets,
+                    ctx.fades,
+                    dx,
+                    fade_x,
+                    ctx.z_cell,
+                    ctx.z_dz,
+                    ctx.z_fade,
+                    ctx.xy_perm,
+                    &needed[x * ctx.size_z..(x + 1) * ctx.size_z],
+                    valid_mask,
+                    ctx.amplitude,
+                );
+                continue;
+            }
 
             for z in 0..ctx.size_z {
                 let mut rem = needed[z + x * ctx.size_z] & valid_mask;
@@ -1698,6 +1791,7 @@ fn lerp3_v<S: Simd>(fx: F32<S>, fy: F32<S>, fz: F32<S>, v: [F32<S>; 8]) -> F32<S
 
 struct Surface2dCtx<'a> {
     perm_grad: &'a [u8; 257],
+    perm_grad_pair: &'a [u8; 256],
     buffer: &'a mut [f32],
     amplitude: f32,
     size_x: usize,
@@ -1774,6 +1868,33 @@ horizon_simd::kernel! {
         let lut_gy_dy1 = s.prepare_lut16_f32(&gy_dy1_tbl);
         let pg = ctx.perm_grad;
 
+        let x_vbmi_start = if S::ISA == Isa::Avx512F
+            && ctx.size_x >= 16
+            && let Some(vbmi) = vbmi_dispatch()
+        {
+            vbmi.add_surface_2d_16(
+                ctx.perm_grad_pair,
+                &Y_GRADS_16,
+                ctx.buffer,
+                ctx.size_x,
+                ctx.size_z,
+                ctx.dy,
+                ctx.dy1,
+                ctx.fade_y,
+                ctx.x_dx,
+                ctx.x_fade,
+                ctx.xy_rows,
+                ctx.z_cell,
+                ctx.z_dz,
+                ctx.z_fade,
+                ctx.amplitude,
+            )
+        } else {
+            0
+        };
+        if x_vbmi_start == ctx.size_x {
+            return;
+        }
         for z in 0..ctx.size_z {
             let cell_z = ctx.z_cell[z];
             let dz = ctx.z_dz[z];
@@ -1783,7 +1904,7 @@ horizon_simd::kernel! {
             let row = &mut ctx.buffer[z * ctx.size_x..(z + 1) * ctx.size_x];
             let mut gz_luts: Option<(S::Lut16F32, S::Lut16F32)> = None;
 
-            let mut x = 0;
+            let mut x = x_vbmi_start;
             while x < ctx.size_x {
                 let run = usize::from(ctx.same_run_x[x]);
                 if n >= 4 && run >= n {
@@ -2123,6 +2244,103 @@ horizon_simd::kernel! {
         for i in start..len {
             out[i] += amplitude * noise.get3_y0(xs[i] * freq, zs[i] * freq);
         }
+    }
+}
+
+/// Fewest layers worth one vector evaluation in [`sum_layers_y0`]: its cost does not depend on
+/// how many of its lanes are used.
+pub(super) const MIN_LAYER_BATCH: usize = 4;
+
+horizon_simd::kernel! {
+    /// One point of a layer stack at `y == 0.0`: the sum, in layer order from `0.0`, of
+    /// `amplitude * noise.get3_y0(x * frequency, z * frequency)`, with one layer per lane.
+    /// Every layer's offsets must be in `0.0..=256.0`, as a random source's draws make them.
+    pub(super) fn sum_layers_y0<'a, S: Simd>(
+        s: S,
+        layers: &'a [TypedLayer<PerlinNoise>],
+        x: f64,
+        z: f64,
+    ) -> f32 {
+        const {
+            assert!(S::F32_LANES <= 16);
+        }
+        let n = S::F32_LANES;
+        let mut value = 0.0_f32;
+        for batch in layers.chunks(n.max(MIN_LAYER_BATCH)) {
+            if !S::HAS_FAST_LUT16 || n < 4 || batch.len() < MIN_LAYER_BATCH {
+                for layer in batch {
+                    value += layer.amplitude
+                        * layer
+                            .noise
+                            .get3_y0(x * layer.frequency, z * layer.frequency);
+                }
+                continue;
+            }
+            // Lanes past the last layer stay zero, and their results are not read.
+            let mut dx_buf = [0.0_f32; 16];
+            let mut dy_buf = [0.0_f32; 16];
+            let mut dz_buf = [0.0_f32; 16];
+            let mut fade_y_buf = [0.0_f32; 16];
+            let mut amplitude_buf = [0.0_f32; 16];
+            let mut idx = [[0_u8; 16]; 8];
+            for (lane, layer) in batch.iter().enumerate() {
+                let noise = &*layer.noise;
+                let sx = wrap(x * layer.frequency) + noise.table.offsets[0];
+                let sz = wrap(z * layer.frequency) + noise.table.offsets[2];
+                // `wrap` leaves less than 2^25 in size, so the sums are in range. A `NaN`
+                // makes every corner `NaN` whatever its cell is.
+                let cx = floor_i32_in_range(sx);
+                let cz = floor_i32_in_range(sz);
+                dx_buf[lane] = (sx - f64::from(cx)) as f32;
+                dz_buf[lane] = (sz - f64::from(cz)) as f32;
+                // Gradient 0 has a Y component of one, so its product is the Y offset itself.
+                dy_buf[lane] = noise.y0_gy_dy[0];
+                fade_y_buf[lane] = noise.y0_fade_y;
+                amplitude_buf[lane] = layer.amplitude;
+                let px_i = (cx & 255) as usize;
+                let z0 = (i32::from(noise.perm_y0_lo[px_i]).wrapping_add(cz) & 255) as usize;
+                let z1 = (i32::from(noise.perm_y0_lo[px_i + 1]).wrapping_add(cz) & 255) as usize;
+                let z2 = (i32::from(noise.perm_y0_hi[px_i]).wrapping_add(cz) & 255) as usize;
+                let z3 = (i32::from(noise.perm_y0_hi[px_i + 1]).wrapping_add(cz) & 255) as usize;
+                let pg = &noise.perm_grad;
+                idx[0][lane] = pg[z0];
+                idx[1][lane] = pg[z1];
+                idx[2][lane] = pg[z2];
+                idx[3][lane] = pg[z3];
+                idx[4][lane] = pg[z0 + 1];
+                idx[5][lane] = pg[z1 + 1];
+                idx[6][lane] = pg[z2 + 1];
+                idx[7][lane] = pg[z3 + 1];
+            }
+            let lut_gx = s.prepare_lut16_f32(&X_GRADS_16);
+            let lut_gy = s.prepare_lut16_f32(&Y_GRADS_16);
+            let lut_gz = s.prepare_lut16_f32(&Z_GRADS_16);
+            let v_one = F32::splat(s, 1.0);
+            let dx = F32::load(s, &dx_buf[..n]);
+            let dy = F32::load(s, &dy_buf[..n]);
+            let dz = F32::load(s, &dz_buf[..n]);
+            let dx1 = dx - v_one;
+            let dy1 = dy - v_one;
+            let dz1 = dz - v_one;
+            let vals = [
+                dot_point_lut(s, &lut_gx, &lut_gy, &lut_gz, &idx[0][..n], dx, dy, dz),
+                dot_point_lut(s, &lut_gx, &lut_gy, &lut_gz, &idx[1][..n], dx1, dy, dz),
+                dot_point_lut(s, &lut_gx, &lut_gy, &lut_gz, &idx[2][..n], dx, dy1, dz),
+                dot_point_lut(s, &lut_gx, &lut_gy, &lut_gz, &idx[3][..n], dx1, dy1, dz),
+                dot_point_lut(s, &lut_gx, &lut_gy, &lut_gz, &idx[4][..n], dx, dy, dz1),
+                dot_point_lut(s, &lut_gx, &lut_gy, &lut_gz, &idx[5][..n], dx1, dy, dz1),
+                dot_point_lut(s, &lut_gx, &lut_gy, &lut_gz, &idx[6][..n], dx, dy1, dz1),
+                dot_point_lut(s, &lut_gx, &lut_gy, &lut_gz, &idx[7][..n], dx1, dy1, dz1),
+            ];
+            let fade_y = F32::load(s, &fade_y_buf[..n]);
+            let res = lerp3_v(smoothstep_v(s, dx), fade_y, smoothstep_v(s, dz), vals);
+            let mut scaled = [0.0_f32; 16];
+            (F32::load(s, &amplitude_buf[..n]) * res).store(&mut scaled[..n]);
+            for &layer_value in &scaled[..batch.len()] {
+                value += layer_value;
+            }
+        }
+        value
     }
 }
 

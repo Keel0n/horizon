@@ -2,7 +2,7 @@
 
 pub trait Hooks {
     /// Before a living entity is drawn (NeoForge's `RenderLivingEvent.Pre`): once a frame for each
-    /// mob and player in view (one the frame culls is not asked), before its pose, model and
+    /// mob, player and armour stand in view (one the frame culls is not asked), before its pose, model and
     /// layers. `entity` is its render state (its id, kind, custom name, the frame's partial tick,
     /// its body and head turns and walk cycle, `LivingEntityRenderState`). `draw` is posed at its
     /// feet, turned with its body: +z the way it faces, +x its left, +y up, in blocks, with the
@@ -18,7 +18,8 @@ pub trait Hooks {
     /// GPU: a hidden part takes its children with it and leaves the layers drawn on the model itself
     /// (`getParentModel()`: a villager's type, profession and level, a spider's eyes), while its
     /// armour, held items and other layers keep every part. An entity is drawn afresh each frame:
-    /// `draw.keep()` does nothing here.
+    /// `draw.keep()` does nothing here. An armour stand is told as `minecraft:armor_stand`, a small
+    /// one as a baby, its `head_yaw` 0: its head follows its own pose. The ender dragon is not asked.
     #[hook(
         side = "client",
         version = 2,

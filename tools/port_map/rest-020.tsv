@@ -2,19 +2,19 @@ PlayerList.updateEntireScoreboard	port	crates/horizon-client/src/lan/scoreboard.
 PlayerList.loadPlayerData	port	crates/horizon-client/src/lan/playerdata.rs::load_owner	gap: minor: the owner gets the file level.dat names as Level::read_root read it, anyone else playerdata.rs::load; the files are datafixed when the world is upgraded (datafix/files.rs), not on load
 PlayerList.save	port	crates/horizon-client/src/game/network/lan/mod.rs::Game::save_guest	player file, advancements and statistics of a guest
 PlayerList.disconnectAllPlayersWithProfile	port	crates/horizon-client/src/lan/hub.rs::Hub::poll	kicks every connection of the uuid on NetEvent::Duplicate; the refusal of a second login is Shared::try_admit (lan/mod.rs)
-PlayerList.broadcastSystemToTeam	port	crates/horizon-client/src/lan/hub.rs::Hub::system_message_to
+PlayerList.broadcastSystemToTeam	port	crates/horizon-client/src/lan/hub/messaging.rs::Hub::system_message_to
 PlayerList.broadcastSystemToAllExceptTeam	port	crates/horizon-client-core/src/scoreboard.rs::death_message_reaches	HideForOwnTeam sends the death message to everyone outside the dying player's team, checked before the LAN hub broadcasts it and before the local chat line
 PlayerList.getPlayerNamesArray	skip:server		the GS4 query reply's player list; RCON and query server code; Horizon has no RCON or GS4 query port
-PlayerList.op	inline	crates/horizon-client/src/game/interface/dedicated/mod.rs::Game::console_command	the op arm: list add, reply, and sync_ops (permission level push to the hub)
-PlayerList.deop	inline	crates/horizon-client/src/game/interface/dedicated/mod.rs::Game::console_command	the deop arm: list remove, reply, sync_ops and kick_unlisted_players
+PlayerList.op	inline	crates/horizon-client/src/game/interface/dedicated/console.rs::Game::console_command	the op arm: list add, reply, and sync_ops (permission level push to the hub)
+PlayerList.deop	inline	crates/horizon-client/src/game/interface/dedicated/console.rs::Game::console_command	the deop arm: list remove, reply, sync_ops and kick_unlisted_players
 PlayerList.saveAll	port	crates/horizon-client/src/game/interface/dedicated/mod.rs::Game::stop_dedicated	gap: minor: /save-all (save-all arm of console_command) writes the world only; players are saved on leave and when the server stops
-PlayerList.getPlayersWithAddress	inline	crates/horizon-client/src/game/interface/dedicated/mod.rs::Game::console_command	the ban-ip arm filters the guests by address
+PlayerList.getPlayersWithAddress	inline	crates/horizon-client/src/game/interface/dedicated/console.rs::Game::console_command	the ban-ip arm filters the guests by address
 PlayerList.getPlayerStats	inline	crates/horizon-client/src/game/network/lan/mod.rs::Game::load_guest_records	statistics are read when the guest joins, not on first use
 PlayerList.locateStatsFile	port	crates/horizon-gameplay/src/stats.rs::locate_player_json	the uuid stats file, with an older name-based file moved to it (a name FileUtil.isValidPathSegment refuses is not looked for); used for player_stats here and player_advancements by the same shape
 PlayerList.getPlayerAdvancements	inline	crates/horizon-client/src/game/network/lan/mod.rs::Game::load_guest_records	advancements are read when the guest joins, not on first use
 PlayerList.getPlayer	port	crates/horizon-client/src/game/administration/commands/players.rs::Game::target_by_uuid	gap: minor: the uuid lookup also returns entities (selector fallback); the name overload is Game::player_named
-PlayerList.reloadResources	port	crates/horizon-client/src/game/administration/functions.rs::Game::reload_datapacks	gap: player: /reload re-reads the datapacks but sends no tags or recipes to connected players and does not reload advancements; the sync data is loaded once per process (game/network/lan/mod.rs SYNC), so new tags and recipes wait for a restart
-ProfileResolver.Cached.fetchByName	port	crates/horizon-client/src/game/interface/dedicated/mod.rs::Game::resolve_name	name to profile through the user cache, else the profile service (profiles::find_by_name on the lower-cased valid name), else the offline player; gap: minor: no Guava 10-minute/256-entry by-name/by-id cache layers — the usercache.json expiry stands in
+PlayerList.reloadResources	port	crates/horizon-client/src/game/administration/functions/pack_load.rs::Game::reload_datapacks	gap: player: /reload re-reads the datapacks but sends no tags or recipes to connected players and does not reload advancements; the sync data is loaded once per process (game/network/lan/mod.rs SYNC), so new tags and recipes wait for a restart
+ProfileResolver.Cached.fetchByName	port	crates/horizon-client/src/game/interface/dedicated/console.rs::Game::resolve_name	name to profile through the user cache, else the profile service (profiles::find_by_name on the lower-cased valid name), else the offline player; gap: minor: no Guava 10-minute/256-entry by-name/by-id cache layers — the usercache.json expiry stands in
 ServerOpList.getUserList	skip:ui		tab-completion names only (DeOpCommands suggestions); the console has no completion
 ServerOpList.add	port	crates/horizon-server-files/src/user_lists.rs::UserList::add	gap: minor: the Opped reply and the permission push are in console_command's op arm
 ServerOpList.remove	port	crates/horizon-server-files/src/user_lists.rs::UserList::remove	gap: minor: the Deopped reply, sync_ops and the kick are in console_command's deop arm
@@ -29,7 +29,7 @@ UserBanList.add	port	crates/horizon-server-files/src/user_lists.rs::UserList::ad
 UserBanList.remove	port	crates/horizon-server-files/src/user_lists.rs::UserList::remove	gap: minor: the unbanned notice is in console_command's pardon arm
 UserBanList.clear	port	crates/horizon-server-files/src/user_lists.rs::UserList::clear	empties the list, tells each removal and saves; vanilla's only callers are the JSON-RPC allow-list and ban-list services, which Horizon's management methods do not have, so nothing here calls it
 UserBanListEntry.serialize	port	crates/horizon-server-files/src/user_lists.rs::BanEntry::serialize	the player's name and the ban fields
-UserBanListEntry.getDisplayName	inline	crates/horizon-client/src/game/interface/dedicated/mod.rs::Game::console_command	the banlist arm prints the name; Horizon entries always carry one, so no Unknown-user fallback
+UserBanListEntry.getDisplayName	inline	crates/horizon-client/src/game/interface/dedicated/console.rs::Game::console_command	the banlist arm prints the name; Horizon entries always carry one, so no Unknown-user fallback
 UserWhiteList.add	port	crates/horizon-server-files/src/user_lists.rs::UserList::add	gap: minor: the allowlist notice is in console_whitelist's add arm
 UserWhiteList.remove	port	crates/horizon-server-files/src/user_lists.rs::UserList::remove	gap: minor: the notice is in console_whitelist's remove arm
 UserWhiteList.clear	port	crates/horizon-server-files/src/user_lists.rs::UserList::clear	empties the list, tells each removal and saves; vanilla's only callers are the JSON-RPC allow-list and ban-list services, which Horizon's management methods do not have, so nothing here calls it
@@ -39,7 +39,7 @@ PktUtils.stringFromByteArray	inline	crates/horizon-server/src/rcon.rs::read_requ
 PktUtils.intFromByteArray	inline	crates/horizon-server/src/rcon.rs::read_request	the little-endian length, request id and type; the rest of PktUtils is the GS4 query server
 PktUtils.intFromNetworkByteArray	inline	crates/horizon-server/src/query.rs::Query::answer	the token of a stat request: four big-endian bytes at 7, zero when the packet is short
 PktUtils.toHexString	skip:server		RCON and query server code; Horizon has no RCON or GS4 query port
-RconConsoleSource.createCommandSourceStack	port	crates/horizon-client/src/game/interface/dedicated/mod.rs::Game::rcon_line	the console at level 4 from the world respawn position with the source named Rcon (its `say`, and its feedback to the operators as [Rcon: ...]); gap: minor: the dedicated-only console commands keep their own wording
+RconConsoleSource.createCommandSourceStack	port	crates/horizon-client/src/game/interface/dedicated/console.rs::Game::rcon_line	the console at level 4 from the world respawn position with the source named Rcon (its `say`, and its feedback to the operators as [Rcon: ...]); gap: minor: the dedicated-only console commands keep their own wording
 GenericThread.start	inline	crates/horizon-server/src/rcon.rs::serve	the listener and a thread per connection; GenericThread is also the GS4 query server's helper
 GenericThread.stop	skip:server		the RCON threads end with the supervisor; GenericThread is also the GS4 query server's helper
 QueryThreadGs4.create	port	crates/horizon-server/src/query.rs::setup	query.port 1 to 65535 with vanilla's warning, server-ip (0.0.0.0 when empty)
@@ -81,9 +81,9 @@ SoundEvents.registerChickenSoundVariants	skip:data		registry bootstrap of sound 
 SoundEvents.registerCowSoundVariants	skip:data		registry bootstrap of sound events and variant sets; Horizon has no registry layer
 SoundEvents.registerPigSoundVariants	skip:data		registry bootstrap of sound events and variant sets; Horizon has no registry layer
 SoundEvents.registerCatSoundVariants	skip:data		registry bootstrap of sound events and variant sets; Horizon has no registry layer
-RecipeBook.setBookSetting	port	crates/horizon-client/src/lan/hub.rs::Hub::process_inbox	the RecipeBookChangeSettings arm sets open and filtering for the book
+RecipeBook.setBookSetting	port	crates/horizon-client/src/lan/hub/inbox.rs::Hub::process_inbox	the RecipeBookChangeSettings arm sets open and filtering for the book
 RecipeBookSettings.getSettings	skip:java		accessor: the four books are arrays indexed by BookType::index in recipe_book.rs
-RecipeBookSettings.updateSettings	inline	crates/horizon-client/src/lan/hub.rs::Hub::process_inbox	the open and filtering writes of the change-settings arm
+RecipeBookSettings.updateSettings	inline	crates/horizon-client/src/lan/hub/inbox.rs::Hub::process_inbox	the open and filtering writes of the change-settings arm
 RecipeBookSettings.copy	skip:java		value copy of a plain struct; no separate copy step
 RecipeBookSettings.replaceFrom	inline	crates/horizon-client/src/recipe_book.rs::Settings::read_valid	the flags and recipe sets of a loaded book
 RecipeBookSettings.TypeSettings.codec	skip:java		NBT codec builder; Settings::read_valid and Settings::write use the same keys
@@ -104,9 +104,9 @@ net/minecraft/tags/TagEntry#visitOptionalDependencies	inline	crates/horizon-worl
 net/minecraft/tags/TagEntry#verifyIfPresent	inline	crates/horizon-world/src/worldgen/tags.rs::TagDefinitions::build	a missing required entry leaves its tag in the missing list
 net/minecraft/tags/TagEntry#toString	port	crates/horizon-world/src/worldgen/tags.rs::TagEntry::display	the # prefix, the id and the ? for optional entries
 TagKey.hashedCodec	skip:java		codec for #tag names; TagEntry::from_json parses the same prefix
-TagLoader.load	port	crates/horizon-items/src/items.rs::load_tag_lists	gap: minor: the remove list of tag files is not read (TagFile has no remove field)
+TagLoader.load	port	crates/horizon-items/src/items/tags.rs::load_tag_lists	gap: minor: the remove list of tag files is not read (TagFile has no remove field)
 TagLoader.loadTagsForExistingRegistries	skip:data		registry-wide reload plumbing; Items::load_with loads each kind by itself
-TagLoader.loadTagsForRegistry	port	crates/horizon-items/src/items.rs::load_tags	one registry's tags from the data folder
+TagLoader.loadTagsForRegistry	port	crates/horizon-items/src/items/tags.rs::load_tags	one registry's tags from the data folder
 TagLoader.wrapTags	skip:java		wraps tag keys in a map; no separate step in Horizon
 TagLoader.loadPendingTags	skip:data		pending-tag reload plumbing (Registry.PendingTags); Horizon has no registry layer
 TagLoader.buildUpdatedLookups	skip:data		registry lookup layer for reloads; Horizon has none
@@ -123,7 +123,7 @@ ARGB.greyscale	skip:other		int overload has no caller in 26.3; ColorModifier use
 ARGB.alphaBlend	skip:other		int overload has no caller in 26.3; ColorModifier uses the Vector4fc overload
 ARGB.alphaBlendChannel	skip:other		private helper of alphaBlend, which has no caller in 26.3
 ARGB.linearLerp	skip:other		no caller in 26.3
-ARGB.vector4fFromARGB32	port	crates/horizon-client/src/game/network/lan_particles.rs::rgba	ARGB int to float colour, used for particle option colours; the colour codecs have no counterpart
+ARGB.vector4fFromARGB32	port	crates/horizon-gameplay/src/lan/particles/mod.rs::rgba	ARGB int to float colour, used for particle option colours; the colour codecs have no counterpart
 ARGB.setVector4fFromARGB32	skip:ui		clear colour of the start-up loading overlay; drawing only
 ARGB.toABGR	port	crates/horizon-client-render/src/hud_layout.rs::abgr	swaps red and blue into the HUD's packed colour
 AbstractListBuilder.add	skip:java		DataResult list builder of the codec layer

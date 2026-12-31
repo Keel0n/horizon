@@ -9,6 +9,7 @@ description = "Port a Java modpack to Horizon: import, inventory, classification
 [dependencies]
 # Content path rules only (no runtime): what the game's content loader accepts.
 horizon-mod-package = { path = "../horizon-mod-package", default-features = false }
+horizon-modrinth = { path = "../horizon-modrinth" }
 serde = { version = "1", features = ["derive"] }
 # Exact float parsing: the upgrade writes back the numbers it read (data pack
 # upgrade), and Java reads them exactly.

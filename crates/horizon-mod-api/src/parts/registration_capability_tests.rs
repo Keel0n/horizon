@@ -2,8 +2,8 @@
 #[cfg(test)]
 mod tests {
     use crate::{
-        ENERGY, FLUIDS, Hooks, Host, ITEM_FLUIDS, ITEM_ITEMS, ITEMS, ModEntry, Registrar,
-        RegistrationContext, STORAGE,
+        ENERGY, FLUIDS, Hooks, Host, ITEM_FLUIDS, ITEM_ITEMS, ITEM_STORAGE, ITEMS, ModEntry,
+        Registrar, RegistrationContext, STORAGE,
     };
     use std::sync::{
         Arc,
@@ -28,6 +28,7 @@ mod tests {
             assert!(!r.is_block_capability_registered(&FLUIDS, &machine));
             assert!(!r.is_block_capability_registered(&ENERGY, &machine));
             assert!(!r.is_item_capability_registered(&ITEM_ITEMS, &backpack));
+            assert!(!r.is_item_capability_registered(&ITEM_STORAGE, &backpack));
             assert!(r.is_item_capability_registered(&ITEM_FLUIDS, &bucket));
             // A registered provider can currently answer no slots/tanks/energy. Its type
             // domain is still registered, so a fallback must not replace it.
@@ -46,7 +47,14 @@ mod tests {
                 (current > 0).then_some(current)
             });
             assert!(r.is_item_capability_registered(&ITEM_ITEMS, &backpack));
+            assert!(r.is_item_capability_registered(&ITEM_STORAGE, &backpack));
             assert_eq!(self.calls.load(Ordering::SeqCst), 0);
+            // A slot-only provider answers ITEM_STORAGE through its default too.
+            let slot_only = r.item_key("defaults:slot_only");
+            assert!(!r.is_item_capability_registered(&ITEM_STORAGE, &slot_only));
+            r.item_capability(&ITEM_ITEMS, "defaults:slot_only", |_, _| None);
+            assert!(r.is_item_capability_registered(&ITEM_ITEMS, &slot_only));
+            assert!(r.is_item_capability_registered(&ITEM_STORAGE, &slot_only));
         }
     }
 
@@ -388,7 +396,91 @@ mod extension_tests {
         }
     }
 
+    /// Traits with a method that is compiled out, before the one both have.
+    mod gated {
+        use crate::ServerHost;
+        #[crate::extension(crate = crate)]
+        pub trait Heat: Send + Sync {
+            #[cfg(any())]
+            fn cool(&self, host: &mut dyn ServerHost, by: NoSuchType);
+            fn temperature(&self, host: &mut dyn ServerHost) -> f64;
+        }
+        pub mod without {
+            use crate::ServerHost;
+            #[crate::extension(crate = crate)]
+            pub trait Heat: Send + Sync {
+                fn temperature(&self, host: &mut dyn ServerHost) -> f64;
+            }
+        }
+        pub mod without_a_macro {
+            use crate::ServerHost;
+            #[crate::extension(crate = crate)]
+            pub trait Heat: Send + Sync {
+                #[cfg(any())]
+                no_such_macro!();
+                fn temperature(&self, host: &mut dyn ServerHost) -> f64;
+            }
+        }
+        pub mod with {
+            use crate::ServerHost;
+            #[crate::extension(crate = crate)]
+            pub trait Heat: Send + Sync {
+                #[cfg(not(any()))]
+                fn cool(&self, host: &mut dyn ServerHost, by: f64);
+                fn temperature(&self, host: &mut dyn ServerHost) -> f64;
+            }
+        }
+        pub mod with_no_cfg {
+            use crate::ServerHost;
+            #[crate::extension(crate = crate)]
+            pub trait Heat: Send + Sync {
+                fn cool(&self, host: &mut dyn ServerHost, by: f64);
+                fn temperature(&self, host: &mut dyn ServerHost) -> f64;
+            }
+        }
+    }
+
+    #[test]
+    fn a_compiled_out_method_leaves_the_identity_but_keeps_its_number() {
+        use crate::Extension;
+        let gated = <dyn gated::Heat as Extension>::identity();
+        // `temperature` is method 1 in the gated trait and method 0 without the other.
+        assert_ne!(gated, <dyn gated::without::Heat as Extension>::identity());
+        assert_ne!(gated, <dyn gated::with::Heat as Extension>::identity());
+        // A `cfg` that leaves its method in changes nothing.
+        assert_eq!(
+            <dyn gated::with::Heat as Extension>::identity(),
+            <dyn gated::with_no_cfg::Heat as Extension>::identity()
+        );
+        // A macro that is compiled out is as if it weren't there.
+        assert_eq!(
+            <dyn gated::without::Heat as Extension>::identity(),
+            <dyn gated::without_a_macro::Heat as Extension>::identity()
+        );
+    }
+
+    #[test]
+    fn a_method_after_a_compiled_out_one_is_served_under_its_number() {
+        use crate::Extension;
+        let host = &mut crate::testing::FakeHost::new();
+        let plain = <dyn gated::without::Heat as Extension>::serve(&Hot, host, 0, &[]);
+        assert!(plain.is_some());
+        let mut gated = |method| <dyn gated::Heat as Extension>::serve(&Hot, host, method, &[]);
+        assert_eq!(gated(0), None);
+        assert_eq!(gated(1), plain);
+    }
+
     struct Hot;
+    impl gated::Heat for Hot {
+        fn temperature(&self, _: &mut dyn ServerHost) -> f64 {
+            300.0
+        }
+    }
+    impl gated::without::Heat for Hot {
+        fn temperature(&self, _: &mut dyn ServerHost) -> f64 {
+            300.0
+        }
+    }
     impl library::Heat for Hot {
         fn temperature(&self, _: &mut dyn ServerHost) -> f64 {
             300.0
@@ -452,5 +544,123 @@ mod extension_tests {
             assert!(refusal.contains("extension Heat#"), "{refusal}");
             assert!(refusal.contains(&format!("by {by}")), "{refusal}");
         }
+    }
+}
+
+/// Built-in transfer capabilities arrive proxyable, matching the NeoForge default a
+/// forwarding block reads. `KINETIC` and a mod's own unmarked key stay false. A later
+/// `false` mark on a built-in contradicts the game's seed and refuses registration.
+#[cfg(test)]
+mod builtin_proxy_tests {
+    use crate::{
+        CapabilityKey, ENERGY, ENERGY_LONG, FLUIDS, Hooks, Host, ITEMS, KINETIC, ModEntry,
+        Registrar, RegistrationContext, STORAGE,
+    };
+
+    const TRANSFER: [&str; 5] = [
+        "horizon:energy",
+        "horizon:energy_long",
+        "horizon:fluids",
+        "horizon:items",
+        "horizon:storage",
+    ];
+    const UNMARKED: CapabilityKey<dyn crate::EnergyHandler> =
+        CapabilityKey::new("test:unmarked_proxy");
+
+    fn sorted_proxyable(host: &dyn Host) -> Vec<String> {
+        let mut names = crate::block_capability_proxyable_names(host);
+        names.sort();
+        names
+    }
+
+    fn assert_builtin_transfer_proxyable(host: &dyn Host) {
+        assert_eq!(sorted_proxyable(host), TRANSFER);
+        assert!(ITEMS.is_proxyable(host));
+        assert!(FLUIDS.is_proxyable(host));
+        assert!(ENERGY.is_proxyable(host));
+        assert!(ENERGY_LONG.is_proxyable(host));
+        assert!(STORAGE.is_proxyable(host));
+        assert!(!KINETIC.is_proxyable(host));
+        assert!(!UNMARKED.is_proxyable(host));
+        assert!(!crate::block_capability_proxyable(host, KINETIC.name));
+        assert!(!crate::block_capability_proxyable(host, UNMARKED.name));
+    }
+
+    #[test]
+    fn builtin_transfer_capabilities_are_proxyable_before_parts_install() {
+        crate::testing::with_mods(Vec::<ModEntry>::new().into(), || {
+            crate::testing::rebuild_parts(|| {
+                let host = crate::testing::FakeHost::new();
+                assert_builtin_transfer_proxyable(&host);
+                Ok::<(), ()>(())
+            })
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn builtin_transfer_capabilities_are_proxyable_with_no_mod_marks() {
+        crate::testing::with_mods(Vec::<ModEntry>::new().into(), || {
+            crate::__private::part_tests::install_parts_fixture(&[]).unwrap();
+            let host = crate::testing::FakeHost::new();
+            assert_builtin_transfer_proxyable(&host);
+        });
+    }
+
+    struct RepeatItemsTrue;
+    #[mod_api::__subscriptions]
+    impl Hooks for RepeatItemsTrue {
+        fn register(&self, r: &mut dyn Registrar, _: &RegistrationContext) {
+            assert!(r.block_capability_proxyable(ITEMS.name));
+            r.set_capability_proxyable(&ITEMS, true);
+            r.set_capability_proxyable(&ITEMS, true);
+            assert!(r.block_capability_proxyable(ITEMS.name));
+        }
+    }
+
+    #[test]
+    fn repeating_a_true_mark_on_a_builtin_transfer_capability_loads() {
+        let mods: crate::Mods =
+            vec![ModEntry::new("repeat_items", Box::new(RepeatItemsTrue))].into();
+        crate::testing::with_mods(mods.clone(), || {
+            crate::__private::part_tests::install_parts_fixture(&mods).unwrap();
+            let host = crate::testing::FakeHost::new();
+            assert!(ITEMS.is_proxyable(&host));
+            assert_eq!(sorted_proxyable(&host), TRANSFER);
+        });
+    }
+
+    struct ContradictItemsFalse;
+    #[mod_api::__subscriptions]
+    impl Hooks for ContradictItemsFalse {
+        fn register(&self, r: &mut dyn Registrar, _: &RegistrationContext) {
+            r.set_capability_proxyable(&ITEMS, false);
+        }
+    }
+
+    #[test]
+    fn contradicting_a_builtin_transfer_mark_refuses_registration() {
+        let mods: crate::Mods = vec![ModEntry::new(
+            "contradict_items",
+            Box::new(ContradictItemsFalse),
+        )]
+        .into();
+        crate::testing::with_mods(mods.clone(), || {
+            let errors = crate::__private::part_tests::install_parts_fixture(&mods).unwrap_err();
+            assert!(
+                errors.iter().any(|error| {
+                    error.contains("contradict_items")
+                        && error.contains("horizon:items")
+                        && error.contains("proxyable=false")
+                        && error.contains("built-in proxyable=true mark Horizon seeds")
+                        && error.contains("remove the explicit proxyable=false mark")
+                }),
+                "{errors:?}"
+            );
+            let host = crate::testing::FakeHost::new();
+            // Failed registration must not publish the attempted last value.
+            assert!(ITEMS.is_proxyable(&host));
+            assert_eq!(sorted_proxyable(&host), TRANSFER);
+        });
     }
 }

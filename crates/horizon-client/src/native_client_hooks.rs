@@ -37,6 +37,7 @@ pub struct NativeClientHooks {
     pub living_fall: fn(&LoopContext, u32, &str, &mut f64, &mut f32, &mut bool),
     pub living_jump: fn(&LoopContext, u32, &str),
     pub living_jump_velocity: fn(&LoopContext, u32, &str, [f64; 3]),
+    pub ridden_travel: RiddenTravel,
     pub living_jump_power: fn(&LoopContext, u32, &str, &dyn mod_api::LivingEntityView, &mut f32),
     pub living_speed: fn(&LoopContext, u32, &str, &dyn mod_api::LivingEntityView, &mut f32),
     pub living_flying_speed: fn(&LoopContext, u32, &str, &dyn mod_api::LivingEntityView, &mut f32),
@@ -51,6 +52,7 @@ pub struct NativeClientHooks {
         fn(&LoopContext, BlockStateId, BlockPos, BlockStateId, &mut bool),
     pub friction: fn(&LoopContext, u32, &str, BlockPos, BlockStateId, &mut f32),
     pub player_stays_on_ground_surface: fn(&LoopContext, u32, &mut bool),
+    pub powder_snow_walkable: fn(&LoopContext, mod_api::EntityRef, BlockPos, &mut bool),
     pub ender_entity_teleport: fn(&LoopContext, u32, &str, [f64; 3], &mut [f64; 3], &mut bool),
     pub fluid_flow: fn(&LoopContext, &str, BlockPos, &mut [f64; 3]),
     pub sound_type: fn(
@@ -313,6 +315,32 @@ pub(crate) fn living_jump_velocity(
     }
 }
 
+/// `ridden_travel`: the mount, its kind, its rider, its rotation before the step, then the input
+/// and rotation a mod may change.
+pub type RiddenTravel = fn(&LoopContext, u32, &str, u32, [f32; 2], &mut [f32; 3], &mut [f32; 2]);
+
+pub(crate) fn ridden_travel(
+    context: &LoopContext,
+    mount: u32,
+    kind: &str,
+    rider: u32,
+    previous_rotation: [f32; 2],
+    input: &mut [f32; 3],
+    rotation: &mut [f32; 2],
+) {
+    if let Some(hooks) = HOOKS.get() {
+        (hooks.ridden_travel)(
+            context,
+            mount,
+            kind,
+            rider,
+            previous_rotation,
+            input,
+            rotation,
+        );
+    }
+}
+
 pub(crate) fn living_jump_power(
     context: &LoopContext,
     entity: u32,
@@ -425,6 +453,17 @@ pub(crate) fn player_stays_on_ground_surface(
 ) {
     if let Some(hooks) = HOOKS.get() {
         (hooks.player_stays_on_ground_surface)(context, entity, staying);
+    }
+}
+
+pub(crate) fn powder_snow_walkable(
+    context: &LoopContext,
+    entity: mod_api::EntityRef,
+    pos: BlockPos,
+    can_walk: &mut bool,
+) {
+    if let Some(hooks) = HOOKS.get() {
+        (hooks.powder_snow_walkable)(context, entity, pos, can_walk);
     }
 }
 

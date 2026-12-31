@@ -5,6 +5,7 @@ use super::*;
 pub(super) struct PreparedCraft {
     recipe: Option<ItemStack>,
     shown: Option<ItemStack>,
+    processed_from: Option<ItemStack>,
 }
 
 impl Menu {
@@ -22,16 +23,37 @@ impl Menu {
         }
     }
 
+    /// A blocked quick move leaves a processed map in the result slot. Retain
+    /// both the recipe for validation and any listener's pre-processing answer.
+    pub(super) fn keep_processed_map(&mut self, preview: ItemStack, processed: ItemStack) {
+        let recipe = self.crafting_recipe_result().cloned();
+        self.state.prepared_craft = Some(Box::new(PreparedCraft {
+            recipe,
+            shown: Some(processed.clone()),
+            processed_from: Some(preview),
+        }));
+        self.state.containers[RESULT][0] = Some(processed);
+    }
+
     /// Keep the recipe output for revalidation and the actual slot for the take.
     /// The next grid change discards both together in `recompute`.
     pub fn set_prepared_craft(&mut self, mut result: Option<ItemStack>) {
         self.touch();
         tidy(&mut result);
+        // Guest menus prepare again after every click, including inventory edits.
+        if let Some(prepared) = &self.state.prepared_craft
+            && prepared.processed_from.is_some()
+            && prepared.processed_from == result
+            && prepared.shown == self.state.containers[RESULT][0]
+        {
+            return;
+        }
         let recipe = self.crafting_recipe_result();
         self.state.prepared_craft = (recipe != result.as_ref()).then(|| {
             Box::new(PreparedCraft {
                 recipe: recipe.cloned(),
                 shown: result.clone(),
+                processed_from: None,
             })
         });
         self.state.containers[RESULT][0] = result;
@@ -54,7 +76,12 @@ impl Menu {
     pub(super) fn prepared_result_slot(&self, slot: usize) -> bool {
         match self.state.slots[slot].role {
             Role::CraftResult => {
-                self.state.prepare_result_hook || self.state.prepared_craft.is_some()
+                self.state.prepare_result_hook
+                    || self
+                        .state
+                        .prepared_craft
+                        .as_ref()
+                        .is_some_and(|p| p.processed_from.is_none() || p.processed_from != p.recipe)
             }
             Role::CombineResult => {
                 self.state.kind == Kind::Smithing && self.state.prepare_result_hook
@@ -75,9 +102,45 @@ impl Menu {
             })
     }
 
+    /// Drain the result takes once the click has settled. Snapshot every remaining
+    /// stack before dispatch: a listener may refill one of these slots.
+    pub fn take_mod_result_notices(&mut self) -> Vec<(i32, ItemStack, Option<ItemStack>)> {
+        if self.state.mod_result_takes.is_empty() {
+            return Vec::new();
+        }
+        self.touch();
+        std::mem::take(&mut self.state.mod_result_takes)
+            .into_iter()
+            .map(|(slot, taken)| (slot as i32, taken, self.slot(slot).cloned()))
+            .collect()
+    }
+
     /// `ResultSlot.onTake` and the other `Slot.onTake` overrides.
     pub(super) fn on_take(&mut self, env: &Env, s: usize, taken: &mut ItemStack) {
         self.touch();
+        if self.state.slots[s].role == Role::ModResult {
+            if env.loop_context.side() != LoopSide::Server || taken.count == 0 {
+                return;
+            }
+            // Quick move already processed the destination copy. Other takes
+            // must finish it before menu_slot_take snapshots what was handed out.
+            Self::map_crafted(env.maps, taken);
+            self.crafted_by(taken, taken.count as i32);
+            if self.state.mod_result_hook {
+                // A listener can split one preview into distinct derived maps.
+                if let Some((_, total)) = self
+                    .state
+                    .mod_result_takes
+                    .iter_mut()
+                    .find(|(slot, total)| *slot == s && total.same_item_same_components(taken))
+                {
+                    total.count += taken.count;
+                } else {
+                    self.state.mod_result_takes.push((s, taken.clone()));
+                }
+            }
+            return;
+        }
         if self.state.slots[s].role == Role::Output {
             self.furnace_take(env, taken);
             return;

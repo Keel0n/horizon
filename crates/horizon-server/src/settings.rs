@@ -126,7 +126,7 @@ pub fn parse_change(
             .get(section)
             .and_then(|s| lookup_field(s, field))
             .cloned()
-            .or_else(|| optional_setting_type(section, field))
+            .or_else(|| optional_setting_type(current, section, field))
             .ok_or_else(|| {
                 format!("{key} is not a setting (`horizon-server config` lists them)")
             })?;
@@ -169,10 +169,24 @@ fn lookup_field<'a>(section_val: &'a toml::Value, field: &str) -> Option<&'a tom
     section_val.get(sub)?.get(leaf)
 }
 
+/// An empty local_hosts is omitted from serialization. Only a mod that already has a rule
+/// may acquire this optional grant through config set.
+fn existing_local_hosts(current: &toml::Table, section: &str, field: &str) -> bool {
+    section == "mod_http"
+        && field.split_once('.').is_some_and(|(id, leaf)| {
+            leaf == "local_hosts"
+                && current
+                    .get(section)
+                    .and_then(|rules| rules.get(id))
+                    .is_some_and(toml::Value::is_table)
+        })
+}
+
 /// Type prototypes for optional settings omitted from the serialized default table
 /// (`skip_serializing_if`), so `config set` accepts them on a default `server.toml`.
-fn optional_setting_type(section: &str, field: &str) -> Option<toml::Value> {
+fn optional_setting_type(current: &toml::Table, section: &str, field: &str) -> Option<toml::Value> {
     match (section, field) {
+        _ if existing_local_hosts(current, section, field) => Some(toml::Value::Array(Vec::new())),
         ("entities", "despawn_range_hard" | "despawn_range_soft") => Some(toml::Value::Integer(0)),
         (
             "entities",
@@ -328,7 +342,13 @@ pub fn apply(
     outcome.running = true;
     for (section, field, value) in &parsed {
         let key = format!("{section}.{field}");
-        let unchanged = current.get(section).and_then(|s| lookup_field(s, field)) == Some(value);
+        let old = current.get(section).and_then(|s| lookup_field(s, field));
+        // A missing canonical local_hosts is an empty grant, not a setting change.
+        // Other optional type prototypes do not necessarily describe their actual defaults.
+        let unchanged = old == Some(value)
+            || (old.is_none()
+                && existing_local_hosts(&current, section, field)
+                && value.as_array().is_some_and(Vec::is_empty));
         match live_line(section, field, value) {
             _ if unchanged => {}
             Some(line) if line.is_empty() => outcome.applied.push(key),
@@ -339,7 +359,7 @@ pub fn apply(
     Ok(outcome)
 }
 
-/// The settings the control API may change: none of `[engine]` (which program runs), `[panel]` and `[api]`
+/// The settings the control API may change: none of `[engine]` and `[launch]` (which programs run), `[panel]` and `[api]`
 /// (who can reach the server), `[discord]` (its webhook is a secret), nor the vanilla keys that open another remote console.
 pub fn changeable_remotely(key: &str) -> bool {
     // Checked as written, but applied trimmed (parse_change): a key with any space in it,
@@ -353,7 +373,7 @@ pub fn changeable_remotely(key: &str) -> bool {
         return false;
     }
     let (section, field) = key.split_once('.').unwrap_or((key, ""));
-    !matches!(section, "engine" | "panel" | "api" | "discord")
+    !matches!(section, "engine" | "launch" | "panel" | "api" | "discord" | "mod_http")
         // Selecting a backup directory is local server administration, not a remote API setting.
         && !(section == "backups" && field == "path")
         // Files the game writes to.
@@ -391,6 +411,12 @@ mod tests {
     fn keys_the_api_may_not_change_stay_refused_however_spaced() {
         for key in [
             "engine.path",
+            "launch.before",
+            "launch.wrapper",
+            "launch.after",
+            "launch.env",
+            "mod_http.audit.hosts",
+            "mod_http.audit.local_hosts",
             " engine.path",
             "\tapi.allow_public",
             "discord.webhook ",
@@ -971,6 +997,133 @@ mod tests {
             saved.properties.get("horizon-test"),
             Some(&toml::Value::String(r#"["chat"]"#.into()))
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn config_set_populates_empty_local_hosts_for_an_existing_mod() {
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-server-local-host-settings-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(config::FILE);
+        for optional in ["", "local_hosts = [] # keep this grant\n"] {
+            std::fs::write(
+                &file,
+                format!("[mod_http.audit]\nhosts = [\"api.example.com\"] # keep public hosts\n{optional}"),
+            )
+            .unwrap();
+            let key = r#"mod_http.audit.local_hosts=["nas.lan:8080"]"#;
+            let outcome = apply(&dir, &[key], None).unwrap();
+            assert_eq!(outcome.saved, ["mod_http.audit.local_hosts"]);
+            let saved = config::Config::load(&dir).unwrap();
+            assert_eq!(saved.mod_http.0["audit"].local_hosts, ["nas.lan:8080"]);
+            assert_eq!(saved.mod_http.0["audit"].hosts, ["api.example.com"]);
+            assert!(
+                std::fs::read_to_string(&file)
+                    .unwrap()
+                    .contains("# keep public hosts")
+            );
+
+            // Clearing a grant removes it from the canonical settings table again,
+            // but must not prevent the owner from subsequently setting it.
+            apply(&dir, &["mod_http.audit.local_hosts=[]"], None).unwrap();
+            assert!(
+                config::Config::load(&dir).unwrap().mod_http.0["audit"]
+                    .local_hosts
+                    .is_empty()
+            );
+            apply(&dir, &[key], None).unwrap();
+            assert_eq!(
+                config::Config::load(&dir).unwrap().mod_http.0["audit"].local_hosts,
+                ["nas.lan:8080"]
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn config_set_reports_only_effective_local_hosts_changes_for_a_running_server() {
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-server-running-local-host-settings-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(config::FILE);
+        let live = |line: &str| panic!("local host grants are not live commands: {line}");
+        let clear = "mod_http.audit.local_hosts=[]";
+        let set = r#"mod_http.audit.local_hosts=["nas.lan:8080"]"#;
+        let key = "mod_http.audit.local_hosts";
+        for optional in ["", "local_hosts=[]\n"] {
+            std::fs::write(
+                &file,
+                format!("[mod_http.audit]\nhosts = [\"api.example.com\"]\n{optional}"),
+            )
+            .unwrap();
+            for (change, restart, hosts) in [
+                (clear, false, &[][..]),
+                (set, true, &["nas.lan:8080"][..]),
+                (set, false, &["nas.lan:8080"][..]),
+                (clear, true, &[][..]),
+                (clear, false, &[][..]),
+            ] {
+                let outcome = apply(&dir, &[change], Some(&live)).unwrap();
+                assert!(outcome.running);
+                assert_eq!(outcome.saved, [key]);
+                assert!(outcome.applied.is_empty());
+                assert_eq!(outcome.restart, if restart { vec![key] } else { vec![] });
+                let saved = config::Config::load(&dir).unwrap();
+                assert_eq!(saved.mod_http.0["audit"].local_hosts, hosts);
+                assert_eq!(saved.mod_http.0["audit"].hosts, ["api.example.com"]);
+            }
+            let before = std::fs::read(&file).unwrap();
+            for bad in [
+                "mod_http.unknown.local_hosts=[]",
+                "mod_http.audit.local_hosts=[1]",
+            ] {
+                assert!(
+                    apply(
+                        &dir,
+                        &[r#"mod_http.audit.hosts=["api.example.org"]"#, bad],
+                        Some(&live),
+                    )
+                    .is_err()
+                );
+                assert_eq!(std::fs::read(&file).unwrap(), before);
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn config_set_refuses_invalid_local_hosts_atomically() {
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-server-invalid-local-host-settings-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(config::FILE);
+        let original = "[mod_http.audit]\nhosts = [\"api.example.com\"]\n";
+        std::fs::write(&file, original).unwrap();
+        for bad in [
+            "mod_http.audit.local_hosts=nas.lan",
+            "mod_http.audit.local_hosts=[1]",
+            r#"mod_http.audit.local_hosts=["http://nas.lan"]"#,
+            r#"mod_http.audit.local_hosts=["nas.lan""#,
+            r#"mod_http.unknown.local_hosts=["nas.lan"]"#,
+        ] {
+            assert!(
+                apply(
+                    &dir,
+                    &[r#"mod_http.audit.hosts=["api.example.org"]"#, bad],
+                    None
+                )
+                .is_err(),
+                "{bad}"
+            );
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

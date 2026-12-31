@@ -5,7 +5,7 @@
 
 use crate::{
     api::{self, Phase, Shared},
-    backup, engine, prune, signals,
+    backup, engine, hooks, prune, signals,
     update::{self, UpdateInstall},
 };
 use horizon_server_launch::{
@@ -16,7 +16,7 @@ use serde_json::json;
 use std::{
     fs::File,
     io::{BufRead, BufReader, Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, ExitStatus},
     sync::{
         Arc,
@@ -53,28 +53,73 @@ pub fn note(shared: &Shared, level: &str, message: &str) {
     shared.log_line(line);
 }
 
+#[derive(Debug)]
+pub enum LockError {
+    Held {
+        dir: PathBuf,
+    },
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+}
+
+impl std::fmt::Display for LockError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Held { dir } => write!(f, "a server is already running in {}", dir.display()),
+            Self::Io { path, source } => write!(f, "{}: {source}", path.display()),
+        }
+    }
+}
+
+impl std::error::Error for LockError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Held { .. } => None,
+            Self::Io { source, .. } => Some(source),
+        }
+    }
+}
+
 /// The folder's lock: one supervisor per server folder. Released when the process ends, even by a crash.
-pub fn lock(dir: &Path) -> Result<File, String> {
+pub fn lock(dir: &Path) -> Result<File, LockError> {
     let state = dir.join(".horizon");
-    std::fs::create_dir_all(&state).map_err(|e| format!("{}: {e}", state.display()))?;
-    let file = File::options()
+    if let Err(source) = std::fs::create_dir_all(&state) {
+        return Err(LockError::Io {
+            path: state,
+            source,
+        });
+    }
+    let path = state.join("lock");
+    let file = match File::options()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(state.join("lock"))
-        .map_err(|e| e.to_string())?;
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(source) => return Err(LockError::Io { path, source }),
+    };
     match file.try_lock() {
         Ok(()) => Ok(file),
-        Err(std::fs::TryLockError::WouldBlock) => {
-            Err(format!("a server is already running in {}", dir.display()))
-        }
-        Err(std::fs::TryLockError::Error(e)) => Err(e.to_string()),
+        Err(std::fs::TryLockError::WouldBlock) => Err(LockError::Held { dir: dir.into() }),
+        Err(std::fs::TryLockError::Error(source)) => Err(LockError::Io { path, source }),
+    }
+}
+
+/// Only contention means there is a supervisor to contact or wait for.
+pub fn lock_if_idle(dir: &Path) -> Result<Option<File>, String> {
+    match lock(dir) {
+        Ok(file) => Ok(Some(file)),
+        Err(LockError::Held { .. }) => Ok(None),
+        Err(e) => Err(e.to_string()),
     }
 }
 
 /// [`lock`] for work on the world: a restore that a crash cut short is undone first.
 pub fn lock_world(dir: &Path) -> Result<File, String> {
-    let lock = lock(dir)?;
+    let lock = lock(dir).map_err(|e| e.to_string())?;
     if let Some(done) = backup::recover(dir)? {
         eprintln!("horizon-server: {done}");
     }
@@ -85,7 +130,7 @@ pub fn lock_world(dir: &Path) -> Result<File, String> {
 /// spawns holds a copy of the lock's descriptor between its fork and exec: the lock comes back once that
 /// child has exec'd.
 #[cfg(test)]
-pub(crate) fn retried<T>(mut attempt: impl FnMut() -> Result<T, String>) -> Result<T, String> {
+pub(crate) fn retried<T, E>(mut attempt: impl FnMut() -> Result<T, E>) -> Result<T, E> {
     let mut result = attempt();
     for _ in 0..50 {
         if result.is_ok() {
@@ -295,24 +340,33 @@ pub fn run(dir: &Path) -> Result<(), String> {
     }
     crate::rcon::start(shared.clone())?;
     crate::query::start(shared.clone())?;
-    match config.panel.address() {
+    let _panel = match config.panel.address() {
         Ok(Some(address)) => match crate::panel::start(shared.clone(), address) {
-            Ok(()) => note(
-                &shared,
-                "INFO",
-                &format!(
-                    "Web panel on http://{address} (`horizon-server panel` prints a login link)"
-                ),
-            ),
-            Err(e) => note(
-                &shared,
-                "WARN",
-                &format!("The web panel can't listen on {address}: {e}"),
-            ),
+            Ok(panel) => {
+                note(
+                    &shared,
+                    "INFO",
+                    &format!(
+                        "Web panel on http://{address} (`horizon-server panel` prints a login link)"
+                    ),
+                );
+                Some(panel)
+            }
+            Err(e) => {
+                note(
+                    &shared,
+                    "WARN",
+                    &format!("The web panel can't listen on {address}: {e}"),
+                );
+                None
+            }
         },
-        Ok(None) => {}
-        Err(e) => note(&shared, "WARN", &e),
-    }
+        Ok(None) => None,
+        Err(e) => {
+            note(&shared, "WARN", &e);
+            None
+        }
+    };
     sample(shared.clone());
     crate::events::poll_game(shared.clone());
     crate::discord::start(shared.clone(), config.discord.clone());
@@ -321,7 +375,7 @@ pub fn run(dir: &Path) -> Result<(), String> {
     // `[proxy]` is decided here, once: its listener lives as long as the supervisor.
     let game_port = start_proxy(&shared, dir, &config)?;
     let force_stop = Arc::new(AtomicBool::new(false));
-    let console = console_lines(shared.clone(), force_stop.clone());
+    let console = console_lines(std::io::stdin(), shared.clone(), force_stop.clone());
     // Announce only after the control channel is ready. Hosting panels use this
     // to distinguish this protocol from older supervisors.
     println!("[horizon] force-stop-v1");
@@ -329,6 +383,11 @@ pub fn run(dir: &Path) -> Result<(), String> {
     let mut watch: Option<Watch> = None;
     let (mut program, mut resources) = (program, resources);
     loop {
+        // First, so that it can prepare anything this start reads, server.toml included, and so that its
+        // failure leaves a queued restore or update undone.
+        if !run_before(&shared, dir, &console, &force_stop)? {
+            return Ok(());
+        }
         let backup_gate = shared.backing_up.lock().unwrap();
         // Read again before every start: edits to server.toml apply on the next restart, and so does a
         // switch to another release.
@@ -408,7 +467,8 @@ pub fn run(dir: &Path) -> Result<(), String> {
         if let Some(w) = &mut watch {
             w.deadline = Instant::now() + w.timeout;
         }
-        let exit = supervise(&shared, &mut child, &console, &mut watch);
+        let wrapped = !config.launch.wrapper.trim().is_empty();
+        let exit = supervise(&shared, &mut child, wrapped, &console, &mut watch);
         // A game that ended for good has no one to start it again: its players are sent away. Any other end is
         // a restart or a crash: they were held, or are now.
         let for_good = matches!(exit, Exit::Stopped)
@@ -435,6 +495,7 @@ pub fn run(dir: &Path) -> Result<(), String> {
                 &format!("Could not update server.toml: {e}"),
             ),
         }
+        let stopped_since = run_after(&shared, dir, &config, &exit, &console, &force_stop);
         // Started on another release, the game never came up: back to the release before.
         if let Some(w) = watch.take() {
             let reason = match &exit {
@@ -444,10 +505,16 @@ pub fn run(dir: &Path) -> Result<(), String> {
                 Exit::Restart => "the game was restarted before it was up".into(),
             };
             roll_back(&shared, dir, &config, &w, &reason);
-            if matches!(exit, Exit::Stopped) && shared.shutdown.load(Ordering::SeqCst) {
+            if stopped_since
+                || matches!(exit, Exit::Stopped) && shared.shutdown.load(Ordering::SeqCst)
+            {
                 return Ok(());
             }
             continue;
+        }
+        if stopped_since {
+            shared.proxy(|p| p.game_exited(true));
+            return Ok(());
         }
         let status = match exit {
             Exit::Stopped => {
@@ -514,10 +581,133 @@ pub fn run(dir: &Path) -> Result<(), String> {
     }
 }
 
+/// Console lines typed while one of the owner's commands runs: whether one asks to stop.
+fn stop_typed(shared: &Shared, console: &mpsc::Receiver<String>) -> bool {
+    let mut stop = false;
+    while let Ok(line) = console.try_recv() {
+        match line.trim().trim_start_matches('/') {
+            "stop" | "horizon:force-stop" => stop = true,
+            _ => note(
+                shared,
+                "INFO",
+                "A command of server.toml's [launch] is running, not the game: type `stop` to end the server",
+            ),
+        }
+    }
+    stop
+}
+
+/// `[launch] before`. `Ok(false)` when the server was stopped meanwhile; an error when it failed, and
+/// the game must not start.
+fn run_before(
+    shared: &Arc<Shared>,
+    dir: &Path,
+    console: &mpsc::Receiver<String>,
+    force_stop: &AtomicBool,
+) -> Result<bool, String> {
+    let launch = Config::load(dir)?.launch;
+    let line = launch.before.trim();
+    if line.is_empty() {
+        return Ok(true);
+    }
+    shared.set_phase(Phase::Starting);
+    note(shared, "INFO", "Running the command before the game");
+    let ended = hooks::run(shared, dir, "before", line, &launch, &[], || {
+        stop_typed(shared, console)
+            || force_stop.load(Ordering::SeqCst)
+            || signals::requests() > 0
+            || shared.stop.load(Ordering::SeqCst)
+    });
+    match ended {
+        hooks::Ended::Done => Ok(true),
+        hooks::Ended::Stopped => {
+            handle_force_stop(shared);
+            shared.proxy(|p| p.game_exited(true));
+            Ok(false)
+        }
+        hooks::Ended::Failed(why) => {
+            shared.proxy(|p| p.game_exited(true));
+            Err(format!(
+                "the command before the game failed ({why}), so the game did not start (server.toml, launch.before)"
+            ))
+        }
+    }
+}
+
+/// `[launch] after`, once the game has ended however it did. The first request to stop lets the command
+/// finish and starts no other game; the next one ends the command too. Whether such a request came.
+fn run_after(
+    shared: &Arc<Shared>,
+    dir: &Path,
+    config: &Config,
+    exit: &Exit,
+    console: &mpsc::Receiver<String>,
+    force_stop: &AtomicBool,
+) -> bool {
+    let line = config.launch.after.trim();
+    if line.is_empty() || force_stop.load(Ordering::SeqCst) {
+        return false;
+    }
+    let how = match exit {
+        Exit::Stopped => "stopped",
+        Exit::Restart => "restarted",
+        Exit::Crashed(_) | Exit::NotUp => "crashed",
+    };
+    // A request still in `stop` is the first one, taken below, not a second.
+    let mut stopping =
+        shared.shutdown.load(Ordering::SeqCst) && !shared.stop.load(Ordering::SeqCst);
+    let mut asked = false;
+    // No game runs any more: `running` would tell a waiting `restart` that the new one is up.
+    shared.set_phase(if matches!(exit, Exit::Stopped) {
+        Phase::Stopping
+    } else {
+        Phase::Restarting
+    });
+    note(shared, "INFO", "Running the command after the game");
+    let mut handled = signals::requests();
+    let vars = [("HORIZON_SERVER_EXIT", how)];
+    let ended = hooks::run(shared, dir, "after", line, &config.launch, &vars, || {
+        let requests = signals::requests();
+        let request = stop_typed(shared, console)
+            | shared.stop.swap(false, Ordering::SeqCst)
+            | (requests > handled);
+        handled = requests;
+        if force_stop.load(Ordering::SeqCst) || (request && stopping) {
+            asked = true;
+            return true;
+        }
+        if request {
+            (asked, stopping) = (true, true);
+            shared.shutdown.store(true, Ordering::SeqCst);
+            shared.set_phase(Phase::Stopping);
+        }
+        false
+    });
+    match ended {
+        hooks::Ended::Done => {}
+        hooks::Ended::Stopped => note(shared, "WARN", "Ended the command after the game"),
+        hooks::Ended::Failed(why) => note(
+            shared,
+            "WARN",
+            &format!("The command after the game failed ({why})"),
+        ),
+    }
+    if asked {
+        shared.shutdown.store(true, Ordering::SeqCst);
+    }
+    asked
+}
+
 /// The restore and the release switch asked for since the last start, done now: the world is
 /// replaced and `current` moved before the next game starts. The switch's [`Watch`], if any.
 fn apply_queued(shared: &Shared, dir: &Path, config: &Config) -> Option<Watch> {
-    let restore = shared.restore.lock().unwrap().take();
+    let (restore, pending) = {
+        let mut restore = shared.restore.lock().unwrap();
+        let mut update = shared.update.lock().unwrap();
+        // The start this comes before serves the request; left set, it would stop the new game.
+        shared.restart.store(false, Ordering::SeqCst);
+        (restore.take(), update.pending.take())
+    };
     if let Some(crate::api::PendingRestore {
         name,
         dimension,
@@ -545,7 +735,6 @@ fn apply_queued(shared: &Shared, dir: &Path, config: &Config) -> Option<Watch> {
             Err(e) => note(shared, "ERROR", &format!("Could not restore {name}: {e}")),
         }
     }
-    let pending = shared.update.lock().unwrap().pending.take();
     pending.and_then(|(to, timeout)| switch(shared, dir, config, &to, timeout))
 }
 
@@ -721,13 +910,16 @@ fn backoff(crashes: usize) -> Duration {
 }
 
 /// The supervisor's own stdin, line by line (nothing when it has none, as under a service manager).
-fn console_lines(shared: Arc<Shared>, force_stop: Arc<AtomicBool>) -> mpsc::Receiver<String> {
+fn console_lines(
+    stdin: impl Read + Send + 'static,
+    shared: Arc<Shared>,
+    force_stop: Arc<AtomicBool>,
+) -> mpsc::Receiver<String> {
     let (tx, rx) = mpsc::channel();
     let _ = thread::Builder::new()
         .name("console".into())
         .spawn(move || {
-            for line in std::io::stdin().lock().lines() {
-                let Ok(line) = line else { break };
+            for line in output_lines(stdin) {
                 if line.trim().trim_start_matches('/') == "horizon:force-stop" {
                     force_stop.store(true, Ordering::SeqCst);
                 }
@@ -812,11 +1004,12 @@ fn wait_for_ready(shared: Arc<Shared>, pid: u32) {
     }
 }
 
-/// The game's output, line by line until it ends, each without its `\n` or `\r\n` like
-/// [`BufRead::lines`]. Bytes that aren't UTF-8 (a Windows code page, a native library) become
-/// `U+FFFD` instead of ending the reading: that would close the pipe while the game still writes,
-/// and it then panics with "Broken pipe" on its next `println!`.
-fn output_lines(from: impl Read) -> impl Iterator<Item = String> {
+/// The game's output or a console's input, line by line until it ends, each without its `\n` or
+/// `\r\n` like [`BufRead::lines`]. Bytes that aren't UTF-8 (a Windows code page, a native library,
+/// half a character left by a backspace) become `U+FFFD` instead of ending the reading: that would
+/// close the pipe while the game still writes, and it then panics with "Broken pipe" on its next
+/// `println!`; a console would take no more commands, `stop` included.
+pub(crate) fn output_lines(from: impl Read) -> impl Iterator<Item = String> {
     let mut from = BufReader::new(from);
     let mut bytes = Vec::new();
     std::iter::from_fn(move || {
@@ -1081,14 +1274,30 @@ fn take_restart(shared: &Shared) -> bool {
     false
 }
 
+/// Only a later signal escalates a graceful stop. Several between two polls are one: a start
+/// script that traps Ctrl-C hands it on right after the terminal did. Repeated console and API
+/// requests must let the game finish saving.
+fn force_stop_requested(stopping: bool, new_signals: u32) -> bool {
+    stopping && new_signals > 0
+}
+
 /// Runs one engine process to its end: console lines in, the log out, and a clean `stop` when asked.
 fn supervise(
     shared: &Arc<Shared>,
     child: &mut Child,
+    wrapped: bool,
     console: &mpsc::Receiver<String>,
     watch: &mut Option<Watch>,
 ) -> Exit {
     let pid = child.id();
+    // `[launch] wrapper`: the child is the wrapper, and the game may be a process under it.
+    let kill = |child: &mut Child| {
+        if wrapped {
+            hooks::kill_tree(child)
+        } else {
+            child.kill()
+        }
+    };
     shared.proxy(|proxy| proxy.game_starting(pid));
     let output_closed = Arc::new(AtomicBool::new(false));
     if let Some(out) = child.stdout.take() {
@@ -1130,7 +1339,7 @@ fn supervise(
                     );
                     not_up = true;
                     stopping = Some(Instant::now());
-                    let _ = child.kill();
+                    let _ = kill(child);
                 }
             }
         }
@@ -1147,7 +1356,7 @@ fn supervise(
                 restart = false;
                 not_up = false;
                 stopping = Some(Instant::now());
-                if let Err(error) = child.kill() {
+                if let Err(error) = kill(child) {
                     note(
                         shared,
                         "WARN",
@@ -1165,19 +1374,21 @@ fn supervise(
                 // on the force-stop and signal/API-stop paths below.
                 restart = false;
                 shared.proxy(crate::proxy::Proxy::closing);
+                if stopping.is_none() {
+                    stopping = Some(Instant::now());
+                    shared.set_phase(Phase::Stopping);
+                    crate::management::stopping(shared);
+                    stdin.request_stop();
+                }
+            } else if stopping.is_none() {
+                stdin.send(shared, line);
             }
-            if command == "stop" && stopping.is_none() {
-                stopping = Some(Instant::now());
-                shared.set_phase(Phase::Stopping);
-                crate::management::stopping(shared);
-            }
-            stdin.send(shared, &line);
         }
         let requests = signals::requests();
-        let signal = requests > handled;
-        let asked = signal || shared.stop.swap(false, Ordering::SeqCst);
+        let new_signals = requests.saturating_sub(handled);
+        let asked = shared.stop.swap(false, Ordering::SeqCst) || new_signals > 0;
         handled = requests;
-        if signal {
+        if new_signals > 0 {
             shared.shutdown.store(true, Ordering::SeqCst);
         }
         if take_restart(shared) && stopping.is_none() {
@@ -1188,24 +1399,25 @@ fn supervise(
             stopping = Some(Instant::now());
             shared.set_phase(Phase::Restarting);
             crate::management::stopping(shared);
-            stdin.send(shared, "stop");
+            stdin.request_stop();
         }
         if asked {
             restart = false;
             shared.proxy(crate::proxy::Proxy::closing);
+            let force_stop = force_stop_requested(stopping.is_some(), new_signals);
             if stopping.is_none() {
                 note(shared, "INFO", "Stopping the server");
                 stopping = Some(Instant::now());
                 shared.set_phase(Phase::Stopping);
                 crate::management::stopping(shared);
-                stdin.send(shared, "stop");
-            } else if signal {
-                // A second Ctrl-C (or signal) from a person: at once. A repeated API or management
-                // stop does nothing more, as vanilla's second halt does: the game is saving.
+                stdin.request_stop();
+            }
+            if force_stop {
                 note(shared, "WARN", "Stopping the game at once, without saving");
-                let _ = child.kill();
+                let _ = kill(child);
             }
         }
+        stdin.try_send_stop();
         if stopping.is_some_and(|t| t.elapsed() > STOP_TIMEOUT) {
             note(
                 shared,
@@ -1215,7 +1427,7 @@ fn supervise(
                     STOP_TIMEOUT.as_secs()
                 ),
             );
-            let _ = child.kill();
+            let _ = kill(child);
             stopping = Some(Instant::now());
         }
         if let Some(status) = child_status {
@@ -1289,18 +1501,17 @@ fn handle_force_stop(shared: &Arc<Shared>) {
 
 /// Writes console lines to the engine on a separate thread with a bounded queue. A full pipe
 /// must never hold up the supervise loop, which is the only place that reads force-stop.
+#[derive(Default)]
 struct EngineWriter {
     sender: Option<mpsc::SyncSender<String>>,
+    pending_stop: Option<String>,
     warned_full: bool,
 }
 
 impl EngineWriter {
     fn new(stdin: Option<std::process::ChildStdin>) -> Self {
         let Some(stdin) = stdin else {
-            return Self {
-                sender: None,
-                warned_full: false,
-            };
+            return Self::default();
         };
         let (sender, receiver) = mpsc::sync_channel(64);
         thread::Builder::new()
@@ -1319,15 +1530,30 @@ impl EngineWriter {
             .expect("spawn the engine stdin writer");
         Self {
             sender: Some(sender),
-            warned_full: false,
+            ..Self::default()
         }
     }
 
-    fn send(&mut self, shared: &Arc<Shared>, line: &str) {
+    // Keep the command outside the disposable queue until the next free slot.
+    // The supervisor stops admitting ordinary input once shutdown starts.
+    fn request_stop(&mut self) {
+        self.pending_stop.get_or_insert_with(|| "stop".to_owned());
+    }
+
+    fn try_send_stop(&mut self) {
+        if let Some(line) = self.pending_stop.take()
+            && let Some(sender) = &self.sender
+            && let Err(mpsc::TrySendError::Full(line)) = sender.try_send(line)
+        {
+            self.pending_stop = Some(line);
+        }
+    }
+
+    fn send(&mut self, shared: &Arc<Shared>, line: String) {
         let Some(sender) = self.sender.as_ref() else {
             return;
         };
-        match sender.try_send(line.to_owned()) {
+        match sender.try_send(line) {
             Ok(()) => {}
             Err(mpsc::TrySendError::Full(_)) if !self.warned_full => {
                 self.warned_full = true;

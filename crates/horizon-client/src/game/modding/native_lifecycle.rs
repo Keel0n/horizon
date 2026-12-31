@@ -2,7 +2,8 @@
 //! A paused pass
 //! observes nothing; a frozen world reports `world_running: false` except during a step.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use super::{
     Game,
@@ -65,6 +66,11 @@ impl OpenAttempt {
 pub(super) struct NativeLifecycle {
     attempt: Option<OpenAttempt>,
     read_scope: bool,
+    /// Searches by mods in this server tick. The global and region games
+    /// share one counter, independent of dimension changes and world time.
+    path_searches: Arc<AtomicU8>,
+    /// The server owns its service scope. Regions only borrow it.
+    pub(super) services: mod_api::__private::ServerServices,
     /// The mods' delayed tasks (`schedule_task`): dropped whenever a world opens or closes.
     pub(super) tasks: SharedTasks,
     /// The mods' HTTP requests (`http_get`): dropped whenever a world opens or closes.
@@ -93,9 +99,29 @@ pub(super) struct NativeLifecycle {
     pub(in crate::game) canceled_player_ticks: Vec<u32>,
     /// Restrict shared camera and menu passes to the player inside its tick hooks.
     pub(in crate::game) ticking_player: Option<u32>,
+    /// Available only to the current `menu_closed` dispatch.
+    pub(super) closing_menu: Option<super::native_menus::ClosingMenu>,
 }
 
 impl NativeLifecycle {
+    /// Claim one search before entering the pathfinder, including for a
+    /// search that finds nothing. No other state travels with the count.
+    pub(super) fn reserve_path_search(&self) -> bool {
+        self.path_searches
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                if n < 16 { Some(n + 1) } else { None }
+            })
+            .is_ok()
+    }
+
+    /// Only the outer server callbacks run between passes. In particular a
+    /// command or interaction fired *by* a tick callback is not a boundary.
+    pub(in crate::game) fn at_exchange_boundary(&self) -> bool {
+        self.read_scope
+            && mod_api::content::crash::current_native_call()
+                .is_some_and(|call| ["server_tick", "scheduled_task"].contains(&call.hook))
+    }
+
     /// A read is valid only during a tick hook with its current tick context.
     pub(super) fn permits_read(&self, context: &LifecycleContext) -> bool {
         self.read_scope
@@ -119,6 +145,8 @@ impl NativeLifecycle {
             tick_open: false,
             ..a
         });
+        self.path_searches = from.path_searches.clone();
+        self.services = from.services.for_region();
         self.tasks = from.tasks.clone();
         self.http = from.http.clone();
         self.client_http = from.client_http.clone();
@@ -128,6 +156,7 @@ impl NativeLifecycle {
     /// The open starts: a fresh process-wide epoch, never reused.
     pub(super) fn begin_open(&mut self, authority: Authority) {
         let epoch = fresh_epoch().get();
+        self.path_searches = Arc::default();
         self.tasks.clear();
         self.http.clear();
         self.client_http.clear();
@@ -212,6 +241,7 @@ impl NativeLifecycle {
             return None;
         }
         attempt.ticks += 1;
+        self.path_searches.store(0, Ordering::Relaxed);
         // "Now" for the mods' delayed tasks moves before any hook of this tick runs.
         self.tasks.begin_tick();
         self.tasks.drop_unheld();
@@ -250,6 +280,28 @@ impl NativeLifecycle {
 }
 
 impl Game<'_> {
+    pub(super) fn scoped_server_state(&mut self, name: &str) -> Option<mod_api::OwnProvider> {
+        self.native_lifecycle.services.scoped(name)
+    }
+
+    pub(super) fn resolve_mod_service(
+        &self,
+        name: &str,
+        identity: u64,
+    ) -> Option<mod_api::ServerServiceRef> {
+        self.native_lifecycle.services.resolve(name, identity)
+    }
+
+    pub(super) fn invoke_mod_service(
+        &mut self,
+        service: mod_api::ServerServiceRef,
+        method: u32,
+        args: &[u8],
+    ) -> Option<Vec<u8>> {
+        let session = self.native_lifecycle.services.for_region();
+        session.invoke(self, service, method, args)
+    }
+
     /// The role is fixed at construction; a mirror `Game` is remote whatever it is.
     fn native_lifecycle_authority(&self) -> Authority {
         if self.remote.is_some() {
@@ -274,6 +326,17 @@ impl Game<'_> {
         self.creative_screen.invalidate_catalog();
         self.native_lifecycle
             .begin_open(self.native_lifecycle_authority());
+        self.refresh_prediction_epoch();
+    }
+
+    /// A vanilla server never confirms a matching mod list. Keep its movement rules.
+    pub(super) fn refresh_prediction_epoch(&mut self) {
+        let epoch = self.native_lifecycle.epoch().filter(|_| {
+            self.remote
+                .as_ref()
+                .is_none_or(|r| !r.external_server || r.registries.matching_mods)
+        });
+        std::sync::Arc::make_mut(&mut self.loop_context).prediction_epoch = epoch.map(|e| e.get());
     }
 
     pub(super) fn native_lifecycle_world_ready(&mut self) {
@@ -293,6 +356,7 @@ impl Game<'_> {
         if let Some(context) = self.native_lifecycle.world_open_failed() {
             self.native_world_lifecycle(&context, WorldPhase::WorldOpenFailed, error_text);
         }
+        self.refresh_prediction_epoch();
         self.attachment_indexes.clear();
         self.passages.retire_world();
         self.resident_entities.table.get_mut().reset();
@@ -307,6 +371,7 @@ impl Game<'_> {
         if let Some(context) = self.native_lifecycle.world_close_failed() {
             self.native_world_lifecycle(&context, WorldPhase::WorldCloseFailed, error_text);
         }
+        self.refresh_prediction_epoch();
         self.attachment_indexes.clear();
         self.passages.retire_world();
         self.resident_entities.table.get_mut().reset();
@@ -325,6 +390,7 @@ impl Game<'_> {
         if let Some(context) = self.native_lifecycle.world_close_final() {
             self.native_world_lifecycle(&context, WorldPhase::WorldCloseFinal, "");
         }
+        self.refresh_prediction_epoch();
         self.attachment_indexes.clear();
         self.passages.retire_world();
         self.resident_entities.table.get_mut().reset();

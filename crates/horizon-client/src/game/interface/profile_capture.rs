@@ -238,7 +238,7 @@ impl Profile {
 
     /// The reply to `profile status`; a finished server-only capture is not reported.
     fn status(&self) -> Status {
-        let client = self.perf.status(self.perf.now());
+        let client = self.perf.capture_file(self.perf.now());
         let alone = self
             .server_only
             .as_ref()
@@ -247,24 +247,21 @@ impl Profile {
             .server_link
             .status(Instant::now())
             .filter(|_| client.is_none() && alone.is_none());
+        let path = client
+            .map(|(path, _)| path)
+            .or_else(|| alone.map(|s| s.path.as_path()));
         Status {
             ok: true,
             capturing: client.is_some() || alone.is_some() || remote.is_some(),
             sides: self.sides(),
-            path: client
-                .as_ref()
-                .map(|s| shown(&s.path))
-                .or_else(|| alone.map(|s| shown(&s.path)))
+            path: path
+                .map(shown)
                 .or_else(|| remote.map(|(path, _)| path.to_owned())),
             elapsed_s: client
-                .as_ref()
-                .map(|s| s.elapsed_s)
+                .map(|(_, elapsed)| elapsed)
                 .or_else(|| alone.map(|s| s.since.elapsed().as_secs_f64()))
                 .or_else(|| remote.map(|(_, elapsed)| elapsed)),
-            bytes: client
-                .as_ref()
-                .map(|s| s.bytes)
-                .or_else(|| alone.and_then(|s| Some(std::fs::metadata(&s.path).ok()?.len()))),
+            bytes: path.and_then(|path| std::fs::metadata(path).ok().map(|m| m.len())),
         }
     }
 
@@ -467,6 +464,11 @@ impl Game<'_> {
         trigger: Trigger,
     ) -> Result<Option<serde_json::Value>> {
         let parsed = request::parse(words)?;
+        if self.options.agent_session.is_some()
+            && matches!(&parsed.request, Request::Open(_) | Request::Share(_))
+        {
+            return Err(unavailable().into());
+        }
         match parsed.request {
             Request::Start(options) => {
                 if parsed.side == Some(ProfileSide::Server) && self.integrated.is_none() {
@@ -720,16 +722,19 @@ impl Game<'_> {
             let mut stop = (reason, bench);
             if let Some(pending) = self.profile.memory_pending.take() {
                 if pending.label != "stop" {
-                    let server = pending.answer;
-                    let server = server.and_then(|a| a.recv_timeout(MEMORY_ANSWER_WAIT).ok());
-                    self.write_memory_snapshot(pending.t, &pending.label, server);
+                    let server = pending.server.unwrap_or_else(|| {
+                        let answer = pending.answer;
+                        answer.and_then(|a| a.recv_timeout(MEMORY_ANSWER_WAIT).ok())
+                    });
+                    // Whatever was walked is dropped: the closing frame walks the rest at once.
+                    self.write_memory_snapshot(pending.t, &pending.label, server, None);
                 }
                 stop = pending.stop.unwrap_or(stop);
             }
             let (reason, bench) = stop;
             let server = self.ask_server_side();
             let server = server.and_then(|a| a.recv_timeout(MEMORY_ANSWER_WAIT).ok());
-            self.write_memory_snapshot(t, "stop", server);
+            self.write_memory_snapshot(t, "stop", server, None);
             return self.end_capture(reason, bench);
         }
         match &mut self.profile.memory_pending {
@@ -898,7 +903,8 @@ impl Game<'_> {
         let full = horizon_client::logging::game_home().join(path);
         self.profile.last_capture = Some(full.clone());
         let secs = self.profile.stopped_after.take().unwrap_or_default();
-        let can_open_and_share = horizon_hooks::engine::captures().is_some();
+        let can_open_and_share =
+            self.options.agent_session.is_none() && horizon_hooks::engine::captures().is_some();
         self.notify(lines::saved(secs, &full, path, can_open_and_share));
         if summary_saved == Some(false) {
             self.notify(lines::summary_failed());
@@ -916,7 +922,7 @@ impl Game<'_> {
 
     /// `/profiler open|share [ID]`: runs the captures hook on a saved capture, off the game thread.
     fn profiler_job(&mut self, job: Job, id: Option<&str>) {
-        if horizon_hooks::engine::captures().is_none() {
+        if self.options.agent_session.is_some() || horizon_hooks::engine::captures().is_none() {
             return self.notify(lines::unavailable());
         }
         match self.capture_named(id) {
@@ -1049,8 +1055,9 @@ impl Game<'_> {
             .as_ref()
             .and_then(|r| r.session.counters.lock().unwrap().clone());
         self.profile.perf.set_connection(connection);
-        let (wanted, renderer) = (self.profile.gpu, self.renderer.as_ref());
         let entities = self.perf_entity_count() as u32;
+        self.finish_memory_before_window_ends(t);
+        let (wanted, renderer) = (self.profile.gpu, self.renderer.as_ref());
         self.profile.perf.frame_with_gpu(
             t,
             wall_ms,
@@ -1475,6 +1482,27 @@ mod tests {
         let (client, server) = profile.mark(None, "x");
         assert_eq!(client, None);
         assert!((130.0..140.0).contains(&server.unwrap()), "{server:?}");
+    }
+
+    #[test]
+    fn client_status_distinguishes_unavailable_size_from_zero() {
+        let dir = scratch("client-status");
+        let mut profile = joined(&dir, Phase::Ended);
+        let path = profile.perf.status(0.0).unwrap().path;
+        // Keep the writer on its own file while controlling what status can see.
+        let writer = dir.join("writer");
+        std::fs::rename(&path, &writer).unwrap();
+        let reply = json_of(&profile.status()).unwrap().unwrap();
+        assert_eq!(reply["capturing"], true);
+        assert_eq!(reply.get("bytes"), Some(&serde_json::Value::Null));
+        std::fs::write(&path, []).unwrap();
+        assert_eq!(profile.status().bytes, Some(0));
+        std::fs::write(&path, [0; 7]).unwrap();
+        assert_eq!(profile.status().bytes, Some(7));
+        std::fs::rename(writer, path).unwrap();
+        profile.perf.stop(profile.perf.now(), StopReason::Normal);
+        profile.perf.take_saved(true).pop().unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

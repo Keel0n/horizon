@@ -8,9 +8,15 @@ impl PartRegistrar {
             mod_vocab::__private::parts_installation::builtin_block_capabilities()
         {
             parts.block_capability_order.push(name);
-            parts
-                .block_capability_metadata
-                .insert(name, (Arc::from(handler), None));
+            parts.block_capability_metadata.insert(
+                name,
+                (
+                    Arc::from(handler),
+                    mod_vocab::__private::parts_installation::builtin_block_capability_proxyable(
+                        name,
+                    ),
+                ),
+            );
         }
         parts
     }
@@ -135,8 +141,12 @@ impl PartRegistrar {
                 name,
                 id,
             )
-            || (name == crate::ITEM_ITEMS.name
+            || ((name == crate::ITEM_ITEMS.name || name == crate::ITEM_STORAGE.name)
                 && self.parts.default_item_containers.contains_key(id))
+            // ITEM_STORAGE's default wraps ITEM_ITEMS, so a slot-only provider (or a
+            // declared container, above) answers by kind too.
+            || mod_vocab::__private::parts_installation::item_capability_dependency(name)
+                .is_some_and(|source| self.item_capability_covers(source, id))
     }
 }
 
@@ -215,8 +225,19 @@ impl CapabilityRegistrationRegistrar for PartRegistrar {
             .block_capability_metadata
             .get_mut(name)
             .expect("declared above");
-        if known.is_some_and(|known| known != proxyable) {
-            self.refused.push(format!("mod {} marked capability {name} proxyable={proxyable}, contradicting its earlier explicit mark", self.mod_id));
+        if let Some(known) = *known
+            && known != proxyable
+        {
+            // A built-in transfer capability arrives seeded, so a lone false
+            // mark contradicts Horizon's mark, not the mod's own earlier one:
+            // name the seed and the migration instead.
+            if mod_vocab::__private::parts_installation::builtin_block_capability_proxyable(name)
+                == Some(known)
+            {
+                self.refused.push(format!("mod {} marked capability {name} proxyable={proxyable}, contradicting the built-in proxyable={known} mark Horizon seeds for its transfer capabilities; remove the explicit proxyable={proxyable} mark to load under the built-in policy", self.mod_id));
+            } else {
+                self.refused.push(format!("mod {} marked capability {name} proxyable={proxyable}, contradicting its earlier explicit mark", self.mod_id));
+            }
             return;
         }
         *known = Some(proxyable);

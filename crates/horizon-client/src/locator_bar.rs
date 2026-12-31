@@ -209,6 +209,9 @@ impl WaypointStyles {
     }
 }
 
+/// The waypoints kept at once; a server can name one with 32,767 characters.
+const MOST_WAYPOINTS: usize = 4096;
+
 /// `ClientWaypointManager`: the tracked waypoints by identifier.
 #[derive(Clone, Debug, Default)]
 pub struct ClientWaypoints {
@@ -221,7 +224,10 @@ impl ClientWaypoints {
         match packet.operation {
             waypoint_operation::TRACK => match at {
                 Some(i) => self.waypoints[i] = packet.clone(),
-                None => self.waypoints.push(packet.clone()),
+                None if self.waypoints.len() < MOST_WAYPOINTS => {
+                    self.waypoints.push(packet.clone())
+                }
+                None => {}
             },
             waypoint_operation::UNTRACK => {
                 if let Some(i) = at {
@@ -673,6 +679,19 @@ mod tests {
                 .sprite(5.0),
             "hud/locator_bar_dot/missingno"
         );
+    }
+
+    #[test]
+    fn a_server_cannot_track_waypoints_without_end() {
+        let mut w = ClientWaypoints::default();
+        for id in 0..=MOST_WAYPOINTS as u128 {
+            w.apply(&tracked(
+                waypoint_operation::TRACK,
+                id,
+                WaypointTarget::Block([0; 3]),
+            ));
+        }
+        assert_eq!(w.waypoints.len(), MOST_WAYPOINTS);
     }
 
     #[test]

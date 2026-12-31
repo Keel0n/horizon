@@ -42,7 +42,7 @@ impl Game<'_> {
         // `begin_ordered_ticks`' cutoff: a row numbered at or above `born`
         // joined during this tick and first ticks the next.
         let born = self.ordered.born;
-        let catalog = general_type_catalog();
+        let catalog = &general_type_catalog();
         // One bit per type slot, resolved once per pass. The rows keep plain
         // slots, so the walk itself never names a type until a part hears it.
         let subscribed = general_tick_subscribed(catalog);
@@ -144,6 +144,8 @@ impl Game<'_> {
                 if general_row_live(self, index, mount)
                     && mount.is_none_or(|v| self.stop_general_riding(id, v))
                 {
+                    #[cfg(feature = "state-digest")]
+                    self.trace_dispatch(&self.resident_entities.general.rows[index], false);
                     // `Entity.commonTick`'s setOldPosAndRot and tickCount: the row's
                     // previous position and rotation are its current ones and its
                     // tick counter advances.
@@ -237,6 +239,8 @@ impl Game<'_> {
                 }
                 continue;
             }
+            #[cfg(feature = "state-digest")]
+            self.trace_dispatch(&self.resident_entities.general.rows[index], true);
             // The bookkeeping runs even for a canceled rider: it still
             // follows its vehicle (the ruling).
             {
@@ -262,9 +266,13 @@ impl Game<'_> {
                 && let Some(at) = self.general_riding_position(vehicle, index)
             {
                 let row = &mut self.resident_entities.general.rows[index];
+                let from = row.position;
                 row.position = at;
                 row.velocity = horizon_core::geometry::Vec3::ZERO;
                 row.fall_distance = 0.0;
+                if from != at {
+                    self.entity_section_step(id, from.components(), at.components());
+                }
             }
             self.tick_general_riders(id, born, catalog, subscribed, epoch, round);
         }
@@ -276,33 +284,48 @@ impl Game<'_> {
         vehicle: u32,
         index: usize,
     ) -> Option<horizon_core::geometry::Vec3> {
-        use horizon_client::mobs::{Species, camel, riders};
         use horizon_core::geometry::Vec3;
-        let parent = self.level_entity(vehicle as i32)?;
-        if let Target::Cart(_) = parent {
-            let cart = self.cart_object(vehicle)?;
+        match self.level_entity(vehicle as i32)? {
+            Target::General(id) => {
+                let row = self.general_row(id)?;
+                Some(
+                    row.position
+                        .add_vector(Vec3::new(0.0, row.effective_dimensions().1, 0.0)),
+                )
+            }
+            Target::Cart(_) => self.general_passenger_seat(vehicle, 0, 1),
+            Target::Boat(_) | Target::Mob(_) => {
+                let order = self.resident_entities.general.rows[index].vehicle_order;
+                let (seat, count) = self.general_seat(vehicle, order);
+                self.general_passenger_seat(vehicle, seat, count)
+            }
+            _ => None,
+        }
+    }
+
+    /// The same non-living rider attachment for the server walk and a
+    /// client tracking the vehicle's ordered SetPassengers list.
+    pub(in crate::game) fn general_passenger_seat(
+        &self,
+        vehicle: u32,
+        seat: usize,
+        count: usize,
+    ) -> Option<horizon_core::geometry::Vec3> {
+        use horizon_client::mobs::{camel, riders};
+        use horizon_core::geometry::Vec3;
+        if let Some(cart) = self.cart_object(vehicle) {
             return Some(cart.position.add_vector(Vec3::new(
                 0.0,
-                crate::game::minecarts::SEAT,
+                horizon_gameplay::minecarts::PASSENGER_Y,
                 0.0,
             )));
         }
-        if !matches!(parent, Target::Boat(_) | Target::Mob(_)) {
-            return None;
-        }
-        let order = self.resident_entities.general.rows[index].vehicle_order;
-        let (seat, count) = self.general_seat(vehicle, order);
-        if let Target::Boat(_) = parent {
-            return Some(
-                self.boat_object(vehicle)?
-                    .seat(seat, count, false, 0.0, false),
-            );
+        if let Some(boat) = self.boat_object(vehicle) {
+            return Some(boat.seat(seat, count, false, 0.0, false));
         }
         let mob = self.mob_object(vehicle)?;
         let attachment = if camel::is_camel(mob.species()) {
             camel::passenger_attachment_at(mob, seat, count, false)
-        } else if mob.species() == Species::HappyGhast {
-            riders::happy_ghast_attachment(seat)
         } else {
             riders::passenger_attachment_at(mob, seat)
         };
@@ -385,7 +408,5 @@ fn general_row_live(game: &Game<'_>, index: usize, mount: Option<u32>) -> bool {
         .general
         .rows
         .get(index)
-        .is_some_and(|row| {
-            row.mount == mount && !game.persist.removals.contains(&Target::General(row.id))
-        })
+        .is_some_and(|row| row.mount == mount && !game.target_removed(&Target::General(row.id)))
 }

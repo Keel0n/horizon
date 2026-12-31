@@ -30,7 +30,7 @@ import urllib.parse
 
 # Kind: (the word ticked in the template, the label, its description).
 KINDS = [
-    ("parity", "parity", "Kind: matches vanilla 26.3 behaviour"),
+    ("parity", "parity", "Kind: matches vanilla 26.4.1 behaviour"),
     ("bug", "bug", "Something isn't working"),
     ("perf", "perf", "Kind: faster, or less memory"),
     ("feature", "feature", "A new feature: listed under New in the release notes (Kira pings for it)"),
@@ -82,7 +82,7 @@ AREAS = [
      r"^crates/horizon-theme/|/title(?:\.rs$|/)|" + _GAME + r"(?:\w+_ui|\w+_screen|screens|screen_draw|ui|hud\w*"
      r"|chat|tab_list|startup_menu|options|sign_edit|books|containers)\.rs$"),
     ("website", "Area: what playhorizon.dev reads from this repository",
-     r"^docs/api/|^roadmap/|^README\.md$|^launcher/links\.json$"),
+     r"^docs/api/|^README\.md$|^launcher/links\.json$"),
 ]
 AREA_RES = [(label, re.compile(paths)) for label, _, paths in AREAS]
 MAX_AREAS = 3
@@ -210,7 +210,8 @@ class Api:
                 raise
 
     def labels(self, n: int) -> set[str]:
-        return set(gh("api", f"repos/{self.repo}/issues/{n}/labels", "--jq", ".[].name").splitlines())
+        return set(gh("api", "--paginate", f"repos/{self.repo}/issues/{n}/labels?per_page=100", "--jq",
+                      ".[].name").splitlines())
 
     def open_pulls(self) -> list[dict]:
         raw = gh("pr", "list", "-R", self.repo, "--state", "open", "--limit", "1000", "--json",
@@ -225,10 +226,13 @@ class Api:
         gh("label", "create", name, "-R", self.repo, "--color", color, "--description", description)
 
 
-def plan_event(event: dict, files: list[tuple[str, int]] | None) -> tuple[list[str], str | None]:
+def plan_event(event: dict, files: list[tuple[str, int]] | None,
+               have: set[str] | None = None) -> tuple[list[str], str | None]:
     """(labels to add, label to remove) for one pull_request_target event. `files` is None when they didn't change."""
     pr = event["pull_request"]
-    have = {l["name"] for l in pr.get("labels", [])}
+    snapshot = {l["name"] for l in pr.get("labels", [])}
+    if have is None:
+        have = snapshot
     changes = event.get("changes") or {}
     old_body = (changes.get("body") or {}).get("from")
     old_title = (changes.get("title") or {}).get("from")
@@ -236,6 +240,10 @@ def plan_event(event: dict, files: list[tuple[str, int]] | None) -> tuple[list[s
         old_body = pr.get("body") if old_body is None else old_body  # a title edit: the tick didn't move
         old_title = pr.get("title") if old_title is None else old_title  # a body edit: the title didn't move
     add, remove = kind_change(pr.get("body"), old_body, have, pr.get("title"), old_title)
+    # A kind matching the previous tick may have been set by hand after the event.
+    # Only swap if the event also had exactly that one kind.
+    if remove and snapshot & KIND_LABELS != {remove}:
+        add = remove = None
     new = [add] if add else []
     new += [a for a in titled(pr.get("title"))[1] if a not in have and a not in new]
     if files is not None:
@@ -248,11 +256,12 @@ def event(api) -> int:
         ev = json.load(f)
     n = ev["pull_request"]["number"]
     files = None if ev.get("action") == "edited" else api.files(n)
-    add, remove = plan_event(ev, files)
+    # The labels now, not the event's: a manual kind may have been set since then, or the size changed.
+    have = api.labels(n)
+    add, remove = plan_event(ev, files, have)
     removes = [remove] if remove else []
     if files is not None:
-        # The labels now, not the event's: two quick pushes would otherwise each leave their own size.
-        size, stale = size_change(api.labels(n), files)
+        size, stale = size_change(have, files)
         add += [size] if size else []
         removes += stale
     for name in removes:

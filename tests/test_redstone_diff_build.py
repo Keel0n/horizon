@@ -59,7 +59,7 @@ def structure():
     return gzip.compress(root)
 
 
-def schem(entities=0, version=None, chest_tags=b''):
+def schem(entities=0, version=None, chest_tags=b'', root_name=''):
     """A Sponge v2 schematic, 2x1x1: a lever on the floor east of a chest holding one item."""
     palette = compound(tag(3, 'minecraft:air', struct.pack('>i', 0)), tag(3, 'minecraft:chest[facing=north,type=single,waterlogged=false]', struct.pack('>i', 1)),
                        tag(3, 'minecraft:lever[face=floor,facing=north,powered=false]', struct.pack('>i', 2)))
@@ -67,7 +67,7 @@ def schem(entities=0, version=None, chest_tags=b''):
     chest = compound(tag(11, 'Pos', struct.pack('>iiii', 3, 0, 0, 0)), tag(8, 'Id', string('minecraft:chest')),
                      tag(9, 'Items', compounds([item])), chest_tags)
     version = rd.data_version() if version is None else version
-    root = tag(10, '', compound(tag(3, 'Version', struct.pack('>i', 2)), tag(3, 'DataVersion', struct.pack('>i', version)),
+    root = tag(10, root_name, compound(tag(3, 'Version', struct.pack('>i', 2)), tag(3, 'DataVersion', struct.pack('>i', version)),
                                 tag(2, 'Width', struct.pack('>h', 2)),
                                 tag(2, 'Height', struct.pack('>h', 1)), tag(2, 'Length', struct.pack('>h', 1)),
                                 tag(10, 'Palette', palette), tag(7, 'BlockData', struct.pack('>i', 2) + bytes([1, 2])),
@@ -139,6 +139,27 @@ class BuildFileTests(unittest.TestCase):
         self.assertLessEqual(math.dist(eye, [ox + 1.5, oy + 0.5, oz + 0.5]), 4)
         self.assertEqual(m['events'][5], [f'setblock {ox} {oy + 1} {oz} stone'])
 
+    def test_a_manifest_preserves_quoted_command_block_payloads(self):
+        command = """minecraft:command_block{Command:"execute if data storage fixture:test {key:'a  b'} run say matched"}"""
+        block = 'minecraft:command_block{Command:"say alpha  beta"}'
+        ox, oy, oz = rd.ORIGIN
+        cases = [
+            (f'setblock 0 0 0 {command}', f'setblock {ox} {oy} {oz} {command}'),
+            (f'fill -1 0 0 1 0 1 {block}', f'fill {ox - 1} {oy} {oz} {ox + 1} {oy} {oz + 1} {block}'),
+            (f'/setblock -1 0 2 {block}  ', f'setblock {ox - 1} {oy} {oz + 2} {block}  '),
+            (f'fill 0 0 0 -1 2 3  {block}', f'fill {ox} {oy} {oz} {ox - 1} {oy + 2} {oz + 3}  {block}'),
+            (f'clone 0 0 0 1 1 1 -2 0 3 filtered {block}',
+             f'clone {ox} {oy} {oz} {ox + 1} {oy + 1} {oz + 1} {ox - 2} {oy} {oz + 3} filtered {block}'),
+            ('say alpha  beta', 'say alpha  beta'),
+        ]
+        m, _ = self.run_build(self.manifest([
+            {'tick': tick, 'action': 'command', 'command': line}
+            for tick, (line, _) in enumerate(cases, 1)
+        ]))
+        for tick, (line, expected) in enumerate(cases, 1):
+            with self.subTest(line=line):
+                self.assertEqual(m['events'][tick], [expected])
+
     def test_a_schematic_block_entity_keeps_its_tag_types(self):
         custom = compound(tag(11, 'ids', struct.pack('>iii', 2, 1, 2)), tag(12, 'big', struct.pack('>iq', 1, 5)),
                           tag(7, 'raw', struct.pack('>i', 1) + b'\xc8'), tag(2, 'short', struct.pack('>h', 7)))
@@ -146,6 +167,16 @@ class BuildFileTests(unittest.TestCase):
         self.assertEqual(rd.structure_cells(self.dir / 'typed.schem')[(0, 0, 0)][1],
                          '{"Items":[{"id":"minecraft:stone","Slot":0b,"count":1}],"LootTableSeed":9L,'
                          '"custom":{"ids":[I;1,2],"big":[L;5],"raw":[B;-56],"short":7s}}')
+
+    def test_a_legacy_schematic_keeps_four_byte_utf8_in_typed_block_entities(self):
+        # Older schematic writers stored supplementary characters as four-byte UTF-8.
+        cat = '\U0001f408'
+        chest = tag(8, cat, string('kitten ' + cat)) + tag(1, 'open', b'\x01')
+        path = self.dir / 'legacy.schem'
+        path.write_bytes(schem(chest_tags=chest, root_name=cat))
+        self.assertEqual(rd.structure_cells(path)[(0, 0, 0)][1],
+                         '{"Items":[{"id":"minecraft:stone","Slot":0b,"count":1}],'
+                         r'"\ud83d\udc08":"kitten \ud83d\udc08","open":1b}')
 
     def test_a_lever_state_after_a_command_is_read_from_the_click_not_predicted(self):
         # Saved off; the command turns it on. The saved state would call "off" already true and let "on" through.
@@ -232,6 +263,12 @@ class BuildFileTests(unittest.TestCase):
         self.assertEqual(rd.move('say hi', (10, 20, 30)), 'say hi')
         with self.assertRaises(SystemExit):
             rd.move('data merge block 0 0 0 {Lock:"x"}', (10, 20, 30))
+
+    def test_moving_a_command_still_refuses_incomplete_or_non_integer_offsets(self):
+        for line in ('setblock 0 ~ 0 stone', 'setblock 0 ^1 0 stone', 'setblock 0 0.5 0 stone',
+                     'fill 0 0 0 1 2 stone', 'clone 0 0 0 1 1 1 2 2'):
+            with self.subTest(line=line), self.assertRaisesRegex(SystemExit, 'whole-number offsets'):
+                rd.move(line, (10, 20, 30))
 
     def test_commands_with_bare_relative_coordinates_are_refused(self):
         for line in ('summon minecraft:pig ~ ~ ~', 'execute positioned ^ ^ ^1 run say hi', 'tp @s ~ ~5 ~'):

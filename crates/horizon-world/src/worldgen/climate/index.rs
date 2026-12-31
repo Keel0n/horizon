@@ -173,6 +173,63 @@ impl SearchSpace {
         sum
     }
 }
+/// Four children's boxes in single precision, an axis at a time, to pass over most of a branch's
+/// children at once.
+#[derive(Clone, Copy, Debug)]
+struct RoughBoxes {
+    /// Per axis, in [`AXES`] order: the lower bounds, and the upper bounds less one, from which
+    /// `Parameter::distance` counts.
+    bounds: [[[f32; 4]; 2]; 6],
+    offset: [f32; 4],
+}
+/// Bounds and values within `ROUGH_BOUND` are exact in single precision, and so are their
+/// differences: only the squares and their sum are rounded.
+const ROUGH_BOUND: u64 = 1 << 22;
+impl RoughBoxes {
+    /// None unless every bound is small and in order. Lanes past the last child are far away.
+    fn new(children: &[SearchSpace]) -> Option<Self> {
+        let small = |value: i64| value.unsigned_abs() < ROUGH_BOUND;
+        let mut boxes = Self {
+            bounds: [[[0.0; 4]; 2]; 6],
+            offset: [f32::INFINITY; 4],
+        };
+        for (lane, child) in children.iter().enumerate() {
+            for (bounds, parameter) in boxes.bounds.iter_mut().zip(child.coordinates) {
+                if !small(parameter.min) || !small(parameter.max) || parameter.min > parameter.max {
+                    return None;
+                }
+                bounds[0][lane] = parameter.min as f32;
+                bounds[1][lane] = (parameter.max - 1) as f32;
+            }
+            boxes.offset[lane] = child.offset as f32;
+        }
+        Some(boxes)
+    }
+    /// One bit for every box that may be nearer than `limit`.
+    #[inline]
+    fn nearer(&self, values: &[f32; 6], limit: f32) -> u32 {
+        let mut sum = self.offset;
+        for ([low, high], &value) in self.bounds.iter().zip(values) {
+            for lane in 0..4 {
+                let (above, below) = (value - high[lane], low[lane] - value);
+                let distance = if above > below { above } else { below };
+                let distance = if distance > 0.0 { distance } else { 0.0 };
+                sum[lane] += distance * distance;
+            }
+        }
+        // Eight roundings of at most 2^-24 each, of terms that are not negative: a sum past the
+        // limit by one part in 2^20 is not below it.
+        let limit = limit * (1.0 + 1.0 / 1_048_576.0);
+        (0..4).fold(0, |bits, lane| bits | u32::from(sum[lane] <= limit) << lane)
+    }
+}
+/// `values` for [`RoughBoxes`], when they are small enough.
+fn rough(values: &[i64; 6]) -> Option<[f32; 6]> {
+    values
+        .iter()
+        .all(|value| value.unsigned_abs() < ROUGH_BOUND)
+        .then(|| values.map(|value| value as f32))
+}
 /// The order `distance_until` adds the axes in, which does not change a full
 /// sum. Depth first: the overworld's surface biomes are points in depth, so
 /// for most targets depth alone takes a box past the best leaf so far.
@@ -335,8 +392,15 @@ pub struct ClimateIndex<T> {
     bounded: bool,
     /// Per node: its first child and child count, or its entry and 0 for a leaf.
     links: Vec<(u32, u32)>,
+    /// Every branch's children, in fours, and per node where its own begin. Empty when a box
+    /// has no rough form or the tree is not bounded.
+    rough: Vec<RoughBoxes>,
+    rough_starts: Vec<u32>,
     /// Boxes that hold every entry ([`cover`]), or none.
     cover: Vec<SearchSpace>,
+    /// Every depth interval of the entries, once each; none when they are more
+    /// than [`COVER_LIMIT`] or the tree is not bounded.
+    depths: Vec<Parameter>,
 }
 impl<T> ClimateIndex<T> {
     pub fn new(entries: Vec<(ParameterPoint, T)>) -> Result<Self, IndexError> {
@@ -383,13 +447,37 @@ impl<T> ClimateIndex<T> {
                 .iter()
                 .all(|parameter| bounded(parameter.min) && bounded(parameter.max))
         });
+        let mut depths = Vec::new();
+        for (point, _) in &entries {
+            let depth = point.coordinates[AXES[0]];
+            if depths.len() <= COVER_LIMIT && !depths.contains(&depth) {
+                depths.push(depth);
+            }
+        }
+        if !bounded || depths.len() > COVER_LIMIT {
+            depths.clear();
+        }
+        let spaces: Vec<_> = order
+            .iter()
+            .map(|id| SearchSpace::new(&nodes[*id].space))
+            .collect();
+        let mut rough = Vec::new();
+        let mut rough_starts = Vec::with_capacity(links.len());
+        for &(first, count) in &links {
+            rough_starts.push(rough.len() as u32);
+            // A leaf has no children.
+            for children in spaces[first as usize..][..count as usize].chunks(4) {
+                rough.push(RoughBoxes::new(children));
+            }
+        }
+        let rough: Option<Vec<_>> = rough.into_iter().collect();
         Ok(Self {
             cover: cover(&entries, branching),
+            depths,
             entries,
-            spaces: order
-                .iter()
-                .map(|id| SearchSpace::new(&nodes[*id].space))
-                .collect(),
+            spaces,
+            rough: rough.filter(|_| bounded).unwrap_or_default(),
+            rough_starts,
             bounded,
             links,
         })
@@ -401,6 +489,7 @@ impl<T> ClimateIndex<T> {
         ClimateSearch {
             index: self,
             last: None,
+            columns: [None; 16],
         }
     }
     /// Vanilla's separate reference path: ties retain input-list order and do
@@ -433,6 +522,12 @@ impl<T> ClimateIndex<T> {
         walk(&self.links, 0, &mut result);
         result
     }
+    fn entry(&self, leaf: usize) -> &T {
+        let (entry, 0) = self.links[leaf] else {
+            unreachable!("search returns a leaf");
+        };
+        &self.entries[entry as usize].1
+    }
     /// Whether the cover shows that no entry is nearer than `fitness`, the
     /// previous result's distance. A search replaces the previous result only
     /// by a strictly nearer entry, so it would then return it again. For
@@ -445,37 +540,74 @@ impl<T> ClimateIndex<T> {
                 .iter()
                 .all(|space| space.distance_until(values, fitness) >= fitness)
     }
-    /// Vanilla's `SubTree.search` below `id` for bounded trees and targets:
+    /// Whether an entry at `depth` that was nearest in a column at height
+    /// `from` still is at `to`: no other depth interval came closer by more
+    /// than its own did. The other climate values are the column's, so an
+    /// entry's distance changes by its depth term alone.
+    #[inline]
+    fn stays_nearest(&self, depth: Parameter, from: i64, to: i64) -> bool {
+        let change = |parameter: Parameter| {
+            let (before, after) = (parameter.distance(from), parameter.distance(to));
+            after * after - before * before
+        };
+        let own = change(depth);
+        !self.depths.is_empty() && self.depths.iter().all(|other| change(*other) >= own)
+    }
+    /// Vanilla's `SubTree.search` from the root for bounded trees and targets:
     /// every box distance is non-negative and cannot overflow `i64`, so early
     /// stopping at `limit` and terminating immediately at `fitness == 0`
     /// preserve every decision bit for bit.
     fn search_bounded(
         &self,
+        values: &[i64; 6],
+        best: Option<usize>,
+        fitness: i64,
+    ) -> Result<(usize, i64), IndexError> {
+        let rough = rough(values).filter(|_| !self.rough.is_empty());
+        let (best, fitness) = self.search_children(0, values, rough.as_ref(), best, fitness);
+        best.map(|best| (best, fitness)).ok_or(IndexError::NoResult)
+    }
+    fn search_children(
+        &self,
         id: usize,
         values: &[i64; 6],
+        rough: Option<&[f32; 6]>,
         mut best: Option<usize>,
         mut fitness: i64,
-    ) -> Result<(usize, i64), IndexError> {
+    ) -> (Option<usize>, i64) {
         let (first, count) = self.links[id];
-        let children = first as usize..(first + count) as usize;
-        for (child, space) in children.clone().zip(&self.spaces[children]) {
-            let lower = space.distance_until(values, fitness);
+        // A box the rough distances rule out here is no nearer later on, when `fitness` is less.
+        let mut near = match rough {
+            Some(values) => {
+                let start = self.rough_starts[id] as usize;
+                let boxes = &self.rough[start..][..count.div_ceil(4) as usize];
+                let bits = |bits, (i, boxes): (usize, &RoughBoxes)| {
+                    bits | boxes.nearer(values, fitness as f32) << (4 * i)
+                };
+                boxes.iter().enumerate().fold(0, bits)
+            }
+            None => u32::MAX.checked_shr(32 - count).unwrap_or(0),
+        };
+        while near != 0 {
+            let child = first as usize + near.trailing_zeros() as usize;
+            near &= near - 1;
+            let lower = self.spaces[child].distance_until(values, fitness);
             if fitness > lower {
                 let (result, next) = if self.links[child].1 == 0 {
-                    (child, lower)
+                    (Some(child), lower)
                 } else {
-                    self.search_bounded(child, values, best, fitness)?
+                    self.search_children(child, values, rough, best, fitness)
                 };
                 if fitness > next {
                     fitness = next;
-                    best = Some(result);
+                    best = result;
                     if fitness == 0 {
                         break;
                     }
                 }
             }
         }
-        best.map(|best| (best, fitness)).ok_or(IndexError::NoResult)
+        (best, fitness)
     }
     /// Unbounded fallback for extreme/wrapping coordinates.
     fn search_unbounded(
@@ -508,8 +640,90 @@ impl<T> ClimateIndex<T> {
 pub struct ClimateSearch<'a, T> {
     index: &'a ClimateIndex<T>,
     last: Option<usize>,
+    columns: [Option<ColumnNearest>; 16],
+}
+/// What a search found last in one of a chunk's columns.
+#[derive(Clone, Copy, Debug)]
+struct ColumnNearest {
+    /// The target, in [`AXES`] order.
+    values: [i64; 6],
+    /// A leaf with the least distance from it.
+    leaf: usize,
+    /// Whether it is the first such leaf in search order. A search gives that
+    /// one unless the previous result is as near.
+    first: bool,
+}
+impl ColumnNearest {
+    /// Whether the leaf is the nearest at `values` too.
+    #[inline]
+    fn reaches<T>(&self, index: &ClimateIndex<T>, values: &[i64; 6]) -> bool {
+        // A block-sized comparison would be a call to memcmp.
+        (1..6).all(|axis| self.values[axis] == values[axis])
+            && index.stays_nearest(
+                index.spaces[self.leaf].coordinates[0],
+                self.values[0],
+                values[0],
+            )
+    }
 }
 impl<'a, T> ClimateSearch<'a, T> {
+    /// [`Self::find`] for a target in one of 16 columns. Most of a column's
+    /// quarts have one climate but for the depth, and so the biome of the last
+    /// quart asked there.
+    pub fn find_in_column(
+        &mut self,
+        target: TargetPoint,
+        column: usize,
+    ) -> Result<&'a T, IndexError> {
+        let index = self.index;
+        let parameters = target.parameters();
+        let values = AXES.map(|axis| parameters[axis]);
+        // The previous result is this column's nearest entry, and still is here. Only bounded
+        // values are known, and all but the depth are the same.
+        if let Some(known) = &mut self.columns[column]
+            && self.last == Some(known.leaf)
+            && bounded(values[0])
+            && known.reaches(index, &values)
+        {
+            known.values[0] = values[0];
+            return Ok(index.entry(known.leaf));
+        }
+        let Some(last) = self
+            .last
+            .filter(|_| !index.depths.is_empty() && values.iter().all(|value| bounded(*value)))
+        else {
+            return self.find(target);
+        };
+        let known = self.columns[column].filter(|known| known.reaches(index, &values));
+        let distance = |leaf: usize| index.spaces[leaf].distance(&values);
+        let fitness = distance(last);
+        let (leaf, first) = match known {
+            Some(known) if known.first => (known.leaf, true),
+            Some(known) if fitness > distance(known.leaf) => {
+                let limit = distance(known.leaf) + 1;
+                (index.search_bounded(&values, Some(last), limit)?.0, true)
+            }
+            Some(_) => (last, false),
+            None if fitness == 0 || index.none_nearer(&values, fitness) => (last, false),
+            None => {
+                let (leaf, _) = index.search_bounded(&values, Some(last), fitness)?;
+                (leaf, leaf != last)
+            }
+        };
+        self.columns[column] = Some(ColumnNearest {
+            values,
+            leaf,
+            first,
+        });
+        // A previous result as near as the nearest stays.
+        let result = if leaf == last || fitness == distance(leaf) {
+            last
+        } else {
+            leaf
+        };
+        self.last = Some(result);
+        Ok(index.entry(result))
+    }
     pub fn find(&mut self, target: TargetPoint) -> Result<&'a T, IndexError> {
         let parameters = target.parameters();
         let values = AXES.map(|axis| parameters[axis]);
@@ -523,7 +737,7 @@ impl<'a, T> ClimateSearch<'a, T> {
             if bounded {
                 match self.last {
                     Some(last) if fitness == 0 || self.index.none_nearer(&values, fitness) => last,
-                    last => self.index.search_bounded(0, &values, last, fitness)?.0,
+                    last => self.index.search_bounded(&values, last, fitness)?.0,
                 }
             } else {
                 self.index
@@ -532,10 +746,7 @@ impl<'a, T> ClimateSearch<'a, T> {
             }
         };
         self.last = Some(result);
-        let (entry, 0) = self.index.links[result] else {
-            unreachable!("search returns a leaf");
-        };
-        Ok(&self.index.entries[entry as usize].1)
+        Ok(self.index.entry(result))
     }
 }
 
@@ -744,6 +955,57 @@ mod tests {
             };
             let targets = walk(&mut Rng(name.len() as u64), &entries, count, 25_000);
             assert!(compare(entries, 19, &targets));
+        }
+    }
+
+    /// Quarts in a biome fill's order: each column keeps its climate but for the
+    /// depth, which falls with height, by rounded steps. Values sit on shared
+    /// edges often, so that boxes tie.
+    #[test]
+    fn columns_match_the_reference() {
+        let mut lists: Vec<_> = ["overworld", "nether"]
+            .into_iter()
+            .filter_map(|name| Some((vanilla_list(name)?, 19, 200)))
+            .collect();
+        let cell = |k: i64| Parameter::new(k * 200, (k + 1) * 200);
+        let wide = Parameter::new(-1200, 1200);
+        let tiles = |depth: Parameter, step: usize| {
+            (-6..6).flat_map(move |t| {
+                (-6..6).step_by(step).map(move |h| ParameterPoint {
+                    coordinates: [cell(t), cell(h), wide, wide, depth, wide],
+                    offset: 0,
+                })
+            })
+        };
+        let entries: Vec<_> = tiles(Parameter::new(0, 0), 1)
+            .chain(tiles(Parameter::new(1000, 1000), 1))
+            .chain(tiles(Parameter::new(200, 900), 5))
+            .zip(0..)
+            .collect();
+        lists.extend([3, 19].map(|branching| (entries.clone(), branching, 1500)));
+        for (entries, branching, chunks) in lists {
+            let index = ClimateIndex::with_branching(entries.clone(), branching).unwrap();
+            assert!(!index.depths.is_empty());
+            let mut reference = Reference::new(&entries, branching);
+            let mut rng = Rng(branching as u64);
+            for _ in 0..chunks {
+                let mut search = index.searcher();
+                reference.last = None;
+                let columns = walk(&mut rng, &entries, 16, 1300);
+                let step = rng.range(20, 400);
+                for quart in 0..64 * 8 {
+                    let (section, x, y, z) =
+                        (quart >> 6, quart >> 4 & 3, quart >> 2 & 3, quart & 3);
+                    let column = x << 2 | z;
+                    let mut target = columns[column];
+                    target.depth += (12 - (section as i64 * 4 + y as i64)) * step;
+                    assert_eq!(
+                        search.find_in_column(target, column).copied(),
+                        reference.find(target),
+                        "{target:?}"
+                    );
+                }
+            }
         }
     }
 

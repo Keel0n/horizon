@@ -103,6 +103,7 @@ fn authored_fade_globals_keep_their_own_meaning() {
 
 #[test]
 fn fade_feature_negotiation_ignores_case_and_defines_no_macro() {
+    let macros = Macros::standard();
     for (request, rejected) in [
         ("", false),
         ("iris.features.required=FADE_VARIABLE\n", false),
@@ -110,16 +111,15 @@ fn fade_feature_negotiation_ignores_case_and_defines_no_macro() {
         ("iris.features.optional=fade_variable\n", false),
         ("iris.features.required=UNKNOWN_FADE\n", true),
     ] {
-        let macros = Macros::standard();
         let properties = Properties::parse(request, &macros);
         assert_eq!(!Macros::feature_notes(&properties).is_empty(), rejected);
-        // No `IRIS_FEATURE_FADE_VARIABLE` (spec OQ-2): the pack keeps its base path.
-        let selected = Properties::parse(
-            "#ifdef IRIS_FEATURE_fade_variable\nprobe=transition\n#else\nprobe=opaque\n#endif\n",
-            &macros,
-        );
-        assert_eq!(selected.get("probe"), Some("opaque"));
     }
+    // No `IRIS_FEATURE_FADE_VARIABLE` (spec OQ-2): the pack keeps its base path.
+    let selected = Properties::parse(
+        "#ifdef IRIS_FEATURE_fade_variable\nprobe=transition\n#else\nprobe=opaque\n#endif\n",
+        &macros,
+    );
+    assert_eq!(selected.get("probe"), Some("opaque"));
 }
 
 fn geometry_probe(vertex_declaration: &str) -> [Preprocessed; 3] {

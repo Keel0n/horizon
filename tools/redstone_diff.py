@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Redstone machines through the real tick loop in vanilla 26.3 and in Horizon, one tick at a time.
+"""Redstone machines through the real tick loop in the pinned vanilla client and in Horizon, one tick at a time.
 
   redstone_diff.py [--machines N] [--seed S] [--ticks T] [--only NAME...] [--keep DIR]
   redstone_diff.py --build FILE [--floor BLOCK] [--ticks T] [--keep DIR]
@@ -23,7 +23,7 @@ real-builds suite of #4187 proposes, whose lever and button inputs are a player'
 """
 import argparse
 import gzip
-from itertools import zip_longest
+from itertools import islice, zip_longest
 import json
 import math
 import os
@@ -36,8 +36,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 try:
-    from . import lab, lra_schem, world_compare
+    from . import anvil_dump, lab, lra_schem, world_compare
 except ImportError:  # running as a script
+    import anvil_dump
     import lab
     import lra_schem
     import world_compare
@@ -246,6 +247,11 @@ def build(count, seed, ticks, only):
     names = {}
     for kind, key in machines:
         names[(kind, key)] = key if kind == 'fixed' else f'soup-s{seed}-{key}'
+    if only:
+        only = set(only)
+        unknown = only.difference(names.values())
+        if unknown:
+            raise SystemExit(f'--only: unknown machines: {", ".join(sorted(unknown))}')
     selected = [mk for mk in machines if not only or names[mk] in only]
     out = []
     for index, (kind, key) in enumerate(selected):
@@ -300,17 +306,19 @@ SKIP = ('minecraft:air', 'minecraft:cave_air', 'minecraft:void_air', 'minecraft:
 def move(line, origin):
     """A command with the coordinates of setblock, fill and clone moved from offsets to the world. Any other
     command with coordinates in it is refused: they would be world coordinates, nowhere near the build."""
-    w = line.split()
-    count = {'setblock': 3, 'fill': 6, 'clone': 9}.get(w[0].lstrip('/'))
+    command = line.split(maxsplit=1)[0].lstrip('/')
+    count = {'setblock': 3, 'fill': 6, 'clone': 9}.get(command)
     if not count:
         coordinate = r'(?:[~^]-?[\d.]*|-?[\d.]+)'  # a number, or ~ and ^ with or without one
         if re.search(rf'(?<!\S){coordinate}(\s+{coordinate}){{2}}(?!\S)', line):
             raise SystemExit(f'build: {line!r}: only setblock, fill and clone may hold coordinates (offsets from the build\'s origin)')
         return line
-    if len(w) <= count or not all(re.fullmatch(r'-?\d+', t) for t in w[1:count + 1]):
+    # Only the coordinate tokens are parsed; the suffix may contain quoted SNBT strings.
+    offsets = list(islice(re.finditer(r'\S+', line), 1, count + 1))
+    if len(offsets) != count or not all(re.fullmatch(r'-?\d+', t.group()) for t in offsets):
         raise SystemExit(f'build: {line!r}: coordinates must be whole-number offsets from the build\'s origin')
-    world = [int(t) + origin[i % 3] for i, t in enumerate(w[1:count + 1])]
-    return ' '.join([w[0].lstrip('/'), *map(str, world), *w[count + 1:]])
+    world = [int(t.group()) + origin[i % 3] for i, t in enumerate(offsets)]
+    return ' '.join([command, *map(str, world)]) + line[offsets[-1].end():]
 
 
 class TypedNbt(world_compare.Nbt):
@@ -329,6 +337,13 @@ class TypedNbt(world_compare.Nbt):
                 name = self.string()
                 out[name] = self.payload(item)
         return (t, super().payload(t))
+
+
+class TypedSchematic(TypedNbt):
+    """Use the same string decoding as the first pass over the validated schematic."""
+
+    def string(self):
+        return anvil_dump.decode_schematic_string(self.take(self.unpack('>H')))
 
 
 def plain(node):
@@ -369,28 +384,28 @@ def snbt_of(node):
 
 
 def data_version():
-    """The world version of the pinned game (26.3), from horizon-core."""
+    """The world version of the pinned game, from horizon-core."""
     text = (ROOT / 'crates' / 'horizon-core' / 'src' / 'version.rs').read_text()
     return int(re.search(r'pub const DATA_VERSION: i32 = (\d+);', text).group(1))
 
 
 def check_version(path, version):
     if version != data_version():
-        print(f'build: {path.name} was saved at DataVersion {version}, not {data_version()} (26.3): blocks renamed '
+        print(f'build: {path.name} was saved at DataVersion {version}, not {data_version()} (the pinned game): blocks renamed '
               'since then will not place, and the run stops if one does not', file=sys.stderr)
 
 
-def tagged_root(data):
-    r = TypedNbt(data)
+def tagged_root(data, reader=TypedNbt):
+    r = reader(data)
     tag = r.unpack('>B')
     r.string()
     return r.payload(tag)[1]
 
 
-def schem_block_entities(path):
+def schem_block_entities(data):
     """A .schem's block entities with their tags, {(x, y, z): compound}: lra_schem reads plain values, and SNBT
     written from those would make a byte an int and an int array a list."""
-    root = tagged_root(gzip.decompress(path.read_bytes()))
+    root = tagged_root(data, TypedSchematic)
     if 'Schematic' in root and root['Schematic'][0] == 10:
         root = root['Schematic'][1]
     newer = 'Version' in root and root['Version'][1] >= 3
@@ -403,14 +418,17 @@ def structure_cells(path):
     if not path.is_file():
         raise SystemExit(f'build: {path}: no such file')
     if path.suffix == '.schem':
-        if path.read_bytes()[:2] != b'\x1f\x8b':
-            raise SystemExit(f'build: {path}: a .schem is gzipped NBT, and this file is not gzipped')
-        schem = lra_schem.read(path)
+        try:
+            raw = lra_schem.read_bytes(path)
+            schem = lra_schem.parse(raw)
+            block_entities = schem_block_entities(raw)
+        except ValueError as exc:
+            raise SystemExit(f'build: {path}: {exc}') from exc
         check_version(path, schem['data_version'])
         if schem['entities']:
             print(f'build: {path.name} has {len(schem["entities"])} entities; they are not placed', file=sys.stderr)
         cells = {(x, y, z): (state, '') for x, y, z, state in schem['cells'] if state not in SKIP}
-        for pos, entity in schem_block_entities(path).items():
+        for pos, entity in block_entities.items():
             data = {k: v for k, v in entity.items() if k not in ('Id', 'id', 'Pos', 'x', 'y', 'z')}
             if pos in cells and data:
                 cells[pos] = (cells[pos][0], snbt_of((10, data)))
@@ -834,15 +852,17 @@ def main():
     p.add_argument('--machines', type=int, default=24, help='machines to run: the hand-built ones, then soups')
     p.add_argument('--seed', type=int, default=1)
     p.add_argument('--ticks', type=int, help='ticks to step (default 40, or a manifest\'s measure_ticks)')
-    p.add_argument('--only', nargs='*', help='machine names')
+    selection = p.add_mutually_exclusive_group()
+    selection.add_argument('--only', nargs='+', action='extend', metavar='NAME',
+                           help='run only the named machines; unknown names are an error')
     p.add_argument('--profile', default='fast', help='the cargo profile of the built horizon-client and horizon-ctl')
     p.add_argument('--resources', default=str(lab.RESOURCES))
     p.add_argument('--near', nargs=4, type=int, metavar=('DX', 'DY', 'DZ', 'R'),
                    help='keep only the setup commands within R blocks of this offset from the machine\'s origin')
     p.add_argument('--drop', nargs='*', type=int, default=[], help='with --near: leave out these setblock commands (by index)')
     p.add_argument('--keep', help='write the machines and both timelines here')
-    p.add_argument('--build', metavar='FILE', help='run this build instead: a structure (.nbt or .schem) or a manifest '
-                   '(.json, the shape of #4187: structure, inputs, measure_ticks)')
+    selection.add_argument('--build', metavar='FILE', help='run this build instead: a structure (.nbt or .schem) or a manifest '
+                           '(.json, the shape of #4187: structure, inputs, measure_ticks)')
     p.add_argument('--floor', metavar='BLOCK', help='with --build: lay a floor of BLOCK one below the build')
     p.add_argument('--skip-vanilla', help='reuse this vanilla timelines file (from --keep)')
     args = p.parse_args()

@@ -26,6 +26,11 @@ def fixtures():
                             yield dict(bound=bound, entity=entity, source=source, volume=volume,
                                        pitch=f(1.2), seed=seed, sound_id=sound_id,
                                        position=[d(v) for v in position])
+    # A direct sound event's range overrides the normal radius in both directions.
+    for bound, entity in [(False, 0), (True, 37)]:
+        for volume in (1, 8):
+            yield dict(bound=bound, entity=entity, source=4, volume=f(volume), pitch=f(1),
+                       seed=42, sound_id=None, fixed_range=f(64), position=[d(1), d(64), d(2)])
 
 
 def main():
@@ -47,7 +52,8 @@ def main():
     report.unlink(missing_ok=True)
     paths = ['tools/test_entity_sound_packet_parity.py', 'tools/oracle_harness.py', 'tools/lab.py',
              'tools/test_rust_parity.py', 'tools/integration_env.py', 'Cargo.toml', 'Cargo.lock',
-             'crates/horizon-client-render/src/audio.rs', 'crates/horizon-client/src/lan/containers.rs',
+             'crates/horizon-client-render/src/audio.rs', 'crates/horizon-client-render/src/audio/backend.rs',
+             'crates/horizon-client-render/src/audio/playback.rs', 'crates/horizon-client/src/lan/containers.rs',
              'crates/horizon-protocol/src/packets/play.rs', 'crates/horizon-protocol/src/packets/mod.rs',
              'crates/horizon-client/examples/probe/main.rs',
              'crates/horizon-client/examples/probe/entity_sound_packet_fixture.rs',

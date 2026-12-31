@@ -46,6 +46,12 @@ impl horizon_world::level::LevelAccess for DryLevel<'_> {
     fn infiniburn(&self) -> Option<&horizon_world::level::data::BlockSet> {
         self.base.infiniburn()
     }
+    fn block_tag_contains(&self, tag: &str, block: &str) -> Option<bool> {
+        self.base.block_tag_contains(tag, block)
+    }
+    fn fluid_tag_contains(&self, tag: &str, fluid: &str) -> Option<bool> {
+        self.base.fluid_tag_contains(tag, fluid)
+    }
     fn cake_can_eat(&self, vanilla: bool) -> bool {
         self.base.cake_can_eat(vanilla)
     }
@@ -65,6 +71,9 @@ impl horizon_world::level::LevelAccess for DryLevel<'_> {
     }
     fn has_water_ticket(&self, pos: horizon_core::position::BlockPos) -> bool {
         self.base.has_water_ticket(pos)
+    }
+    fn has_signal_source_hook(&self) -> bool {
+        self.base.has_signal_source_hook()
     }
     fn adjust_signal_source(&self, state: BlockStateId, vanilla: bool) -> bool {
         self.base.adjust_signal_source(state, vanilla)
@@ -363,6 +372,19 @@ impl horizon_world::level::LevelAccess for DryLevel<'_> {
     }
     fn random(&mut self) -> &mut horizon_core::random::LegacyRandom {
         &mut self.random
+    }
+    /// A mod block's answer whether it may be replaced is read-only: the preview
+    /// asks the live level, so the block goes where the server puts it.
+    fn before_can_be_replaced(
+        &self,
+        ticks: &horizon_world::level::Ticks,
+        pos: horizon_core::position::BlockPos,
+        state: BlockStateId,
+        context: &horizon_world::level::PlacementContext,
+        replaceable: &mut Option<bool>,
+    ) {
+        self.base
+            .before_can_be_replaced(ticks, pos, state, context, replaceable);
     }
     /// A mod's placement-state answer is read-only: the preview asks the live
     /// level it stands in for so dry `BlockItem` placement matches the server.

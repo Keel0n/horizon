@@ -68,29 +68,7 @@ fn write_packet(
 /// The Play login a recording starts with.
 fn login_packet() -> horizon_protocol::packets::play::Clientbound {
     use horizon_protocol::packets::play;
-    play::Clientbound::Login(play::Login {
-        player_id: 1,
-        hardcore: false,
-        levels: vec!["minecraft:overworld".into()],
-        max_players: 20,
-        chunk_radius: 8,
-        simulation_distance: 8,
-        reduced_debug_info: false,
-        show_death_screen: true,
-        limited_crafting: false,
-        spawn: play::SpawnInfo {
-            dimension_type: 0,
-            dimension: "minecraft:overworld".into(),
-            game_type: 0,
-            previous_game_type: None,
-            flat: false,
-            last_death: None,
-            portal_cooldown: 0,
-            sea_level: 63,
-        },
-        online_mode: false,
-        enforces_secure_chat: false,
-    })
+    play::Clientbound::Login(crate::game::login_fixture::overworld(1))
 }
 
 /// A system chat line saying `text`.
@@ -638,14 +616,10 @@ fn a_client_mod_drives_the_replay_and_hears_its_clock_once_a_move() {
 #[test]
 #[ignore = "daily"]
 fn a_replay_keeps_gameplay_input_off_and_leaves_mods_the_wheel() {
+    use crate::game::event_loop::NoEventLoop;
     use horizon_client::held::Source;
     use winit::event::{DeviceId, MouseScrollDelta, TouchPhase, WindowEvent};
     use winit::keyboard::KeyCode;
-    struct Loop;
-    impl crate::game::event_loop::EventLoopCtl for Loop {
-        fn exit(&self) {}
-        fn set_control_flow(&self, _: winit::event_loop::ControlFlow) {}
-    }
     let wheel = || WindowEvent::MouseWheel {
         device_id: DeviceId::dummy(),
         delta: MouseScrollDelta::LineDelta(0.0, -1.0),
@@ -671,7 +645,7 @@ fn a_replay_keeps_gameplay_input_off_and_leaves_mods_the_wheel() {
         game.mapped_key(KeyCode::KeyW, false, false, KeyCode::KeyW, Source::Keyboard)
             .unwrap();
         game.selected = 0;
-        game.handle_window_event_inner(&Loop, wheel());
+        game.handle_window_event_inner(&NoEventLoop, wheel());
         assert_eq!(
             game.selected, 1,
             "the wheel steps the hotbar without a replay"
@@ -683,15 +657,15 @@ fn a_replay_keeps_gameplay_input_off_and_leaves_mods_the_wheel() {
         assert!(!game.keys.raw(&KeyCode::KeyW), "no walking in a replay");
         game.pause_if_inactive();
         assert_eq!(game.screen, crate::game::Screen::Playing, "no focus pause");
-        game.handle_window_event_inner(&Loop, wheel());
+        game.handle_window_event_inner(&NoEventLoop, wheel());
         game.hotbar_step(true);
         assert_eq!(game.selected, 1, "neither the wheel nor a bumper steps it");
         game.screen = crate::game::Screen::Chat;
-        game.handle_window_event_inner(&Loop, wheel());
+        game.handle_window_event_inner(&NoEventLoop, wheel());
         assert_eq!(game.selected, 1, "a screen over the replay takes the wheel");
         game.screen = crate::game::Screen::Playing;
         game.link_prompt = Some("https://example.invalid".into());
-        game.handle_window_event_inner(&Loop, wheel());
+        game.handle_window_event_inner(&NoEventLoop, wheel());
         assert_eq!(game.selected, 1, "a prompt over the replay takes the wheel");
         game.link_prompt = None;
     });
@@ -1102,12 +1076,7 @@ fn a_replay_ends_with_the_session_it_plays_on() {
     );
 }
 
-/// A recorded packet that makes the client leave its session (a chat deletion naming no
-/// message it holds) ends the replay where it plays: closed once, the rest of the batch not
-/// applied, and nothing heard after.
-#[test]
-#[ignore = "daily"]
-fn a_recorded_packet_that_leaves_the_session_ends_the_replay_once() {
+fn kick_recording() -> tempfile::TempDir {
     use horizon_protocol::packets::play;
     let root = tempfile::tempdir().unwrap();
     write_packets(
@@ -1124,6 +1093,16 @@ fn a_recorded_packet_that_leaves_the_session_ends_the_replay_once() {
             (500, chat_packet("said after the kick")),
         ],
     );
+    root
+}
+
+/// A recorded packet that makes the client leave its session (a chat deletion naming no
+/// message it holds) ends the replay where it plays: closed once, the rest of the batch not
+/// applied, and nothing heard after.
+#[test]
+#[ignore = "daily"]
+fn a_recorded_packet_that_leaves_the_session_ends_the_replay_once() {
+    let root = kick_recording();
     let mut request = 0;
     let heard = with_heard(|game| {
         game.replay.recordings_dir = Some(root.path().to_path_buf());
@@ -1420,6 +1399,32 @@ fn an_open_replay_persists_markers_and_owned_data() {
 const SAVE_AND_QUIT: &str =
     "game::native_replay_tests::save_and_quit_during_a_read_opens_no_replay";
 
+fn join_flat_world(
+    game: &mut crate::game::Game<'_>,
+    name: &str,
+    title: &str,
+) -> std::time::Instant {
+    game.settings.render_distance = 2;
+    game.settings.simulation_distance = 2;
+    let options = horizon_client::title::WorldOptions {
+        world_type: horizon_client::save::WorldPreset::Flat,
+        ..Default::default()
+    };
+    game.open_integrated(name, Some(title), Some(1), true, Some(&options))
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while !game
+        .remote
+        .as_ref()
+        .is_some_and(|r| r.logged_in && r.joined)
+    {
+        game.poll_remote().unwrap();
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    deadline
+}
+
 /// A mod asks for a replay in a single-player world, and the person chooses Save and Quit while
 /// it is read: the world is left, and the request fails with `WorldBusy`, opening nothing.
 #[test]
@@ -1437,30 +1442,7 @@ fn save_and_quit_during_a_read_opens_no_replay() {
     let mut ids = Vec::new();
     let heard = with_heard(|game| {
         game.replay.recordings_dir = Some(root.path().to_path_buf());
-        game.settings.render_distance = 2;
-        game.settings.simulation_distance = 2;
-        let options = horizon_client::title::WorldOptions {
-            world_type: horizon_client::save::WorldPreset::Flat,
-            ..Default::default()
-        };
-        game.open_integrated(
-            "replay_quit",
-            Some("Replay quit"),
-            Some(1),
-            true,
-            Some(&options),
-        )
-        .unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(60);
-        while !game
-            .remote
-            .as_ref()
-            .is_some_and(|r| r.logged_in && r.joined)
-        {
-            game.poll_remote().unwrap();
-            assert!(std::time::Instant::now() < deadline);
-            std::thread::yield_now();
-        }
+        let deadline = join_flat_world(game, "replay_quit", "Replay quit");
 
         ids.push(game.replay_open("trip").unwrap());
         // Save and Quit, carried through before the frame's end takes up the read recording.
@@ -1822,22 +1804,7 @@ fn a_forward_seek_plays_on_and_only_a_backward_one_rebuilds() {
 #[test]
 #[ignore = "daily"]
 fn a_seek_to_the_clock_reports_it_and_a_seek_past_a_leave_ends_the_replay_once() {
-    use horizon_protocol::packets::play;
-    let root = tempfile::tempdir().unwrap();
-    write_packets(
-        &root.path().join("kick.mcpr"),
-        1_000,
-        vec![
-            (0, login_packet()),
-            (
-                500,
-                play::Clientbound::DeleteChat(play::DeleteChat {
-                    signature: (5, None),
-                }),
-            ),
-            (500, chat_packet("said after the kick")),
-        ],
-    );
+    let root = kick_recording();
     let mut request = 0;
     let heard = with_heard(|game| {
         game.replay.recordings_dir = Some(root.path().to_path_buf());
@@ -2201,30 +2168,7 @@ fn replay_open_fails_when_split_players_are_active() {
     write_recording(&root.path().join("split.mcpr"), 1_000, &[]);
     with_heard(|game| {
         game.replay.recordings_dir = Some(root.path().to_path_buf());
-        game.settings.render_distance = 2;
-        game.settings.simulation_distance = 2;
-        let options = horizon_client::title::WorldOptions {
-            world_type: horizon_client::save::WorldPreset::Flat,
-            ..Default::default()
-        };
-        game.open_integrated(
-            "replay_split",
-            Some("Replay split"),
-            Some(1),
-            true,
-            Some(&options),
-        )
-        .unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(60);
-        while !game
-            .remote
-            .as_ref()
-            .is_some_and(|r| r.logged_in && r.joined)
-        {
-            game.poll_remote().unwrap();
-            assert!(std::time::Instant::now() < deadline);
-            std::thread::yield_now();
-        }
+        let deadline = join_flat_world(game, "replay_split", "Replay split");
         let _split = game
             .integrated
             .as_ref()
@@ -2253,30 +2197,7 @@ fn opening_from_a_single_player_world_queues_prepared_replay_and_failed_entry_re
     let mut ids = Vec::new();
     let heard = with_heard(|game| {
         game.replay.recordings_dir = Some(root.path().to_path_buf());
-        game.settings.render_distance = 2;
-        game.settings.simulation_distance = 2;
-        let options = horizon_client::title::WorldOptions {
-            world_type: horizon_client::save::WorldPreset::Flat,
-            ..Default::default()
-        };
-        game.open_integrated(
-            "replay_sp_open",
-            Some("Replay SP open"),
-            Some(1),
-            true,
-            Some(&options),
-        )
-        .unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(60);
-        while !game
-            .remote
-            .as_ref()
-            .is_some_and(|r| r.logged_in && r.joined)
-        {
-            game.poll_remote().unwrap();
-            assert!(std::time::Instant::now() < deadline);
-            std::thread::yield_now();
-        }
+        let deadline = join_flat_world(game, "replay_sp_open", "Replay SP open");
 
         let req = game.replay_open("from_sp").unwrap();
         ids.push(req);

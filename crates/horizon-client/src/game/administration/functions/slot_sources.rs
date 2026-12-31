@@ -3,10 +3,12 @@ use super::{DataStore, Game};
 use horizon_client::command::args::Registries;
 impl Game<'_> {
     /// The tag ids a store's packs define for `kind` (`tags/<ns>:<kind>/<path>` files).
-    fn pack_tag_ids(store: &DataStore, kind: &str) -> std::collections::BTreeSet<String> {
+    fn pack_tag_ids(
+        files: &std::collections::BTreeMap<String, Vec<Vec<u8>>>,
+        kind: &str,
+    ) -> std::collections::BTreeSet<String> {
         let prefix = format!("{kind}/");
-        store
-            .files
+        files
             .keys()
             .filter_map(|key| {
                 let (ns, path) = key.strip_prefix("tags/")?.split_once(':')?;
@@ -21,7 +23,6 @@ impl Game<'_> {
     /// packs define, plus the candidate packs' own. The world tables that publish them are
     /// staged after this check, so a filter may name a tag its own pack adds.
     fn candidate_item_tags(&self, store: &DataStore) -> Vec<String> {
-        let pack_tags = |store: &DataStore| Self::pack_tag_ids(store, "item");
         let base: std::collections::BTreeSet<String> = self
             .res
             .items()
@@ -29,8 +30,8 @@ impl Game<'_> {
             .keys()
             .map(|id| horizon_client::command::args::normalize(id))
             .collect();
-        let loaded = pack_tags(&self.fns.store);
-        let candidate = pack_tags(store);
+        let loaded = Self::pack_tag_ids(self.fns.data_files(), "item");
+        let candidate = Self::pack_tag_ids(&store.files, "item");
         let mut tags: std::collections::BTreeSet<String> = self
             .ui
             .registries
@@ -55,7 +56,7 @@ impl Game<'_> {
             .iter()
             .map(|id| horizon_client::command::args::normalize(id))
             .collect();
-        tags.extend(Self::pack_tag_ids(store, "loot_table"));
+        tags.extend(Self::pack_tag_ids(&store.files, "loot_table"));
         tags.into_iter().collect()
     }
     /// The registries a candidate load is checked and compiled against: its slot sources and

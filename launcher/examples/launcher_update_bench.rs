@@ -5,7 +5,7 @@
 //!
 //! Phases timed on the large fixture: GitHub-style releases JSON parse, signed-dist
 //! `Releases` parse (`horizon_release_sign::dist`), version-sort, per-platform asset
-//! filtering, latest/stable/launcher selection, serialization of the selection, and the
+//! filtering, Nightly and launcher update selection, serialization of the selection, and the
 //! GitHub-mods update check. A canonical pass over every scenario feeds a deterministic
 //! (FNV-1a) output hash; the process exits non-zero if the hash differs across repeats.
 //!
@@ -19,7 +19,7 @@
 //! (linux/x86_64) so results do not depend on the host.
 
 use horizon_launcher::backend::{self, InstallCause, Release, PLATFORMS};
-use horizon_launcher::{github_mods, nightly};
+use horizon_launcher::{browser, github_mods, nightly};
 use horizon_release_sign::dist::{self, Releases};
 use serde_json::{json, Value};
 use std::hint::black_box;
@@ -334,7 +334,8 @@ struct Fixture {
 fn build_releases(dist: &Releases, asset_name: &str, game: bool) -> Vec<Release> {
     let keep = |tag: &str| {
         if game {
-            backend::is_game_tag(tag) || horizon_release_sign::is_nightly(tag)
+            (backend::is_game_tag(tag) || horizon_release_sign::is_nightly(tag))
+                && browser::safe_name(tag).is_some()
         } else {
             backend::launcher_version(tag).is_some()
         }
@@ -361,12 +362,18 @@ fn build_releases(dist: &Releases, asset_name: &str, game: bool) -> Vec<Release>
         .collect();
     out.sort_by(|a, b| backend::compare_versions(&b.tag, &a.tag));
     if game {
-        for r in &mut out {
+        out.retain_mut(|r| {
             if horizon_release_sign::is_nightly(&r.tag) {
-                let version = nightly::version_of(r);
+                let Some(version) = nightly::version_of(r) else {
+                    return false;
+                };
+                if browser::safe_name(&version).is_none() {
+                    return false;
+                }
                 r.nightly = Some(std::mem::replace(&mut r.tag, version));
             }
-        }
+            true
+        });
         let rank = |r: &Release| {
             let tag = r.nightly.as_deref().unwrap_or(&r.tag);
             dist.tags.iter().position(|t| t.tag == tag)
@@ -462,7 +469,6 @@ fn canonical(f: &Fixture, mods_updates: &[String]) -> Summary {
     }
     let installable = backend::installable_updates(&f.game);
     let serialized = serde_json::to_vec(&installable).unwrap();
-    let stable = nightly::stable_builds(&f.game);
     let selected = f.installed.first().map(String::as_str);
     let after_update = backend::select_after_update(selected, &f.installed);
     let newest_installed = f
@@ -494,7 +500,7 @@ fn canonical(f: &Fixture, mods_updates: &[String]) -> Summary {
         t.iter().map(|s| s.to_string()).collect()
     };
     let mut hash_input = format!(
-        "{}|tags={}|github_assets={}|sorted={}|launcher_sorted={}|hits={}|latest={}|installable={}|stable={}|stable_target={}|horizon={}|launcher_update={}|after={:?}|selection={:?}|mods_updates={}|ser_len={}|",
+        "{}|tags={}|github_assets={}|sorted={}|launcher_sorted={}|hits={}|latest={}|installable={}|horizon={}|launcher_update={}|after={:?}|selection={:?}|mods_updates={}|ser_len={}|",
         f.name,
         f.dist.tags.len(),
         f.github_assets,
@@ -507,8 +513,6 @@ fn canonical(f: &Fixture, mods_updates: &[String]) -> Summary {
             .join(","),
         backend::latest(&f.game).map_or("", |r| &r.tag),
         tags_of(&installable).join(","),
-        stable.iter().map(|s| s.tag.clone()).collect::<Vec<_>>().join(","),
-        nightly::stable_target(&f.game).as_ref().map_or("", |r| r.tag.as_str()),
         tag_of(&backend::horizon_update(&f.game, &f.installed)),
         tag_of(&backend::launcher_update(&f.launcher)),
         after_update,
@@ -531,8 +535,6 @@ fn canonical(f: &Fixture, mods_updates: &[String]) -> Summary {
             "asset_hits": asset_hits,
             "latest": backend::latest(&f.game).map(|r| r.tag.clone()),
             "installable_count": installable.len(),
-            "stable": stable.iter().map(|s| s.tag.clone()).collect::<Vec<_>>(),
-            "stable_target": nightly::stable_target(&f.game).map(|r| r.tag.clone()),
             "horizon_update": backend::horizon_update(&f.game, &f.installed).map(|r| r.tag),
             "launcher_update": backend::launcher_update(&f.launcher).map(|r| r.tag),
             "select_after_update": after_update,
@@ -766,8 +768,6 @@ fn main() {
             black_box(backend::installable_updates(&large.game).len());
             black_box(backend::horizon_update(&large.game, &large.installed).map(|r| r.tag));
             black_box(backend::launcher_update(&large.launcher).map(|r| r.tag));
-            black_box(nightly::stable_builds(&large.game).len());
-            black_box(nightly::stable_target(&large.game).map(|r| r.tag));
             black_box(backend::select_after_update(
                 large.installed.first().map(String::as_str),
                 &large.installed,

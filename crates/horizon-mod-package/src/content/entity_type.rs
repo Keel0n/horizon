@@ -53,6 +53,12 @@ pub struct EntityType {
     /// thrown types cannot set it.
     #[serde(default, deserialize_with = "deserialize_allowed_in_peaceful")]
     pub allowed_in_peaceful: Option<bool>,
+    /// A living type's constant `Entity.isPushable` answer. Omitted inherits the template's rule.
+    #[serde(default, deserialize_with = "deserialize_is_pushable")]
+    pub is_pushable: Option<bool>,
+    /// A living type can leave `LivingEntity.doPush` empty by setting this to false.
+    #[serde(default, deserialize_with = "deserialize_do_push")]
+    pub do_push: Option<bool>,
     /// Whether a living type is always a baby: `Mob.isBaby()` answers true
     /// whatever the mob's age. Omitted or false is not always a baby; `null`
     /// and non-booleans are refused, and thrown types cannot set it.
@@ -64,6 +70,59 @@ pub struct EntityType {
     /// it.
     #[serde(default, deserialize_with = "deserialize_experience_multiplier")]
     pub experience_multiplier: Option<f64>,
+    /// Additional raid spawns for regular waves one through seven, followed
+    /// by the bonus wave (whose number depends on the raid's difficulty).
+    #[serde(default, deserialize_with = "deserialize_raid_waves")]
+    pub raid_waves: Option<[u8; 8]>,
+}
+
+fn deserialize_raid_waves<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<[u8; 8]>, D::Error> {
+    use serde::de::{Error, MapAccess, Visitor};
+
+    struct Waves;
+    impl<'de> Visitor<'de> for Waves {
+        type Value = [u8; 8];
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a raid_waves object with wave numbers 1 through 7 or bonus")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut waves = [0; 8];
+            while let Some(key) = map.next_key::<String>()? {
+                let slot = match key.as_bytes() {
+                    [n @ b'1'..=b'7'] => usize::from(n - b'1'),
+                    b"bonus" => 7,
+                    _ => {
+                        return Err(A::Error::custom(format!(
+                            "raid_waves key {key:?} must be 1 through 7 or bonus"
+                        )));
+                    }
+                };
+                if waves[slot] != 0 {
+                    return Err(A::Error::custom(format!(
+                        "duplicate raid_waves key {key:?}"
+                    )));
+                }
+                let count = map
+                    .next_value::<u8>()
+                    .map_err(|e| A::Error::custom(format!("raid_waves[{key:?}]: {e}")))?;
+                if !(1..=16).contains(&count) {
+                    return Err(A::Error::custom(format!(
+                        "raid_waves[{key:?}] must be 1 through 16"
+                    )));
+                }
+                waves[slot] = count;
+            }
+            if waves == [0; 8] {
+                return Err(A::Error::custom("raid_waves must name at least one wave"));
+            }
+            Ok(waves)
+        }
+    }
+    d.deserialize_map(Waves).map(Some)
 }
 
 fn deserialize_passenger_attachments<'de, D: serde::Deserializer<'de>>(
@@ -114,6 +173,27 @@ impl EntityType {
     pub fn is_living(&self) -> bool {
         LIVING_TEMPLATES.contains(&self.template.as_str())
     }
+
+    /// Only the vanilla subclasses of Raider can join a wave.
+    pub(super) fn validate_raid_waves(&self, name: &str) -> Result<(), String> {
+        if self.raid_waves.is_some()
+            && !matches!(
+                self.template.as_str(),
+                "minecraft:pillager"
+                    | "minecraft:vindicator"
+                    | "minecraft:evoker"
+                    | "minecraft:illusioner"
+                    | "minecraft:witch"
+                    | "minecraft:ravager"
+            )
+        {
+            return Err(format!(
+                "{name}: raid_waves requires a Raider template (got {})",
+                self.template
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl EntityType {
@@ -141,17 +221,18 @@ impl EntityType {
                 self.template
             ));
         }
-        if self.allowed_in_peaceful.is_some() {
-            return Err(format!(
-                "{name}: only a living type has allowed_in_peaceful (its template is {})",
-                self.template
-            ));
-        }
-        if self.baby.is_some() {
-            return Err(format!(
-                "{name}: only a living type has baby (its template is {})",
-                self.template
-            ));
+        for (field, value) in [
+            ("allowed_in_peaceful", self.allowed_in_peaceful),
+            ("is_pushable", self.is_pushable),
+            ("do_push", self.do_push),
+            ("baby", self.baby),
+        ] {
+            if value.is_some() {
+                return Err(format!(
+                    "{name}: only a living type has {field} (its template is {})",
+                    self.template
+                ));
+            }
         }
         if self.experience_multiplier.is_some() {
             return Err(format!(
@@ -220,19 +301,33 @@ fn deserialize_height<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<f
     deserialize_side(d, "height")
 }
 
-fn deserialize_allowed_in_peaceful<'de, D: serde::Deserializer<'de>>(
+fn deserialize_flag<'de, D: serde::Deserializer<'de>>(
     d: D,
+    field: &str,
 ) -> Result<Option<bool>, D::Error> {
-    let value = bool::deserialize(d).map_err(|e| {
-        serde::de::Error::custom(format!("allowed_in_peaceful is not a boolean: {e}"))
-    })?;
+    let value = bool::deserialize(d)
+        .map_err(|e| serde::de::Error::custom(format!("{field} is not a boolean: {e}")))?;
     Ok(Some(value))
 }
 
+fn deserialize_allowed_in_peaceful<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<bool>, D::Error> {
+    deserialize_flag(d, "allowed_in_peaceful")
+}
+
+fn deserialize_is_pushable<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<bool>, D::Error> {
+    deserialize_flag(d, "is_pushable")
+}
+
+fn deserialize_do_push<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    deserialize_flag(d, "do_push")
+}
+
 fn deserialize_baby<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
-    let value = bool::deserialize(d)
-        .map_err(|e| serde::de::Error::custom(format!("baby is not a boolean: {e}")))?;
-    Ok(Some(value))
+    deserialize_flag(d, "baby")
 }
 
 fn deserialize_experience_multiplier<'de, D: serde::Deserializer<'de>>(
@@ -411,6 +506,49 @@ capabilities = ["registries"]
     }
 
     #[test]
+    fn only_raider_templates_accept_named_raid_waves_and_bounded_counts() {
+        for template in [
+            "pillager",
+            "vindicator",
+            "evoker",
+            "illusioner",
+            "witch",
+            "ravager",
+        ] {
+            let file = format!(
+                r#"{{"template":"minecraft:{template}","raid_waves":{{"1":1,"7":16,"bonus":2}}}}"#
+            );
+            assert_eq!(
+                read(&file).unwrap().entity_types[0].raid_waves,
+                Some([1, 0, 0, 0, 0, 0, 16, 2])
+            );
+        }
+        for (template, waves) in [
+            ("zombie", r#"{"1":1}"#),
+            ("snowball", r#"{"1":1}"#),
+            ("witch", "null"),
+            ("witch", "{}"),
+            ("witch", "[1]"),
+            ("witch", r#"{"0":1}"#),
+            ("witch", r#"{"8":1}"#),
+            ("witch", r#"{"01":1}"#),
+            ("witch", r#"{"1":1,"1":2}"#),
+            ("witch", r#"{"bonus":0}"#),
+            ("witch", r#"{"1":-1}"#),
+            ("witch", r#"{"1":17}"#),
+            ("witch", r#"{"1":1.5}"#),
+            ("witch", r#"{"1":"2"}"#),
+        ] {
+            let file = format!(r#"{{"template":"minecraft:{template}","raid_waves":{waves}}}"#);
+            let error = read(&file).unwrap_err();
+            assert!(
+                error.contains("entity_type/mob.json") && error.contains("raid_waves"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
     fn a_living_type_can_be_always_a_baby_with_an_experience_multiplier() {
         let content = read(
             r#"{"template": "minecraft:creeper", "baby": true, "width": 0.3, "height": 0.85, "experience_multiplier": 2.5}"#,
@@ -473,6 +611,32 @@ capabilities = ["registries"]
                 error.contains(name) && error.contains(why),
                 "{file}: {error}"
             );
+        }
+    }
+
+    #[test]
+    fn push_rules_require_booleans_on_living_types() {
+        let name = "data/bird/horizon/entity_type/mob.json";
+        for key in ["is_pushable", "do_push"] {
+            for value in ["null", "0", r#""false""#] {
+                let file = format!(r#"{{"template":"minecraft:zombie","{key}":{value}}}"#);
+                let error = read(&file).unwrap_err();
+                assert!(
+                    error.contains(name) && error.contains(&format!("{key} is not a boolean")),
+                    "{error}"
+                );
+            }
+            for value in [false, true] {
+                let file = format!(
+                    r#"{{"template":"minecraft:snowball","item":"bird:gem","{key}":{value}}}"#
+                );
+                let error = read(&file).unwrap_err();
+                assert!(
+                    error.contains(name)
+                        && error.contains(&format!("only a living type has {key}")),
+                    "{error}"
+                );
+            }
         }
     }
 

@@ -34,7 +34,7 @@ fn ice_beside_bottom_slabs_keeps_vanilla_boat_speed() {
         game.world
             .chunks
             .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
-        let registry = game.pack.assets.registry;
+        let registry = &game.pack.assets.registry;
         let slab = registry.default_state("minecraft:oak_slab").unwrap();
         let ice = registry.default_state("minecraft:ice").unwrap();
         for (z, state) in [(5, slab), (6, ice), (7, slab)] {
@@ -72,7 +72,8 @@ fn ice_beside_bottom_slabs_keeps_vanilla_boat_speed() {
         boat.input = [false, false, true, false];
         let boat = game.tick_boat(boat, true);
         assert_eq!(boat.position, Vec3::new(10.5, 64.5, 5.3125));
-        assert_eq!(boat.velocity, Vec3::ZERO);
+        // `Entity.restituteMovementAfterCollisions`: the blocked speed times -0.0.
+        assert_eq!(boat.velocity, Vec3::new(0.0, 0.0, -0.0));
     });
 }
 
@@ -85,7 +86,7 @@ fn ground_friction_averages_intersecting_blocks_and_only_builds_a_kind_for_liste
         game.world
             .chunks
             .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
-        let registry = game.pack.assets.registry;
+        let registry = &game.pack.assets.registry;
         let stone = registry.default_state("minecraft:stone").unwrap();
         game.world.set(5, 64, 5, stone).unwrap();
         // This box rests on two full blocks; the stone beside it is outside the slab.

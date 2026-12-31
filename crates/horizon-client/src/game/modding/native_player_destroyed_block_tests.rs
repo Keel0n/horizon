@@ -196,7 +196,7 @@ fn a_players_completed_break_is_heard_once_with_the_removed_state() {
             cancel_break.store(false, Ordering::Relaxed);
 
             // A piston pushing a torch breaks it from the level's side: not heard.
-            let registry = game.pack.assets.registry;
+            let registry = &game.pack.assets.registry;
             let piston = registry.default_state("minecraft:piston").unwrap();
             let piston = game.with_props(piston, &[("facing", "east")]).unwrap();
             let torch = registry.default_state("minecraft:torch").unwrap();
@@ -370,6 +370,33 @@ fn a_fakes_break_action_is_heard_before_the_drops_and_the_experience() {
     // Then the break finishes: the cobblestone dropped and the 7 points `break_block` asked
     // for.
     assert_eq!(after, Some((1, 7)));
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_break_of_a_block_a_listener_removed_still_uses_the_tool() {
+    use mod_api::PlayerAction;
+    let stone = [1, 63, 0];
+    let mut wear = None;
+    let seen = with_order_probe(
+        "minecraft:diamond_pickaxe",
+        Some("minecraft:air"),
+        None,
+        |game, player| {
+            game.player_perform_action(player, PlayerAction::BreakBlock { pos: stone })
+                .unwrap();
+            // Only the fake broke; the other guest holds an unused pickaxe.
+            let guests = &game.lan.as_ref().unwrap().hub.guests;
+            wear = guests
+                .iter()
+                .filter_map(|g| g.inventory[g.selected].as_ref())
+                .map(|stack| stack.damage)
+                .max();
+        },
+    );
+    // Nothing was removed by the break itself, so no `player_destroyed_block`.
+    assert_eq!(seen.len(), 0);
+    assert_eq!(wear, Some(1));
 }
 
 #[test]

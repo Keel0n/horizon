@@ -377,10 +377,14 @@ impl Game<'_> {
         if self.creative_tab_open() {
             return Some(Kind::ItemPicker);
         }
-        if let Some(columns) = self
-            .mount_menu_columns()
-            .filter(|_| self.remote.is_some() && self.mount_active())
-        {
+        if let Some(columns) = self.mount_menu_columns().filter(|_| {
+            // A mod's screen in the mount screen's place keeps the mount's menu.
+            self.remote.is_some()
+                && (self.mount_active()
+                    || self.screen == super::Screen::Mod
+                        && self.native_replaced_screen
+                            == Some(super::ReplacedScreen::Stock(super::Screen::Inventory)))
+        }) {
             return Some(Kind::Mount(columns));
         }
         let station = self.station.as_ref().map(|s| s.kind);
@@ -447,6 +451,15 @@ impl Game<'_> {
             menu.mount = self.mount_menu_entity();
         }
         menu
+    }
+
+    /// Works the open trading screen's result out again. Apart from `menu_session`, which
+    /// calls it and is generic over what it runs.
+    fn merchant_result_again(&mut self) {
+        self.menu_session(|menu, env, _| {
+            menu.merchant_update(env);
+            Some(true)
+        });
     }
 
     /// The open menu as the verified engine (`horizon_client::menu`): the
@@ -534,7 +547,6 @@ impl Game<'_> {
         };
         let mut menu = self.screen_menu_model(kind);
         let anvil_open = kind == Kind::Anvil;
-        let merchant_open = kind == Kind::Merchant;
         // Menu slot -> game slot, for every menu slot.
         let mut plain_map = None;
         let game_of: Vec<Option<usize>> = match kind {
@@ -601,6 +613,11 @@ impl Game<'_> {
             None => game_of.iter().position(|x| *x == Some(g)),
         };
         menu.brewed_potion_hook = !mod_api::__private::mods().is_empty();
+        menu.mod_result_hook = self.remote.is_none()
+            && matches!(kind, Kind::Mod(_))
+            && self.container.is_some()
+            && menu.registry_id().is_some()
+            && mod_api::__private::listened(mod_api::HookId::MenuSlotTake);
         menu.prepare_result_hook = kind == Kind::Smithing
             && self.remote.is_none()
             && mod_api::__private::listened(mod_api::HookId::PrepareSmithingResult);
@@ -637,40 +654,14 @@ impl Game<'_> {
         if let Some((s, mob)) = session.as_mut() {
             self.merchant_sync_in(s, *mob);
         }
-        // Crafting and cartography read and derive the level's maps; a
-        // server's (the client menu's ContainerLevelAccess.NULL) doesn't.
-        let level_maps = (matches!(kind, Kind::Cartography | Kind::Crafting | Kind::Inventory)
-            && self.remote.is_none())
-        .then(|| {
-            before
-                .iter()
-                .flatten()
-                .chain(self.inventory.iter().flatten())
-                .chain(self.carried.iter())
-                .cloned()
-                .collect::<Vec<_>>()
-        })
-        .filter(|held| {
-            kind == Kind::Cartography
-                || held
-                    .iter()
-                    .filter_map(maps::map_id)
-                    .any(|id| self.map(id).is_some())
-        })
-        .map(|held| self.level_maps(&held));
-        let next_map = if merchant_open { self.peek_map_id() } else { 0 };
-        let map_pool = if merchant_open {
-            self.map_id_pool()
-        } else {
-            None
-        };
+        // Mods can hand a result out of any menu. Only the authoritative click makes maps.
+        let level_maps = self.remote.is_none().then(|| self.level_maps());
         let tag = |t: &str| self.structure_tag(t);
         let maps = trading::GameMaps {
             terrain: self.end.locator(),
             structure_tag: &tag,
             made: Default::default(),
-            next_id: std::cell::Cell::new(next_map),
-            pool: map_pool,
+            reserve: &|| self.map_id_pool().reserve(),
         };
         let trade_env = horizon_client::merchant::TradeEnv {
             trades: &self.stations().trades,
@@ -694,7 +685,13 @@ impl Game<'_> {
             menu.anvil.name = self.station.as_ref().map(|s| self.anvil_item_name(s));
         }
         for (i, stack) in before.iter().enumerate() {
-            menu.set_slot(&env, i, stack.clone());
+            // Restoring an open anvil is not an input change. Only the
+            // operation below can run `AnvilMenu.createResult`.
+            if anvil_open {
+                menu.load_slot(i, stack.clone());
+            } else {
+                menu.set_slot(&env, i, stack.clone());
+            }
         }
         // The off hand is part of the inventory even when the menu has no slot for it.
         let offhand_mapped = game_of.contains(&Some(564));
@@ -765,12 +762,17 @@ impl Game<'_> {
         // makes maps itself.
         let predicting = self.remote.is_some();
         if !predicting {
+            if let Some(maps) = level_maps {
+                self.register_made_maps(maps.finish());
+            }
             self.register_exploration_maps(made);
-            for (item, count) in std::mem::take(&mut menu.crafted_counts) {
+            for (item, count) in menu.take_crafted_counts() {
                 self.award_stat("crafted", &item, count);
             }
         }
+        let mut offers_heard = false;
         if let Some(s) = menu.merchant.take() {
+            offers_heard = s.unheard;
             self.merchant_sync_out(s);
         }
         let after: Vec<Option<ItemStack>> = (0..total).map(|i| menu.slot(i).cloned()).collect();
@@ -791,6 +793,7 @@ impl Game<'_> {
         let crafted = std::mem::take(&mut menu.crafted);
         let brewed = std::mem::take(&mut menu.brewed);
         let brewed_potion_takes = std::mem::take(&mut menu.brewed_potion_takes);
+        let mod_result_takes = menu.take_mod_result_notices();
         let equipped = std::mem::take(&mut menu.equipped);
         let item_crafted = std::mem::take(&mut menu.item_crafted);
         for (_, stack, _) in &item_crafted {
@@ -805,7 +808,28 @@ impl Game<'_> {
         if !offhand_mapped {
             self.offhand = menu.player_item(40).cloned();
         }
+        if offers_heard {
+            // The offers a level-up rolled are the mods' now, so one can be sold.
+            self.merchant_result_again();
+        }
         if !predicting {
+            // The result slot and the player's inventory are already written.
+            // A listener can now refill the machine without being overwritten.
+            if !mod_result_takes.is_empty()
+                && let (Some(menu_id), Some((x, y, z))) = (menu.registry_id(), self.container)
+            {
+                let uuid = self.native_acting_id();
+                for (slot, taken, left) in &mod_result_takes {
+                    self.native_menu_slot_take(
+                        uuid,
+                        menu_id,
+                        Some([x, y, z]),
+                        *slot,
+                        taken,
+                        left.as_ref(),
+                    );
+                }
+            }
             if !brewed_potion_takes.is_empty() {
                 let (player, entity_id) = (self.native_acting_id(), self.own_entity_id());
                 for stack in &brewed_potion_takes {
@@ -869,7 +893,9 @@ impl Game<'_> {
         {
             self.grindstone_taken(pos, amount);
         }
-        if kind == Kind::Anvil || kind == Kind::Smithing {
+        // `ItemCombinerMenu.slotsChanged`: changing a player slot does not
+        // recreate the anvil result, even if a reload changed its eligibility.
+        if kind == Kind::Smithing || (anvil_open && menu.anvil_created()) {
             self.combiner_session_end(&menu, predicting);
         }
         if kind == Kind::Enchanting && (menu.enchant_changed || before[0] != menu.slot(0).cloned())
@@ -902,9 +928,6 @@ impl Game<'_> {
             }
         }
         self.apply_equipment();
-        if let Some(maps) = level_maps {
-            self.register_made_maps(maps);
-        }
         true
     }
     /// `CrafterBlockEntity.setSlotState`: the menu's slot states land on the
@@ -950,14 +973,7 @@ impl Game<'_> {
         if self.remote.is_some() {
             return self.remote_click(right);
         }
-        let Some(size) = self
-            .renderer
-            .as_ref()
-            .map(|r| [r.config.width, r.config.height])
-        else {
-            return;
-        };
-        let batch = HudBatch::new(size, self.settings.gui_scale_inputs());
+        let batch = HudBatch::new(self.slot_viewport(), self.settings.gui_scale_inputs());
         let Some(slot) = self.slot_at(&batch, self.cursor.input().0, self.cursor.input().1) else {
             return;
         };
@@ -1012,6 +1028,10 @@ impl Game<'_> {
                 let cells = self.craft_size * self.craft_size;
                 let ingredients = self.craft_grid[..cells].to_vec();
                 if shift {
+                    // A partial add would keep the inserted part without spending ingredients.
+                    if !self.inventory_fits_stack(&result) {
+                        break;
+                    }
                     if self.add_stack_to_inventory(result).is_some() {
                         break;
                     }

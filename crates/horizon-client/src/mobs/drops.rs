@@ -61,6 +61,8 @@ pub struct Death<'a> {
     /// compound (empty when it has none). `None` is an unprojected capture
     /// (a `custom_data` predicate fails closed there).
     pub custom_data: Option<horizon_core::nbt::Tag>,
+    /// The dying mob's score in each objective that has one.
+    pub scores: std::collections::BTreeMap<String, i32>,
 }
 
 /// What a death's loot rolls with: the world's random sequences, the level's
@@ -76,6 +78,10 @@ pub trait DeathRolls {
     /// The level a loot table uses of `enchantment`, given the attacker's.
     fn enchanted_level(&mut self, _enchantment: &str, level: i32) -> i32 {
         level
+    }
+    /// The live target of `/loot ... kill` when a copy reads its saved data.
+    fn target_nbt(&mut self) -> Option<horizon_core::nbt::Tag> {
+        None
     }
 }
 /// A death's randoms and nothing else: no mod is asked.
@@ -455,7 +461,7 @@ pub fn loot_entity(m: &Mob, vehicle: Option<LootEntity>) -> LootEntity {
     let s = m.species();
     let mut e = LootEntity::new(&m.kind.id);
     e.position = Some([m.position.x, m.position.y, m.position.z]);
-    e.on_fire = m.fire_ticks > 0 && !m.kind.flags.fire_immune;
+    e.on_fire = m.is_on_fire_by_type();
     e.baby = m.is_baby();
     e.vehicle = vehicle.map(Box::new);
     if matches!(s, S::Slime | S::MagmaCube | S::SulfurCube) {
@@ -497,7 +503,14 @@ pub fn loot_entity(m: &Mob, vehicle: Option<LootEntity>) -> LootEntity {
     e.custom_name = m.custom_name_tag();
     e.equipment = SLOTS
         .iter()
-        .filter_map(|slot| slot_item(m, slot).map(|i| (slot.to_string(), i)))
+        .filter_map(|slot| {
+            let mut stack = slot_item(m, slot)?;
+            // Item predicates read the whole stack the mob keeps.
+            if let Some(full) = stored_slot_stack(m, slot) {
+                stack.components = full.loot_components();
+            }
+            Some((slot.to_string(), stack))
+        })
         .collect();
     e
 }
@@ -513,7 +526,6 @@ pub fn death_state(m: &mut Mob) {
 pub struct Rolled {
     out: Vec<Drop>,
     skulls: bool,
-    this: LootEntity,
     allay_load: Option<(std::sync::Arc<str>, i32)>,
     table_rolled: bool,
 }
@@ -562,6 +574,7 @@ pub fn roll_death(m: &mut Mob, d: &Death, rolls: &mut dyn DeathRolls) -> Rolled 
         this.has_raid = d.raid_at;
     }
     this.custom_data = d.custom_data.clone();
+    this.scores = d.scores.clone();
     let mut skulls = false;
     // Creeper.killedEntity: a charged creeper's victim drops its head.
     if let Some(source) = d.damage.as_ref().and_then(|x| x.source.as_ref())
@@ -598,12 +611,13 @@ pub fn roll_death(m: &mut Mob, d: &Death, rolls: &mut dyn DeathRolls) -> Rolled 
         })
         .flatten();
     if let Some(table) = death_loot_table(m, d.mob_drops) {
+        let origin = this.position;
         let params = EntityLootParams {
-            this: this.clone(),
+            this,
             damage: d.damage.clone(),
             player: d.player.clone().filter(|_| killed_by_player),
             luck: if killed_by_player { d.luck } else { 0.0 },
-            origin: this.position,
+            origin,
         };
         let items = roll(d, &table, &params, rolls, m.extra.death_table_seed);
         out.extend(items.into_iter().filter(|i| !i.is_empty()).map(Drop::Item));
@@ -612,14 +626,14 @@ pub fn roll_death(m: &mut Mob, d: &Death, rolls: &mut dyn DeathRolls) -> Rolled 
     Rolled {
         out,
         skulls,
-        this,
         allay_load,
         table_rolled,
     }
 }
 /// The second half of `die`: `Mob.dropCustomDeathLoot` (each slot's chance,
 /// roll and clear, in order, with `choose` asked for a slot just before its
-/// roll), the species' extras and the experience.
+/// roll), the species' extras and the experience. Vanilla reads the chances' enchantments
+/// at the attacker, so the loot place around this call is the attacker's.
 pub fn finish_death(
     m: &mut Mob,
     d: &Death,
@@ -629,7 +643,6 @@ pub fn finish_death(
     let Rolled {
         mut out,
         skulls,
-        this,
         allay_load,
         table_rolled,
     } = rolled;
@@ -637,10 +650,10 @@ pub fn finish_death(
     let s = m.species();
     if table_rolled {
         // Mob.dropCustomDeathLoot.
-        let damage_params = damage_context(this.clone(), d);
+        let params = damage_context(d);
         for (index, slot) in SLOTS.iter().enumerate() {
             let stack = slot_item(m, slot);
-            let Some((mut chance, preserve)) = slot_chance(m, d, &damage_params, slot) else {
+            let Some((mut chance, preserve)) = slot_chance(m, d, params.as_ref(), slot) else {
                 continue;
             };
             let Some(mut stack) = stack else { continue };
@@ -739,41 +752,37 @@ pub fn finish_death(
     }
     (out, skulls)
 }
-/// The loot parameters of the damage that killed `m`, as the equipment drop
-/// chance enchantments read them (no luck, no killing player).
-fn damage_context(this: LootEntity, d: &Death) -> EntityLootParams {
-    // `Enchantment.damageContext`: ORIGIN is the victim's position.
-    let origin = this.position;
-    EntityLootParams {
-        this,
-        damage: d.damage.clone(),
+/// The loot parameters the equipment drop chance enchantments read (no luck, no
+/// killing player); none without a living attacker, where vanilla does not ask them.
+/// `Mob.dropCustomDeathLoot` hands `processEquipmentDropChance` the attacker as its
+/// entity, so `this` and ORIGIN are the attacker's, not the dying mob's.
+fn damage_context(d: &Death) -> Option<EntityLootParams> {
+    let damage = d.damage.clone()?;
+    let attacker = damage.source.clone().filter(|a| a.living)?;
+    Some(EntityLootParams {
+        origin: attacker.position,
+        this: attacker,
+        damage: Some(damage),
         player: None,
         luck: 0.0,
-        origin,
-    }
+    })
 }
 /// `Mob.dropCustomDeathLoot`'s chance for `slot` before the roll, and whether
 /// the slot is preserved: none when `dropChances` is 0 (the slot is skipped),
 /// else the chance after `EnchantmentHelper.processEquipmentDropChance`.
 fn slot_chance(
-    m: &Mob,
+    m: &mut Mob,
     d: &Death,
-    damage_params: &EntityLootParams,
+    params: Option<&EntityLootParams>,
     slot: &str,
 ) -> Option<(f32, bool)> {
     let chance = drop_chance(m, slot);
     if chance == 0.0 {
         return None;
     }
-    let living_attacker = d
-        .damage
-        .as_ref()
-        .and_then(|x| x.source.as_ref())
-        .is_some_and(|a| a.living);
-    let after = if living_attacker {
-        d.loot.equipment_drop_chance(damage_params, chance)
-    } else {
-        chance
+    let after = match params {
+        Some(params) => d.loot.equipment_drop_chance(params, chance, &mut m.random),
+        None => chance,
     };
     Some((after, chance > 1.0))
 }
@@ -874,23 +883,31 @@ fn roll(
 /// A roll on a random the game keeps (`home` finds it), with `roll` given the
 /// question to ask at each level it reads. A listener asked in the middle of
 /// the roll can reach that random, so it is back home while the listener runs,
-/// and the roll carries on from wherever the listener left it.
+/// and the roll carries on from wherever the listener left it. The two
+/// callbacks take turns borrowing the game, so a copy sees the listener's edits.
 pub fn roll_asked<R: Clone, T>(
     rolls: &mut dyn DeathRolls,
     home: impl for<'r> Fn(&'r mut dyn DeathRolls) -> &'r mut R,
-    roll: impl FnOnce(&mut R, &mut EnchantedLevel<'_, R>) -> T,
+    roll: impl FnOnce(
+        &mut R,
+        &mut EnchantedLevel<'_, R>,
+        &dyn Fn() -> Option<horizon_core::nbt::Tag>,
+    ) -> T,
 ) -> T {
-    let mut random = home(&mut *rolls).clone();
-    let rolled =
-        roll(&mut random, &mut |random: &mut R,
-                                enchantment: &str,
-                                level| {
-            *home(&mut *rolls) = random.clone();
+    let mut random = home(rolls).clone();
+    let rolls = std::cell::RefCell::new(rolls);
+    let rolled = roll(
+        &mut random,
+        &mut |random: &mut R, enchantment: &str, level| {
+            let mut rolls = rolls.borrow_mut();
+            *home(*rolls) = random.clone();
             let level = rolls.enchanted_level(enchantment, level);
-            *random = home(&mut *rolls).clone();
+            *random = home(*rolls).clone();
             level
-        });
-    *home(rolls) = random;
+        },
+        &|| rolls.borrow_mut().target_nbt(),
+    );
+    *home(rolls.into_inner()) = random;
     rolled
 }
 /// A death's roll on a random the game keeps: asked when a mod listens.
@@ -904,7 +921,7 @@ fn roll_live_table<R: RandomSource + Clone>(
     if !rolls.asks_enchanted_level() {
         return loot.roll_entity(table, home(rolls), params);
     }
-    roll_asked(rolls, home, |random, ask| {
+    roll_asked(rolls, home, |random, ask, _| {
         loot.roll_death_entity(table, random, params, ask)
     })
 }
@@ -969,582 +986,9 @@ pub fn base_experience(m: &mut Mob) -> i32 {
 }
 
 #[cfg(test)]
-mod death_loot_table_tests {
-    use super::*;
-    use crate::mobs::world::level_random;
-    use horizon_world::loot::{LootData, PackOverlay};
-
-    /// Mob.getLootTable and LootTable.getRandomItems: a mob's own
-    /// `DeathLootTable` is rolled instead of its type's, with the level's
-    /// random when the table has no random sequence (as a pack's tables
-    /// mostly don't), and with its `DeathLootTableSeed` when set.
-    #[test]
-    fn a_mob_drops_its_own_death_loot_table() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client")
-            .join(horizon_core::VANILLA_VERSION);
-        if !root.join("data").exists() {
-            return;
-        }
-        let table = br#"{"type":"minecraft:entity","pools":[{"rolls":1,
-            "entries":[{"type":"minecraft:item","name":"minecraft:diamond"}]}]}"#;
-        let packs = [("loot_table/pack:boss".to_owned(), vec![table.to_vec()])];
-        let defaults = horizon_world::item_defaults::read(&root).unwrap();
-        let loot = LootData::load(&root, &PackOverlay::new(&packs), &defaults).unwrap();
-        let death = Death {
-            loot: &loot,
-            damage: None,
-            player: None,
-            player_killed: false,
-            luck: 0.0,
-            vehicle: None,
-            mob_drops: true,
-            world_seed: 0,
-            raid_at: false,
-            custom_data: None,
-        };
-        let items = |seed: i64, own: bool| {
-            let kind = crate::mobs::sensor_scan_tests::kind();
-            let mut m = Mob::new(1, kind, horizon_core::geometry::Vec3::ZERO, 0.0);
-            if own {
-                m.extra.death_loot_table = Some("pack:boss".into());
-            }
-            m.extra.death_table_seed = seed;
-            let mut sequences = RandomSequences::default();
-            let (out, _) = die(&mut m, &death, &mut sequences, &mut level_random(7));
-            out.into_iter()
-                .filter_map(|d| match d {
-                    Drop::Item(s) => Some(s.item),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(items(0, true), ["minecraft:diamond"]);
-        assert_eq!(items(42, true), ["minecraft:diamond"]);
-        // Without one, the type's table (a cow's beef and leather).
-        assert!(items(0, false).iter().all(|i| i != "minecraft:diamond"));
-    }
-
-    /// The death roll carries `Entity.get(CUSTOM_DATA)` captured on the
-    /// death (as `mob_loot_entity` projects a live mob), so a
-    /// `custom_data` partial predicate gates the dying mob's own table:
-    /// present and matching rolls, mismatched or unprojected does not.
-    #[test]
-    fn a_death_roll_reads_custom_data_predicates() {
-        let root = std::env::temp_dir().join(format!("drops-custom-data-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let dir = root.join("data/minecraft/loot_table");
-        std::fs::create_dir_all(&dir).unwrap();
-        let table = r#"{"type":"minecraft:entity","pools":[{"rolls":1,
-            "condition":{"type":"minecraft:entity_properties","entity":"this",
-                "predicate":{"minecraft:predicates":{"minecraft:custom_data":"{h:1b}"}}},
-            "entries":[{"type":"minecraft:item","name":"minecraft:diamond"}]}]}"#;
-        std::fs::write(dir.join("test.json"), table).unwrap();
-        std::fs::write(root.join("items.json"), "{}").unwrap();
-        let defaults = horizon_world::item_defaults::read(&root).unwrap();
-        let loot = LootData::load(&root, &PackOverlay::NONE, &defaults).unwrap();
-        let _ = std::fs::remove_dir_all(&root);
-        let rolls_diamond = |custom_data: Option<horizon_core::nbt::Tag>| {
-            let death = Death {
-                loot: &loot,
-                damage: None,
-                player: None,
-                player_killed: false,
-                luck: 0.0,
-                vehicle: None,
-                mob_drops: true,
-                world_seed: 0,
-                raid_at: false,
-                custom_data,
-            };
-            let kind = crate::mobs::sensor_scan_tests::kind();
-            let mut m = Mob::new(1, kind, horizon_core::geometry::Vec3::ZERO, 0.0);
-            m.extra.death_loot_table = Some("minecraft:test".into());
-            let mut sequences = RandomSequences::default();
-            let (out, _) = die(&mut m, &death, &mut sequences, &mut level_random(7));
-            out.iter()
-                .any(|d| matches!(d, Drop::Item(s) if s.item == "minecraft:diamond"))
-        };
-        let tag = |snbt: &str| Some(horizon_core::nbt::parse_snbt(snbt).unwrap().0);
-        assert!(rolls_diamond(tag("{h:1b}")));
-        assert!(!rolls_diamond(tag("{h:2b}")));
-        assert!(!rolls_diamond(None));
-    }
-
-    /// `LootTable.createStackSplitter` on a death, through `die`, with
-    /// `table`'s ender pearls.
-    fn death_pearls(name: &str, modifier: &str) -> Vec<i32> {
-        let root = std::env::temp_dir().join(format!("drops-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let dir = root.join("data/minecraft/loot_table");
-        std::fs::create_dir_all(&dir).unwrap();
-        let table = format!(
-            r#"{{"type":"minecraft:entity","pools":[{{"rolls":1,"entries":[{{"type":"minecraft:item",
-                "name":"minecraft:ender_pearl","modifier":{modifier}}}]}}]}}"#
-        );
-        std::fs::write(dir.join("test.json"), table).unwrap();
-        std::fs::write(root.join("items.json"), "{}").unwrap();
-        let defaults = horizon_world::item_defaults::read(&root).unwrap();
-        let loot = LootData::load(&root, &PackOverlay::NONE, &defaults).unwrap();
-        let _ = std::fs::remove_dir_all(&root);
-        let death = Death {
-            loot: &loot,
-            damage: None,
-            player: None,
-            player_killed: false,
-            luck: 0.0,
-            vehicle: None,
-            mob_drops: true,
-            world_seed: 0,
-            raid_at: false,
-            custom_data: None,
-        };
-        let kind = crate::mobs::sensor_scan_tests::kind();
-        let mut m = Mob::new(1, kind, horizon_core::geometry::Vec3::ZERO, 0.0);
-        m.extra.death_loot_table = Some("minecraft:test".into());
-        let mut sequences = RandomSequences::default();
-        let (out, _) = die(&mut m, &death, &mut sequences, &mut level_random(7));
-        out.into_iter()
-            .filter_map(|d| match d {
-                Drop::Item(s) if s.item == "minecraft:ender_pearl" => Some(s.count),
-                _ => None,
-            })
-            .collect()
-    }
-
-    /// `RaiderPredicate`'s `has_raid` defaults to false, so a captain-only
-    /// pool (the pillager's Ominous Bottle) rolls only when no active raid is
-    /// within 96 blocks of the dying captain. Its own raid doesn't count:
-    /// `Raider.die` leaves the raid before the loot is rolled.
-    #[test]
-    fn a_raid_captain_rolls_no_captain_loot_near_an_active_raid() {
-        let root = std::env::temp_dir().join(format!("drops-raid-captain-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let dir = root.join("data/minecraft/loot_table");
-        std::fs::create_dir_all(&dir).unwrap();
-        let table = r#"{"type":"minecraft:entity","pools":[{"rolls":1,
-            "condition":{"type":"minecraft:entity_properties","entity":"this",
-                "predicate":{"minecraft:type_specific/raider":{"is_captain":true}}},
-            "entries":[{"type":"minecraft:item","name":"minecraft:diamond"}]}]}"#;
-        std::fs::write(dir.join("captain.json"), table).unwrap();
-        std::fs::write(root.join("items.json"), "{}").unwrap();
-        let defaults = horizon_world::item_defaults::read(&root).unwrap();
-        let loot = LootData::load(&root, &PackOverlay::NONE, &defaults).unwrap();
-        let _ = std::fs::remove_dir_all(&root);
-        let diamonds = |raid_at: bool, raid_id: Option<i32>| {
-            let death = Death {
-                loot: &loot,
-                damage: None,
-                player: None,
-                player_killed: false,
-                luck: 0.0,
-                vehicle: None,
-                mob_drops: true,
-                world_seed: 0,
-                raid_at,
-                custom_data: None,
-            };
-            let mut kind = (*crate::mobs::sensor_scan_tests::kind()).clone();
-            kind.id = "minecraft:pillager".into();
-            kind.species = Species::Pillager;
-            let mut m = Mob::new(
-                1,
-                std::sync::Arc::new(kind),
-                horizon_core::geometry::Vec3::ZERO,
-                0.0,
-            );
-            m.extra.raider = Some(Box::default());
-            raider::state_mut(&mut m).patrol_leader = true;
-            raider::state_mut(&mut m).raid_id = raid_id;
-            raider::wear_banner(&mut m);
-            m.extra.death_loot_table = Some("minecraft:captain".into());
-            let mut sequences = RandomSequences::default();
-            let (out, _) = die(&mut m, &death, &mut sequences, &mut level_random(7));
-            out.iter()
-                .filter(|d| matches!(d, Drop::Item(s) if s.item == "minecraft:diamond"))
-                .count()
-        };
-        // A patrol or outpost captain, and a wave's captain far from its raid.
-        assert_eq!(diamonds(false, None), 1);
-        assert_eq!(diamonds(false, Some(3)), 1);
-        // A wave's captain at its raid, and a patrol captain inside one's radius.
-        assert_eq!(diamonds(true, Some(3)), 0);
-        assert_eq!(diamonds(true, None), 0);
-    }
-
-    /// A death drop splits at its own `max_stack_size` patch: 12 ender pearls
-    /// made to stack to 5 drop as 5, 5 and 2.
-    #[test]
-    fn a_death_drop_splits_at_its_own_max_stack_size() {
-        let pearls = death_pearls(
-            "max-stack",
-            r#"[{"type":"minecraft:set_count","count":12},
-                {"type":"minecraft:set_components","components":{"minecraft:max_stack_size":5}}]"#,
-        );
-        assert_eq!(pearls, [5, 5, 2]);
-    }
-
-    /// The standard removal patch (`"!minecraft:max_stack_size": {}`) leaves a
-    /// stack size of 1: three pearls drop one by one.
-    #[test]
-    fn a_death_drop_without_a_max_stack_size_drops_one_by_one() {
-        let pearls = death_pearls(
-            "no-max-stack",
-            r#"[{"type":"minecraft:set_count","count":3},
-                {"type":"minecraft:set_components","components":{"!minecraft:max_stack_size":{}}}]"#,
-        );
-        assert_eq!(pearls, [1, 1, 1]);
-    }
-
-    /// A listener of `enchanted_entity_loot` draws from the level's random in
-    /// the middle of a roll on that random: the roll carries on after its
-    /// draw, as vanilla's one shared random does.
-    #[test]
-    fn a_draw_made_while_asked_keeps_its_place_in_the_roll() {
-        struct Drawing<'a>(PlainRolls<'a>, bool);
-        impl DeathRolls for Drawing<'_> {
-            fn sequences(&mut self) -> &mut RandomSequences {
-                self.0.sequences()
-            }
-            fn level_random(&mut self) -> &mut LegacyRandom {
-                self.0.level_random()
-            }
-            fn asks_enchanted_level(&self) -> bool {
-                true
-            }
-            fn enchanted_level(&mut self, _: &str, level: i32) -> i32 {
-                if self.1 {
-                    self.0.level_random.next_int();
-                }
-                level
-            }
-        }
-        let root = std::env::temp_dir().join(format!("loot-drops-{}", std::process::id()));
-        let dir = root.join("data/minecraft/loot_table");
-        std::fs::create_dir_all(&dir).unwrap();
-        let table = r#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item",
-            "name":"minecraft:stone","modifier":[
-            {"type":"minecraft:enchanted_count_increase","enchantment":"minecraft:looting",
-             "count":0.0},
-            {"type":"minecraft:set_count",
-             "count":{"type":"minecraft:uniform","min":1.0,"max":60.0}}]}]}]}"#;
-        std::fs::write(dir.join("test.json"), table).unwrap();
-        std::fs::write(root.join("items.json"), "{}").unwrap();
-        let defaults = horizon_world::item_defaults::read(&root).unwrap();
-        let loot = LootData::load(&root, &PackOverlay::NONE, &defaults).unwrap();
-        let _ = std::fs::remove_dir_all(&root);
-        let death = Death {
-            loot: &loot,
-            damage: None,
-            player: None,
-            player_killed: false,
-            luck: 0.0,
-            vehicle: None,
-            mob_drops: true,
-            world_seed: 0,
-            raid_at: false,
-            custom_data: None,
-        };
-        let run = |mut level_random: LegacyRandom, draws: bool| {
-            let mut sequences = RandomSequences::default();
-            let mut rolls = Drawing(
-                PlainRolls {
-                    sequences: &mut sequences,
-                    level_random: &mut level_random,
-                },
-                draws,
-            );
-            let params = EntityLootParams::default();
-            let items = roll(&death, "minecraft:test", &params, &mut rolls, 0);
-            (items[0].count, level_random.next_long())
-        };
-        // The draw comes before the roll's only one, as if made just before it.
-        let mut ahead = LegacyRandom::new(7);
-        ahead.next_int();
-        assert_eq!(run(LegacyRandom::new(7), true), run(ahead, false));
-    }
-
-    /// `GetEquipmentDropChanceEvent`: a slot is asked at its own point of
-    /// `Mob.dropCustomDeathLoot` (with the stack, the original chance and the
-    /// preserved flag), the chance a mod chooses replaces vanilla's, and the
-    /// roll is drawn from the mob's random either way.
-    #[test]
-    fn a_chosen_equipment_drop_chance_replaces_the_roll_only() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client")
-            .join(horizon_core::VANILLA_VERSION);
-        if !root.join("data").exists() {
-            return;
-        }
-        let defaults = horizon_world::item_defaults::read(&root).unwrap();
-        let loot = LootData::load(&root, &PackOverlay::new(&[]), &defaults).unwrap();
-        let death = Death {
-            loot: &loot,
-            damage: None,
-            player: Some(LootEntity::new("minecraft:player")),
-            player_killed: true,
-            luck: 0.0,
-            vehicle: None,
-            mob_drops: true,
-            world_seed: 0,
-            raid_at: false,
-            custom_data: None,
-        };
-        let run = |chosen: Option<f32>| {
-            let kind = crate::mobs::sensor_scan_tests::kind();
-            let mut m = Mob::new(1, kind, horizon_core::geometry::Vec3::ZERO, 0.0);
-            m.extra.set_slot_id(
-                horizon_items::equipment::MAINHAND,
-                Some("minecraft:stick".into()),
-            );
-            m.extra.set_slot_id(
-                horizon_items::equipment::FEET,
-                Some("minecraft:apple".into()),
-            );
-            let mut sequences = RandomSequences::default();
-            let rolled = roll_death(
-                &mut m,
-                &death,
-                &mut PlainRolls {
-                    sequences: &mut sequences,
-                    level_random: &mut LegacyRandom::new(7),
-                },
-            );
-            let mut asked = Vec::new();
-            let mut ask = |c: EquipmentChoice<'_>| {
-                let stack = match c.stack {
-                    Drop::Item(s) => s.item.to_string(),
-                    other => format!("{other:?}"),
-                };
-                asked.push((c.slot, stack, c.original, c.preserved, c.chance));
-                chosen.unwrap_or(c.chance)
-            };
-            let (out, _) = finish_death(&mut m, &death, rolled, Some(&mut ask));
-            let dropped = |item: &str| {
-                out.iter()
-                    .any(|d| matches!(d, Drop::Item(s) if s.item == item))
-            };
-            (dropped("minecraft:stick"), asked, m.random.next_float())
-        };
-        let (always, asked, after_always) = run(Some(1.0));
-        let (never, _, after_never) = run(Some(0.0));
-        let (_, _, after_default) = run(None);
-        // Asked per item-holding slot, in order, before its roll.
-        assert_eq!(
-            asked
-                .iter()
-                .map(|a| (a.0, a.1.as_str(), a.2, a.3, a.4))
-                .collect::<Vec<_>>(),
-            [
-                (
-                    0,
-                    "minecraft:stick",
-                    DEFAULT_DROP_CHANCE,
-                    false,
-                    DEFAULT_DROP_CHANCE
-                ),
-                (
-                    2,
-                    "minecraft:apple",
-                    DEFAULT_DROP_CHANCE,
-                    false,
-                    DEFAULT_DROP_CHANCE
-                ),
-            ]
-        );
-        assert!(always && !never);
-        // The mob's random is where vanilla's roll leaves it, whatever is chosen.
-        assert_eq!(after_always, after_never);
-        assert_eq!(after_never, after_default);
-    }
-}
+mod death_loot_table_tests;
 #[cfg(test)]
-mod slot_tests {
-    use super::*;
-    use crate::mobs::sensor_scan_tests::kind;
-    use crate::mobs::world::level_random;
-    use horizon_core::geometry::Vec3;
-    use horizon_world::loot::PackOverlay;
-    use std::sync::Arc;
-
-    fn mob(id: &str, species: Species) -> Mob {
-        let mut kind = kind();
-        let k = Arc::make_mut(&mut kind);
-        k.id = id.into();
-        k.species = species;
-        Mob::new(1, kind, Vec3::ZERO, 0.0)
-    }
-
-    /// A wolf's armor is the body slot, with the durability it lost; a
-    /// helmet beside it reads from the head slot.
-    #[test]
-    fn a_wolfs_slots_read_apart() {
-        let mut wolf = mob("minecraft:wolf", Species::Wolf);
-        wolf.extra.set_body(Some("minecraft:wolf_armor".into()));
-        wolf.extra.set_body_damage(9);
-        wolf.extra.set_slot_id(
-            horizon_items::equipment::HEAD,
-            Some("minecraft:iron_helmet".into()),
-        );
-        let body = slot_item(&wolf, "body").unwrap();
-        let head = slot_item(&wolf, "head").unwrap();
-        assert_eq!(
-            (body.item.as_str(), body.damage),
-            ("minecraft:wolf_armor", 9)
-        );
-        assert_eq!(head.item, "minecraft:iron_helmet");
-        // The armor was put on by `Equippable`, so it always drops.
-        assert_eq!(drop_chance(&wolf, "body"), 2.0);
-    }
-
-    /// A body item nothing equipped (a `/item replace ... armor.body` on a
-    /// zombie) drops by the default chance, as vanilla's unequipped slot.
-    #[test]
-    fn a_zombies_body_item_drops_by_the_default_chance() {
-        let mut zombie = mob("minecraft:zombie", Species::Zombie);
-        zombie.extra.set_body(Some("minecraft:iron_helmet".into()));
-        assert_eq!(drop_chance(&zombie, "body"), DEFAULT_DROP_CHANCE);
-        let body = slot_item(&zombie, "body").unwrap();
-        assert_eq!(body.item, "minecraft:iron_helmet");
-        assert!(slot_item(&zombie, "head").is_none());
-    }
-
-    /// `LivingEntity.dropExperience` and `Mob.dropCustomDeathLoot`: the
-    /// memory timer (`playerKilled`) awards experience and equipment even
-    /// when `LAST_DAMAGE_PLAYER` is gone (the player left).
-    #[test]
-    fn experience_and_equipment_follow_the_hurt_memory_not_the_player_entity() {
-        let root =
-            std::env::temp_dir().join(format!("horizon-guest-left-xp-{}", std::process::id()));
-        std::fs::create_dir_all(root.join("data/minecraft/loot_table")).unwrap();
-        std::fs::write(root.join("items.json"), "{}").unwrap();
-        let defaults = horizon_world::item_defaults::read(&root).unwrap();
-        let loot = LootData::load(&root, &PackOverlay::default(), &defaults).unwrap();
-        let death = |player_killed| Death {
-            loot: &loot,
-            damage: None,
-            player: None,
-            player_killed,
-            luck: 0.0,
-            vehicle: None,
-            mob_drops: true,
-            world_seed: 0,
-            raid_at: false,
-            custom_data: None,
-        };
-        let zombie = |helmet: bool| {
-            let mut m = mob("minecraft:zombie", Species::Zombie);
-            if helmet {
-                m.extra.set_slot_id(
-                    horizon_items::equipment::HEAD,
-                    Some("minecraft:iron_helmet".into()),
-                );
-                m.extra.drop_chances = Some(Box::new([1.0; 8]));
-            }
-            m
-        };
-        let orbs = |out: &[Drop]| {
-            out.iter()
-                .filter(|d| matches!(d, Drop::Experience(_)))
-                .count()
-        };
-        let helmet = |out: &[Drop]| {
-            out.iter().any(|d| match d {
-                Drop::Item(s) => s.item == "minecraft:iron_helmet",
-                Drop::Stack(s) => &*s.item == "minecraft:iron_helmet",
-                _ => false,
-            })
-        };
-
-        let mut m = zombie(false);
-        let (out, _) = die(
-            &mut m,
-            &death(true),
-            &mut RandomSequences::default(),
-            &mut level_random(7),
-        );
-        assert!(orbs(&out) > 0, "memory timer awards experience: {out:?}");
-
-        let mut m = zombie(false);
-        let (out, _) = die(
-            &mut m,
-            &death(false),
-            &mut RandomSequences::default(),
-            &mut level_random(7),
-        );
-        assert_eq!(orbs(&out), 0, "no timer, no experience: {out:?}");
-
-        let mut m = zombie(true);
-        let (out, _) = die(
-            &mut m,
-            &death(true),
-            &mut RandomSequences::default(),
-            &mut level_random(7),
-        );
-        assert!(helmet(&out), "memory timer drops equipment: {out:?}");
-
-        let mut m = zombie(true);
-        let (out, _) = die(
-            &mut m,
-            &death(false),
-            &mut RandomSequences::default(),
-            &mut level_random(7),
-        );
-        assert!(!helmet(&out), "no timer, no equipment: {out:?}");
-    }
-
-    /// The first chance a wolf stores (a helmet's guaranteed drop) keeps the 2.0 its worn body
-    /// armour had from `Equippable`, and leaves an empty slot at the default.
-    #[test]
-    fn storing_one_chance_keeps_the_worn_body_armours_guaranteed_drop() {
-        let mut wolf = mob("minecraft:wolf", Species::Wolf);
-        wolf.extra.set_body(Some("minecraft:wolf_armor".into()));
-        crate::mobs::finalize::set_drop_chance(&mut wolf, horizon_items::equipment::HEAD, 2.0);
-        assert_eq!(drop_chance(&wolf, "head"), 2.0);
-        assert_eq!(drop_chance(&wolf, "body"), 2.0);
-        assert_eq!(drop_chance(&wolf, "saddle"), DEFAULT_DROP_CHANCE);
-    }
-
-    /// A horse a dispenser saddled stores its chances, its empty body at the default; armour
-    /// a player puts on afterwards (`setItemSlotAndDropWhenKilled`) is still a guaranteed drop.
-    #[test]
-    fn armour_put_on_after_a_dispensed_saddle_stays_a_guaranteed_drop() {
-        use horizon_items::equipment::{BODY, SADDLE};
-        let mut horse = mob("minecraft:horse", Species::Horse);
-        crate::mobs::finalize::set_drop_chance(&mut horse, SADDLE, 2.0);
-        assert_eq!(drop_chance(&horse, "body"), DEFAULT_DROP_CHANCE);
-        horse
-            .extra
-            .set_body(Some("minecraft:iron_horse_armor".into()));
-        crate::mobs::finalize::guarantee_equipped_drop(&mut horse, BODY);
-        assert_eq!(drop_chance(&horse, "body"), 2.0);
-        assert_eq!(drop_chance(&horse, "saddle"), 2.0);
-    }
-
-    #[test]
-    fn preserved_equipment_drops_when_chance_exceeds_one() {
-        let mut m = mob("minecraft:zombie", Species::Zombie);
-        m.extra.set_slot_stack(
-            horizon_items::equipment::HEAD,
-            Some(crate::items::ItemStack::new("minecraft:iron_helmet", 1)),
-        );
-        m.extra.drop_chances = Some(Box::new([2.0; 8]));
-        let drops = drop_preserved_equipment(&mut m);
-        assert_eq!(drops.len(), 1);
-        assert_eq!(drops[0].item.as_ref(), "minecraft:iron_helmet");
-        assert_eq!(m.extra.slot_stack(horizon_items::equipment::HEAD), None);
-    }
-
-    #[test]
-    fn a_huge_experience_multiplier_is_capped() {
-        let mut creeper = mob("minecraft:creeper", Species::Creeper);
-        Arc::make_mut(&mut creeper.kind).experience_multiplier = f64::MAX;
-        assert_eq!(base_experience(&mut creeper), MAX_EXPERIENCE_REWARD);
-        let mut normal = mob("minecraft:creeper", Species::Creeper);
-        Arc::make_mut(&mut normal.kind).experience_multiplier = 2.5;
-        assert_eq!(base_experience(&mut normal), 12);
-    }
-}
+mod slot_tests;
 
 #[cfg(test)]
 #[path = "drops_tests.rs"]

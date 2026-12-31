@@ -115,6 +115,7 @@ fn published_loop_readers_share_one_immutable_settings_capture() {
         diagnostics.push(report.to_owned());
     });
     let game = LoopContext {
+        prediction_epoch: None,
         side: LoopSide::Server,
         snapshot: Snapshot {
             inputs: load.snapshot.inputs.clone(),

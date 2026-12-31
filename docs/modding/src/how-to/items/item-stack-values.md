@@ -9,8 +9,9 @@ Every loaded item, vanilla or modded, has an `ItemKey`. Resolve identifiers thro
 `Host::item_key` once when loading data and retain the key. Forward references requested during
 registration keep their slots when the load completes; unresolved references refuse the load.
 Keys are process-local identities, not persistent names. Tags likewise have retained `TagKey`
-identities, while their item and fluid membership is read through `Host::tags` and changes on
-reload. Unknown tags are empty; unavailable authoritative mappings return `None`.
+identities, while their item, block and fluid membership is read through `Host::tags` and changes on
+reload. `items(tag)` treats unknown tags as empty and returns `None` for unavailable mappings.
+Use `lookup_items(tag)` to distinguish `Missing`, `Unavailable` and `Members(keys)`.
 
 ## Stored values and effective components
 
@@ -124,6 +125,12 @@ also retain their captured stack outputs on refusal but do not journal independe
 Item-model callbacks receive the owned stack and a separate `bundle_selected` number (`-1`
 means none). Runtime selection is not a persistent component. Drawing receives the API-owned
 `ItemDisplayContext`, not the renderer's enum.
+
+A filled map's scale or lock instruction survives a hook's stack snapshot, even
+though it isn't a saved component. Return it on the result; the server [finishes
+the accepted map](../../concepts/capabilities/menu-slots.md#handing-out-a-crafted-map)
+and counts the craft. Reading the cursor or moving the finished map does not
+create another copy.
 
 ## The NBT escape
 

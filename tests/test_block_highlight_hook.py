@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 class BlockHighlightHookTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("rustc"), "requires Rust")
     def test_cancel_filters_only_the_target_outline(self):
-        source = (ROOT / "crates/horizon-client/src/game.rs").read_text(encoding="utf-8")
+        source = (ROOT / "crates/horizon-client/src/game/loop_split/game_render_scene.rs").read_text(encoding="utf-8")
         call = source.index("self.native_block_highlight(")
         gate = source.index("let spectator_hit =")
         end = source.index(".map(|h| {", call)
@@ -57,6 +57,7 @@ impl Game {
         self.calls.set(self.calls.get()+1); *canceled = self.cancel;
     }
     fn pick(&self) -> Option<Hit> { self.hit }
+    fn crosshair_state(&self, [x, y, z]: [i32; 3]) -> BlockStateId { self.world.block(x, y, z) }
     fn spectator(&self) -> bool { self.spectator }
     fn may_build(&self) -> bool { false }
     fn entity_targeted(&self) -> bool { self.entity }

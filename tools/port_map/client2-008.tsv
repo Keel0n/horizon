@@ -1,6 +1,6 @@
 EquipmentClientInfo.Layer.leatherDyeable	skip:data		equipment asset factory; Horizon reads the equipment JSON in armor_stands.rs
 EquipmentClientInfo.Layer.onlyIfDyed	skip:data		equipment asset factory; Horizon reads the equipment JSON in armor_stands.rs
-EquipmentClientInfo.Layer.getTextureLocation	port	crates/horizon-client/src/game/entities/armor_stands.rs::ArmorStandAssets::load	builds entity/equipment/<kind>/<texture>; gap: minor: only humanoid, humanoid_leggings and wings are read here
+EquipmentClientInfo.Layer.getTextureLocation	port	crates/horizon-client/src/game/entities/armor_stands/equipment.rs::ArmorStandAssets::load	builds entity/equipment/<kind>/<texture>; gap: minor: only humanoid, humanoid_leggings and wings are read here
 EquipmentClientInfo.TrimOverride.validate	skip:java		codec validator; TrimOverride::list keeps an override with neither texture nor palette (minor)
 EquipmentClientInfo.TrimPredicate.validate	skip:java		codec validator; TrimOverride::list keeps a predicate with neither material nor pattern (minor)
 EquipmentClientInfo.TrimPredicate.matches	port	crates/horizon-client-render/src/trims.rs::TrimOverride::matches	material and pattern id comparison
@@ -80,9 +80,9 @@ ItemTransforms.Deserializer.deserialize	port	crates/horizon-assets/src/model.rs:
 ItemTransforms.Deserializer.getTransform	port	crates/horizon-assets/src/item_bake.rs::BakedItemModel::transform	transform for one display context
 BakedQuad.position	skip:java		record accessor; ModelQuad.positions field
 BakedQuad.packedUV	skip:java		record accessor; ModelQuad.uv field
-BakedQuad.MaterialInfo.of	port	crates/horizon-client/src/item_render.rs::FileSprites::translucent	gap: minor: picks solid or translucent only; no per-material render type or glint sheet
+BakedQuad.MaterialInfo.of	port	crates/horizon-client/src/item_render/file_sprites.rs::FileSprites::translucent	gap: minor: picks solid or translucent only; no per-material render type or glint sheet
 BakedQuad.MaterialInfo.flags	skip:java		translucent and animated bit flags used to skip work; Horizon ticks animated textures by its setting
-ItemQuads.split	port	crates/horizon-client/src/item_render.rs::submit_quads	quads with translucent sprites go to the translucent pass
+ItemQuads.split	port	crates/horizon-client/src/item_render/submit.rs::submit_quads	quads with translucent sprites go to the translucent pass
 QuadCollection.computeMaterialFlags	skip:java		flag bits of the quad list; see BakedQuad.MaterialInfo.flags
 QuadCollection.getQuads	port	crates/horizon-client-render/src/mesher.rs::Mesher::mesh	quads filtered by cull direction
 QuadCollection.materialFlags	skip:java		cached flag bits
@@ -91,11 +91,11 @@ QuadCollection.Builder.createFromSublists	skip:java		sublist layout of a quad co
 AtlasManager.getAtlasOrThrow	skip:java		atlas map lookup; Horizon keeps one sprite table
 AtlasManager.forEach	skip:java		map iteration
 AtlasManager.close	skip:java		GPU release; freed with its owner
-AtlasManager.get	port	crates/horizon-client-render/src/sprites.rs::Sprites::insert	sprite layer added on first use; missing texture when it fails to load
+AtlasManager.get	port	crates/horizon-client-render/src/sprites/loading.rs::Sprites::insert	sprite layer added on first use; missing texture when it fails to load
 AtlasManager.prepareSharedState	skip:java		future-based stitch plumbing
 AtlasManager.reload	skip:java		async reload; sprites load synchronously in RenderAssets::load
 AtlasManager.updateSpriteMaps	port	crates/horizon-client-render/src/sprites.rs::Sprites::finish	lays out every layer at one size; gap: minor: no duplicate-sprite warning
-AtlasManager.AtlasEntry.scheduleLoad	port	crates/horizon-client-render/src/sprites.rs::Sprites::insert	gap: minor: sprites load on demand, not per atlas source
+AtlasManager.AtlasEntry.scheduleLoad	port	crates/horizon-client-render/src/sprites/loading.rs::Sprites::insert	gap: minor: sprites load on demand, not per atlas source
 AtlasManager.PendingStitch.joinAndUpload	skip:java		future join
 AtlasManager.PendingStitchResults.joinAndUpload	skip:java		future join
 MaterialBaker.get	port	crates/horizon-assets/src/item_bake.rs::bake_item_model	sprite that is not known falls back to missingno
@@ -115,9 +115,9 @@ resources/palette/Palette.tryLoad	port	crates/horizon-client-render/src/trims.rs
 resources/palette/Palette.load	port	crates/horizon-client-render/src/trims.rs::TrimTexture::generate	palette PNG read as ARGB
 PaletteMapping.apply	port	crates/horizon-assets/src/palette.rs::apply_palette	colour swap; alpha scaled by the target's alpha
 PalettedTextureManager.loadBaseTexture	port	crates/horizon-client-render/src/trims.rs::TrimTexture::generate	base texture and its base_palette from the mcmeta
-PalettedTextureManager.allocateSlot	port	crates/horizon-client-render/src/sprites.rs::Sprites::insert	gap: minor: one array layer per texture, no dynamic atlas tree
+PalettedTextureManager.allocateSlot	port	crates/horizon-client-render/src/sprites/loading.rs::Sprites::insert	gap: minor: one array layer per texture, no dynamic atlas tree
 PalettedTextureManager.close	skip:java		GPU release
-PalettedTextureManager.reload	port	crates/horizon-client/src/game/entities/armor_stands.rs::ArmorStandAssets::apply_resources	trim data reloaded on a resource switch; the models stay (renamed from reload_trims)
+PalettedTextureManager.reload	port	crates/horizon-client/src/game/entities/armor_stands/equipment.rs::ArmorStandAssets::apply_resources	trim data reloaded on a resource switch; the models stay (renamed from reload_trims)
 PalettedTextureManager.AtlasTexture.dumpContents	skip:debug		debug dump
 PalettedTextureManager.Slot.getU	skip:java		UV accessor of a dynamic atlas slot; Horizon uses sprite rects
 PalettedTextureManager.Slot.getV	skip:java		UV accessor of a dynamic atlas slot; Horizon uses sprite rects

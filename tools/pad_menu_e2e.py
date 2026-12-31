@@ -82,6 +82,7 @@ Cases:
   empties the inventory.
 - osk_labels: the on-screen keyboard over chat draws its keys' labels, in Horizon's look and with no menu style given
   (`HORIZON_MENU_STYLE=vanilla`, where the overlays have no fonts of their own and use the pack's).
+- inventory_mouse_to_stick: after moving the mouse, a stick tilt continues from there in the inventory.
 - first_press_lands: on an inventory opened from the keyboard, or after the mouse moved, the first press of the left
   stick, View, A, X or Y lands the crosshair and changes nothing in the inventory; the next one acts.
 - keyboard_leaves_with_pad: the mouse taking over closes chat's on-screen keyboard and keeps chat and its text; the
@@ -89,10 +90,15 @@ Cases:
 - keyboard_closes_with_screen: dying with chat's keyboard up closes it: nothing is left over the death screen.
 - pointer_event_same_place: a pointer event at the place the mouse was already at keeps the pad's focus and pointer;
   the mouse moving still takes them, and a click lands where the mouse is.
+- inventory_fresh_push: take back the pointer after easing toward center with a small deadzone.
+- trackpad_shortcuts: hotbar wrap, recipe navigation and pointer ownership with trackpad keys.
+- mouse_slot_shortcuts: use the mouse to aim and controller shoulders to move and split stacks.
+- stick_trigger_click: a click on RT picks up the stack under the inventory crosshair.
+- recipe_mouse_trigger: RT combined with a mouse click or drag leaves the recipe category alone.
 - trigger_lost_pad: the pad going away with LT held over the crafting book changes no category.
 - drag_lost_pad: the pad going away with A or X held over a drag deals out none of the stack.
 Needs built fast binaries (`cargo build --profile fast -p horizon-game -p horizon-ctl --bins`)
-and prepared resources in .local/horizon-client/26.3. Exit status 0 when every case passes.
+and prepared resources in .local/horizon-client/26.4.1. Exit status 0 when every case passes.
 - radial_commit: holding the opener shows the overlay and pauses nothing; the stick selects; releasing runs the action once.
 - radial_no_selection: a release with nothing selected, after retention ran out, or on an empty slot runs nothing.
 - radial_retention: a stick let go just before the release still commits.
@@ -1985,7 +1991,7 @@ def seed_pack_options(game_home):
     entries = pack / 'assets' / 'demo' / 'polytone' / 'config_entries'
     entries.mkdir(parents=True)
     (pack / 'assets' / 'demo' / 'lang').mkdir()
-    # Compatible with 26.3's resource pack format (97.1), so the card isn't marked incompatible.
+    # Use a broad range that includes the pinned resource pack format, so the card isn't marked incompatible.
     (pack / 'pack.mcmeta').write_text(json.dumps({'pack': {'description': 'Pack options', 'min_format': 97,
                                                            'max_format': 999}}))
     for name, entry in PACK_ENTRIES.items():
@@ -3127,9 +3133,9 @@ def craft_held(game):
     time.sleep(SETTLE)
 
 
-def world_case(run):
+def world_case(run, seed=None):
     def case(args, name):
-        game = Game(args, name, world=True)
+        game = Game(args, name, world=True, seed=seed)
         check = Check()
         try:
             run(game, check)
@@ -3145,6 +3151,9 @@ def craft_direct(game, check):
     at = open_book(game, 'minecraft:oak_planks')
     game.ctl('command', 'clear @s')
     game.ctl('command', 'give @s oak_log 5')
+    # Receiving logs unlocks oak wood, which can displace planks on the first button.
+    game.ctl('wait', 4)
+    game.ctl('command', 'recipe take @s minecraft:oak_wood')
     time.sleep(1)
     crosshair_walk(game, *at)
     direct_craft(game)
@@ -3245,6 +3254,8 @@ def trigger_rules(args, name):
         at = open_book(game, 'minecraft:oak_planks')
         game.ctl('command', 'clear @s')
         game.ctl('command', 'give @s oak_log 4')
+        game.ctl('wait', 4)
+        game.ctl('command', 'recipe take @s minecraft:oak_wood')
         game.ctl('command', 'give @s dirt 8')
         time.sleep(1)
         before = tab()
@@ -4982,6 +4993,139 @@ def mouse_moves(game, x, y):
     time.sleep(SETTLE)
 
 
+def inventory_fresh_push(args, name):
+    """A low point can differ from Activity's last significant stick movement."""
+    def seed(home):
+        (home / 'horizon-controller.txt').write_text('mixedInput:true\nmoveDeadzone:0\n')
+
+    game = Game(args, name, world=True, seed=seed)
+    check = Check()
+    try:
+        game.ctl('command', 'gamemode survival')
+        game.ctl('pad', 'stick', 'left', 0.1, 0)
+        game.ctl('wait', 3)
+        game.pad('north')
+        game.wait_targets()
+        game.ctl('pad', 'stick', 'left', 0.025, 0)
+        game.ctl('wait', 3)
+        mouse_moves(game, 112, 84)
+        check(game.menu()['pointer'] is None, 'mouse did not take over')
+        game.ctl('pad', 'stick', 'left', 0.12, 0)
+        game.ctl('wait', 4)
+        check(game.menu()['pointer'] is not None, 'the first new push did not reclaim the pointer')
+    finally:
+        game.quit()
+    return check.failures
+
+
+def trackpad_shortcuts(args, name):
+    """Replay the five key bindings without using the system mouse or keyboard."""
+    def seed(home):
+        (home / 'horizon-controller.txt').write_text('mixedInput:true\ntrackpadShortcuts:true\n')
+
+    game = Game(args, name, world=True, seed=seed)
+    check = Check()
+
+    def key(code, action='tap'):
+        game.ctl('key', code, action)
+        game.ctl('wait', 3)
+
+    def book():
+        return game.ctl('screen')['recipe_book']
+
+    def arrows():
+        return [t for t in book()['targets'] if t[2:] == [12, 17]]
+
+    try:
+        game.ctl('command', 'gamemode survival')
+        game.ctl('command', 'recipe give @s *')
+        game.ctl('hotbar', 9)
+        game.ctl('wait', 6)
+        key('end')
+        check(game.ctl('inventory')['selected'] == 1, 'swipe did not wrap to slot one')
+        key('home')
+        key('end', 'repeat')
+        check(game.ctl('inventory')['selected'] == 9, 'repeat changed the slot')
+        key('e')
+        game.wait_targets()
+        if not book()['open']:
+            key('insert')
+        check(book()['open'], 'the book did not open')
+        first, count = selected_tab(game)
+        check(count > 1 and len(arrows()) == 1, 'need multiple categories and pages')
+        mouse_moves(game, 206, 125)
+        key('pagedown')
+        check(len(arrows()) == 2, 'did not leave the first page')
+        key('pageup')
+        check(len(arrows()) == 1, 'did not return to the first page')
+        key('end')
+        check(selected_tab(game)[0] != first and game.menu()['pointer'] is None, 'mouse lost the pointer')
+        game.pad('down')
+        at = game.menu()['pointer']
+        key('home')
+        check(selected_tab(game)[0] == first and at and game.menu()['pointer'] == at, 'crosshair moved')
+        key('insert')
+        key('end')
+        check(not book()['open'] and game.ctl('inventory')['selected'] == 9, 'closed book leaked to play')
+    finally:
+        game.quit()
+    return check.failures
+
+
+def mixed_case(run):
+    def seed(home):
+        (home / 'horizon-controller.txt').write_text('mixedInput:true\n')
+    return world_case(run, seed=seed)
+
+
+@mixed_case
+def inventory_mouse_to_stick(game, check):
+    """Steer from the mouse position instead of starting again at the selected slot."""
+    game.ctl('command', 'gamemode survival @s')
+    game.pad('north')
+    game.wait_targets()
+    for x, y in [(40, 30), (60, 50)]:
+        mouse_moves(game, x, y)
+        check(game.menu()['pointer'] is None, 'the mouse did not take the pointer')
+        game.ctl('pad', 'stick', 'left', 0.4, 0)
+        time.sleep(SETTLE)
+        at = game.menu()['pointer']
+        check(at and at[0] > x and abs(at[1] - y) < 1, f'horizontal movement from {(x, y)} landed at {at}')
+        game.ctl('pad', 'stick', 'left', 0, 0)
+        time.sleep(SETTLE)
+
+
+@world_case
+def inventory_stick_handoff(game, check):
+    """Change direction across both inventory transitions without a centered poll."""
+    game.ctl('command', 'gamemode survival @s')
+    game.ctl('pad', 'stick', 'left', 0, 1)
+    time.sleep(SETTLE)
+    game.pad('north')
+    game.wait_targets()
+    before = game.menu()['pointer']
+    check(game.ctl('pad', 'status')['left'] == [0, 0], 'walking leaked into inventory')
+    game.ctl('pad', 'stick', 'left', 1, 0)
+    time.sleep(SETTLE)
+    after = game.menu()['pointer']
+    check(before and after and after[0] > before[0], f'pointer did not move right: {before} -> {after}')
+    game.pad('east')
+    check(game.ctl('ui')['screen'] == 'playing', 'inventory did not close')
+    check(game.ctl('pad', 'status')['left'] == [0, 0], 'pointer motion leaked into play')
+    game.ctl('pad', 'stick', 'left', -1, 0)
+    time.sleep(SETTLE)
+    check(game.ctl('pad', 'status')['left'] == [-1, 0], 'left stick stayed blocked in play')
+    # A single unchanged hold can also span both transitions.
+    game.pad('north')
+    game.wait_targets()
+    game.pad('east')
+    check(game.ctl('pad', 'status')['left'] == [0, 0], 'old hold resumed on close')
+    game.ctl('pad', 'stick', 'left', 1, 0)
+    time.sleep(SETTLE)
+    check(game.ctl('pad', 'status')['left'] == [1, 0], 'reversal lost after opening and closing')
+    game.ctl('pad', 'release')
+
+
 @world_case
 def first_press_lands(game, check):
     game.ctl('command', 'gamemode survival @s')
@@ -5106,6 +5250,147 @@ def pointer_event_same_place(game, check, single, options, quit_game):
     click_widget(game, button)
     ids = [found['id'] for found in game.widgets()]
     check('proceed' in ids, f'the click did not land on Multiplayer, where the mouse was: {ids}')
+
+
+@mixed_case
+def recipe_mouse_trigger(game, check):
+    """A trigger also mapped to left click picks up the stack without changing the open book."""
+    open_book(game, 'minecraft:oak_planks')
+    game.ctl('command', 'item replace entity @s hotbar.0 with minecraft:oak_planks 15')
+    game.ctl('wait', 5)
+    before, tabs = selected_tab(game)
+    check(before is not None and tabs > 1, 'need more than one recipe category')
+
+    def slot(i):
+        x, y, w, h = next(t['bounds'] for t in game.widgets() if t['id'] == f'slot-{i}')
+        return x + w / 2, y + h / 2
+
+    at = slot(0)
+    mouse_moves(game, *at)
+    game.ctl('pad', 'trigger', 'right', 0.8)
+    game.ctl('wait', 3)
+    check(selected_tab(game)[0] == before, 'RT changed category before the mouse click')
+    game.ctl('click-at', *at)
+    game.ctl('pad', 'trigger', 'right', 0)
+    game.ctl('wait', 4)
+    check(selected_tab(game)[0] == before, 'the click also changed recipe category')
+    check((game.ctl('inventory')['carried'] or {}).get('count') == 15, 'the click did not pick up the stack')
+
+    game.ctl('pad', 'trigger', 'right', 1)
+    game.ctl('drag-at', *slot(1), *slot(2), *slot(3))
+    game.ctl('pad', 'trigger', 'right', 0)
+    game.ctl('wait', 4)
+    check(selected_tab(game)[0] == before, 'the drag also changed recipe category')
+    slots = [(stack or {}).get('count', 0) for stack in game.ctl('inventory')['hotbar'][1:4]]
+    check(slots == [5, 5, 5], f'drag distribution: {slots}')
+    quick_tap(game, 'right')
+    check(selected_tab(game)[0] == before, 'RT alone changed category while pointing with the mouse')
+    check(game.menu()['pointer'] is None, 'RT took the pointer away from the mouse')
+    game.pad('down')
+    quick_tap(game, 'right')
+    check(selected_tab(game)[0] != before, 'RT did not change category after D-pad navigation')
+    was = selected_tab(game)[0]
+    game.ctl('pad', 'trigger', 'right', 1)
+    game.ctl('wait', 3)
+    game.ctl('pad', 'release')
+    game.ctl('wait', 3)
+    check(selected_tab(game)[0] == was, 'disconnecting with RT down changed category')
+
+
+@mixed_case
+def mouse_slot_shortcuts(game, check):
+    """Aim with the mouse, use the pad on the visible slot, then return to the crosshair."""
+    open_book(game, 'minecraft:oak_planks')
+    game.ctl('command', 'clear @s')
+    game.ctl('command', 'item replace entity @s inventory.0 with minecraft:dirt 6')
+    game.ctl('command', 'item replace entity @s hotbar.0 with minecraft:oak_planks 15')
+    game.ctl('wait', 5)
+
+    def point(slot):
+        x, y, w, h = next(t['bounds'] for t in game.widgets() if t['id'] == f'slot-{slot}')
+        mouse_moves(game, x + w / 2, y + h / 2)
+
+    def stacks():
+        game.ctl('wait', 3)
+        inv = game.ctl('inventory')
+        return [(s or {}).get('count', 0) for s in
+                [inv['main'][0], inv['main'][1], inv['hotbar'][0], inv['carried']]]
+
+    point(9)
+    before = selected_tab(game)
+    check(stacks() == [6, 0, 15, 0], 'unexpected initial stacks')
+    game.pad('lb')
+    check(stacks() == [15, 0, 6, 0], 'LB did not swap with the selected hotbar slot')
+    game.pad('rb')
+    check(stacks() == [7, 0, 6, 8], 'RB did not take half the stack')
+    point(10)
+    game.pad('rb')
+    check(stacks() == [7, 1, 6, 7], 'RB did not place one item')
+    quick_tap(game, 'left')
+    game.pad('lb')
+    check(stacks() == [7, 1, 6, 7], 'LT or LB changed a carried stack')
+    point(9)
+    x, y, w, h = next(t['bounds'] for t in game.widgets() if t['id'] == 'slot-9')
+    game.ctl('pad', 'trigger', 'right', 1)
+    game.ctl('click-at', x + w / 2, y + h / 2)
+    game.ctl('pad', 'trigger', 'right', 0)
+    check(stacks() == [14, 1, 6, 0], 'dual RT did not return the held stack exactly once')
+    game.ctl('pad', 'trigger', 'left', 1)
+    check(stacks() == [0, 1, 6, 0], 'LT did not quick move on press')
+    point(10)
+    game.ctl('pad', 'trigger', 'left', 0)
+    check(stacks() == [0, 1, 6, 0], 'LT moved another stack while held')
+    check(any((s or {}).get('count') == 14 for s in game.ctl('inventory')['hotbar']), 'missing hotbar stack')
+    check(selected_tab(game) == before, 'a slot action changed the category')
+    check(game.menu()['pointer'] is None, 'a slot action stole the mouse pointer')
+    game.pad('down')
+    quick_tap(game, 'left')
+    check(selected_tab(game) != before, 'LT did not change category after D-pad navigation')
+
+
+@mixed_case
+def stick_trigger_click(game, check):
+    """A stationary mouse click from RT uses the inventory crosshair, even with the book open."""
+    open_book(game, 'minecraft:oak_planks')
+    game.ctl('command', 'item replace entity @s hotbar.0 with minecraft:oak_planks 15')
+    game.ctl('command', 'item replace entity @s hotbar.1 with minecraft:dirt 6')
+    game.ctl('wait', 5)
+
+    def slot(i):
+        x, y, w, h = next(t['bounds'] for t in game.widgets() if t['id'] == f'slot-{i}')
+        return x + w / 2, y + h / 2
+
+    mouse, target = slot(0), slot(1)
+    mouse_moves(game, *mouse)
+    # Aim with the stick alone. The mouse stays on the first stack throughout.
+    game.ctl('pad', 'stick', 'left', 0.46, 0)
+    end = time.monotonic() + 5
+    while time.monotonic() < end:
+        at = game.menu()['pointer']
+        if at and at[0] >= target[0] - 2:
+            break
+        game.ctl('wait', 1)
+    game.ctl('pad', 'stick', 'left', 0, 0)
+    time.sleep(SETTLE)
+    at = game.menu()['pointer']
+    check(at and max(abs(a - b) for a, b in zip(at, target)) < 8, f'crosshair missed the second slot: {at}')
+    before = selected_tab(game)[0]
+    game.ctl('pad', 'trigger', 'right', 0.85)
+    game.ctl('wait', 3)
+    check(selected_tab(game)[0] == before, 'RT changed category before the click')
+    game.ctl('click-at', *mouse)
+    game.ctl('pad', 'trigger', 'right', 0)
+    game.ctl('wait', 4)
+    check(selected_tab(game)[0] == before, 'the click also changed category')
+    inv = game.ctl('inventory')
+    check((inv['carried'] or {}).get('count') == 6, 'the click missed the stack under the crosshair')
+    check((inv['hotbar'][0] or {}).get('count') == 15, 'the click hit the old mouse position')
+    check(game.menu()['pointer'] == at, 'the crosshair jumped on the click')
+    mouse_moves(game, *slot(2))
+    check(game.menu()['pointer'] is None, 'moving the mouse did not take back the pointer')
+    game.ctl('click-at', *slot(2))
+    game.ctl('wait', 4)
+    check((game.ctl('inventory')['hotbar'][2] or {}).get('count') == 6, 'the mouse missed the third slot')
 
 
 @world_case
@@ -5260,8 +5545,14 @@ CASES = {'idle_a': idle_a, 'idle_b': idle_b, 'idle_x': idle_x, 'release': releas
          'craft_release_press': craft_release_press, 'craft_remainder': craft_remainder,
          'craft_full': craft_full, 'craft_grid': craft_grid, 'craft_carrying': craft_carrying,
          'craft_lan_guest': craft_lan_guest, 'craft_dedicated': craft_dedicated,
+         'inventory_stick_handoff': inventory_stick_handoff,
+         'inventory_mouse_to_stick': inventory_mouse_to_stick,
          'first_press_lands': first_press_lands, 'keyboard_leaves_with_pad': keyboard_leaves_with_pad,
          'keyboard_closes_with_screen': keyboard_closes_with_screen,
+         'inventory_fresh_push': inventory_fresh_push,
+         'trackpad_shortcuts': trackpad_shortcuts,
+         'mouse_slot_shortcuts': mouse_slot_shortcuts,
+         'recipe_mouse_trigger': recipe_mouse_trigger, 'stick_trigger_click': stick_trigger_click,
          'pointer_event_same_place': pointer_event_same_place, 'trigger_lost_pad': trigger_lost_pad,
          'drag_lost_pad': drag_lost_pad}
 

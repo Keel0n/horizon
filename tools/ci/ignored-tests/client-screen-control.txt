@@ -15,3 +15,6 @@ horizon-client game::native_client_screens::client_screen_tests::the_sign_editor
 horizon-client game::native_client_screens::client_screen_tests::no_sign_editor_reports_no_sign lib daily resources
 horizon-client game::pad_menu::screen_action_tests::controller_and_keyboard_act_on_the_same_mod_widgets_without_moving_hidden_controls lib daily resources # HORIZON_TEST_RESOURCES and a GPU window required.
 horizon-client game::native_client_screens::editor_overlay_tests::editor_overlays_dispatch_and_preserve_stock_interaction lib daily resources # Prepared assets, a window and Vulkan.
+horizon-client game::native_client_screens::client_screen_tests::lines_a_mod_sets_are_limited_as_typing_them_is lib daily resources
+horizon-client game::native_client_screens::client_screen_tests::lines_a_mod_sets_stay_editable_and_go_out_with_the_close lib daily resources
+horizon-client game::native_client_screens::client_screen_tests::lines_are_refused_without_a_sign_editor_the_player_can_reach lib daily resources

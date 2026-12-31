@@ -4,6 +4,7 @@
 use crate::fast_hash::FxHashSet;
 use crate::lan::{Body, entity::Tracker};
 use horizon_protocol::{
+    adapter::ServerVersion,
     buf::Reader,
     head_rotation_sync,
     ids::play::clientbound as pid,
@@ -78,13 +79,17 @@ pub(in crate::lan) fn forget(
     }
 }
 
+/// Paces the mob packets of `out` for a congested client, `older` its release when not the pinned one.
 pub(super) fn pace(
     tracker: &mut Tracker,
     out: &mut Vec<Body>,
     mobs: &FxHashSet<i32>,
     tick: u64,
     severe: bool,
+    older: Option<ServerVersion>,
 ) {
+    // A position sync carries the head yaw since 26.4; an older client's is sent without it.
+    let sync_turns_head = older.is_none_or(ServerVersion::is_pinned_layout);
     let held = &mut tracker.held_moves;
     let latest = &mut tracker.held_latest;
     let period = if severe { PERIOD } else { 4 };
@@ -160,7 +165,7 @@ pub(super) fn pace(
                 if kind != pid::MOVE_ENTITY_POS {
                     latest.remove(&(id, pid::MOVE_ENTITY_ROT));
                 }
-                if kind == pid::ENTITY_POSITION_SYNC {
+                if kind == pid::ENTITY_POSITION_SYNC && sync_turns_head {
                     latest.remove(&(id, pid::ROTATE_HEAD));
                 }
             }

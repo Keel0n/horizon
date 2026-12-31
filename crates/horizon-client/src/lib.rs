@@ -3,6 +3,10 @@
 // launcher's horizon-mixins then rejects every native mod targeting this crate (#8169).
 #![forbid(unsafe_code)]
 extern crate self as horizon_client;
+// The `#[test]` of this whole crate: a build may leave the daily tests out.
+#[cfg(test)]
+#[macro_use(test)]
+extern crate horizon_test_macros;
 pub use horizon_client_lib::carrier_store;
 pub use horizon_client_lib::*;
 #[doc(hidden)]

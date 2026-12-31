@@ -29,14 +29,6 @@ pub struct Inventory {
 }
 
 impl Inventory {
-    /// Whether whoever allowed this allowed `other` too: it asks for nothing more.
-    pub(super) fn covers(&self, other: &Self) -> bool {
-        let all = |ours: &[String], theirs: &[String]| theirs.iter().all(|c| ours.contains(c));
-        other.added_crates <= self.added_crates
-            && all(&self.build_scripts, &other.build_scripts)
-            && all(&self.proc_macros, &other.proc_macros)
-    }
-
     pub fn label(&self) -> String {
         if self.added_crates == 0 {
             return crate::i18n::tr("Native mod runs its own code while compiling").to_owned();
@@ -467,7 +459,7 @@ impl Metadata {
                         "Native library {library}: mod package {} {} would compile a second provider of SDK package {} {}; the prebuilt game cannot be relinked with a different provider",
                         package.name, package.version, existing.name, existing.version
                     );
-                    if !cfg!(target_os = "linux")
+                    if !cfg!(any(target_os = "linux", target_os = "android"))
                         || existing.name != package.name
                         || existing.version != package.version
                         || package.source.as_deref() != Some(crates_io)
@@ -748,7 +740,7 @@ checksum='{}'
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn the_sdks_exact_crates_io_provider_is_compiled_again_for_a_system_only_check() {
         let (inventory, providers) = metadata()
@@ -778,8 +770,8 @@ checksum='{}'
             &[link("native-sys", "2.0.0")],
             &sdk_lock(""),
         );
-        // Outside Linux the exception is off: there is no ELF proof of a shared library.
-        #[cfg(not(target_os = "linux"))]
+        // Outside Linux and Android the exception is off: there is no ELF proof of a shared library.
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
         metadata()
             .inventory(
                 &RegistryLock::default(),

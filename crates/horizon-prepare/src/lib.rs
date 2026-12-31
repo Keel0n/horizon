@@ -24,8 +24,8 @@ mod sounds;
 mod survival;
 mod worker;
 
-pub use check::{check, missing_extras, STAMP};
-pub use files::clone_or_copy;
+pub use check::{after_prepare, before_prepare, check, missing_extras, PREPARING, STAMP};
+pub use files::{clone_link_or_copy, clone_or_copy};
 pub use sounds::{add_assets, fonts, languages, packs, panorama, sounds, BUILT_IN_PACKS};
 
 use pyjson::Value;
@@ -61,6 +61,16 @@ pub const SCHEMA: i64 = 7;
 /// (`python3 tools/prepare_output.py check`). The launcher reads this line from the version
 /// folder's sources: keep it on one line, as it is.
 pub const OUTPUT_VERSION: u32 = 6;
+
+/// This preparer never writes into an existing file under `assets/` or `data/`: it puts a new one in
+/// its place. Only versions whose preparer says so share those files by hard link. The launcher
+/// reads this line as it does `OUTPUT_VERSION`: keep it as it is.
+pub const REPLACES_SHARED_FILES: bool = true;
+
+/// This version's game reads a `horizon-data.bin` its folder adopted from another version
+/// (`prepared_files::adopt`); one before it would write its own at the first start. The launcher
+/// reads this line as it does `OUTPUT_VERSION`: keep it as it is.
+pub const ADOPTS_DATA_FILE: bool = true;
 
 /// Digest of this crate's sources (build.rs): the launcher prepares a version in-process when
 /// that version ships these same sources, and runs the version's own binary otherwise.
@@ -361,12 +371,35 @@ impl std::io::Seek for JarFile {
     }
 }
 
+/// The most one member may unpack to. The largest there are, the server jar in its bundle and the
+/// biggest tables, are about 60 MB.
+const MAX_MEMBER: u64 = 256 << 20;
+
+/// One member's bytes, at most [`MAX_MEMBER`]: a small archive can unpack to anything, and what it
+/// holds is checked only once it is read.
 pub(crate) fn zip_bytes(archive: &mut Jar, name: &str) -> Result<Vec<u8>, String> {
-    let mut entry = archive.by_name(name).map_err(|e| format!("{name}: {e}"))?;
+    zip_bytes_within(archive, name, MAX_MEMBER)
+}
+
+pub(crate) fn zip_bytes_within(
+    archive: &mut Jar,
+    name: &str,
+    limit: u64,
+) -> Result<Vec<u8>, String> {
+    let entry = archive.by_name(name).map_err(|e| format!("{name}: {e}"))?;
+    let too_big = || format!("{name} is over {} MiB unpacked", limit >> 20);
+    // The size the archive states is only a claim, so the bytes read are counted too.
+    if entry.size() > limit {
+        return Err(too_big());
+    }
     let mut data = Vec::with_capacity(entry.size() as usize);
     entry
+        .take(limit + 1)
         .read_to_end(&mut data)
         .map_err(|e| format!("{name}: {e}"))?;
+    if data.len() as u64 > limit {
+        return Err(too_big());
+    }
     Ok(data)
 }
 
@@ -1269,7 +1302,10 @@ fn steps(
     run.stage();
     worldgen_tables(run)?;
 
-    let entry = |key: &str| entries.iter().find(|(k, _)| *k == key).unwrap().1.clone();
+    let entry = |key: &str| {
+        let (_, value) = entries.iter().find(|(k, _)| *k == key).unwrap();
+        (key.to_owned(), value.clone())
+    };
     let file_hashes = |names: &[&str]| -> Result<Value, String> {
         Ok(Value::Object(
             names
@@ -1294,34 +1330,13 @@ fn steps(
         ("render_exporters_sha256".into(), render_sources),
         ("render_files_sha256".into(), file_hashes(&render_files)?),
         ("model_state_exporters_sha256".into(), binding_sources),
-        (
-            "gameplay_exporters_sha256".into(),
-            entry("gameplay_exporters_sha256"),
-        ),
-        (
-            "entity_model_exporters_sha256".into(),
-            entry("entity_model_exporters_sha256"),
-        ),
-        (
-            "creative_exporters_sha256".into(),
-            entry("creative_exporters_sha256"),
-        ),
-        (
-            "mob_data_exporters_sha256".into(),
-            entry("mob_data_exporters_sha256"),
-        ),
-        (
-            "entity_types_exporters_sha256".into(),
-            entry("entity_types_exporters_sha256"),
-        ),
-        (
-            "behaviour_exporters_sha256".into(),
-            entry("behaviour_exporters_sha256"),
-        ),
-        (
-            "datafix_exporters_sha256".into(),
-            entry("datafix_exporters_sha256"),
-        ),
+        entry("gameplay_exporters_sha256"),
+        entry("entity_model_exporters_sha256"),
+        entry("creative_exporters_sha256"),
+        entry("mob_data_exporters_sha256"),
+        entry("entity_types_exporters_sha256"),
+        entry("behaviour_exporters_sha256"),
+        entry("datafix_exporters_sha256"),
         (
             "command_registries_exporters_sha256".into(),
             command_sources,
@@ -1330,13 +1345,13 @@ fn steps(
             "model_states_sha256".into(),
             run.file_hash("model-states.json")?,
         ),
-        ("data_version".into(), entry("data_version")),
+        entry("data_version"),
         ("facts_sha256".into(), run.file_hash("facts.json")?),
         (
             "block_tags_sha256".into(),
             run.file_hash("block-tags.json")?,
         ),
-        ("resource_files".into(), entry("resource_files")),
+        entry("resource_files"),
     ]);
     write_json(
         &root.join("horizon-resources.json"),
@@ -1410,8 +1425,17 @@ fn extract_member(client: &mut Jar, name: &str, target: &Path) -> Result<(), Str
             return Ok(());
         }
     }
+    let data = zip_bytes(client, name)?;
     mkdir(target.parent().unwrap())?;
-    write(target, &zip_bytes(client, name)?)
+    // Replaced, never written into: another installed version may share the file
+    // (`clone_link_or_copy`).
+    match fs::remove_file(target) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(format!("{}: {e}", target.display()))
+        }
+        _ => {}
+    }
+    write(target, &data)
 }
 
 fn datagen_reports_missing(root: &Path) -> bool {
@@ -2000,6 +2024,9 @@ mod tests {
         assert!(!root.join("META-INF").exists());
         let damaged = root.join("assets/minecraft/textures/9.png");
         write(&damaged, &[0; 9]).unwrap();
+        // Another version's hard link to the damaged file: the repair must not write into it.
+        let shared = dir.join("shared.png");
+        fs::hard_link(&damaged, &shared).unwrap();
         fs::remove_file(root.join("assets/minecraft/textures/399.png")).unwrap();
         let kept = root.join("assets/minecraft/textures/5.png");
         let before = fs::metadata(&kept).unwrap().modified().unwrap();
@@ -2008,6 +2035,7 @@ mod tests {
             count
         );
         check();
+        assert_eq!(read(&shared).unwrap(), [0; 9]);
         assert_eq!(fs::metadata(&kept).unwrap().modified().unwrap(), before);
         fs::remove_dir_all(dir).unwrap();
     }
@@ -2048,6 +2076,52 @@ mod tests {
         drop(entry);
         assert_eq!(zip_bytes(&mut first, "1.bin").unwrap(), members[1].1);
         assert_eq!(zip_names(&second).unwrap(), ["0.bin", "1.bin", "2.bin"]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_member_over_the_limit_is_refused_whatever_size_it_states() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("horizon-big-member-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("big.zip");
+        let mut archive = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+        archive
+            .start_file("zeros", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        archive.write_all(&vec![0; 3 << 20]).unwrap();
+        archive.finish().unwrap();
+        let read = |limit| zip_bytes_within(&mut open_zip(&path).unwrap(), "zeros", limit);
+        assert_eq!(read(3 << 20).unwrap(), vec![0; 3 << 20]);
+        assert_eq!(read(2 << 20).unwrap_err(), "zeros is over 2 MiB unpacked");
+        assert_eq!(
+            zip_bytes(&mut open_zip(&path).unwrap(), "zeros")
+                .unwrap()
+                .len(),
+            3 << 20
+        );
+        // The same archive stating another size, in both of its headers.
+        for (stated, refused) in [
+            (
+                1,
+                "zeros: File is larger than its declared uncompressed size",
+            ),
+            (u32::MAX - 1, "zeros is over 2 MiB unpacked"),
+        ] {
+            let mut bytes = fs::read(&path).unwrap();
+            let size = (3u32 << 20).to_le_bytes();
+            let places: Vec<usize> = (0..bytes.len() - 4)
+                .filter(|&at| bytes[at..at + 4] == size)
+                .collect();
+            assert!(!places.is_empty());
+            for at in places {
+                bytes[at..at + 4].copy_from_slice(&u32::to_le_bytes(stated));
+            }
+            let lying = dir.join("lying.zip");
+            fs::write(&lying, bytes).unwrap();
+            let error = zip_bytes_within(&mut open_zip(&lying).unwrap(), "zeros", 2 << 20);
+            assert_eq!(error.unwrap_err(), refused);
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 

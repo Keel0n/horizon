@@ -1,5 +1,5 @@
 SkullBlockEntity.saveAdditional	port	crates/horizon-client/src/save/block_entity_encode.rs::encode	skull arm writes profile, note_block_sound and custom_name
-SkullBlockEntity.loadAdditional	port	crates/horizon-client/src/save.rs::decode_block_entity	skull arm reads the same three keys
+SkullBlockEntity.loadAdditional	port	crates/horizon-client/src/save/block_entities.rs::decode_block_entity	skull arm reads the same three keys
 SkullBlockEntity.applyImplicitComponents	port	crates/horizon-client/src/block_entity_item.rs::place	profile, note sound and custom name from the item components are applied to the saved tag
 SkullBlockEntity.collectImplicitComponents	port	crates/horizon-client/src/block_entity_item.rs::collect	per-part component read; the skull's three parts come from the parts table
 SkullBlockEntity.removeComponentsFromTag	inline	crates/horizon-client/src/block_entity_item.rs::pick	the three keys are removed from the saved NBT inside pick's part loop
@@ -24,14 +24,14 @@ TestInstanceBlockEntity.Data.withSize	skip:java		record copy-with builder; no be
 TestInstanceBlockEntity.Data.withStatus	port	crates/horizon-client/src/game/administration/game_tests.rs::Game::set_test_status	setRunning and setSuccess write the status through it and mark the block entity updated; a new status clears the error message
 TestInstanceBlockEntity.Data.withError	port	crates/horizon-client/src/game/administration/game_tests.rs::Game::set_test_status	setErrorMessage carries the text as the block entity's error_message, which the next status change clears
 TheEndGatewayBlockEntity.beamAnimationTick	port	crates/horizon-client-render/src/block_entity_anim.rs::EndGateway::tick	client ticker: age goes up and the teleport cooldown goes down
-TheEndGatewayBlockEntity.getSpawnPercent	inline	crates/horizon-client-render/src/block_entity_render.rs::gateway_beam	spawn percent is (age + partial) / 200, clamped, inside the beam function
-TheEndGatewayBlockEntity.getCooldownPercent	inline	crates/horizon-client-render/src/block_entity_render.rs::gateway_beam	cooldown percent is one minus the clamped cooldown over 40, inside the beam function
+TheEndGatewayBlockEntity.getSpawnPercent	inline	crates/horizon-client-render/src/block_entity_render/beams.rs::gateway_beam	spawn percent is (age + partial) / 200, clamped, inside the beam function
+TheEndGatewayBlockEntity.getCooldownPercent	inline	crates/horizon-client-render/src/block_entity_render/beams.rs::gateway_beam	cooldown percent is one minus the clamped cooldown over 40, inside the beam function
 TheEndGatewayBlockEntity.findExitPosition	inline	crates/horizon-client/src/game/world/end.rs::Game::resolve_gateway	the known-exit branch's find_exit closure: tallest block from two up and five out, then one above it
 TheEndGatewayBlockEntity.findOrCreateValidTeleportPos	port	crates/horizon-client/src/game/world/end.rs::Game::resolve_gateway	the find branch: tentative chunk, valid end stone, an island when none, then the tallest block
 TheEndGatewayBlockEntity.findExitPortalXZPosTentative	inline	crates/horizon-client/src/game/world/end.rs::Game::resolve_gateway	the find branch walks back over non-empty and forward over empty chunks; gap: minor: an unloaded chunk stops the walk instead of loading it
 TheEndGatewayBlockEntity.getChunk	inline	crates/horizon-client/src/game/world/end.rs::Game::search_chunk_empty	chunk key is floor(x/16),floor(z/16) as vanilla's one-liner, folded into the isChunkEmpty port; the candidate is asked for and None (caller waits) while unloaded instead of vanilla's synchronous load
 TheEndGatewayBlockEntity.findValidSpawnInChunk	inline	crates/horizon-client/src/game/world/end.rs::Game::resolve_gateway	end stone with two open blocks above it, closest to the origin
-TheEndGatewayBlockEntity.getParticleAmount	port	crates/horizon-client-render/src/block_entity_render.rs::BlockEntityRenderer::gateway_faces	the count is the number of gateway faces that render; render_tick passes its length to animate_tick, which draws one particle per face
+TheEndGatewayBlockEntity.getParticleAmount	port	crates/horizon-client-render/src/block_entity_render/draw.rs::BlockEntityRenderer::gateway_faces	the count is the number of gateway faces that render; render_tick passes its length to animate_tick, which draws one particle per face
 TrialSpawnerBlockEntity.createDefaultSpawner	port	crates/horizon-client-render/src/chunk/block_entity.rs::TrialSpawner::default	default cooldown 36000 and range 14; the no-creative player filter is in TrialSpawner::detect
 TrialSpawnerBlockEntity.setEntityId	inline	crates/horizon-client/src/game/mobs/spawner.rs::Game::use_spawn_egg_on_spawner
 TrialSpawnerBlockEntity.setEntityData	inline	crates/horizon-client/src/game/mobs/spawner.rs::Game::use_spawn_egg_on_spawner	the egg's data goes through `override_entity_data` on the spawner it is used on
@@ -115,19 +115,19 @@ PistonHeadBlock.createBlockStateDefinition	skip:data		state properties come from
 PistonMovingBlockEntity.getProgress	port	crates/horizon-world/src/piston_shape.rs::MovingPistonState::interpolated_progress
 PistonMovingBlockEntity.getYOff	port	crates/horizon-world/src/piston_shape.rs::MovingPistonState::interpolated_offset	the y part of the offset
 PistonMovingBlockEntity.getZOff	port	crates/horizon-world/src/piston_shape.rs::MovingPistonState::interpolated_offset	the z part of the offset
-PistonMovingBlockEntity.moveEntityByPiston	port	crates/horizon-client/src/game/blocks/piston_push.rs::Game::move_pushed	moves a body along the push with the piston no-clip rule
-PistonMovingBlockEntity.moveStuckEntities	port	crates/horizon-client/src/game/blocks/piston_push.rs::Game::push_for_piston	the honey branch selects sticky passengers after the collided ones
-PistonMovingBlockEntity.loadAdditional	port	crates/horizon-client/src/game/world/persist.rs::Game::moving_piston_from_nbt	a `minecraft:piston` entity whose block is still a moving piston: blockState, facing, progress, extending and source
+PistonMovingBlockEntity.moveEntityByPiston	port	crates/horizon-client/src/game/blocks/piston_push/body_move.rs::Game::move_pushed	moves a body along the push with the piston no-clip rule
+PistonMovingBlockEntity.moveStuckEntities	port	crates/horizon-client/src/game/blocks/piston_push/piston.rs::Game::push_for_piston	the honey branch selects sticky passengers after the collided ones
+PistonMovingBlockEntity.loadAdditional	port	crates/horizon-client/src/game/world/persist/chunk_data.rs::Game::moving_piston_from_nbt	a `minecraft:piston` entity whose block is still a moving piston: blockState, facing, progress, extending and source
 PistonMovingBlockEntity.saveAdditional	port	crates/horizon-client/src/game/world/piston_nbt.rs::Game::moving_piston_to_nbt	the moving piston of each moving_piston block as a `minecraft:piston` entity in attach_save_data
 PistonMovingBlockEntity.setLevel	skip:data		on load an unknown moved block becomes air; Horizon resolves moved states from the block registry
 PistonStructureResolver.isSticky	port	crates/horizon-world/src/level/pistons.rs::Sim::is_sticky_piston
 PistonStructureResolver.canStickToEachOther	port	crates/horizon-world/src/level/pistons.rs::Sim::can_stick
 AmbientDesertBlockSoundsPlayer.columnContainsTriggeringBlock	inline	crates/horizon-client/src/animate_tick.rs::sand_sound_nearby	the column check runs for each of the four sides at eight blocks out
 AmbientLeavesBlockSoundPlayer.of	inline	crates/horizon-client/src/animate_tick.rs::leaves_ambient_sound	the 1 in 300 chance, the poplar log count and the three leaf count are in leaves_ambient_sound
-BlockBehaviour.isPathfindable	port	crates/horizon-client/src/game/mobs/natural_spawning.rs::Level::pathfindable_land	gap: minor: only the LAND type; WATER is read as a fluid state in dolphin.rs and AIR is not used
+BlockBehaviour.isPathfindable	port	crates/horizon-client/src/game/mobs/natural_spawning/level_view.rs::Level::pathfindable_land	gap: minor: only the LAND type; WATER is read as a fluid state in dolphin.rs and AIR is not used
 BlockBehaviour.showAsInteractableInSpectatorMode	port	crates/horizon-client/src/game/items/hand.rs::Game::spectator_crosshair	the block branch lists the menu blocks and portals; a chest with a redstone block on top is not interactable
 BlockBehaviour.canBeReplaced	port	crates/horizon-world/src/level/place.rs::Sim::can_be_replaced	default case: replaceable, and not the same item as the one in hand
-BlockBehaviour.getDrops	port	crates/horizon-items/src/items.rs::Items::block_drops	the block's loot table, rolled with its BlockLootRoll
+BlockBehaviour.getDrops	port	crates/horizon-items/src/items/loot.rs::Items::block_drops	the block's loot table, rolled with its BlockLootRoll
 BlockBehaviour.getLightDampening	skip:data		the dampening value is read from the block data table (level/data.rs)
 BlockBehaviour.propagatesSkylightDown	skip:data		the skylight_down flag is read from the block data table (level/data.rs)
 BlockBehaviour.BlockStateBase.<init>	skip:java		precomputed state cache; Horizon keeps these values in its block tables
@@ -147,5 +147,5 @@ StateHolder.getValue	port	crates/horizon-world/src/worldgen/structure/legacy.rs:
 StateHolder.setValueInternal	port	crates/horizon-world/src/registry.rs::BlockRegistry::resolve	properties set by name are resolved to a state id; a value not allowed fails
 StateHolder.initializeNeighbors	skip:java		neighbour table built once in Java; Horizon resolves states by key (registry.rs state_key)
 StateHolder.getValues	skip:java		stream over the state's property values; Horizon iterates the name-keyed map
-StateHolder.codec	port	crates/horizon-client/src/game/world/persist.rs::Game::state_from_nbt	gap: minor: decodes Name and Properties; the write side is in the NBT writers
+StateHolder.codec	port	crates/horizon-client/src/game/world/persist/vehicles_and_lookup.rs::Game::state_from_nbt	gap: minor: decodes Name and Properties; the write side is in the NBT writers
 TheEndGatewayBlockEntity.portalTick	port	crates/horizon-client/src/game/blocks/block_entity_anims.rs::Game::tick_end_gateway	the server ticker: the age, the cooldown and the 2400-tick block event; a moved age marks the chunk (`setChanged`)

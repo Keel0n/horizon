@@ -2,6 +2,7 @@ horizon-client game::lan_actions::pickups::orb_merge_contract_tests::a_canceled_
 horizon-client game::lan_actions::pickups::orb_merge_contract_tests::a_canceled_spawning_merge_puts_the_destination_back_and_spawns_its_own_orb lib daily resources
 horizon-client game::lan_actions::pickups::orb_merge_contract_tests::a_changed_source_refuses_the_merge_and_puts_the_written_orb_back lib daily resources
 horizon-client game::lan_actions::pickups::orb_merge_contract_tests::a_count_past_what_a_save_holds_refuses_the_merge lib daily resources
+horizon-client game::lan_actions::pickups::orb_merge_contract_tests::a_merge_hook_can_make_a_later_pair_match_in_the_same_scan lib daily resources
 horizon-client game::lan_actions::pickups::orb_merge_contract_tests::a_resident_merge_of_three_times_two_and_five_saves_and_pays_eleven lib daily resources
 horizon-client game::lan_actions::pickups::orb_merge_contract_tests::a_spawning_merge_of_three_times_two_and_five_saves_and_pays_eleven lib daily resources
 horizon-client game::lan_actions::pickups::orb_merge_contract_tests::a_spawning_merge_tells_the_hook_the_signed_destination_value lib daily resources

@@ -6,6 +6,8 @@ string one a proofreader approved. These tests drive it over a tiny repository, 
 """
 import contextlib
 import io
+import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -13,7 +15,12 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from tools import l10n_merge_guard
+# CI's Python has no yaml of its own.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools/ci/vendor/pyyaml-6.0.3.zip"))
+import yaml  # noqa: E402
+
+from tests.environment import workflow_bash  # noqa: E402
+from tools import l10n_merge_guard  # noqa: E402
 
 LANG = "crates/horizon-client/assets/horizon/lang"
 REVIEW = "tools/lang_review/game"
@@ -87,8 +94,57 @@ class GuardTests(unittest.TestCase):
         self.assertIn("b", out)
 
     def test_an_empty_value_is_a_gap_not_a_string(self):
+        self.write(f"{LANG}/xx.json", '{\n  "a": "Manzana",\n  "b": "Platano",\n  "c": ""\n}\n')
+        self.commit("a gap where a translation will go")
+        code, out, _ = self.guard()
+        self.assertEqual(code, 0, out)
+
+    def test_emptying_a_string_holds_the_pull_request(self):
         self.write(f"{LANG}/xx.json", '{\n  "a": "Manzana",\n  "b": ""\n}\n')
-        self.commit("a proofreader emptied it")
+        self.commit("the text is gone, however it is spelled")
+        code, out, _ = self.guard()
+        self.assertEqual(code, 1)
+        self.assertIn("1 string removed, which no approval covers: b", out)
+
+    def test_a_deleted_key_holds_it_even_when_the_record_drops_it_too(self):
+        """An export without the key proves no approval, and a hand-dropped mark proves less."""
+        self.write(f"{LANG}/xx.json", '{\n  "a": "Manzana"\n}\n')
+        self.write(f"{REVIEW}/xx.json", '{\n  "a": "Manzana"\n}\n')
+        self.commit("the string and its mark both vanished")
+        code, out, _ = self.guard("--approved", self.approved('{\n  "a": "Manzana"\n}\n'))
+        self.assertEqual(code, 1)
+        self.assertIn("1 string removed, which no approval covers: b", out)
+
+    def test_an_emptied_catalog_holds_the_pull_request(self):
+        self.write(f"{LANG}/xx.json", "{}\n")
+        self.write(f"{REVIEW}/xx.json", "{}\n")
+        self.commit("every string in the language is gone")
+        code, out, _ = self.guard()
+        self.assertEqual(code, 1)
+        self.assertIn("2 strings removed, which no approval covers: a, b", out)
+
+    def test_a_deleted_catalog_holds_the_pull_request(self):
+        self.git("rm", "-q", f"{LANG}/xx.json")
+        self.commit("the whole language is gone")
+        code, out, _ = self.guard()
+        self.assertEqual(code, 1)
+        self.assertIn(f"{LANG}/xx.json: 2 strings removed", out)
+        # The required check judges paths alone, and this path is a language file's.
+        self.assertEqual(self.guard("--paths-only")[0], 0)
+
+    def test_a_renamed_catalog_holds_the_pull_request(self):
+        self.git("mv", f"{LANG}/xx.json", f"{LANG}/yy.json")
+        self.git("mv", f"{REVIEW}/xx.json", f"{REVIEW}/yy.json")
+        self.commit("the same strings under a new language code")
+        code, out, _ = self.guard()
+        self.assertEqual(code, 1)
+        self.assertIn(f"{LANG}/xx.json: 2 strings removed", out)
+
+    def test_dropping_a_gap_loses_nothing(self):
+        self.write(f"{LANG}/xx.json", '{\n  "a": "Manzana",\n  "b": "Platano",\n  "c": ""\n}\n')
+        self.base = self.commit("a catalog with a gap in it")
+        self.write(f"{LANG}/xx.json", '{\n  "a": "Manzana",\n  "b": "Platano"\n}\n')
+        self.commit("the gap is gone, no text with it")
         code, out, _ = self.guard()
         self.assertEqual(code, 0, out)
 
@@ -115,6 +171,12 @@ class GuardTests(unittest.TestCase):
     def test_a_record_on_its_own_is_allowed(self):
         self.write(f"{REVIEW}/xx.json", '{\n  "a": "Manzana"\n}\n')
         self.commit("a withdrawn approval drops a mark")
+        code, out, _ = self.guard()
+        self.assertEqual(code, 0, out)
+
+    def test_a_deleted_record_is_a_withdrawn_approval(self):
+        self.git("rm", "-q", f"{REVIEW}/xx.json")
+        self.commit("every approval withdrawn, the text untouched")
         code, out, _ = self.guard()
         self.assertEqual(code, 0, out)
 
@@ -146,11 +208,43 @@ class GuardTests(unittest.TestCase):
     def patch(self, path: str, deleted: bool = False) -> str:
         """A patch of one path, as `git -c core.quotePath=false diff --binary --no-renames` writes it."""
         body = f"diff --git a/{path} b/{path}\n"
-        body += "deleted file mode 100644\n" if deleted else "new file mode 100644\n"
-        body += f"--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-{{}}\n+{{\"a\": \"x\"}}\n"
+        if deleted:
+            body += f"deleted file mode 100644\n--- a/{path}\n+++ /dev/null\n@@ -1 +0,0 @@\n-{{}}\n"
+        else:
+            body += f"new file mode 100644\n--- /dev/null\n+++ b/{path}\n@@ -0,0 +1 @@\n+{{\"a\": \"x\"}}\n"
         file = self.root / "l10n.patch"
         file.write_text(body, encoding="utf-8")
         return str(file)
+
+    @unittest.skipUnless(workflow_bash(), "needs bash")
+    def test_the_required_check_runs_the_guard_main_has_now(self):
+        """The workflow's own step: neither the branch's guard nor the one main had when the branch began."""
+        guard = "tools/l10n_merge_guard.py"
+        self.write(guard, "print('old')\n")
+        self.commit("the guard of old")
+        self.git("switch", "-q", "-c", "l10n/crowdin")
+        self.write(guard, "print('branch')\n")
+        head = self.commit("the branch's own guard")
+        self.git("switch", "-q", "main")
+        self.write(guard, "import sys\nsys.exit('main: ' + ' '.join(sys.argv[1:]))\n")
+        base = self.commit("a stricter guard")
+        workflow = Path(__file__).resolve().parents[1] / ".github/workflows/l10n-paths.yml"
+        steps = yaml.safe_load(workflow.read_text(encoding="utf-8"))["jobs"]["paths"]["steps"]
+        step, = (step["run"] for step in steps if step.get("id") == "judge")
+        with tempfile.TemporaryDirectory() as checkout, tempfile.TemporaryDirectory() as programs:
+            self.git("clone", "-q", "--branch", "main", str(self.root), checkout)
+            # Windows has a python.exe, but often no python3.
+            python = Path(programs) / "python3"
+            with open(python, "w", newline="\n", encoding="utf-8") as shim:
+                shim.write(f'#!/bin/sh\nexec {shlex.quote(Path(sys.executable).as_posix())} "$@"\n')
+            python.chmod(0o755)
+            env = {**os.environ, "BASE": base, "HEAD": head, "TOKEN": "none", "GITHUB_WORKSPACE": checkout,
+                   "RUNNER_TEMP": checkout, "PATH": programs + os.pathsep + os.environ["PATH"]}
+            result = subprocess.run([workflow_bash(), "-e", "-c", step], cwd=checkout, env=env,
+                                    capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("main: ", result.stderr)
+        self.assertIn(self.git("merge-base", base, head).strip(), result.stderr)
 
     def test_the_approved_export_has_to_carry_the_string_too(self):
         """A mark in the record a person wrote by hand is not a proofreader's approval."""
@@ -204,6 +298,43 @@ class GuardTests(unittest.TestCase):
         code, out, _ = run("--patch", self.patch(".github/workflows/l10n-paths.yml"), "--paths-only")
         self.assertEqual(code, 1)
         self.assertIn("not a language file or a review record", out)
+
+    def test_every_path_git_apply_would_touch_is_judged(self):
+        """The guard names the paths git would write or remove, however the patch spells them."""
+        language, workflow = f"{LANG}/xx.json", ".github/workflows/evil.yml"
+        added = "@@ -0,0 +1 @@\n+on: push\n"
+        sections = {
+            "plain diff": f"--- /dev/null\n+++ b/{workflow}\n{added}",
+            "quoted path": f'diff --git "a/{workflow}" "b/{workflow}"\nnew file mode 100644\n'
+                           f'--- /dev/null\n+++ "b/{workflow}"\n{added}',
+            "renamed away": f"diff --git a/{workflow} b/{LANG}/yy.json\nsimilarity index 100%\n"
+                            f"rename from {workflow}\nrename to {LANG}/yy.json\n",
+            "renamed under one name": f"diff --git a/{LANG}/yy.json b/{LANG}/yy.json\nsimilarity index 100%\n"
+                                      f"rename from {workflow}\nrename to {LANG}/yy.json\n",
+        }
+        for spelling, section in sections.items():
+            with self.subTest(spelling=spelling):
+                patch = Path(self.patch(language))
+                patch.write_text(patch.read_text(encoding="utf-8") + section, encoding="utf-8")
+                code, out, err = run("--patch", str(patch), "--paths-only")
+                self.assertEqual(code, 1, out + err)
+                self.assertIn(f"{workflow}: not a language file or a review record", out)
+
+    def test_a_patch_git_writes_for_languages_passes(self):
+        self.write(f"{LANG}/xx.json", '{"a": "Ban\u0101ns"}\n')
+        self.write(f"{LANG}/\u0101\u010d.json", "{}\n")
+        self.git("rm", "-q", f"{REVIEW}/xx.json")
+        self.git("add", "-A")
+        patch = self.root / "l10n.patch"
+        patch.write_text(self.git("diff", "--cached", "--binary", "--no-renames"), encoding="utf-8")
+        code, out, err = run("--patch", str(patch), "--paths-only")
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("3 changed file(s)", out)
+
+    def test_a_patch_git_cannot_read_is_no_verdict(self):
+        patch = Path(self.patch(f"{LANG}/xx.json"))
+        patch.write_text(patch.read_text(encoding="utf-8").replace("@@ -0,0 +1 @@", "@@ -0,0 +1,3 @@"), encoding="utf-8")
+        self.assertEqual(run("--patch", str(patch), "--paths-only")[0], 2)
 
     def test_a_patch_may_delete_a_record(self):
         self.assertEqual(run("--patch", self.patch(f"{REVIEW}/xx.json", deleted=True), "--paths-only")[0], 0)

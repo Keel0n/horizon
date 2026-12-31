@@ -100,6 +100,7 @@ fn main() {
             return;
         }
         Ok("late") => std::thread::sleep(Duration::from_secs(4)),
+        Ok("ends") => std::process::exit(3),
         Ok("wrong-ack" | "stale-ack") => {
             use horizon_mod_package::local_control::{Channel, Marker, connect};
             let marker: Marker =

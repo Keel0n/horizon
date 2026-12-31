@@ -281,20 +281,10 @@ fn client_login_tracking_and_retracking_initialize_the_client_store_once() {
         with_client_game(|game| {
             let (pipe, _server) = horizon_protocol::connection::Pipe::pair();
             game.connect_local(pipe, "Steve").unwrap();
-            game.handle_packet(C::Login(play::Login {
-                player_id: 7,
-                hardcore: false,
-                levels: vec!["minecraft:overworld".into()],
-                max_players: 20,
-                chunk_radius: 8,
-                simulation_distance: 8,
-                reduced_debug_info: false,
-                show_death_screen: true,
-                limited_crafting: false,
-                spawn: spawn_info(),
-                online_mode: false,
-                enforces_secure_chat: false,
-            }))
+            game.handle_packet(C::Login(crate::game::login_fixture::with_spawn(
+                7,
+                spawn_info(),
+            )))
             .unwrap();
             let profile = game.remote.as_ref().unwrap().profile;
             assert_eq!(VALUE.get(game, Holder::Player(profile)), Ok(41));
@@ -427,20 +417,10 @@ fn client_construction_callbacks_resolve_the_packet_kind() {
         with_client_game(|game| {
             let (pipe, _server) = horizon_protocol::connection::Pipe::pair();
             game.connect_local(pipe, "Steve").unwrap();
-            game.handle_packet(C::Login(play::Login {
-                player_id: 7,
-                hardcore: false,
-                levels: vec!["minecraft:overworld".into()],
-                max_players: 20,
-                chunk_radius: 8,
-                simulation_distance: 8,
-                reduced_debug_info: false,
-                show_death_screen: true,
-                limited_crafting: false,
-                spawn: spawn_info(),
-                online_mode: false,
-                enforces_secure_chat: false,
-            }))
+            game.handle_packet(C::Login(crate::game::login_fixture::with_spawn(
+                7,
+                spawn_info(),
+            )))
             .unwrap();
             let registry = game
                 .remote
@@ -467,11 +447,22 @@ fn client_construction_callbacks_resolve_the_packet_kind() {
             game.handle_packet(C::RemoveEntities(play::RemoveEntities { ids: vec![20] }))
                 .unwrap();
             game.handle_packet(add(20, 21, "minecraft:cow")).unwrap();
+            // An accepted replacement can arrive without RemoveEntities. Changing
+            // either the UUID or the type constructs a new copy, a repeat does not.
+            game.handle_packet(add(20, 22, "minecraft:cow")).unwrap();
+            game.handle_packet(add(20, 22, "minecraft:sheep")).unwrap();
+            game.handle_packet(add(20, 22, "minecraft:sheep")).unwrap();
             assert_eq!(
                 seen.lock().unwrap().as_slice(),
                 &[
                     (Holder::Entity(20), true, Some("minecraft:pig".to_string()),),
                     (Holder::Entity(20), true, Some("minecraft:cow".to_string()),),
+                    (Holder::Entity(20), true, Some("minecraft:cow".to_string()),),
+                    (
+                        Holder::Entity(20),
+                        true,
+                        Some("minecraft:sheep".to_string()),
+                    ),
                 ]
             );
             // The pending type is not retained after dispatch/removal.

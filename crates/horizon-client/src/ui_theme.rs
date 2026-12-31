@@ -25,7 +25,12 @@ pub fn preference(dir: &Path, key: &str) -> Option<String> {
 }
 /// Set (or with None remove) one preference, keeping the others.
 pub(crate) fn set_preference(dir: &Path, key: &str, value: Option<&str>) {
-    let text = std::fs::read_to_string(dir.join("horizon.txt")).unwrap_or_default();
+    let path = dir.join("horizon.txt");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(_) => return,
+    };
     let mut lines: Vec<String> = text
         .lines()
         .filter(|l| l.split_once(':').is_none_or(|(k, _)| k.trim() != key))
@@ -36,7 +41,7 @@ pub(crate) fn set_preference(dir: &Path, key: &str, value: Option<&str>) {
     }
     let mut out = lines.join("\n");
     out.push('\n');
-    let _ = std::fs::write(dir.join("horizon.txt"), out);
+    let _ = horizon_core::settings_file::write(&path, &out);
 }
 
 /// The overlays' palette (`menu_style`) in the HUD's colour encoding, plus the
@@ -752,7 +757,7 @@ static BOOT_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock
 
 /// The boot screen while the menu is not ready yet: on pure black, the
 /// wordmark decodes from glowing blocks into its letters, left to right, then
-/// cools to white with its tagline (about two seconds, then it holds).
+/// cools to white with its tagline (1.5 seconds, then it holds).
 /// Its sound, the player's own Minecraft beacon activation from the prepared resources at
 /// `root`, starts with the first frame at `volume` (the master volume, 0..1) on the output
 /// named `device` (the player's pick; empty for the system default).
@@ -795,8 +800,21 @@ impl BootPainter {
     /// The current frame at `size` physical pixels: `0x00RRGGBB`, top row first.
     /// The rest is as [`draw_boot`].
     pub fn frame(&mut self, size: [u32; 2], volume: f32, root: &Path, device: &str) -> &[u32] {
+        self.frame_with_logs(size, volume, root, device, &[])
+    }
+
+    /// The same animation with the latest console lines layered below the wordmark.
+    pub fn frame_with_logs(
+        &mut self,
+        size: [u32; 2],
+        volume: f32,
+        root: &Path,
+        device: &str,
+        logs: &[String],
+    ) -> &[u32] {
         let mut batch = HudBatch::scratch(size);
         draw_boot(&self.atlas, &mut batch, volume, root, device);
+        draw_boot_log(&self.atlas, &mut batch, logs);
         self.rasterize(size, &batch)
     }
 
@@ -854,8 +872,22 @@ impl BootPainter {
     }
 }
 
+/// How much faster than written below the boot animation plays: its last sparks fade at 2 s
+/// there, so everything has settled within 1.5 s and a fast start cuts less of it off.
+const BOOT_SPEED: f32 = 1.35;
+
+/// The wordmark's letter size, tagline size and total height, shared by its animation
+/// and the console layout so the log never covers it.
+fn boot_wordmark_sizes(ui: &Ui<'_>) -> (f32, f32, f32) {
+    let size = (ui.w / 16.0).clamp(display(), 96.0);
+    let small = (size * 0.25).clamp(micro(), 18.0);
+    let block = size * 1.45 + small * 0.6 + small * 1.5;
+    (size, small, block)
+}
+
 /// The boot screen `t` seconds into its animation.
 fn draw_boot_at(atlas: &HudAtlas, batch: &mut HudBatch, t: f32) {
+    let t = t * BOOT_SPEED;
     // Pure black under everything: the frame's panorama (the title artwork
     // once the bundle is in) must not leak through.
     batch.fill(
@@ -867,9 +899,7 @@ fn draw_boot_at(atlas: &HudAtlas, batch: &mut HudBatch, t: f32) {
         color::hex(0x000000, 255),
     );
     let mut ui = Ui::new(atlas, batch, (0.0, 0.0));
-    let size = (ui.w / 16.0).clamp(display(), 96.0);
-    let small = (size * 0.25).clamp(micro(), 18.0);
-    let block = size * 1.45 + small * 0.6 + small * 1.5;
+    let (size, small, block) = boot_wordmark_sizes(&ui);
     let top = (ui.h - block) / 2.0;
     let word = "Horizon";
     let left = (ui.w - ui.measure(Face::SemiBold, size, word)) / 2.0;
@@ -961,6 +991,117 @@ fn draw_boot_at(atlas: &HudAtlas, batch: &mut HudBatch, t: f32) {
     ui.finish();
 }
 
+/// The console's newest lines at the bottom left, wrapping within half the screen.
+/// Grow upwards only into the space below the animation, not over its letters or tagline.
+pub fn draw_boot_log(atlas: &HudAtlas, batch: &mut HudBatch, logs: &[String]) {
+    if logs.is_empty() {
+        return;
+    }
+    let mut ui = Ui::new(atlas, batch, (0.0, 0.0));
+    let (size, line, pad) = (micro(), micro() * 1.5, 16.0);
+    let (_, _, block) = boot_wordmark_sizes(&ui);
+    let top = (ui.h + block) / 2.0 + pad;
+    let max_w = ui.w / 2.0 - pad * 2.0;
+    let max_rows = (((ui.h - pad - top) / line) as usize).min(24);
+    if max_rows == 0 || max_w < size * 2.0 {
+        return;
+    }
+    let mut y = ui.h - pad - line;
+    let mut drawn = 0;
+    'lines: for text in logs.iter().rev() {
+        // The logger already keeps a bounded recent tail. A single unusual message shouldn't
+        // make each boot frame lay out unlimited text; keep a UTF-8 prefix and mark the cut.
+        let end = text.floor_char_boundary(1024);
+        let text = if end < text.len() {
+            std::borrow::Cow::Owned(format!("{}…", &text[..end]))
+        } else {
+            std::borrow::Cow::Borrowed(text.as_str())
+        };
+        let chunks = wrapping_lines(&ui, Face::Mono, size, &text, max_w);
+        for chunk in chunks.iter().rev() {
+            if drawn == max_rows {
+                break 'lines;
+            }
+            ui.text(Face::Mono, size, pad, y, color::hex(0x9BA1A6, 255), chunk);
+            y -= line;
+            drawn += 1;
+        }
+    }
+    ui.finish();
+}
+
+/// Wrap at words or, for a long token such as a file path, at character boundaries.
+fn wrapping_lines(ui: &Ui, face: Face, size: f32, text: &str, max_w: f32) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for word in text.split(' ') {
+        let candidate = if line.is_empty() {
+            word.to_owned()
+        } else {
+            format!("{line} {word}")
+        };
+        if ui.measure(face, size, &candidate) <= max_w {
+            line = candidate;
+            continue;
+        }
+        if !line.is_empty() {
+            lines.push(std::mem::take(&mut line));
+            if ui.measure(face, size, word) <= max_w {
+                line = word.to_owned();
+                continue;
+            }
+        }
+        // For a token whose width grows monotonically, stop measuring at each next row boundary
+        // rather than laying out its entire remaining suffix again. Pack fallback can change scale
+        // with the surrounding text, so preserve the full-width check for it and formatted text.
+        let bounded_prefixes = with_cache(ui.atlas, |cache| {
+            let Some(fonts) = &cache.fonts else {
+                return false;
+            };
+            let px = (size * ui.density * 4.0).round() / 4.0;
+            let font = fonts.face(face);
+            let scaled = font.as_scaled(fonts.scale(face, px));
+            let mut prev = None;
+            word.chars().all(|ch| {
+                let id = font.glyph_id(ch);
+                if ch == '§' || id.0 == 0 {
+                    return false;
+                }
+                let advance = scaled.h_advance(id);
+                let step = advance + prev.map_or(0.0, |p| scaled.kern(p, id));
+                prev = Some(id);
+                advance >= 0.0 && step >= 0.0
+            })
+        });
+        let mut word = word;
+        loop {
+            if !bounded_prefixes && ui.measure(face, size, word) <= max_w {
+                line = word.to_owned();
+                break;
+            }
+            let mut end = 0;
+            for (i, ch) in word.char_indices() {
+                let next = i + ch.len_utf8();
+                if i > 0 && ui.measure(face, size, &word[..next]) > max_w {
+                    break;
+                }
+                end = next;
+            }
+            if end == word.len() && ui.measure(face, size, word) <= max_w {
+                // The final partial row can still take the next word.
+                line = word.to_owned();
+                break;
+            }
+            lines.push(word[..end].to_owned());
+            word = &word[end..];
+        }
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+
 /// The vanilla sound under the boot animation: the beacon powering up.
 const BOOT_SOUND: &str = "assets/minecraft/sounds/block/beacon/activate.ogg";
 
@@ -996,6 +1137,29 @@ fn alpha(rgb: u32, a: f32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn setting_a_preference_keeps_the_previous_file_readable() {
+        let dir = std::env::temp_dir().join(format!("horizon-ui-pref-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("horizon.txt");
+        std::fs::write(&path, "other:true\nchoice:old\n").unwrap();
+        let mut open = std::fs::File::open(&path).unwrap();
+        set_preference(&dir, "choice", Some("new"));
+        let mut old = String::new();
+        std::io::Read::read_to_string(&mut open, &mut old).unwrap();
+        assert_eq!(old, "other:true\nchoice:old\n");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "other:true\nchoice:new\n"
+        );
+        std::fs::write(&path, b"other:\xff").unwrap();
+        set_preference(&dir, "choice", Some("next"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"other:\xff");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn atlas_reload_regenerates_text_and_corners_at_the_same_address() {
@@ -1069,8 +1233,8 @@ mod tests {
         assert!(blue(&batch), "mid-decode, the letters glow blue");
 
         let mut batch = HudBatch::scratch([1280, 720]);
-        // Every letter, the glow and the tagline have settled by 2.2 s.
-        draw_boot_at(&atlas, &mut batch, 2.7);
+        // Every letter, the glow and the tagline have settled by 1.5 s.
+        draw_boot_at(&atlas, &mut batch, 1.5);
         assert!(!blue(&batch), "once settled, only white and grey are left");
         assert!(
             !batch.patches.is_empty(),
@@ -1106,7 +1270,7 @@ mod tests {
                 .any(|[r, _, b]| b > r + 0x40),
             "the letters decode in blue"
         );
-        let settled = frame(2.7);
+        let settled = frame(1.5);
         assert_eq!(settled[0], 0, "on pure black");
         // The wordmark is centred above the middle row's neighbourhood, in full white.
         let lit: Vec<usize> = (0..settled.len())
@@ -1124,6 +1288,81 @@ mod tests {
                 .iter()
                 .map(|&p| rgb(p))
                 .all(|[r, _, b]| b <= r + 0x20)
+        );
+        reset_atlas();
+    }
+
+    #[test]
+    fn boot_console_shows_newest_lines_without_covering_the_animation() {
+        reset_atlas();
+        let mut painter = BootPainter::default();
+        let size = [1280, 720];
+        let mut frame = |logs: &[String]| {
+            let mut batch = HudBatch::scratch(size);
+            draw_boot_at(&painter.atlas, &mut batch, 1.5);
+            draw_boot_log(&painter.atlas, &mut batch, logs);
+            painter.rasterize(size, &batch).to_vec()
+        };
+        let blank = frame(&[]);
+        let width = size[0] as usize;
+        let bottom = blank.iter().rposition(|&pixel| pixel != 0).unwrap() / width;
+        let newest = "ready: resources loaded".to_owned();
+        let one = frame(std::slice::from_ref(&newest));
+        assert_ne!(blank, one, "the latest line is visible");
+        let long = format!("earlier: {}", "long-unbroken-path/".repeat(20));
+        let mut logs = vec![long; 50];
+        logs.push(newest);
+        let many = frame(&logs);
+        let changed: Vec<_> = blank
+            .iter()
+            .zip(&many)
+            .enumerate()
+            .filter_map(|(i, (a, b))| (a != b).then_some(i))
+            .collect();
+        assert!(!changed.is_empty(), "the log adds visible pixels");
+        assert!(
+            changed
+                .iter()
+                .all(|&i| i / width > bottom && i % width < width / 2),
+            "the log stays below the wordmark and in the left half"
+        );
+        assert!(
+            blank
+                .iter()
+                .zip(&one)
+                .zip(&many)
+                .all(|((old, new), all)| old == new || new == all),
+            "the newest line remains at the bottom even after a full console tail"
+        );
+        assert_ne!(
+            one,
+            frame(&["ready: device created".to_owned()]),
+            "the rendered console changes with the live line"
+        );
+        reset_atlas();
+    }
+
+    #[test]
+    fn boot_console_wraps_long_utf8_tokens_and_keeps_the_final_partial_row() {
+        reset_atlas();
+        let atlas = HudAtlas::boot();
+        let mut batch = HudBatch::scratch([1280, 720]);
+        let ui = Ui::new(&atlas, &mut batch, (0.0, 0.0));
+        let size = micro();
+        let room = ui.measure(Face::Mono, size, "abcd") + 0.25;
+        assert_eq!(
+            wrapping_lines(&ui, Face::Mono, size, "abcdefghij z", room),
+            ["abcd", "efgh", "ij z"]
+        );
+        let room = ui.measure(Face::Mono, size, "éééé") + 0.25;
+        assert_eq!(
+            wrapping_lines(&ui, Face::Mono, size, "éééééééééé z", room),
+            ["éééé", "éééé", "éé z"]
+        );
+        assert_eq!(
+            wrapping_lines(&ui, Face::Mono, size, "éé z", 0.1),
+            ["é", "é", "z"],
+            "even a glyph wider than the row is emitted and makes progress"
         );
         reset_atlas();
     }

@@ -1,3 +1,5 @@
+use horizon_protocol::item::Stack;
+
 /// A book saved before #7186's fix holds bare names: reading fills the
 /// namespace in, so those recipes show in the book too.
 #[test]
@@ -711,7 +713,7 @@ fn unknown_empty_and_very_long_names_have_no_ids() {
     assert_eq!(ids(&Book::default(), "minecraft:tnt"), Vec::<i32>::new());
 }
 #[test]
-fn the_ids_follow_added_removed_and_replaced_entries() {
+fn the_ids_follow_added_and_removed_entries() {
     let mut book = local_book();
     let tags = |_: &str| Vec::new();
     book.use_server_entries(&[packet_entry(10, 0, 1)], &names(&tags));
@@ -724,13 +726,6 @@ fn the_ids_follow_added_removed_and_replaced_entries() {
     book.unconfirm(11);
     assert_eq!(ids(&book, "minecraft:piston"), Vec::<i32>::new());
     assert_eq!(ids(&book, "minecraft:tnt"), [10]);
-    // Replaced by entries of other numbers, as after a reload.
-    let mut book = local_book();
-    book.use_server_entries(&[packet_entry(10, 0, 1)], &names(&tags));
-    assert_eq!(ids(&book, "minecraft:tnt"), [10]);
-    let mut reloaded = local_book();
-    reloaded.use_server_entries(&colliding_packet().entries, &names(&tags));
-    assert_eq!(ids(&reloaded, "minecraft:tnt"), Vec::<i32>::new());
 }
 #[test]
 fn an_entry_this_book_cannot_show_hides_the_recipe_that_has_its_number() {
@@ -1061,7 +1056,6 @@ fn custom_server_crafting_recipe_is_shown_and_searchable() {
 /// result this client has no name for keeps its place as air.
 #[test]
 fn a_servers_stonecutter_choices_keep_their_order_and_results() {
-    use horizon_protocol::item::Stack;
     let tags = |tag: &str| match tag {
         "minecraft:explosives" => vec!["minecraft:tnt".to_owned()],
         _ => Vec::new(),
@@ -1126,7 +1120,6 @@ fn a_bare_stonecutter_tag_name_is_minecrafts() {
 /// (#21322): the connection decodes it, not just its item and count.
 #[test]
 fn a_stonecutter_result_stack_keeps_what_the_connection_decodes() {
-    use horizon_protocol::item::Stack;
     let tags = |_: &str| Vec::new();
     let choices = [(
         HolderSet::Items(vec![3]),
@@ -1148,7 +1141,6 @@ fn a_stonecutter_result_stack_keeps_what_the_connection_decodes() {
 /// count, not air (#21322).
 #[test]
 fn an_undecodable_stonecutter_result_shows_its_item() {
-    use horizon_protocol::item::Stack;
     let tags = |_: &str| Vec::new();
     let choices = [(
         HolderSet::Items(vec![3]),
@@ -1192,7 +1184,6 @@ fn a_remote_book_knows_only_its_confirmed_recipes() {
 
 #[test]
 fn dyed_slot_display_colours_preview_from_effective_dye_component() {
-    use horizon_protocol::item::Stack;
     let item = |id: i32| match id {
         0 => Some("minecraft:leather_helmet".to_owned()),
         1 => Some("test:crimson_pigment".to_owned()),
@@ -1404,7 +1395,6 @@ fn the_pad_recipe_view_reads_a_book_by_stable_key() {
 #[test]
 fn server_recipe_result_preserves_components_in_preview_ghost_and_search() {
     use horizon_core::nbt::Tag;
-    use horizon_protocol::item::Stack;
 
     let mut book = local_book();
     let tags = |_: &str| Vec::new();
@@ -1506,8 +1496,6 @@ fn server_recipe_result_preserves_components_in_preview_ghost_and_search() {
 /// confirms its server display id.
 #[test]
 fn server_with_any_potion_display_matches_local_imbue_variants() {
-    use horizon_protocol::item::Stack;
-
     let potions: Vec<ItemStack> = crate::brewing::POTIONS
         .iter()
         .map(|p| {

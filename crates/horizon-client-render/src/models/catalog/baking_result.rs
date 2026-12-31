@@ -164,7 +164,7 @@ impl BakedModelsAccess for Candidate<'_> {
             if quad.positions != positions {
                 quad.positions = positions;
                 quad.facing = facing;
-                face.shape = QuadShape::new(&positions, facing);
+                face.shape = QuadShape::new(&positions, facing).into();
             }
             if quad.uv != uvs {
                 quad.uv = uvs;
@@ -174,7 +174,6 @@ impl BakedModelsAccess for Candidate<'_> {
             quad.cull = cull;
             true
         });
-        model.cube = crate::models::cube::cube_styles(&model.faces);
         self.catalog.bounds.take();
         Ok(())
     }

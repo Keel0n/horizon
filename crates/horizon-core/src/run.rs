@@ -74,6 +74,13 @@ impl<T> Run<T> {
         self.0.shrink_to(len + len / 2);
         self.settle();
     }
+    /// Gives back room far above what the elements here call for ([`crate::room`]).
+    pub fn trim(&mut self) {
+        if crate::room::spare(self.0.capacity(), self.0.len(), size_of::<T>()) {
+            self.0.shrink_to(self.0.len() * 2);
+            self.settle();
+        }
+    }
     pub fn retain_mut(&mut self, keep: impl FnMut(&mut T) -> bool) {
         self.0.retain_mut(keep);
         self.settle();
@@ -201,6 +208,17 @@ mod tests {
     /// Every method leaves what the `Vec` method of its name leaves, through a long random run of them, and the
     /// list is one slice after each: pushes and removals at the front (the storage wraps round), inserts, drains,
     /// retains, extractions read to the end and dropped half way.
+    #[test]
+    fn a_crowds_room_goes_and_the_rest_keep_their_order() {
+        let mut run: Run<[u64; 8]> = (0..50_000).map(|n| [n; 8]).collect();
+        run.drain(..10);
+        run.truncate(5);
+        run.trim();
+        assert!(run.0.capacity() < 100, "{}", run.0.capacity());
+        let kept: Vec<u64> = run.iter().map(|row| row[0]).collect();
+        assert_eq!(kept, [10, 11, 12, 13, 14]);
+    }
+
     #[test]
     fn every_step_leaves_what_a_vec_leaves() {
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;

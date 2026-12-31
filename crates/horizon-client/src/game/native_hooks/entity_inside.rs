@@ -798,32 +798,135 @@ mod sweep_tests {
         });
     }
 
+    /// An item loaded with `Health` 0 is alive, so a part's pushes reach it too.
+    #[test]
+    #[ignore = "daily"]
+    fn a_part_pushes_an_item_saved_without_health() {
+        let part = InsidePart::default();
+        let mods = install_inside_mod("inside-item-no-health", &part);
+        mod_platform::testing::with_mods(mods, || {
+            crate::game::native_entity_refs::tests::with_game(|game| {
+                let _ = horizon_client::block_contact::HOOKS.set(super::BLOCK_CONTACT_HOOKS);
+                let mut item = item_at_blocks(game);
+                item.health = 0;
+                let before = item.velocity.x;
+                horizon_client::block_contact::in_level(Some("minecraft:overworld"), || {
+                    game.sweep_item_inside(&mut item);
+                });
+                assert!((item.velocity.x - before - 1.0).abs() < 1e-9);
+            });
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn item_contacts_draw_from_the_level_and_defer_both_block_writes() {
+        use horizon_core::random::RandomSource;
+        let part = InsidePart {
+            stuck: true,
+            ..Default::default()
+        };
+        let mods = install_inside_mod("inside-item-writes", &part);
+        mod_platform::testing::with_mods(mods, || {
+            crate::game::native_entity_refs::tests::with_game(|game| {
+                let _ = horizon_client::block_contact::HOOKS.set(super::BLOCK_CONTACT_HOOKS);
+                let mut item = item_at_blocks(game);
+                let stone = game.world.block(1, 100, 0);
+                let air = game
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:air")
+                    .unwrap();
+                let mut expected = game.world.random.clone();
+                expected.next_long();
+                expected.next_long();
+
+                horizon_client::block_contact::in_level(Some("minecraft:overworld"), || {
+                    game.sweep_item_inside(&mut item);
+                });
+
+                assert_eq!(game.world.random.state(), expected.state());
+                for x in [1, 2] {
+                    assert_eq!(game.world.block(x, 100, 0), stone);
+                }
+                game.drain_entity_inside();
+                for x in [1, 2] {
+                    assert_eq!(game.world.block(x, 100, 0), air);
+                }
+            });
+        });
+    }
+
     /// A killing write stops the item's flush: the walk still reaches both blocks,
     /// the writes after the destruction never apply.
     #[test]
     #[ignore = "daily"]
     fn a_killing_write_stops_the_items_flush() {
-        let part = InsidePart {
-            kill_after: Some(0),
-            ..InsidePart::default()
-        };
-        let mods = install_inside_mod("inside-item-kill", &part);
-        mod_platform::testing::with_mods(mods, || {
-            crate::game::native_entity_refs::tests::with_game(|game| {
-                let _ = horizon_client::block_contact::HOOKS.set(super::BLOCK_CONTACT_HOOKS);
-                let mut item = item_at_blocks(game);
-                let before = item.velocity.x;
-                horizon_client::block_contact::in_level(Some("minecraft:overworld"), || {
-                    game.sweep_item_inside(&mut item);
+        // An item loaded with `Health` 0 takes the effects up to its first hit too.
+        for health in [5, 0] {
+            let part = InsidePart {
+                kill_after: Some(1),
+                ..InsidePart::default()
+            };
+            let mods = install_inside_mod("inside-item-kill", &part);
+            mod_platform::testing::with_mods(mods, || {
+                crate::game::native_entity_refs::tests::with_game(|game| {
+                    let _ = horizon_client::block_contact::HOOKS.set(super::BLOCK_CONTACT_HOOKS);
+                    let mut item = item_at_blocks(game);
+                    item.health = health;
+                    let before = item.velocity.x;
+                    horizon_client::block_contact::in_level(Some("minecraft:overworld"), || {
+                        game.sweep_item_inside(&mut item);
+                    });
+                    assert_eq!(part.contacts.lock().unwrap().len(), 2);
+                    assert!(item.destroyed, "the killing write applied");
+                    assert!(
+                        (item.velocity.x - before - 0.5).abs() < 1e-9,
+                        "only the push before the destruction applies"
+                    );
                 });
-                assert_eq!(part.contacts.lock().unwrap().len(), 2);
-                assert!(item.health <= 0, "the killing write applied");
-                assert!(
-                    (item.velocity.x - before).abs() < 1e-9,
-                    "the writes after the destruction never apply"
-                );
             });
-        });
+        }
+    }
+
+    /// `ItemStack.onDestroyed`: a bundle a part's write destroys spills what it held, once.
+    #[test]
+    #[ignore = "daily"]
+    fn a_killing_write_spills_a_bundle_once() {
+        for health in [5, 0] {
+            let part = InsidePart {
+                kill_after: Some(0),
+                ..InsidePart::default()
+            };
+            let mods = install_inside_mod("inside-item-spill", &part);
+            mod_platform::testing::with_mods(mods, || {
+                crate::game::native_entity_refs::tests::with_game(|game| {
+                    let _ = horizon_client::block_contact::HOOKS.set(super::BLOCK_CONTACT_HOOKS);
+                    game.world = horizon_client::world::World::new(game.res.facts().air, 1);
+                    let mut item = item_at_blocks(game);
+                    item.health = health;
+                    item.stack = horizon_client::item_data::parse_stack(
+                        r#"{id:"minecraft:bundle",count:1,components:{"minecraft:bundle_contents":[
+                            {id:"minecraft:stone",count:3},{id:"minecraft:diamond",count:1}]}}"#,
+                    )
+                    .unwrap()
+                    .unwrap();
+                    game.dropped.clear();
+                    game.dropped.push(item);
+                    game.ticked_entities_through = game.next_entity.max(7);
+                    horizon_client::block_contact::in_level(Some("minecraft:overworld"), || {
+                        game.tick_items();
+                    });
+                    let mut left: Vec<_> = (game.dropped.iter())
+                        .map(|item| (item.stack.item.to_string(), item.stack.count))
+                        .collect();
+                    left.sort();
+                    let held = [("minecraft:diamond", 1), ("minecraft:stone", 3)];
+                    assert_eq!(left, held.map(|(id, count)| (id.to_string(), count)));
+                });
+            });
+        }
     }
 
     /// A panicking part inside the item batch: the staged fire contains it, the

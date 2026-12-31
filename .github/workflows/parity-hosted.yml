@@ -499,7 +499,8 @@ jobs:
       # commit: a key is never overwritten and the runners' cache has no delete a workflow can reach without a new
       # secret, so main's first full run of a week saves the build (about 15 GB) and each shard's oracle entry, and
       # later runs that week restore them and save nothing (an exact key's hit). A week's entries go unused the next
-      # week and are evicted 7 days after their last use.
+      # week and are evicted 7 days after their last use. An oracle entry's key says how many shards there are too:
+      # another split deals the harnesses differently, and an exact hit on the old split's entry would save nothing.
       - name: Keys of the sealed entries
         id: entries
         if: needs.plan.outputs.sealed == 'true' && steps.fetch.outputs.digest != ''
@@ -509,14 +510,16 @@ jobs:
           ORACLE: ${{ steps.keys.outputs.oracle }}
           PREPARE: ${{ steps.keys.outputs.prepare }}
           SHARD: ${{ matrix.shard }}
+          OF: ${{ matrix.of }}
         run: |
           set -euo pipefail
-          [[ "$DIGEST" =~ ^[0-9a-f]{16}$ && "$SHARD" =~ ^[0-9]+$ ]] || { echo "::error::bad digest or shard"; exit 1; }
+          [[ "$DIGEST" =~ ^[0-9a-f]{16}$ && "$SHARD" =~ ^[0-9]+$ && "$OF" =~ ^[0-9]+$ ]] ||
+            { echo "::error::bad digest or shard"; exit 1; }
           week=$(date -u +%G-w%V)
           {
             echo "prepared=parity-prepared-v2-$PREPARE-$DIGEST"
             echo "oracle_prefix=parity-oracle-v3-$DIGEST-$ORACLE"
-            echo "oracle=parity-oracle-v3-$DIGEST-$ORACLE$week-$SHARD"
+            echo "oracle=parity-oracle-v3-$DIGEST-$ORACLE$week-${SHARD}of$OF"
             echo "build_prefix=$BUILD"
             echo "build=$BUILD$week"
           } >> "$GITHUB_OUTPUT"
@@ -730,6 +733,7 @@ jobs:
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
           CARGO_PROFILE_RELEASE_INCREMENTAL: "true"
           CARGO_PROFILE_DEV_OPT_LEVEL: "3"
+          CARGO_PROFILE_DEV_DEBUG: "0"
         run: |
           CARGO_TARGET_DIR="$PWD/.local/parity-target" \
             bash tools/ci/vanilla-unit-tests.sh "-p horizon-client" "-p horizon-client-lib"

@@ -14,7 +14,39 @@ const READ_REGISTRIES: [(&str, TagRegistry); 3] = [
 ];
 
 impl Game<'_> {
-    /// `ClientboundUpdateTagsPacket` in play.
+    /// The item table the anvil preview reads. A remote guest's gameplay
+    /// table already carries its server's tags (`server_items`), and a
+    /// local world reads its own; the integrated owner keeps the prepared
+    /// table, so overlay the item tags its server actually sent (an
+    /// authoritative empty registry included) or the preview keeps showing
+    /// the pre-`/reload` result the server then rejects (#25930).
+    pub(super) fn anvil_preview_items(&self) -> std::borrow::Cow<'_, Items> {
+        let Some(r) = self.remote.as_ref().filter(|_| self.integrated.is_some()) else {
+            return std::borrow::Cow::Borrowed(self.items());
+        };
+        let Some(tags) = r.registries.tags.get("minecraft:item") else {
+            return std::borrow::Cow::Borrowed(self.items());
+        };
+        let ids = r.builtin.get("minecraft:item");
+        let resolved = tags
+            .iter()
+            .map(|(name, members)| {
+                let members = members
+                    .iter()
+                    .filter_map(|&id| {
+                        ids.and_then(|ids| ids.name(id))
+                            .or_else(|| r.registries.name("minecraft:item", id))
+                    })
+                    .map(str::to_owned)
+                    .collect();
+                (name.clone(), members)
+            })
+            .collect();
+        std::borrow::Cow::Owned(self.items().with_tags(None, Some(resolved), None, None))
+    }
+
+    /// `ClientPacketListener.handleUpdateTags` in play. An open anvil keeps
+    /// its result and cost until an input or its name changes, as on the server.
     pub(super) fn remote_update_tags(&mut self, tags: &UpdateTags) {
         if let Some(r) = self.remote.as_mut() {
             Arc::make_mut(&mut r.registries).add_tags(tags);
@@ -45,6 +77,23 @@ impl Game<'_> {
                     r.painting_variants = painting_variants;
                 }
             }
+            if tags
+                .registries
+                .iter()
+                .any(|r| r.registry == "minecraft:enchantment")
+                && let Some(r) = self.remote.as_ref()
+            {
+                match self.synced_enchantments(&r.registries) {
+                    Ok(enchantments) => {
+                        if let Some(r) = self.remote.as_mut() {
+                            r.enchantments = enchantments;
+                        }
+                    }
+                    Err(why) => {
+                        log::warn!("enchantment registry tags update failed: {why}");
+                    }
+                }
+            }
             self.set_server_items(items);
         }
         self.refresh_server_stonecutting();
@@ -72,7 +121,6 @@ impl Game<'_> {
             self.resolve_enchant_particles();
             return;
         }
-        let has_item_tags = r.registries.tags.contains_key("minecraft:item");
         let names = SyncedNames {
             builtin: &r.builtin,
             dynamic: &r.registries,
@@ -154,8 +202,8 @@ impl Game<'_> {
         };
         self.install_parts(parts);
         if let Some(r) = self.remote.as_mut() {
+            r.has_item_tags = items.has_tag_registry(TagRegistry::Item);
             r.tags = Some(items);
-            r.has_item_tags = has_item_tags;
         }
         self.refresh_recipe_property_context();
         self.announce_data_bound(mod_api::TagsUpdateCause::ClientPacketReceived {
@@ -171,7 +219,7 @@ mod tests {
     use crate::game::native_entity_refs::tests::with_client_game;
     use horizon_protocol::packets::{
         configuration::{RegistryTags, TagEntry, UpdateTags},
-        play::{self, Clientbound as C},
+        play::Clientbound as C,
     };
     use horizon_protocol::registry::Builtin;
     use mod_api::{Hooks, HostSide, Identifier, ModEntry, TagsUpdateCause, TagsUpdatedEvent};
@@ -242,29 +290,7 @@ mod tests {
     }
 
     fn login() -> C {
-        C::Login(play::Login {
-            player_id: 7,
-            hardcore: false,
-            levels: vec!["minecraft:overworld".into()],
-            max_players: 20,
-            chunk_radius: 8,
-            simulation_distance: 8,
-            reduced_debug_info: false,
-            show_death_screen: true,
-            limited_crafting: false,
-            spawn: play::SpawnInfo {
-                dimension_type: 0,
-                dimension: "minecraft:overworld".into(),
-                game_type: 0,
-                previous_game_type: None,
-                flat: false,
-                last_death: None,
-                portal_cooldown: 0,
-                sea_level: 63,
-            },
-            online_mode: false,
-            enforces_secure_chat: false,
-        })
+        C::Login(crate::game::login_fixture::overworld(7))
     }
 
     fn names(names: &[&str]) -> Option<Vec<String>> {
@@ -274,6 +300,7 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_client_notice_reads_each_applied_set_of_server_tags() {
+        use mod_api::{BlockTagLookup, FluidTagLookup, ItemTagLookup, Tags};
         let seen = Arc::new(Mutex::new(Vec::new()));
         let mods = vec![ModEntry::new("tags_probe", Box::new(Probe(seen.clone())))].into();
         mod_platform::testing::with_mods(mods, || {
@@ -308,8 +335,32 @@ mod tests {
                 ));
                 assert!(seen.lock().unwrap().is_empty());
                 assert!(game.native_tag_items().is_none());
+                let key = |name| Tags::key(game, &Identifier::parse(name).unwrap()).unwrap();
+                let items = key("test:items");
+                let blocks = key("test:blocks");
+                let fluids = key("test:fluids");
+                let empty = key("test:empty");
+                assert_eq!(game.lookup_items(items), ItemTagLookup::Unavailable);
+                assert_eq!(game.lookup_blocks(blocks), BlockTagLookup::Unavailable);
+                assert_eq!(
+                    game.block_tables().lookup_blocks(blocks),
+                    BlockTagLookup::Unavailable
+                );
+                assert_eq!(game.lookup_fluids(fluids), FluidTagLookup::Unavailable);
 
                 game.handle_packet(login()).unwrap();
+                assert_eq!(
+                    game.lookup_items(items),
+                    ItemTagLookup::Members(vec![
+                        mod_api::__private::item_key("minecraft:stick").unwrap()
+                    ])
+                );
+                let dirt = mod_api::__private::block_key("minecraft:dirt").unwrap();
+                assert_eq!(
+                    game.lookup_blocks(blocks),
+                    BlockTagLookup::Members(vec![block_key("minecraft:stone"), dirt])
+                );
+                assert_eq!(game.lookup_items(empty), ItemTagLookup::Missing);
                 // The parser answers only in a world, which the client is in once it has a player.
                 game.player = Some(
                     crate::game::PlayerMotion::new(
@@ -345,14 +396,43 @@ mod tests {
                 );
 
                 // An update in play replaces the registries it names and keeps the others.
-                game.handle_packet(C::UpdateTags(update(
+                let mut packet = update(
                     &builtin,
                     &[
                         ("minecraft:block", "test:blocks", &["minecraft:dirt"]),
                         ("minecraft:item", "test:other", &["minecraft:stick"]),
                     ],
-                )))
-                .unwrap();
+                );
+                packet.registries[1].tags.push(TagEntry {
+                    name: "test:empty".into(),
+                    ids: vec![],
+                });
+                game.handle_packet(C::UpdateTags(packet)).unwrap();
+                assert_eq!(game.lookup_items(items), ItemTagLookup::Missing);
+                assert_eq!(game.lookup_items(empty), ItemTagLookup::Members(vec![]));
+                assert_eq!(
+                    game.lookup_blocks(blocks),
+                    BlockTagLookup::Members(vec![dirt])
+                );
+                assert_eq!(
+                    game.block_tables().lookup_blocks(blocks),
+                    BlockTagLookup::Members(vec![dirt])
+                );
+                game.with_level(|_, level, _| {
+                    let tags = mod_api::LevelHost::tags(level);
+                    assert_eq!(tags.lookup_items(items), ItemTagLookup::Missing);
+                    assert_eq!(tags.lookup_items(empty), ItemTagLookup::Members(vec![]));
+                    assert_eq!(
+                        tags.lookup_blocks(blocks),
+                        BlockTagLookup::Members(vec![dirt])
+                    );
+                });
+                assert_eq!(
+                    game.lookup_fluids(fluids),
+                    FluidTagLookup::Members(vec![
+                        mod_api::__private::fluid_key("minecraft:lava").unwrap()
+                    ])
+                );
                 let seen = seen.lock().unwrap();
                 assert_eq!(seen.len(), 2);
                 assert_eq!(
@@ -369,6 +449,199 @@ mod tests {
                         block_entity_type_tags: names(&["test:machines"]),
                     }
                 );
+            });
+        });
+    }
+
+    /// The integrated owner uses the mod tag view even though its gameplay
+    /// item table is still the prepared one. A received item registry,
+    /// including an empty one, replaces the previous membership before the notice.
+    #[test]
+    #[ignore = "daily"]
+    fn integrated_enchantment_support_reads_the_received_item_tags() {
+        use mod_api::__private::{ModPhase, PhaseOwner, current_phase};
+        use mod_api::{ClientHost, ClientTickPreEvent, FluidTagLookup, ItemTagLookup, Tags};
+
+        type Notice = (TagsUpdateCause, Option<Vec<String>>);
+        type Facts = (bool, bool);
+        struct EnchantmentProbe {
+            notices: Arc<Mutex<Vec<Notice>>>,
+            facts: Arc<Mutex<Vec<Facts>>>,
+        }
+        #[mod_api::__subscriptions]
+        impl Hooks for EnchantmentProbe {
+            fn tags_updated(&self, host: HostSide<'_>, event: &mut TagsUpdatedEvent) {
+                let HostSide::Client(host) = host else {
+                    return;
+                };
+                assert_eq!(current_phase(), ModPhase::Reloading);
+                let host: &dyn mod_api::Host = &*host;
+                let tags = host.tags();
+                let key = tags
+                    .key(&Identifier::parse("minecraft:enchantable/sharp_weapon").unwrap())
+                    .unwrap();
+                let members = tags
+                    .items(key)
+                    .map(|keys| keys.into_iter().map(|key| key.id(host)).collect());
+                self.notices.lock().unwrap().push((event.cause, members));
+            }
+            fn client_tick_pre(&self, host: &mut dyn ClientHost, _: &mut ClientTickPreEvent) {
+                assert_eq!(current_phase(), ModPhase::World);
+                let sword = host
+                    .item_key(&Identifier::parse("minecraft:diamond_sword").unwrap())
+                    .unwrap();
+                let stick = host
+                    .item_key(&Identifier::parse("minecraft:stick").unwrap())
+                    .unwrap();
+                self.facts.lock().unwrap().push((
+                    host.enchantment_supports("minecraft:sharpness", sword),
+                    host.enchantment_supports("minecraft:sharpness", stick),
+                ));
+            }
+        }
+        let notices = Arc::new(Mutex::new(Vec::new()));
+        let facts = Arc::new(Mutex::new(Vec::new()));
+        let mods = vec![ModEntry::new(
+            "enchantment_tag_probe",
+            Box::new(EnchantmentProbe {
+                notices: notices.clone(),
+                facts: facts.clone(),
+            }),
+        )]
+        .into();
+        mod_platform::testing::with_mods(mods, || {
+            with_client_game(|game| {
+                let (pipe, _server) = horizon_protocol::connection::Pipe::pair();
+                game.connect_local(pipe, "EnchantmentTagTest").unwrap();
+                game.handle_packet(login()).unwrap();
+                // Model the owner window's attachment to its server, without
+                // starting a second game; the real packet handler installs tags.
+                let window = crate::game::integrated::serve_in_place(game);
+                game.serving = None;
+                game.integrated = Some(window);
+                let builtin = game.remote.as_ref().unwrap().builtin.clone();
+                notices.lock().unwrap().clear();
+                // The fixture stops short of opening the world. Model the
+                // active client phase that an actual tick uses, while each
+                // tags_updated notice still enters its own Reloading scope.
+                let _world = PhaseOwner::scope(ModPhase::World);
+                game.mod_phase = PhaseOwner::new(ModPhase::World);
+                game.native_client_tick_pre();
+                let key = Tags::key(
+                    game,
+                    &Identifier::parse("minecraft:enchantable/sharp_weapon").unwrap(),
+                )
+                .unwrap();
+                for (i, tags) in [
+                    update(
+                        &builtin,
+                        &[("minecraft:block", "test:blocks", &["minecraft:stone"])],
+                    ),
+                    update(
+                        &builtin,
+                        &[(
+                            "minecraft:item",
+                            "minecraft:enchantable/sharp_weapon",
+                            &["minecraft:stick"],
+                        )],
+                    ),
+                    update(
+                        &builtin,
+                        &[("minecraft:item", "minecraft:enchantable/sharp_weapon", &[])],
+                    ),
+                    UpdateTags {
+                        registries: vec![RegistryTags {
+                            registry: "minecraft:item".into(),
+                            tags: Vec::new(),
+                        }],
+                    },
+                    update(
+                        &builtin,
+                        &[("minecraft:block", "test:blocks", &["minecraft:dirt"])],
+                    ),
+                    update(
+                        &builtin,
+                        &[("minecraft:item", "test:other", &["minecraft:stick"])],
+                    ),
+                    update(
+                        &builtin,
+                        &[(
+                            "minecraft:item",
+                            "minecraft:enchantable/sharp_weapon",
+                            &["minecraft:diamond_sword"],
+                        )],
+                    ),
+                    update(
+                        &builtin,
+                        &[(
+                            "minecraft:item",
+                            "minecraft:enchantable/sharp_weapon",
+                            &["minecraft:stick"],
+                        )],
+                    ),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    game.handle_packet(C::UpdateTags(tags)).unwrap();
+                    assert_eq!(current_phase(), ModPhase::World);
+                    assert_eq!(notices.lock().unwrap().len(), i + 1);
+                    assert_eq!(game.remote.as_ref().unwrap().has_item_tags, i != 0);
+                    // An omitted registry is unavailable until first supplied. A bound empty
+                    // tag and an explicitly empty registry have different lookup results.
+                    match i {
+                        0 => assert_eq!(game.lookup_items(key), ItemTagLookup::Unavailable),
+                        2 => assert_eq!(game.lookup_items(key), ItemTagLookup::Members(vec![])),
+                        3..=5 => assert_eq!(game.lookup_items(key), ItemTagLookup::Missing),
+                        _ => {}
+                    }
+                    assert_eq!(game.lookup_fluids(key), FluidTagLookup::Unavailable);
+                    game.native_client_tick_pre();
+                }
+                let cause = TagsUpdateCause::ClientPacketReceived {
+                    integrated_server: true,
+                };
+                assert_eq!(
+                    *notices.lock().unwrap(),
+                    [
+                        (cause, names(&[])),
+                        (cause, names(&["minecraft:stick"])),
+                        (cause, names(&[])),
+                        (cause, names(&[])),
+                        (cause, names(&[])),
+                        (cause, names(&[])),
+                        (cause, names(&["minecraft:diamond_sword"])),
+                        (cause, names(&["minecraft:stick"])),
+                    ],
+                );
+                // Enchantment support is a ClientSetup read, unavailable in
+                // Reloading. Assert the real next tick's active-world query.
+                assert_eq!(
+                    *facts.lock().unwrap(),
+                    [
+                        (true, false), // prepared baseline, before any packet
+                        (true, false), // block-only packet, no item registry
+                        (false, true),
+                        (false, false),
+                        (false, false),
+                        (false, false),
+                        (false, false),
+                        (true, false),
+                        (false, true),
+                    ],
+                    "active integrated enchantment support after tag packets",
+                );
+                // This narrow mod query must not install a different gameplay table.
+                assert!(game.server_items.is_none());
+                let _ = game.integrated.take();
+                let _ = game.remote.take();
+                let sword = mod_api::__private::item_key("minecraft:diamond_sword").unwrap();
+                let stick = mod_api::__private::item_key("minecraft:stick").unwrap();
+                assert!(game.enchantment_supports("minecraft:sharpness", sword));
+                assert!(!game.enchantment_supports("minecraft:sharpness", stick));
+                game.native_client_tick_pre();
+                assert_eq!(facts.lock().unwrap().len(), 10);
+                assert_eq!(facts.lock().unwrap().last(), Some(&(true, false)));
             });
         });
     }

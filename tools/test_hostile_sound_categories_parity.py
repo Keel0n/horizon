@@ -9,10 +9,13 @@ import datetime
 import hashlib
 import json
 import math
+import subprocess
+import sys
 from pathlib import Path
 import time
 
 import test_locator_bar_parity as net
+from paired_captures import capture_all, stop_server
 from test_dedicated_server_parity import Server, game_time
 
 PLAYER = 'Alice'
@@ -48,16 +51,110 @@ def program():
         expected.append(dict(stage=kind, event=f'minecraft:entity.{family}.hurt', source=6 if kind == 'cow' else 5,
                              position=[8.5, 100.0, 8.5]))
     expected.append(dict(stage='giant_death', event='minecraft:entity.hostile.death', source=5, position=[8.5, 100.0, 8.5]))
+    # LivingEntity.getHurtSoundForDamage skips the tagged cow's voice. Its secondary
+    # thorns sound still plays. An extra cow hurt would also enter the contract below.
+    expected.append(dict(stage='cow_thorns', event='minecraft:enchant.thorns.hit', source=5, position=[8.5, 100.0, 8.5]))
     return dict(player=PLAYER, families=FAMILIES, controls=CONTROLS, expected=expected,
-                contract=['stage', 'event', 'source', 'position'], world_ticks=12,
-                damage='1 minecraft:out_of_world (fresh Health6→5); fresh giant death uses100',
+                contract=['stage', 'event', 'source', 'position'], world_ticks=len(expected) - len(CONTROLS),
+                damage='1 minecraft:out_of_world (Health 6→5), 100 for giant death, 1 tagged minecraft:thorns for cow_thorns',
                 diagnostic_fields=['source_name', 'volume', 'pitch', 'volume_bits', 'pitch_bits', 'seed', 'payload_hex', 'receipt_order'],
                 sound_emission_time=None, packet_receipt_time=None,
                 scope='Positional sound category and admitted live actor/action; no exact random pitch/seed/trajectory or packet-family claim')
 
 
-def dump(client, label):
+class CaptureOutput(net.ClientOutput):
+    """Remember EOF so cleanup can drain diagnostics even after an interrupted sync."""
+
+    eof = False
+
+    def _next(self, deadline, what):
+        if self.eof:
+            return None
+        line = super()._next(deadline, what)
+        self.eof = line is None
+        return line
+
+
+class CaptureClient(net.Client):
+    """Keep the live sound clients' syncs and diagnostic dumps bounded."""
+
+    def __init__(self, captures, command, port, path, log):
+        super().__init__(command, port, path, log)
+        self.captures = captures
+        captures.track(self.process)
+        self.output = CaptureOutput(self.process, log, f'client (see {log.name})')
+
+    def check_alive(self, name):
+        status = self.process.poll()
+        if status is not None:
+            raise AssertionError(f'{name} client exited {status} (see {self.log.name})')
+
+    def join(self, server, name, lines, observer=None):
+        self.captures.client(self.process, name, self.log.name, ' before joining')
+        deadline = time.monotonic() + 120
+        for line in lines:
+            self.tell(line)
+        while not any(f'{name} joined the game' in line for line in server.lines):
+            if observer:
+                observer.check_alive(PLAYER)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or server.process.poll() is not None:
+                raise AssertionError(f'{name} did not join (see {server.log_path} and {self.log.name})')
+            try:
+                status = self.process.wait(timeout=min(.1, remaining))
+            except subprocess.TimeoutExpired:
+                continue
+            raise AssertionError(f'{name} client exited {status} before joining (see {self.log.name})')
+        self.captures.client(self.process, name, self.log.name)
+
+    def close(self):
+        failure = sys.exception()
+        self.captures.expect_exit(self.process)
+        try:
+            early = self.process.poll()
+            if failure is not None and early is not None:
+                failure.add_note(f'Client exited {early} (see {self.log.name})')
+            self.kill()
+            self.process.wait()
+            self.output.drain(2)
+            self.log.flush()
+            self.process.stdout.close()
+            self.process.stdin.close()
+        except Exception as error:
+            if failure is None:
+                raise
+            failure.add_note(f'Client cleanup (see {self.log.name}): {error}')
+
+    def sync(self, names):
+        for name in names:
+            self.tell(f'sync {name}')
+        for name in names:
+            self.output.expect(f'synced {name}', 120)
+
+    def end(self):
+        self.captures.expect_exit(self.process)
+        super().end()
+        if self.process.returncode:
+            raise AssertionError(f'client exited {self.process.returncode} (see {self.log.name})')
+
+    def finish(self):
+        failure = sys.exception()
+        try:
+            dump(self, 'failure-or-final', timeout=2 if failure else 60)
+            if failure is None:
+                self.end()
+        except Exception as error:
+            if failure is None:
+                raise
+            failure.add_note(f'Final capture failed: {error}')
+        finally:
+            self.close()
+
+
+def dump(client, label, timeout=60):
     client.tell('dump ' + label)
+    if client.output is not None:
+        return client.output.expect('dumped ' + label, timeout)
     while (line := client.process.stdout.readline()) != 'dumped ' + label + '\n':
         if not line:
             raise AssertionError('client exited before dump')
@@ -122,14 +219,23 @@ def generate(java, build):
         commands.reply('setworldspawn 2 100 2')
         commands.reply('save-all flush')
     finally:
-        server.stop()
+        stop_server(server)
     return directory / 'world'
 
 
-def run(label, command, client_command, build, world, spec):
+def run(label, command, client_command, build, world, spec, captures):
     directory = build / label
     port = net.server_dir(directory, world)
+    pack = directory / 'world/datapacks/quiet-hits'
+    tags = pack / 'data/minecraft/tags/damage_type'
+    tags.mkdir(parents=True)
+    version = net.lab.version_info()['pack_version']
+    fmt = [version['data_major'], version['data_minor']]
+    (pack / 'pack.mcmeta').write_text(json.dumps({'pack': {
+        'description': 'Quiet hits', 'min_format': fmt, 'max_format': fmt}}), encoding='utf-8')
+    (tags / 'no_hurt_sound.json').write_text(json.dumps({'values': ['minecraft:thorns']}), encoding='utf-8')
     server = Server(command, directory, label)
+    captures.track(server.process, 'server', server.log_path)
     commands = Commands(server, build / (label + '-commands.json'))
     path = build / (label + '-wire.txt')
     client_log = (build / (label + '-client.log')).open('w')
@@ -140,10 +246,8 @@ def run(label, command, client_command, build, world, spec):
         server.wait_for(r'Done \(')
         commands.reply('tick freeze')
         commands.reply('scoreboard objectives add h068 dummy')
-        client = net.Client(client_command, port, path, client_log)
-        for line in ['sounds on', 'chat on', 'spawns on', 'join ' + PLAYER, 'fly Alice on']:
-            client.tell(line)
-        server.wait_for('Alice joined the game', timeout=120)
+        client = CaptureClient(captures, client_command, port, path, client_log)
+        client.join(server, PLAYER, ['sounds on', 'chat on', 'spawns on', 'join ' + PLAYER, 'fly Alice on'])
         client.sync([PLAYER])
         commands.reply('tp Alice 2.5 100 2.5 0 0')
         commands.passed('execute if entity @a[name=Alice,nbt={UUID:[I;' + uuid_words(PLAYER) + '],Health:20f,playerGameType:1,Pos:[2.5d,100d,2.5d]}]')
@@ -153,7 +257,7 @@ def run(label, command, client_command, build, world, spec):
             commands.passed(f'execute if block 8 {y} 8 {block}')
         start = game_time(server)
         elapsed = 0
-        for case in spec['expected']:
+        for index, case in enumerate(spec['expected'], start=1 - len(CONTROLS)):
             stage, event = case['stage'], case['event']
             client.tell('step ' + stage); client.sync([PLAYER])
             mark(stage, game_time=game_time(server), relative_clock=elapsed)
@@ -161,8 +265,8 @@ def run(label, command, client_command, build, world, spec):
                 _, _, category, _ = next(c for c in CONTROLS if 'control_' + c[0] == stage)
                 commands.reply(f'playsound {event} {category} Alice 4.5 100 4.5 1 1')
             else:
-                kind = 'giant' if stage == 'giant_death' else stage
-                index = len(FAMILIES) + 1 if stage == 'giant_death' else FAMILIES.index(kind) + 1
+                kind = {'giant_death': 'giant', 'cow_thorns': 'cow'}.get(stage, stage)
+                damage_type = 'thorns' if stage == 'cow_thorns' else 'out_of_world'
                 uid = actor(index)
                 tag = 'h068_' + stage
                 commands.reply(f'summon minecraft:{kind} 8.5 100 8.5 {{UUID:[I;68,0,0,{index}],Tags:["{tag}"],Health:6f,NoAI:1b,NoGravity:1b,PersistenceRequired:1b,Invul:0}}')
@@ -172,7 +276,7 @@ def run(label, command, client_command, build, world, spec):
                 for key in ['hit_result', 'hit_success']:
                     commands.reply(f'scoreboard players set {key} h068 -99')
                 amount = 100 if stage == 'giant_death' else 1
-                commands.reply(f'execute store result score hit_result h068 store success score hit_success h068 run damage {uid} {amount} minecraft:out_of_world')
+                commands.reply(f'execute store result score hit_result h068 store success score hit_success h068 run damage {uid} {amount} minecraft:{damage_type}')
                 for key in ['hit_result', 'hit_success']:
                     text = commands.reply(f'scoreboard players get {key} h068')
                     assert f'{key} has 1 [h068]' in text, (key, text)
@@ -183,6 +287,7 @@ def run(label, command, client_command, build, world, spec):
                 elapsed += 1
                 deadline = time.monotonic() + 60
                 while game_time(server) < start + elapsed:
+                    client.check_alive(PLAYER)
                     assert time.monotonic() < deadline, 'world step stalled'
                     time.sleep(.01)
                 assert game_time(server) == start + elapsed
@@ -192,6 +297,7 @@ def run(label, command, client_command, build, world, spec):
             # Wait for receipt only: never retry damage or add a world tick.
             deadline = time.monotonic() + 30
             while True:
+                client.check_alive(PLAYER)
                 client.sync([PLAYER]); dump(client, stage)
                 matches = [r for r in raw_sounds(path) if r['stage'] == stage and r['event'] == event]
                 if matches:
@@ -212,13 +318,13 @@ def run(label, command, client_command, build, world, spec):
         (build / (label + '-stages.json')).write_text(json.dumps(timeline, indent=2) + '\n')
         try:
             if client:
-                try:
-                    dump(client, 'failure-or-final'); client.end()
-                finally:
-                    client.kill()
+                client.finish()
         finally:
-            server.stop(); client_log.close()
-            (build / (label + '-sounds.json')).write_text(json.dumps(raw_sounds(path), indent=2) + '\n')
+            try:
+                stop_server(server, captures)
+            finally:
+                client_log.close()
+                (build / (label + '-sounds.json')).write_text(json.dumps(raw_sounds(path), indent=2) + '\n')
     records = raw_sounds(path)
     names = {c['event'] for c in spec['expected']}
     contract = [{k: r[k] for k in spec['contract']} for r in records if r['event'] in names]
@@ -240,17 +346,36 @@ def main():
     name = str(build.relative_to(net.lab.LOCAL.resolve()))
     _, _, java, native, client = net.sides(name, args.binary.resolve() if args.binary else None)
     reference = args.reference_dir.resolve() if args.reference_dir else build
+    # Each worker gets its own copy of the completed world. Validate a supplied
+    # reference before starting native and retain the reference bytes across the comparison.
     if not args.reference_dir:
-        world = generate(java, build)
-        data = run('java', java, client, build, world, spec)
+        generate(java, build)
+    elif args.reference_only:
+        return
+
+    def read_reference():
+        expected_bytes = (reference / 'reference.json').read_bytes()
+        expected = json.loads(expected_bytes)
+        assert expected['contract'] == spec['expected']
+        return expected_bytes, expected
+
+    def capture(label, captures):
+        data = run(label, java if label == 'java' else native, client, build,
+                   reference / 'generate/world', spec, captures)
+        if label == 'native':
+            return data
         assert data['contract'] == spec['expected'], data
         (build / 'reference.json').write_text(json.dumps(data, indent=2) + '\n')
+        return read_reference()
+
     if args.reference_only:
+        capture_all(['java'], capture)
         return
-    expected_bytes = (reference / 'reference.json').read_bytes()
-    expected = json.loads(expected_bytes)
-    assert expected['contract'] == spec['expected']
-    actual = run('native', native, client, build, reference / 'generate/world', spec)
+    if args.reference_dir:
+        expected_bytes, expected = read_reference()
+        actual, = capture_all(['native'], capture)
+    else:
+        (expected_bytes, expected), actual = capture_all(['java', 'native'], capture)
     assert expected_bytes == (reference / 'reference.json').read_bytes()
     report = dict(expected=expected, actual=actual, pass_=expected['contract'] == actual['contract'],
                   reference_sha256=hashlib.sha256(expected_bytes).hexdigest())

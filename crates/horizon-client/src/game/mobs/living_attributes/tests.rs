@@ -2,7 +2,9 @@ use super::*;
 use crate::game::native_entity_refs::tests::with_game;
 use horizon_client::{entities::ArmorStand, items::ItemStack, mobs::Mob};
 use horizon_core::geometry::Vec3;
+use horizon_core::nbt::Tag;
 use horizon_items::equipment::{CHEST, HEAD, MAINHAND};
+use mod_api::EquipmentSlot;
 
 fn stack(item: &str) -> Option<ItemStack> {
     Some(ItemStack::new(item, 1))
@@ -37,8 +39,6 @@ fn read(game: &Game<'_>, id: u32, name: &str) -> (Option<f64>, Option<f64>) {
 #[ignore = "daily"]
 fn a_changed_held_stack_hits_by_its_own_modifiers() {
     use horizon_client::mobs::gear;
-    use horizon_core::nbt::Tag;
-    use mod_api::EquipmentSlot;
     with_game(|game| {
         spawn(game);
         let zombie = living(game, 12);
@@ -83,8 +83,6 @@ fn a_changed_held_stack_hits_by_its_own_modifiers() {
 #[test]
 #[ignore = "daily"]
 fn the_mob_attribute_packet_is_the_live_maps_instances() {
-    use horizon_core::nbt::Tag;
-    use mod_api::EquipmentSlot;
     with_game(|game| {
         spawn(game);
         let zombie = living(game, 12);
@@ -210,6 +208,36 @@ fn a_base_write_preserves_covered_for_damage_and_attribute_sync() {
     });
 }
 
+/// A transient modifier contributes to a hit, including after a data
+/// reload and unrelated base write. Only the base goes to disk.
+#[test]
+#[ignore = "daily"]
+fn transient_armor_outlives_a_data_reload_but_is_not_saved() {
+    use horizon_client::{entity_nbt, mobs::armor};
+    with_game(|game| {
+        spawn(game);
+        let zombie = living(game, 12);
+        let name = "minecraft:armor";
+        assert!(zombie.add_attribute_modifier(
+            game,
+            name,
+            modifier("test:extra", 8.0, AttributeOperation::AddValue),
+            ModifierLifetime::Transient
+        ));
+        let save =
+            |game: &Game<'_>| entity_nbt::mob_to_nbt(&game.mobs[0], [0; 4], None, None, |_| None);
+        game.apply_entity_nbt(Target::Mob(12), save(game)).unwrap();
+        assert!(living(game, 12).set_attribute_base(game, "minecraft:movement_speed", 0.1));
+        assert_eq!(armor::values(&game.mobs[0]), (10.0, 0.0));
+        assert_eq!(read(game, 12, name), (Some(10.0), Some(2.0)));
+        let saved = save(game);
+        let Some(Tag::List(list)) = saved.get("attributes") else {
+            panic!("missing attributes");
+        };
+        assert!(!saved_ids(list).iter().any(|id| id == "test:extra"));
+    });
+}
+
 /// The armor a hit reads follows the live map at once (arismoko/horizon#941): a stack a
 /// mod or `/item` changed protects by its own `attribute_modifiers`, a
 /// `/attribute` write takes effect without a tick, a horse's body piece
@@ -221,8 +249,6 @@ fn a_hits_armor_follows_the_live_map_at_once() {
     use AttributeOperation::*;
     use ModifierLifetime::*;
     use horizon_client::mobs::{Damage, DamageKind, armor};
-    use horizon_core::nbt::Tag;
-    use mod_api::EquipmentSlot;
     with_game(|game| {
         spawn(game);
         let values =
@@ -411,7 +437,6 @@ fn a_stale_handle_reads_none() {
 #[test]
 #[ignore = "daily"]
 fn a_saved_base_and_modifier_are_read_and_saved_again() {
-    use horizon_core::nbt::Tag;
     with_game(|game| {
         spawn(game);
         let saved = Tag::List(vec![Tag::compound([
@@ -442,7 +467,6 @@ fn a_saved_base_and_modifier_are_read_and_saved_again() {
 #[test]
 #[ignore = "daily"]
 fn a_stacks_own_modifiers_replace_its_items() {
-    use horizon_core::nbt::Tag;
     with_game(|game| {
         spawn(game);
         let damage = "minecraft:attack_damage";
@@ -473,7 +497,6 @@ fn a_stacks_own_modifiers_replace_its_items() {
 #[test]
 #[ignore = "daily"]
 fn gear_knockback_is_read_again_only_when_the_gear_changes() {
-    use horizon_core::nbt::Tag;
     with_game(|game| {
         spawn(game);
         let read_at = |game: &Game<'_>| {
@@ -520,7 +543,6 @@ fn living(game: &Game<'_>, id: u32) -> mod_api::LivingRef {
 /// The ids of the modifiers a saved `attributes` list holds.
 fn saved_ids<'a>(list: impl IntoIterator<Item = &'a horizon_core::nbt::Tag>) -> Vec<String> {
     use horizon_client_core::nbt_value::text;
-    use horizon_core::nbt::Tag;
     list.into_iter()
         .flat_map(|entry| match entry.get("modifiers") {
             Some(Tag::List(l)) => l.iter().filter_map(|m| text(m.get("id"))).collect(),
@@ -795,5 +817,70 @@ fn a_mobs_step_height_attribute_is_its_max_up_step() {
             .load(Some(&horizon_core::nbt::Tag::List(saved)), |_| true);
         assert!(loaded.extra.live.built().is_none());
         assert_eq!(loaded.max_up_step(&catalog), 2.5);
+    });
+}
+
+/// A mob moves with its previous velocity, then loses gravity before vertical
+/// drag. Its first move after loading also has to read the saved base.
+#[test]
+#[ignore = "daily"]
+fn gravity_changes_mob_travel_and_keeps_only_saved_modifiers_on_reload() {
+    with_game(|game| {
+        let start = Vec3::new(8.5, 245.0, 8.5);
+        let pig = game.res.mob_types().get("minecraft:pig").unwrap().clone();
+        game.world
+            .chunks
+            .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
+        game.mobs.push(Mob::new(12, pig.clone(), start, 0.0));
+        let handle = living(game, 12);
+        let gravity = "minecraft:gravity";
+        assert!(handle.set_attribute_base(game, gravity, 0.125));
+        assert!(handle.add_attribute_modifier(
+            game,
+            gravity,
+            modifier("test:half", -0.5, AttributeOperation::AddMultipliedBase),
+            ModifierLifetime::Transient,
+        ));
+        let world = game.mob_world_base(&[]);
+        let fall = |mut mob: Mob, acceleration: f64| {
+            let mut level = crate::health::TestLevel::new(0);
+            let mut step = || {
+                mob.travel(&world, &mut level.level(), Vec3::ZERO, &mut Vec::new());
+                (mob.position.y, mob.velocity.y)
+            };
+            let first = -acceleration * f64::from(0.98f32);
+            assert_eq!(step(), (245.0, first));
+            assert_eq!(step().0, 245.0 + first);
+        };
+        let mut changed = game.mobs[0].clone();
+        fall(changed.clone(), 0.0625);
+        changed.extra.live.invalidate();
+        fall(changed.clone(), 0.0625);
+        let mut saved = Vec::new();
+        changed.extra.live.save_into(&mut saved);
+        let mut loaded = Mob::new(42, pig, start, 0.0);
+        loaded.extra.live.load(Some(&Tag::List(saved)), |_| true);
+        fall(loaded, 0.125);
+        changed.add_effect("minecraft:slow_falling", 20, 0);
+        fall(changed.clone(), 0.01);
+        changed.no_gravity = true;
+        fall(changed, 0.0);
+    });
+}
+
+/// Squid overrides the living default even on land, and glow squid inherits it.
+#[test]
+#[ignore = "daily"]
+fn gravity_attributes_do_not_replace_the_squids_own_sinking_step() {
+    with_game(|game| {
+        for (id, name) in [(12, "minecraft:squid"), (13, "minecraft:glow_squid")] {
+            let squid = game.res.mob_types().get(name).unwrap().clone();
+            game.mobs.push(Mob::new(id, squid, Vec3::ZERO, 0.0));
+            let handle = living(game, id);
+            assert!(handle.set_attribute_base(game, "minecraft:gravity", 0.0));
+            let mut mob = game.mobs.iter().find(|mob| mob.id == id).unwrap().clone();
+            horizon_client::mobs::aquatic::squid_ai_step(&mut mob);
+            assert_eq!(mob.velocity.y, -0.08 * f64::from(0.98f32));
+        }
     });
 }

@@ -91,14 +91,14 @@ pub fn generate(
     context: &mut impl StartContext,
     pools: &Pools,
     resources: &StructureResources,
-    bindings: &FeatureBlockBindings<'_>,
+    bindings: &FeatureBlockBindings,
     random: &mut impl RandomSource,
     chunk: ChunkPos,
 ) -> Option<([i32; 3], Vec<PoolPiece>)> {
     let element = pools
         .get(&def.pool, resources, bindings)?
         .random_template(random);
-    if matches!(element.as_ref(), PoolElement::Empty) {
+    if matches!(element.resolved(), PoolElement::Empty) {
         return None;
     }
     let x = chunk.x * 16 + random.next_int_bound(16).ok()?;

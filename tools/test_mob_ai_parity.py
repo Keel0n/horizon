@@ -30,12 +30,6 @@ except ImportError:
     import test_rust_parity as base
     import test_model_baking_parity as baking
 
-FLOOR = -60  # top of the flat preset's grass layer + 1
-
-
-def ring(x0, z0, size, state, y=FLOOR):
-    return [f'fill {x0 - size} {y} {z0 - size} {x0 + size} {y} {z0 + size} {state}']
-
 
 # Each scenario is (name, ticks, options, lines); positions are relative to the scenario origin
 # and translated by the generator so scenarios never share chunks.
@@ -689,6 +683,23 @@ def scenarios():
             *earlier,
             'at 46 block 5 -60 1 minecraft:stone',
         ])
+
+    # Seed 20 starts EatBlockGoal before the lamb wanders. At tick 50 the
+    # bite finishes growth beside the post, from the floor or a tuft.
+    for food, x, plants in [('grass_block', 0.85, []), ('short_grass', 1.0, ['block 1 -60 0 minecraft:short_grass'])]:
+        add(f'sheep_graze_by_fence_{food}', 60, [
+            'block 0 -60 0 minecraft:oak_fence', *plants,
+            f'mob minecraft:sheep {x} -60 0.5 0 20 persistent age=-600',
+        ])
+
+    # Contact during a dive already in progress. Both boxes are within reach
+    # across the pane, but only the low pane leaves the eye ray clear.
+    for height in (1, 3):
+        add(f'phantom_sweep_pane_{height}', 1, [
+            'player 2.8625 -60 2.5',
+            'mob minecraft:phantom 1.9875 -59.8 2.5 0 1 persistent',
+            *[f'block 2 {-60 + y} 2 minecraft:glass_pane' for y in range(height)],
+        ], 'sweep time=18000')
 
     return s
 

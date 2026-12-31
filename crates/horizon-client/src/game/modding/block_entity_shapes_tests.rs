@@ -208,7 +208,7 @@ fn a_published_shape_is_what_collision_the_outline_and_the_push_out_read() {
                 let body =
                     horizon_client::motion::PlayerMotion::new(game.motion, Vec3::new(x, 64.5, 1.5))
                         .unwrap();
-                crate::game::closest_space_nudge(&body, &game.world, &suffocating(game))
+                crate::game::closest_space_nudge(&body, &game.world, &suffocating(game), &[])
             };
             assert_eq!(nudge(game, 1.5), [None, None], "on the half panel, no push");
             assert_ne!(
@@ -429,7 +429,7 @@ fn a_published_shape_is_what_collision_the_outline_and_the_push_out_read() {
                     Vec3::new(1.5, 64.2, 5.5),
                 )
                 .unwrap();
-                crate::game::closest_space_nudge(&body, &game.world, &suffocating(game))
+                crate::game::closest_space_nudge(&body, &game.world, &suffocating(game), &[])
             };
             assert_eq!(inside(game), [None, None], "declared half: no wall");
             let on_low = handle(game, (1, 64, 5));
@@ -447,9 +447,7 @@ fn a_published_shape_is_what_collision_the_outline_and_the_push_out_read() {
 /// `#minecraft:causes_suffocation`, as a data pack adding them would put them: a block
 /// suffocates by its own predicate (`BlockBehaviour.isSuffocating`), and its template's tags
 /// are not its own.
-fn suffocating(
-    game: &crate::game::Game<'_>,
-) -> horizon_world::suffocation::SuffocationRegistry<'static> {
+fn suffocating(game: &crate::game::Game<'_>) -> horizon_world::suffocation::SuffocationRegistry {
     let mut tag = game.motion.causes_suffocation.clone();
     tag.extend([PANEL, PLAIN, LOW].map(str::to_owned));
     horizon_client::mobs::suffocation::bind(game.res.collision_shared(), &tag).unwrap()

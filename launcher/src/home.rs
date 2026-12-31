@@ -8,6 +8,16 @@ use crate::shell::{action, c, label, Action};
 use theme::night;
 
 impl Launcher {
+    /// A pinned instance or a Java game keeps its version when a Nightly arrives.
+    pub(super) fn home_update(&self, tag: &str) -> Option<&Release> {
+        self.updates.horizon.as_ref().filter(|_| {
+            !tag.is_empty()
+                && self
+                    .selected_instance()
+                    .is_some_and(|i| i.follows_horizon())
+        })
+    }
+
     /// The focal point: what will start and its state, the instance's name, when it was played,
     /// and an update when one waits. No `tag`: a Java instance's Minecraft (`game` then names its
     /// loader too).
@@ -132,16 +142,7 @@ impl Launcher {
                 }
                 shell::text(night::UI, c(n.ink_soft)).child(line)
             }));
-        // A Java instance (no Horizon tag) isn't offered Horizon's updates; a Stable one is offered
-        // its channel's build, as in the glass look.
-        let stable = self
-            .selected_instance()
-            .is_some_and(|i| i.channel == horizon_launcher::instances::Channel::Stable);
-        let offer = match stable {
-            true => self.stable_update(tag),
-            false => self.updates.horizon.clone().filter(|_| !tag.is_empty()),
-        };
-        if let Some(release) = offer.clone() {
+        if let Some(release) = self.home_update(tag) {
             let installing = self.installing.as_ref().filter(|(t, _)| *t == release.tag);
             let line = shell::text(night::CAPTION, c(n.muted))
                 .flex()
@@ -150,7 +151,7 @@ impl Launcher {
                 .child(div().size(px(6.)).bg(c(n.accent_hi)))
                 .child(trf(
                     "{version} available",
-                    &[("version", update_name(&release))],
+                    &[("version", update_name(release))],
                 ));
             hero = hero.child(match installing {
                 Some((_, p)) => line
@@ -161,10 +162,7 @@ impl Launcher {
                             .child(progress_bar(Some(self.bar), &t)),
                     )
                     .child(crate::glass_ui::tabular(div()).child(format!("{:.0}%", p * 100.))),
-                // A Stable update never replaces another download: it waits, and says so.
-                None if stable && self.stable_update_waits() => {
-                    line.child(tr("Waiting for another download"))
-                }
+                None if self.update_waits() => line.child(tr("Waiting for another download")),
                 None => line.child(
                     div()
                         .id("install-update")
@@ -174,10 +172,7 @@ impl Launcher {
                         .hover(|s| s.opacity(0.8))
                         .child(tr("Install"))
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            match offer.clone().filter(|_| stable) {
-                                Some(release) => this.install_stable_update(release),
-                                None => this.install_update(),
-                            }
+                            this.install_update();
                             cx.notify();
                         })),
                 ),
@@ -229,6 +224,13 @@ impl Launcher {
     pub(super) fn home_actions(&self, ready: bool, java: bool, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
         let state = self.selected_game_state();
+        if self.picker.builds.busy() && matches!(state, SelectedGameState::Idle) {
+            return div().child(
+                action("picker-wait", Action::Main, &t)
+                    .cursor_default()
+                    .child(label(tr("Getting ready…").to_string())),
+            );
+        }
         let any_game_active = !matches!(state, SelectedGameState::Idle);
         let is_selected_starting = matches!(state, SelectedGameState::SelectedStarting);
         let other_starting_without_home = matches!(
@@ -663,6 +665,10 @@ impl Preparation {
     }
 
     pub fn label(self, version: &str, last: Option<&String>) -> String {
+        // The app's setup says what it downloads, and how much of everything is done.
+        if cfg!(target_os = "android") {
+            return last.cloned().unwrap_or_default();
+        }
         match (self.download, self.step) {
             (Some((done, total)), backend::PrepareStep::Files) => trf(
                 "Downloading Minecraft {version} from Mojang · {done} of {total} files",

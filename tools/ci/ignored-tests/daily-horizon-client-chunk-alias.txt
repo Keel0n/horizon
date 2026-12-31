@@ -1,0 +1,4 @@
+horizon-client game::block_entity_anims::conduit_target_tests::a_conduit_reaches_a_player_at_another_alias lib daily resources
+horizon-client game::sculk::tests::a_sensor_stood_on_at_another_alias_hears_the_step_where_it_is lib daily resources
+horizon-client game::sign_edit::sign_edit_tests::a_sign_keeps_its_editor_at_another_alias lib daily resources
+horizon-client game::sign_edit::sign_edit_tests::the_sign_editor_stays_open_at_another_alias lib daily resources

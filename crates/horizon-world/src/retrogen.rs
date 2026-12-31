@@ -47,6 +47,10 @@ impl BelowZeroRetrogen {
         }
         self.target
     }
+    /// Whether generation runs `status` again over the old chunk.
+    pub fn reruns(&self, status: ChunkStatus) -> bool {
+        self.rerun.contains(&status)
+    }
     pub fn has_bedrock_holes(&self) -> bool {
         !self.missing_bedrock.is_empty()
     }
@@ -133,7 +137,7 @@ impl BelowZeroRetrogen {
     /// Replace the legacy five-layer bedrock band in a resident proto-chunk.
     /// Local X/Z positions and native X-fastest traversal preserve write order.
     pub fn replace_old_bedrock<B: crate::worldgen::terrain::TerrainBlockStates>(
-        chunk: &mut crate::worldgen::terrain::TerrainChunk<'_, B>,
+        chunk: &mut crate::worldgen::terrain::TerrainChunk<B>,
     ) -> Result<(), crate::worldgen::terrain::TerrainError> {
         use crate::worldgen::terrain::TerrainError;
         let bedrock = chunk
@@ -159,7 +163,7 @@ impl BelowZeroRetrogen {
     /// height. The installed upgrade and this mask need not be the same object.
     pub fn apply_bedrock_mask<B: crate::worldgen::terrain::TerrainBlockStates>(
         &self,
-        chunk: &mut crate::worldgen::terrain::TerrainChunk<'_, B>,
+        chunk: &mut crate::worldgen::terrain::TerrainChunk<B>,
     ) -> Result<(), crate::worldgen::terrain::TerrainError> {
         use crate::worldgen::terrain::TerrainError;
         let air = chunk
@@ -195,10 +199,10 @@ impl<F> RetrogenBiomeResolver<F> {
     {
         Self { upgrading, resolve }
     }
-    pub fn sample<T, E>(
+    pub fn sample<T, E, K: AsRef<str>>(
         &mut self,
         quart: [i32; 3],
-        biome_key: impl FnOnce(&T) -> Option<&str>,
+        biome_key: impl FnOnce(&T) -> Option<K>,
         old_biome: impl FnOnce([i32; 3]) -> Result<T, E>,
     ) -> Result<T, E>
     where
@@ -207,7 +211,7 @@ impl<F> RetrogenBiomeResolver<F> {
         let candidate = (self.resolve)(quart)?;
         if !self.upgrading
             || matches!(
-                biome_key(&candidate),
+                biome_key(&candidate).as_ref().map(AsRef::as_ref),
                 Some(
                     "minecraft:lush_caves"
                         | "minecraft:dripstone_caves"

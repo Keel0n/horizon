@@ -68,7 +68,8 @@ pub fn set_size(m: &mut Mob, size: i32) {
     );
     set_base(m, Attr::AttackDamage, f64::from(size));
     if m.species() == super::Species::MagmaCube {
-        set_base(m, Attr::Armor, f64::from(raw_size * 3));
+        // Java multiplies two ints before widening the result to double.
+        set_base(m, Attr::Armor, f64::from(raw_size.wrapping_mul(3)));
     }
     m.health = super::finalize::max_health(m);
 }
@@ -668,6 +669,7 @@ mod golem_touch_tests {
                 legs: None,
                 feet: None,
                 armor_cover: 0.0,
+                mob_visibility: Vec::new(),
                 invisible: false,
                 spectator: false,
                 hidden: false,

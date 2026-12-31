@@ -17,7 +17,7 @@ use std::path::Path;
 pub fn run(dir: &Path, command: &str, args: &[String]) -> Result<(), String> {
     let config = config::Config::load(dir)?;
     // Holding the folder's lock keeps the server from starting halfway through.
-    let Ok(_lock) = supervisor::lock(dir) else {
+    let Some(_lock) = supervisor::lock_if_idle(dir)? else {
         // The supervisor is up but the game stopped (an in-game/RCON stop
         // leaves it so): the lists are file-backed now, as the API's stopped
         // edits do them — the console path below would only refuse.
@@ -134,13 +134,7 @@ fn edit_inner(
         ("whitelist", ["add", name]) => {
             let mut white = load(WhiteList::new(white_path))?;
             let user = account(name, config.server.online_mode)?;
-            if white.contains(&user) {
-                (false, "Player is already whitelisted".to_owned())
-            } else {
-                white.add(WhiteEntry { user });
-                saved(&white)?;
-                (true, format!("Added {name} to the whitelist"))
-            }
+            return whitelist(&mut white, user, name);
         }
         ("whitelist", ["remove", name]) => {
             let mut white = load(WhiteList::new(white_path))?;
@@ -191,12 +185,14 @@ fn edit_inner(
             let user = account(name, config.server.online_mode)?;
             let reason = reason(rest);
             let mut bans = load(BanList::new(dir.join("banned-players.json")))?;
-            if bans.add(BanEntry::new(
-                user,
-                Some("Server".into()),
-                None,
-                reason.clone(),
-            )) {
+            // `isBanned`, as `BanPlayerCommands` asks: a ban still in force stays as it is.
+            if bans.get(&user).is_none() {
+                bans.add(BanEntry::new(
+                    user,
+                    Some("Server".into()),
+                    None,
+                    reason.clone(),
+                ));
                 saved(&bans)?;
                 (
                     true,
@@ -228,12 +224,14 @@ fn edit_inner(
             }
             let reason = reason(rest);
             let mut bans = load(IpBanList::new(dir.join("banned-ips.json")))?;
-            if bans.add(BanEntry::new(
-                (*ip).to_owned(),
-                Some("Server".into()),
-                None,
-                reason.clone(),
-            )) {
+            let address = (*ip).to_owned();
+            if bans.get(&address).is_none() {
+                bans.add(BanEntry::new(
+                    address,
+                    Some("Server".into()),
+                    None,
+                    reason.clone(),
+                ));
                 saved(&bans)?;
                 (
                     true,
@@ -284,19 +282,31 @@ fn add_offline(dir: &Path, name: &str) -> Result<(), String> {
     // find it already listed: refuse before the write, so starting the game and
     // running the command again saves and reloads together.
     crate::cli::game_running(&client)?;
-    let user = account(name, false)?;
-    let mut white = load(WhiteList::new(dir.join("whitelist.json")))?;
-    if white.contains(&user) {
-        println!("Player is already whitelisted");
-        return Ok(());
+    let edit = add_offline_entry(dir, name)?;
+    if edit.changed {
+        crate::cli::command(dir, &["whitelist".to_owned(), "reload".to_owned()])?;
     }
-    white.add(WhiteEntry { user });
-    white
-        .save()
-        .map_err(|e| format!("{}: {e}", white.file.display()))?;
-    crate::cli::command(dir, &["whitelist".to_owned(), "reload".to_owned()])?;
-    println!("Added {name} to the whitelist");
+    println!("{}", edit.message);
     Ok(())
+}
+
+/// Writes `name`'s offline entry to whitelist.json, one edit at a time; a running game must then reload it.
+pub fn add_offline_entry(dir: &Path, name: &str) -> Result<Edit, String> {
+    let _guard = lists_guard(dir)?;
+    let mut white = load(WhiteList::new(dir.join("whitelist.json")))?;
+    whitelist(&mut white, account(name, false)?, name)
+}
+
+fn whitelist(white: &mut WhiteList, user: NameAndId, name: &str) -> Result<Edit, String> {
+    let changed = !white.contains(&user);
+    let message = if changed {
+        white.add(WhiteEntry { user });
+        saved(white)?;
+        format!("Added {name} to the whitelist")
+    } else {
+        "Player is already whitelisted".to_owned()
+    };
+    Ok(Edit { changed, message })
 }
 
 /// The profile a running server would store for `name`: the offline one, or in online mode the account the
@@ -560,6 +570,60 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// `BanPlayerCommands.banPlayers` and `BanIpCommands.banIp` leave a target `isBanned` finds as it is:
+    /// the first ban's reason, source, date and end stay.
+    #[test]
+    fn a_stopped_ban_keeps_the_ban_already_there() {
+        let dir =
+            std::env::temp_dir().join(format!("horizon-server-ban-again-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(config::FILE), config::TEMPLATE).unwrap();
+        config::update(&dir, "server", "online_mode", toml::Value::Boolean(false)).unwrap();
+        let ban = |user: &str, expires: &str| {
+            format!(
+                r#"[{{{user},"created":"2026-01-02 03:04:05 +0000","source":"Kai","expires":"{expires}","reason":"griefing"}}]"#
+            )
+        };
+        let alex = format!(
+            r#""uuid":"{}","name":"Alex""#,
+            horizon_platform::protocol::crypto::uuid_string(NameAndId::offline("Alex").id)
+        );
+        for (command, target, file, user, already) in [
+            (
+                "ban",
+                "Alex",
+                "banned-players.json",
+                alex.as_str(),
+                "Nothing changed. The player is already banned",
+            ),
+            (
+                "ban-ip",
+                "203.0.113.7",
+                "banned-ips.json",
+                r#""ip":"203.0.113.7""#,
+                "Nothing changed. That IP is already banned",
+            ),
+        ] {
+            let path = dir.join(file);
+            let first = ban(user, "forever");
+            std::fs::write(&path, &first).unwrap();
+            let again = edit_stopped(&dir, command, &[target, "spam"]).unwrap();
+            assert_eq!((again.changed, again.message.as_str()), (false, already));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), first);
+            // A ban that ran out is no ban: `StoredUserList.get` drops it first.
+            std::fs::write(&path, ban(user, "2026-01-03 03:04:05 +0000")).unwrap();
+            assert!(
+                edit_stopped(&dir, command, &[target, "spam"])
+                    .unwrap()
+                    .changed
+            );
+            let now = std::fs::read_to_string(&path).unwrap();
+            assert!(now.contains("spam") && !now.contains("griefing"), "{now}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// `PlayerList.op` writes `MinecraftServer.operatorUserPermissions()`: the level of
     /// `op-permission-level`, from `server.toml` or, when that does not set it, `server.properties`.
     /// `whitelist add` on a running offline server whose game is stopped refuses
@@ -595,6 +659,27 @@ mod tests {
         let ops = std::fs::read_to_string(dir.join("ops.json")).unwrap();
         assert!(ops.contains("Alex") && ops.contains("Steve"), "{ops}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The offline adds a running server takes (two CLIs, or a CLI beside the control API) all land.
+    #[test]
+    fn concurrent_offline_whitelist_adds_do_not_lose_each_other() {
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-server-offline-concurrent-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let names: Vec<String> = (0..16).map(|i| format!("Player{i}")).collect();
+        std::thread::scope(|scope| {
+            for name in &names {
+                let dir = &dir;
+                scope.spawn(move || add_offline_entry(dir, name).map(|e| assert!(e.changed)));
+            }
+        });
+        let white = load(WhiteList::new(dir.join("whitelist.json"))).unwrap();
+        assert_eq!(white.entries().len(), names.len());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

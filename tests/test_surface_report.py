@@ -8,6 +8,7 @@ from pathlib import Path
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 import urllib.error
@@ -30,6 +31,15 @@ SINGLE = "tree t\nparent aaaa\nauthor x\n\nA commit\n"
 
 
 class BaseCommitTests(unittest.TestCase):
+    def test_compatibility_checker_can_load_the_report_without_the_repo_on_sys_path(self):
+        # published_names() adds tools/ci when check_mod_api_unchanged.py runs as a script.
+        subprocess.run([sys.executable, "-I", "-c", """
+import sys
+sys.path.insert(0, sys.argv[1])
+import surface_report
+assert surface_report.previous_sdk("base", lambda *args: "", lambda path: []) is None
+""", str(ROOT / "tools/ci")], check=True)
+
     def test_previous_sdk_is_the_nearest_published_ancestor(self):
         listed = ("--format=%(refname:strip=2)", "refs/tags/sdk-*")
         answers = {
@@ -190,8 +200,19 @@ exit {diff_exit}
             # so cmd.exe never splits temp paths containing '&'.
             tool: str | list[str] = [BASH, stub.as_posix()] if os.name == "nt" else str(stub)
             (work / "base").mkdir()
+            (work / "head/tools/ci").mkdir(parents=True)
+            (work / "head/tools/ci/api-lifecycle.json").write_text('{"schema":1,"groups":[]}')
             code, text = surface_report.report(tool, work / "base", work / "head", work, gate_on, layouts)
             return code, text, (work / "calls").read_text()
+
+    def test_breaking_gate_still_leaves_both_surfaces_for_mod_warnings(self):
+        with tempfile.TemporaryDirectory() as directory:
+            dest = Path(directory, "impact")
+            with patched_environment({"MOD_IMPACT_DIR": str(dest)}):
+                code, _, _ = self.run_report(diff_exit=1, gate_on=True)
+            self.assertEqual(code, 1)
+            for name in ("base.json", "head.json"):
+                self.assertEqual((dest / name).read_text().strip(), "{}")
 
     def test_a_stub_path_with_shell_metacharacters_runs_without_cmd_splitting(self):
         code, text, calls = self.run_report(subdir="a&b")
@@ -228,7 +249,7 @@ exit {diff_exit}
 
     def test_the_diff_decides_and_the_gate_is_passed_on(self):
         code, text, calls = self.run_report()
-        self.assertEqual((code, text), (0, "Surface: report\n"))
+        self.assertEqual((code, text), (0, "Surface: report\nLifecycle: 0 SDK records and calls, 0 new.\n"))
         self.assertNotIn("--gate", calls)
         self.assertIn(f"--notes ", calls)
         # Both exports write their calls, and the diff compares them.
@@ -332,6 +353,22 @@ class LayoutsTests(unittest.TestCase):
         self.assertIsNone(surface_report.stored_layouts(self.store, "other"))
         self.assertIsNone(surface_report.stored_layouts(None, "base"))
 
+    def test_a_stored_base_with_invalid_utf8_is_a_miss(self):
+        (self.store / "base.json").write_bytes(LAYOUTS.encode("utf-8").replace(b"c0", b"\xff"))
+        self.assertIsNone(surface_report.stored_layouts(self.store, "base"))
+
+    def test_a_stored_base_with_invalid_utf8_is_rebuilt_and_the_head_restored(self):
+        (self.store / "base.json").write_bytes(LAYOUTS.encode("utf-8").replace(b"c0", b"\xff"))
+        head, base = LAYOUTS, layouts_text(calls=3)
+        builds = iter([head, base])
+        done = surface_report.compiled_layouts("base", self.work, self.store, build=lambda: next(builds),
+                                               run_git=self.git())
+        self.assertEqual(done, (True, "The base's compiled layouts: built.\n"))
+        self.assertEqual(self.checkouts(), [("checkout", "-q", "--detach", "base"),
+                                            ("checkout", "-q", "-f", "--detach", "head")])
+        self.assertEqual((self.work / "base-layouts.json").read_text(), base)
+        self.assertEqual((self.work / "head-layouts.json").read_text(), head)
+
     @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
     def test_a_symlinked_store_or_entry_is_a_miss(self):
         (self.store / "real.json").write_text(LAYOUTS)
@@ -394,6 +431,14 @@ class LayoutsTests(unittest.TestCase):
     def test_unreadable_head_layouts_are_refused(self):
         with self.assertRaisesRegex(ValueError, "no readable layouts"):
             surface_report.compiled_layouts("base", self.work, None, build=lambda: "error\n", run_git=self.git())
+
+    def test_stored_layouts_roundtrip_non_ascii_as_utf8(self):
+        layouts = LAYOUTS.rstrip("\n").replace("K0", "K\u00e9")
+        main = {"GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main"}
+        with patched_environment(main):
+            stored = surface_report.store_layouts(self.store, build=lambda: layouts, run_git=lambda *args: "base\n")
+        self.assertEqual(stored.read_bytes(), layouts.encode("utf-8"))
+        self.assertEqual(surface_report.stored_layouts(self.store, "base"), layouts)
 
     def test_only_a_push_to_main_stores_and_the_newest_are_kept(self):
         store = self.dir / "kept"

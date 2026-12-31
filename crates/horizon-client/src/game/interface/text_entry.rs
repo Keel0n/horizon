@@ -142,7 +142,7 @@ impl Game<'_> {
         } else if self.screen == Screen::Options {
             let result = match text {
                 Some(t) => {
-                    self.ui.options.type_text(&self.gui.atlas, t);
+                    self.options_type_text(t);
                     Ok(())
                 }
                 None => self.options_key(key.expect("a key"), None),

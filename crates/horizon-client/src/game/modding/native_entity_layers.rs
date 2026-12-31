@@ -38,6 +38,9 @@ use std::{
 
 /// The player's entity type: its renderers are the player models', so its layers go to those.
 const PLAYER: &str = "minecraft:player";
+/// The armour stand's entity type: no mob, but its own draw runs its layers
+/// (`native_stand_draw`).
+const STAND: &str = super::armor_stands::TYPE_ID;
 
 /// One target's layers, in the order they were added.
 pub(in crate::game) type Layers = Arc<[RegisteredLayer]>;
@@ -147,7 +150,7 @@ impl<'a> LayerRegistration<'a> {
             Some("it is no entity type")
         } else if !self.rows.is_living(id) {
             Some("its renderer is not a living entity's, and only those take layers")
-        } else if (self.species_of)(id).is_none() {
+        } else if id != STAND && (self.species_of)(id).is_none() {
             Some("it draws through a route of its own, which does not run layers yet")
         } else {
             None
@@ -198,6 +201,14 @@ impl EntityLayers for LayerRegistration<'_> {
             if let Some(why) = self.refusal(id) {
                 let why = format!(
                     "hiding stock layer {} for {id} is refused: {why}",
+                    stock_layer_name(layer)
+                );
+                log::warn!("Horizon: {why}");
+                return Err(why);
+            }
+            if id == STAND {
+                let why = format!(
+                    "hiding stock layer {} for {id} is refused: its stock layers can't be hidden yet",
                     stock_layer_name(layer)
                 );
                 log::warn!("Horizon: {why}");
@@ -276,6 +287,8 @@ pub(super) struct LayerTable {
     mobs: FxHashMap<usize, TargetLayers>,
     wide: TargetLayers,
     slim: TargetLayers,
+    /// The armour stand's, which has no `MobType`.
+    stand: Option<Layers>,
 }
 
 impl LayerTable {
@@ -288,6 +301,7 @@ impl LayerTable {
         let resolved = |layers: Vec<RegisteredLayer>| -> Option<Layers> {
             (!layers.is_empty()).then(|| layers.into())
         };
+        let stand = registration.entity.remove(STAND).and_then(resolved);
         let mut mobs: FxHashMap<usize, TargetLayers> = FxHashMap::default();
         for (id, layers) in registration.entity {
             let Some(kind) = mob_types.get(&id) else {
@@ -327,11 +341,12 @@ impl LayerTable {
                 layers: resolved(registration.slim),
                 hidden: registration.hidden_slim,
             },
+            stand,
         }
     }
 
     fn is_empty(&self) -> bool {
-        self.mobs.is_empty() && self.wide.is_empty() && self.slim.is_empty()
+        self.mobs.is_empty() && self.wide.is_empty() && self.slim.is_empty() && self.stand.is_none()
     }
 
     /// The plan of `mob`: its player model's for a player, else its type's.
@@ -347,6 +362,7 @@ impl LayerTable {
 /// Collects validated `StockLayerDraw::draw_stock_layer` requests during one
 /// [`StockEntityRenderLayer::submit`] call so they can be emitted after `draw` if and only if `submit`
 /// succeeds.
+#[derive(Default)]
 struct StockLayerRecorder {
     supported: StockLayerMask,
     hidden: StockLayerMask,
@@ -389,6 +405,19 @@ impl StockLayerDraw for StockLayerRecorder {
         }
         Ok(())
     }
+}
+
+/// Where one frame draws the layers of an entity that is no mob.
+pub(super) struct LayerPlace {
+    pub(super) partial: f32,
+    pub(super) transform: mod_api::EntityTransform,
+    /// The block it stands in.
+    pub(super) block: [i32; 3],
+    /// A layer's first pose: at the feet, turned with the body.
+    pub(super) pose: Mat4,
+    /// `draw.model_frame()`'s step from `pose` ([`model_frame_step`]).
+    pub(super) step: Mat4,
+    pub(super) light: u32,
 }
 
 /// The step a layer's `draw.model_frame()` multiplies by: from `pose`, the layer's first pose (at
@@ -447,6 +476,51 @@ impl Game<'_> {
         self.entity_layer_plan(mob).layers
     }
 
+    /// The layers the last load resolved for the armour stand, looked up once for a frame's stands.
+    pub(super) fn stand_layers(&self) -> Option<Layers> {
+        if !ANY.load(Ordering::Relaxed) {
+            return None;
+        }
+        let table = TABLE.read().unwrap_or_else(PoisonError::into_inner);
+        table.as_ref()?.stand.clone()
+    }
+
+    /// Draws `layers` over an entity that is no mob, whose stock layers can't be hidden, in the
+    /// order they were added.
+    pub(super) fn added_layer_geometry(
+        &self,
+        entity: &mod_api::EntityRenderState,
+        layers: &Layers,
+        parts: Option<&PosedParts>,
+        place: &LayerPlace,
+        out: &mut Vec<Vertex>,
+    ) {
+        for layer in layers.iter() {
+            let failed = match layer {
+                RegisteredLayer::Plain(layer) => &layer.failed,
+                RegisteredLayer::Stock(layer) => &layer.failed,
+            };
+            self.guarded_entity_draw(
+                failed,
+                place.partial,
+                Some(place.transform),
+                place.block,
+                place.pose,
+                Some(place.step),
+                place.light,
+                out,
+                |draw| match layer {
+                    RegisteredLayer::Plain(layer) => layer.inner.submit(entity, parts, draw),
+                    RegisteredLayer::Stock(layer) => {
+                        // No stock layer of it was hidden, so there is none to draw back.
+                        let mut stock = StockLayerRecorder::default();
+                        layer.inner.submit(entity, parts, draw, &mut stock)
+                    }
+                },
+            );
+        }
+    }
+
     /// Asks the mods for their layers and stock-layer hides on the renderers this load built
     /// (`rows` its entity types, `mod_renderers` the registered renderers) and resolves them.
     pub(super) fn resolve_entity_layers(
@@ -481,8 +555,7 @@ impl Game<'_> {
         out: &mut Vec<Vertex>,
     ) -> Vec<Range<usize>> {
         let entity = self.modified_entity_render_state(mob, id, partial);
-        let feet = mob.previous.lerp(mob.position, f64::from(partial));
-        let feet = DVec3::new(feet.x, feet.y, feet.z);
+        let feet = mob.presentation_pose().feet(partial);
         let pose = mob_pose(
             feet - camera,
             entity.living.expect("mob living state").body_rot,

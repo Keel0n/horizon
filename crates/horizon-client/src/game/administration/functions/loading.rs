@@ -1,13 +1,50 @@
 //! Admit a complete candidate before changing the live functions, tables or pack selection.
-use super::{DataStore, Game, PackStack, registry_graph};
+use super::{DataStore, Game, PackStack, overlay_files, pack_filters, registry_graph};
 use horizon_client::{
     crafting::mod_recipes::{SkippedRecipes, check_file},
     items::Items,
 };
-use horizon_items::recipe_sources::collect_sources;
-use horizon_world::{conditions::LoadConditions, loot::PackOverlay, pack_filter::PackFilter};
+use horizon_items::recipe_sources::{ItemsAndTags, collect_sources};
+use horizon_world::{
+    conditions::{ItemFacts, LoadConditions},
+    loot::PackOverlay,
+    pack_filter::PackFilter,
+};
 use mod_api::__private::reload::ReloadStageError;
-use std::collections::BTreeMap;
+use std::{cell::OnceCell, collections::BTreeMap};
+
+/// The items and item tags of a stack not admitted yet, read when a load condition asks.
+struct StackItems<'a> {
+    stack: &'a PackStack,
+    conditions: &'a LoadConditions,
+    root: &'a std::path::Path,
+    facts: OnceCell<Option<ItemsAndTags>>,
+}
+
+impl StackItems<'_> {
+    fn facts(&self) -> Option<&ItemsAndTags> {
+        self.facts
+            .get_or_init(|| {
+                let overlay = PackOverlay {
+                    conditions: self.conditions,
+                    files: &overlay_files(self.stack, Vec::new()),
+                    hidden: &pack_filters(self.stack),
+                };
+                ItemsAndTags::read(self.root, &overlay)
+            })
+            .as_ref()
+    }
+}
+
+impl ItemFacts for StackItems<'_> {
+    fn item_exists(&self, id: &str) -> Option<bool> {
+        self.facts()?.item_exists(id)
+    }
+
+    fn item_tag_empty(&self, tag: &str) -> Option<bool> {
+        self.facts()?.item_tag_empty(tag)
+    }
+}
 
 /// The lines vanilla logs for a refused registry: an error when a reference does not bind, a
 /// warning for the validation problems after it.
@@ -38,21 +75,30 @@ impl PackStack {
     ) -> Result<(), ReloadStageError> {
         let packs = self.selected_packs();
         let mut errors = Vec::new();
+        let items = StackItems {
+            stack: self,
+            conditions,
+            root,
+            facts: OnceCell::new(),
+        };
         let mod_data = registry_graph::ModData {
             source: self.content.source(),
             root,
+            items: Some(&items),
         };
         let mut refused = BTreeMap::new();
-        let mut warnings = Default::default();
+        let mut prepared = (self.prepared.lock())
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         loop {
             let (registries, mut slot_errors) = game.check_slot_sources(store);
             match registry_graph::check(
                 &packs,
+                prepared.take(),
                 registries,
                 conditions,
                 &mod_data,
                 &refused,
-                &mut warnings,
             ) {
                 Ok((tags, skipped)) => {
                     // What the mods' files break is gone with them: only the rest is at fault.
@@ -78,10 +124,6 @@ impl PackStack {
                 }
             }
             break;
-        }
-
-        for line in registry_graph::warning_lines(&warnings) {
-            log::warn!("{line}");
         }
 
         // Validate selected recipe files alongside registry binding, without

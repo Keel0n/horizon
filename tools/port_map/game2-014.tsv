@@ -1,11 +1,11 @@
-HoneyBlock.doesEntityDoHoneyBlockSlideEffects	inline	crates/horizon-client/src/motion.rs::MotionWorld::honey_block_inside	gap: minor: only the player slides here; boats, minecarts, TNT and mobs get no slide sound or event
+HoneyBlock.doesEntityDoHoneyBlockSlideEffects	inline	crates/horizon-client/src/motion/inside_effects.rs::MotionWorld::honey_block_inside	gap: minor: only the player slides here; boats, minecarts, TNT and mobs get no slide sound or event
 HoneyBlock.fallOn	port	crates/horizon-world/src/block_landing.rs::BlockLandingRegistry::fall_on	honey rule: slide sound, entity event 54, fall damage 0.2, fall sound
-HoneyBlock.isSlidingDown	inline	crates/horizon-client/src/entities.rs::ArmorStand::apply_honey_slide	stand side-slide after travel; player motion, mob ai and ItemEntity retain their separate existing honey paths
-HoneyBlock.maybeDoSlideAchievement	port	crates/horizon-client/src/game/interface/advancements/mod.rs::Game::trigger_honey_slide	gap: minor: the every-20-ticks check sits in the caller, Game::tick
-HoneyBlock.doSlideMovement	inline	crates/horizon-client/src/motion.rs::MotionWorld::honey_block_inside	velocity damping and fall distance reset
+HoneyBlock.isSlidingDown	inline	crates/horizon-client/src/entities/armor_stand.rs::ArmorStand::apply_honey_slide	stand side-slide after travel; player motion, mob ai and ItemEntity retain their separate existing honey paths
+HoneyBlock.maybeDoSlideAchievement	port	crates/horizon-client/src/game/interface/advancements/triggers.rs::Game::trigger_honey_slide	gap: minor: the every-20-ticks check sits in the caller, Game::tick
+HoneyBlock.doSlideMovement	inline	crates/horizon-client/src/motion/inside_effects.rs::MotionWorld::honey_block_inside	velocity damping and fall distance reset
 HoneyBlock.showParticles	port	crates/horizon-client/src/game/blocks/block_particles.rs::Game::honey_slide_particles	five honey block particles at the entity
 IceBlock.randomTick	port	crates/horizon-world/src/level/tick.rs::Sim::random_tick_block	melts through Sim::ice_melt when block light is above 11 minus dampening
-InfestedBlock.spawnInfestation	inline	crates/horizon-client/src/game.rs::Game::break_block_as_player	silverfish at the broken block's bottom centre when blocks drop and there is no silk touch; poof via mob_poof
+InfestedBlock.spawnInfestation	inline	crates/horizon-client/src/game/loop_split/game_world_tick.rs::Game::break_block_as_player	silverfish at the broken block's bottom centre when blocks drop and there is no silk touch; poof via mob_poof
 InfestedBlock.infestedStateByHost	inline	crates/horizon-client/src/game/mobs/creatures/mod.rs::Game::handle_mob_events	the name swap minecraft:X to minecraft:infested_X in MobEvent::Infest; the host list is checked by the silverfish goals
 InfestedBlock.getNewStateWithProperties	inline	crates/horizon-client/src/game/mobs/creatures/mod.rs::Game::handle_mob_events	property copy is the same name swap; the map cache is java
 IronBarsBlock.getStateForPlacement	port	crates/horizon-world/src/level/place.rs::Sim::placement_class	arms per horizontal side and waterlogged from the replaced fluid
@@ -113,18 +113,19 @@ MultifaceSpreader.spreadToFace	inline	crates/horizon-world/src/level/bonemeal.rs
 MultifaceSpreader.DefaultSpreaderConfig.stateCanBeReplaced	inline	crates/horizon-world/src/level/bonemeal.rs::Sim::lichen_can_spread_into	air, same block or water source test folded into the lichen target check
 MultifaceSpreader.SpreadConfig.canSpreadFrom	inline	crates/horizon-world/src/level/bonemeal.rs::Sim::lichen_spread_target	from-face test folded into the lichen target search; the sculk form is worldgen/sculk.rs::SculkPatchFeature::can_spread_from
 MultifaceSpreader.SpreadConfig.placeBlock	inline	crates/horizon-world/src/level/bonemeal.rs::Sim::lichen_spread_random	placement folded into the lichen loop; the post-process mark is not kept
+MushroomBlock.canSurvive	port	crates/horizon-world/src/level/survive.rs::Signals::can_survive_class	Use the soil answer or check center support below. Light only affects spreading.
 MushroomBlock.randomTick	port	crates/horizon-world/src/level/tick.rs::Sim::mushroom_random_tick
 MushroomBlock.canSpread	inline	crates/horizon-world/src/level/tick.rs::Sim::mushroom_random_tick	at most four of the same mushroom in the 9x3x9 box, counted in the tick
 MushroomBlock.isValidBonemealTarget	port	crates/horizon-world/src/level/bonemeal.rs::Sim::bonemeal_valid	mushroom arm
 NetherPortalBlock.updateShape	port	crates/horizon-world/src/level/shapes.rs::Sim::update_shape_class	portal breaks when the frame is incomplete
-NetherPortalBlock.getPortalTransitionTime	port	crates/horizon-client/src/game/world/server_travel.rs::Game::handle_server_portal	creative and default delay game rules by invulnerability; the delay counter is in the same fn
-NetherPortalBlock.getExitPortal	port	crates/horizon-client/src/game/blocks/nether_portal.rs::Game::nether_exit_portal	gap: minor: the Nether exit only; the End variant is Game::end_portal_exit
-NetherPortalBlock.getDimensionTransitionFromExit	port	crates/horizon-client/src/game/blocks/nether_portal.rs::Game::portal_plan
+NetherPortalBlock.getPortalTransitionTime	port	crates/horizon-client/src/game/world/server_travel/portals.rs::Game::handle_server_portal	creative and default delay game rules by invulnerability; the delay counter is in the same fn
+NetherPortalBlock.getExitPortal	port	crates/horizon-client/src/game/blocks/nether_portal/exit.rs::Game::nether_exit_portal	gap: minor: the Nether exit only; the End variant is Game::end_portal_exit
+NetherPortalBlock.getDimensionTransitionFromExit	port	crates/horizon-client/src/game/blocks/nether_portal/exit.rs::Game::portal_plan
 NetherPortalBlock.animateTick	port	crates/horizon-client/src/animate_tick.rs::block_animate_tick	portal ambient sound and particles
 NetherPortalBlock.rotate	port	crates/horizon-world/src/worldgen/structure.rs::StateTransforms::rotate	axis swap through the rotate table
 NoteBlock.updateShape	port	crates/horizon-world/src/level/shapes.rs::Sim::update_shape_class	instrument follows the block below
 NoteBlock.neighborChanged	port	crates/horizon-world/src/level/redstone.rs::Sim::note_neighbor_changed
-NoteBlock.getCustomSoundId	inline	crates/horizon-client/src/game.rs::Game::process_level_events
+NoteBlock.getCustomSoundId	inline	crates/horizon-client/src/game/loop_split/game_level_events.rs::Game::process_level_events
 NoteBlock.createBlockStateDefinition	skip:data	-	state properties come from the data tables
 PathBlock.getStateForPlacement	port	crates/horizon-world/src/level/place.rs::Sim::placement_class	pushes entities up when the path would not survive
 PathBlock.updateShape	port	crates/horizon-world/src/level/shapes.rs::Sim::update_shape_class	schedules a tick when the block above changes

@@ -45,10 +45,16 @@ impl GraceReason {
                 Check::Timer | Check::Ground | Check::Prediction | Check::Blatant
             ),
             Self::Teleport | Self::GameModeChange => !matches!(check, Check::Timer),
-            Self::ChunkLoad => matches!(check, Check::Ground | Check::Prediction | Check::Blatant),
+            Self::ChunkLoad => {
+                matches!(check, Check::Ground | Check::Prediction | Check::Blatant)
+            }
             Self::Knockback | Self::VehicleTransition => matches!(
                 check,
-                Check::Ground | Check::Prediction | Check::Blatant | Check::Reach
+                Check::Ground
+                    | Check::Prediction
+                    | Check::Blatant
+                    | Check::Reach
+                    | Check::Criticals
             ),
         }
     }
@@ -264,11 +270,10 @@ pub enum SignalKind {
     HitboxAngle = 1 << 7,
     RotationPattern = 1 << 8,
     ClickCadence = 1 << 9,
-    VelocityMismatch = 1 << 10,
-    FakeCritical = 1 << 11,
-    WorldBreak = 1 << 12,
-    WorldPlace = 1 << 13,
-    InventoryAction = 1 << 14,
+    FakeCritical = 1 << 10,
+    WorldBreak = 1 << 11,
+    WorldPlace = 1 << 12,
+    InventoryAction = 1 << 13,
 }
 
 /// Applies the independent-signal rule: a single isolated signal is capped at 0.65 confidence
@@ -352,7 +357,7 @@ struct BreakerSample {
     player_id: u128,
 }
 
-const BREAKER_RING_CAP: usize = 32;
+const BREAKER_RING_CAP: usize = 64;
 
 /// Fewest players whose flags together can reach `max_flags_in_window`: a check that flags only one or two
 /// players a lot has found cheaters, not failed.

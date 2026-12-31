@@ -279,6 +279,25 @@ fn controller_checks_capability_before_spawn_and_refuses_stale_or_wrong_ack() {
         }
     }
 }
+/// A game that ends without a word, for a missing library for example, is not waited for.
+#[cfg(unix)]
+#[test]
+#[ignore = "daily"]
+fn a_holder_that_ends_before_it_answers_is_reported_at_once() {
+    let scene = Scene::new(false);
+    let prepared = prepared(&scene);
+    let mut command = Command::new(&scene.request.program.executable);
+    command.env("HOLDER_TEST_MODE", "ends");
+    // Long enough for a Mac that still checks the new program before it runs.
+    let (started, limit) = (Instant::now(), Duration::from_secs(600));
+    let Err(error) = launch(command, &scene.marker, &prepared, started + limit) else {
+        panic!("a holder that ended was taken for running")
+    };
+    assert!(started.elapsed() < limit / 10, "{:?}", started.elapsed());
+    assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof, "{error}");
+    let ended = error.get_ref().and_then(|error| error.downcast_ref());
+    assert!(matches!(ended, Some(Ended(status)) if status.code() == Some(3)));
+}
 #[test]
 #[ignore = "daily"]
 fn failed_kill_hands_unreaped_child_off_without_exceeding_launch_budget() {
@@ -647,6 +666,45 @@ fn a_program_that_cannot_start_is_named_on_stderr() {
     let mut scene = Scene::new(false);
     let missing = scene.request.program.directory.join("missing-wrapper");
     scene.request.program.executable = missing.into_os_string();
+    let output = committed_output(&scene);
+    assert_eq!(output.status.code(), Some(78));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.starts_with("Horizon: ") && stderr.contains("missing-wrapper"),
+        "{stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "daily"]
+fn held_child_signal_reaches_the_launcher() {
+    let run = |signal: &str| {
+        let mut scene = Scene::new(false);
+        scene.request.program.executable = "/bin/sh".into();
+        scene.request.program.arguments = vec![
+            "-c".into(),
+            format!("ulimit -c 0; kill -{signal} $$").into(),
+        ];
+        let output = committed_output(&scene);
+        (
+            output.status.code(),
+            String::from_utf8(output.stderr).unwrap(),
+        )
+    };
+    let segv = run("SEGV");
+    let kill = run("KILL");
+    assert_eq!(
+        (segv.0, kill.0),
+        (Some(139), Some(137)),
+        "{segv:?} {kill:?}"
+    );
+    assert!(segv.1.contains("SIGSEGV"), "{segv:?}");
+    assert!(kill.1.contains("SIGKILL"), "{kill:?}");
+}
+
+#[cfg(unix)]
+fn committed_output(scene: &Scene) -> std::process::Output {
     let image = scene.request.entry.trees[0]
         .path
         .join(actor().file_name().unwrap());
@@ -669,14 +727,9 @@ fn a_program_that_cannot_start_is_named_on_stderr() {
         })
         .unwrap();
     drop(channel.send(&Reply::Commit).unwrap());
-    let output = child.wait_with_output().unwrap();
-    assert_eq!(output.status.code(), Some(78));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.starts_with("Horizon: ") && stderr.contains("missing-wrapper"),
-        "{stderr}"
-    );
+    child.wait_with_output().unwrap()
 }
+
 #[test]
 #[ignore = "daily"]
 fn native_paths_arguments_and_scrubbed_metadata_survive_committed_launch() {

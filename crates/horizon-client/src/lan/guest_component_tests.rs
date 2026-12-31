@@ -7,9 +7,10 @@ use horizon_protocol::item::{Slot, component};
 use horizon_protocol::registry::{Builtin, Dynamic, Ids};
 
 /// Ids of the vanilla 26.4.1 server the bytes below come from.
-const VANILLA_IDS: [(&str, &str, i32); 20] = [
+const VANILLA_IDS: [(&str, &str, i32); 21] = [
     ("minecraft:item", "minecraft:diamond", 1035),
     ("minecraft:item", "minecraft:stick", 1083),
+    ("minecraft:item", "minecraft:goat_horn", 1530),
     ("minecraft:sound_event", "minecraft:entity.cow.ambient", 315),
     ("minecraft:sound_event", "minecraft:item.shears.snip", 999),
     ("minecraft:sound_event", "minecraft:item.shield.break", 1007),
@@ -246,6 +247,14 @@ fn malformed_equipment_and_combat_components_are_left_out_whole() {
         ("equippable", "{}"),
         ("equippable", r#"{slot:"tail"}"#),
         ("equippable", r#"{slot:"chest",allowed_entities:"a:none"}"#),
+        (
+            "instrument",
+            r#"{sound_event:"minecraft:entity.cow.ambient",use_duration:0.75f,range:0f,description:"Moo"}"#,
+        ),
+        (
+            "instrument",
+            r#"{sound_event:"minecraft:entity.cow.ambient",use_duration:0.75f,range:48f,description:{}}"#,
+        ),
         ("enchantable", "{}"),
         ("enchantable", "{value:0}"),
         ("repairable", "{}"),
@@ -268,6 +277,13 @@ fn malformed_equipment_and_combat_components_are_left_out_whole() {
         ("damage_resistant", "{}"),
         ("damage_type", r#""a:none""#),
         ("minimum_attack_charge", "1.5f"),
+        ("potion_duration_scale", "-0.1f"),
+        ("use_effects", "{speed_multiplier:1.1f}"),
+        ("use_cooldown", "{seconds:0f}"),
+        ("food", "{nutrition:-1,saturation:1f}"),
+        ("villager_food", "{nutrition:0}"),
+        ("weapon", "{disable_blocking_for_seconds:-1f}"),
+        ("interact_animation", "{duration:-1}"),
         ("attack_animation", r#"{type:"spin"}"#),
         ("death_protection", r#"{death_effects:[{type:"a:none"}]}"#),
         (
@@ -281,8 +297,9 @@ fn malformed_equipment_and_combat_components_are_left_out_whole() {
         ("intangible_projectile", "1"),
     ] {
         let name = format!("minecraft:{name}");
+        let sent = stack_to_network(|_| 1, vanilla_id, &Some(stick_with(&name, snbt))).unwrap();
         assert!(
-            builtin_component(&name, &parse(snbt), &vanilla_id).is_none(),
+            sent.added.is_empty() && sent.removed.is_empty(),
             "{name}={snbt}"
         );
     }
@@ -306,9 +323,7 @@ fn an_equippable_with_an_unreadable_id_is_left_out() {
     }
 }
 
-/// The client's side of vanilla's `equippable`: with and without the optional sounds.
-#[test]
-fn a_client_reads_vanillas_equippable_back() {
+fn vanilla_registries() -> Builtin {
     let mut registries: std::collections::HashMap<String, Vec<String>> = Default::default();
     for (registry, name, id) in VANILLA_IDS {
         let names = registries.entry(registry.into()).or_default();
@@ -326,6 +341,172 @@ fn a_client_reads_vanillas_equippable_back() {
     for (registry, names) in registries {
         builtin.registries.insert(registry, Ids::from_names(names));
     }
+    builtin
+}
+
+/// ItemStack.OPTIONAL_STREAM_CODEC bytes from the 26.4.1 VanillaItemWireOracle.
+/// A horn may inline the instrument whether the sound itself is inline or registered.
+#[test]
+fn a_goat_horn_keeps_its_inline_instrument_across_the_wire() {
+    let builtin = vanilla_registries();
+    let items = crate::items::Items::empty();
+    let key = "minecraft:instrument";
+    for (snbt, expected, sound, ticks, range, damage) in [
+        (
+            r#"{sound_event:{sound_id:"example:signal",range:9.5f},use_duration:1.75f,range:32f,durability_damage:3,description:"Signal"}"#,
+            "01fa0b01004000000e6578616d706c653a7369676e616c01411800003fe0000042000000030800065369676e616c",
+            "example:signal",
+            35,
+            32.0,
+            3,
+        ),
+        (
+            r#"{sound_event:"minecraft:entity.cow.ambient",use_duration:0.75f,range:48f,description:"Moo"}"#,
+            "01fa0b01004000bc023f40000042400000000800034d6f6f",
+            "minecraft:entity.cow.ambient",
+            15,
+            48.0,
+            0,
+        ),
+    ] {
+        let mut horn = ItemStack::new("minecraft:goat_horn", 1);
+        horn.data_mut().set_other(key, Some(parse(snbt)));
+        let sent = stack_to_network(
+            |item| vanilla_id("minecraft:item", item).unwrap(),
+            vanilla_id,
+            &Some(horn),
+        );
+        let mut w = Writer::new();
+        Slot::write(&sent, &mut w);
+        let hex: String = w.data.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex, expected);
+        let mut r = Reader::new(&w.data);
+        let wire = Slot::read(&mut r).unwrap().unwrap();
+        assert_eq!(r.remaining(), 0);
+        let read = crate::item_sync::from_network(&wire, &builtin, &Dynamic::default());
+        let instrument = items.instrument(&read).unwrap();
+        assert_eq!(instrument.sound, sound);
+        assert_eq!(instrument.use_ticks(), ticks);
+        assert_eq!(instrument.range, range);
+        assert_eq!(instrument.durability_damage, damage);
+        assert_eq!(read.data().unwrap().other(key), Some(&parse(snbt)));
+    }
+}
+
+#[test]
+fn creative_keeps_an_inline_trim_material() {
+    let name = "minecraft:provides_trim_material";
+    let material = r#"{palette_id:"example:amber",description:"Amber"}"#;
+    let sent = stack_to_network(|_| 1083, vanilla_id, &Some(stick_with(name, material)));
+    let mut w = Writer::new();
+    Slot::write(&sent, &mut w);
+    let wire = Slot::read(&mut Reader::new(&w.data)).unwrap().unwrap();
+    let saved =
+        crate::item_sync::creative_stack(&wire, &vanilla_registries(), &Dynamic::default(), None)
+            .unwrap();
+    assert_eq!(saved.data().unwrap().other(name), Some(&parse(material)));
+}
+
+#[test]
+fn creative_keeps_removed_fuel_components() {
+    let mut builtin = vanilla_registries();
+    builtin.registries.insert(
+        "minecraft:item".into(),
+        Ids::from_names(vec![
+            "minecraft:air".into(),
+            "minecraft:blaze_powder".into(),
+        ]),
+    );
+    for key in ["!minecraft:brewing_fuel", "!minecraft:cooking_fuel"] {
+        let mut stack = ItemStack::new("minecraft:blaze_powder", 1);
+        stack.data_mut().set_other(key, Some(parse("{}")));
+        let sent = stack_to_network(|_| 1, vanilla_id, &Some(stack));
+        let mut w = Writer::new();
+        Slot::write(&sent, &mut w);
+        let wire = Slot::read(&mut Reader::new(&w.data)).unwrap().unwrap();
+        let saved =
+            crate::item_sync::creative_stack(&wire, &builtin, &Dynamic::default(), None).unwrap();
+        assert_eq!(saved.data().unwrap().other(key), Some(&parse("{}")));
+    }
+}
+
+#[test]
+fn creative_rejects_the_whole_stack_for_invalid_numeric_components() {
+    use horizon_protocol::item::Component;
+    let builtin = vanilla_registries();
+    let accepts = |kind, bytes: Vec<u8>| {
+        let mut wire = Stack::new(1083, 1);
+        wire.added.push((kind, Component::Raw(bytes)));
+        crate::item_sync::creative_stack(&wire, &builtin, &Dynamic::default(), None).is_some()
+    };
+    for charge in [-0.1_f32, -0.0, 1.5, f32::NAN, f32::INFINITY] {
+        assert!(!accepts(
+            component::MINIMUM_ATTACK_CHARGE,
+            charge.to_be_bytes().to_vec()
+        ));
+    }
+    for charge in [0_f32, 1.0] {
+        assert!(accepts(
+            component::MINIMUM_ATTACK_CHARGE,
+            charge.to_be_bytes().to_vec()
+        ));
+    }
+    assert!(accepts(
+        component::POTION_DURATION_SCALE,
+        2_f32.to_be_bytes().to_vec()
+    ));
+    assert!(!accepts(
+        component::POTION_DURATION_SCALE,
+        (-1_f32).to_be_bytes().to_vec()
+    ));
+    assert!(!accepts(component::ENCHANTABLE, vec![0]));
+    assert!(!accepts(component::USE_COOLDOWN, vec![0; 5]));
+
+    let mut inner = Stack::new(1083, 1);
+    inner
+        .added
+        .push((component::ENCHANTABLE, Component::Raw(vec![0])));
+    let mut outer = Stack::new(1083, 1);
+    outer
+        .added
+        .push((component::BUNDLE_CONTENTS, Component::Stacks(vec![inner])));
+    assert!(
+        crate::item_sync::creative_stack(&outer, &builtin, &Dynamic::default(), None).is_none()
+    );
+}
+
+fn blocks() -> horizon_world::registry::BlockRegistry {
+    horizon_world::registry::BlockRegistry::from_facts_json(
+        br#"{"defaults":{"minecraft:furnace":0},"states":[["furnace",false,false,"",
+            {"id":"minecraft:furnace","properties":{"lit":"false"}}]]}"#
+            .as_slice(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn debug_stick_selections_must_belong_to_the_named_block() {
+    let blocks = blocks();
+    let sends = |value| {
+        let stack = stick_with("minecraft:debug_stick_state", value);
+        stack_with_blocks(|_| 1, vanilla_id, &Some(stack), Some(&blocks))
+            .unwrap()
+            .component(component::DEBUG_STICK_STATE)
+            .is_some()
+    };
+    assert!(sends(r#"{"minecraft:furnace":"lit"}"#));
+    assert!(!sends(r#"{"minecraft:furnace":"axis"}"#));
+    assert!(!sends(
+        r#"{"minecraft:furnace":"lit","example:missing":"lit"}"#
+    ));
+    assert!(!sends(r#"{"minecraft:furnace":1}"#));
+    assert!(!sends("1"));
+}
+
+/// The client's side of vanilla's `equippable`: with and without the optional sounds.
+#[test]
+fn a_client_reads_vanillas_equippable_back() {
+    let builtin = vanilla_registries();
     let flags = |snbt: &str| {
         let Tag::Compound(mut value) = parse(snbt) else {
             panic!("{snbt}")
@@ -361,7 +542,7 @@ fn a_client_reads_vanillas_equippable_back() {
 
 /// A saved value of every component type `network_stack` sends, but `map_post_processing`,
 /// which no save holds.
-const SENT: [(&str, &str); 63] = [
+const SENT: [(&str, &str); 120] = [
     ("custom_data", "{a:1}"),
     ("max_stack_size", "16"),
     ("max_damage", "900"),
@@ -452,18 +633,11 @@ const SENT: [(&str, &str); 63] = [
     ("painting/variant", r#""minecraft:kebab""#),
     ("sign_text_front", r#"{messages:["a","","",""]}"#),
     ("sign_text_back", r#"{messages:["a","","",""]}"#),
-];
-
-/// The component types `network_stack` cannot send yet, each with a saved value (#27689).
-/// The list only shrinks: whoever writes an encoder moves its line to `SENT`.
-const KNOWN_GAPS: [(&str, &str); 59] = [
     ("use_effects", "{can_sprint:1b}"),
-    ("creative_slot_lock", "{}"),
     ("food", "{nutrition:4,saturation:2.4f}"),
     ("use_remainder", r#"{id:"minecraft:bowl"}"#),
     ("use_cooldown", "{seconds:2.0f}"),
     ("interact_animation", r#"{type:"stab",duration:17}"#),
-    ("additional_trade_cost", "3"),
     ("block_transformer", r#""minecraft:axe""#),
     ("villager_food", "{nutrition:1}"),
     ("dispense_behavior", r#""minecraft:default""#),
@@ -495,8 +669,8 @@ const KNOWN_GAPS: [(&str, &str); 59] = [
     ),
     ("break_sound", r#""minecraft:entity.cow.ambient""#),
     ("compostable", "{layers:1}"),
-    ("cooking_fuel", "{burn_time:200}"),
-    ("brewing_fuel", "{uses:20}"),
+    ("cooking_fuel", "{burn_time:200,speed_multiplier:1.0f}"),
+    ("brewing_fuel", "{uses:20,speed_multiplier:1.0f}"),
     ("villager/variant", r#""minecraft:desert""#),
     ("wolf/variant", r#""minecraft:ashen""#),
     ("wolf/sound_variant", r#""minecraft:classic""#),
@@ -530,10 +704,16 @@ const KNOWN_GAPS: [(&str, &str); 59] = [
     ("cushion/color", r#""red""#),
 ];
 
+/// The component types `network_stack` cannot send yet, each with a saved value (#27689).
+/// The list only shrinks: whoever writes an encoder moves its line to `SENT`.
+const KNOWN_GAPS: [(&str, &str); 2] =
+    [("creative_slot_lock", "{}"), ("additional_trade_cost", "3")];
+
 /// Every type of the pinned `minecraft:data_component_type` registry is either sent or a known
 /// gap, so a type a new Minecraft version adds can't go missing unnoticed.
 #[test]
 fn every_component_type_is_sent_or_a_known_gap() {
+    let blocks = blocks();
     let sends = |stack: ItemStack, id: i32| {
         let ids = |registry: &str, name: &str| match registry {
             "minecraft:data_component_type" => component::NAMES
@@ -542,7 +722,7 @@ fn every_component_type_is_sent_or_a_known_gap() {
                 .map(|id| id as i32),
             _ => Some(1),
         };
-        let sent = stack_to_network(|_| 1, ids, &Some(stack)).unwrap();
+        let sent = stack_with_blocks(|_| 1, ids, &Some(stack), Some(&blocks)).unwrap();
         sent.component(id).is_some()
     };
     let sample = |samples: &[(&str, &'static str)], name: &str| {
@@ -597,4 +777,416 @@ fn a_component_without_an_encoder_is_reported_once() {
     assert!(!first_report(&reported, "minecraft:food"));
     assert!(first_report(&reported, "minecraft:lock"));
     assert!(!first_report(&reported, "minecraft:food"));
+}
+
+/// Persistent values from the 26.3 DataComponents codecs. SENT supplies the
+/// ordinary values. Each row adds an optional empty value, a boundary and a
+/// rejected value. Named holders exercise the last registered id and a missing
+/// key. A second send catches values the server can read but cannot write.
+#[test]
+fn creative_component_round_trips() {
+    let mut builtin = vanilla_registries();
+    let blocks = blocks();
+    let dynamic = Dynamic::default();
+    let mut registry = |kind: &str, names: &[&str]| {
+        builtin.registries.insert(
+            format!("minecraft:{kind}"),
+            Ids::from_names(
+                names
+                    .iter()
+                    .map(|name| format!("minecraft:{name}"))
+                    .collect(),
+            ),
+        );
+    };
+    registry(
+        "item",
+        &[
+            "air",
+            "stick",
+            "bowl",
+            "stone",
+            "diamond",
+            "arms_up_pottery_sherd",
+        ],
+    );
+    registry("map_decoration_type", &["player"]);
+    registry("block_entity_type", &["furnace"]);
+    registry("trim_material", &["amethyst"]);
+    registry("banner_pattern", &["creeper"]);
+    let holders = [
+        ("damage_type", "damage_type", "spear", "lava"),
+        ("block_transformer", "block_transformer", "axe", "axe"),
+        (
+            "dispense_behavior",
+            "dispense_behavior",
+            "default",
+            "default",
+        ),
+        ("jukebox_playable", "jukebox_song", "11", "13"),
+        (
+            "provides_pottery_pattern",
+            "decorated_pot_pattern",
+            "angler",
+            "archer",
+        ),
+        ("villager/variant", "villager_type", "desert", "plains"),
+        ("wolf/variant", "wolf_variant", "ashen", "pale"),
+        (
+            "wolf/sound_variant",
+            "wolf_sound_variant",
+            "classic",
+            "classic",
+        ),
+        ("pig/variant", "pig_variant", "cold", "warm"),
+        (
+            "pig/sound_variant",
+            "pig_sound_variant",
+            "classic",
+            "classic",
+        ),
+        ("cow/variant", "cow_variant", "cold", "warm"),
+        (
+            "cow/sound_variant",
+            "cow_sound_variant",
+            "classic",
+            "classic",
+        ),
+        ("chicken/variant", "chicken_variant", "cold", "warm"),
+        (
+            "chicken/sound_variant",
+            "chicken_sound_variant",
+            "classic",
+            "classic",
+        ),
+        (
+            "zombie_nautilus/variant",
+            "zombie_nautilus_variant",
+            "temperate",
+            "warm",
+        ),
+        ("frog/variant", "frog_variant", "cold", "warm"),
+        ("cat/variant", "cat_variant", "red", "black"),
+        (
+            "cat/sound_variant",
+            "cat_sound_variant",
+            "classic",
+            "classic",
+        ),
+    ];
+    for (_, kind, first, last) in holders {
+        if first == last {
+            registry(kind, &[first]);
+        } else {
+            registry(kind, &[first, last]);
+        }
+    }
+    let id = |kind: &str, name: &str| builtin.get(kind)?.id(name);
+    let send = |stack| {
+        stack_with_blocks(
+            |item| id("minecraft:item", item).unwrap_or(0),
+            id,
+            &Some(stack),
+            Some(&blocks),
+        )
+    };
+    let check = |name: &str, value: &str, expected: &str| {
+        let key = format!("minecraft:{name}");
+        let mut stack = horizon_items::item_nbt::item_from_nbt(&Tag::compound([
+            ("id", Tag::String("minecraft:stick".into())),
+            ("components", Tag::compound([(key.as_str(), parse(value))])),
+        ]))
+        .unwrap();
+        for _ in 0..2 {
+            let mut w = Writer::new();
+            Slot::write(&send(stack), &mut w);
+            let mut reader = Reader::new(&w.data);
+            let wire = Slot::read(&mut reader)
+                .unwrap_or_else(|e| panic!("{name}={value}: {e:?}"))
+                .unwrap();
+            assert_eq!(reader.remaining(), 0, "{name}={value}");
+            stack = crate::item_sync::creative_stack(&wire, &builtin, &dynamic, Some(&blocks))
+                .unwrap_or_else(|| panic!("{name}={value}"));
+            let saved = horizon_items::item_data::components_tag(stack.damage, stack.data());
+            assert_eq!(
+                saved.as_ref().and_then(|c| c.get(&key)),
+                Some(&parse(expected)),
+                "{name}={value}"
+            );
+        }
+    };
+    let cases = |name: &str, empty: &str, edge: &str, bad: &str| {
+        let normal = SENT.iter().find(|(key, _)| *key == name).unwrap().1;
+        check(name, normal, normal);
+        if !empty.is_empty() {
+            check(name, empty, empty);
+        }
+        check(name, edge, edge);
+        let key = format!("minecraft:{name}");
+        let invalid = stick_with(&key, bad);
+        assert!(send(invalid).unwrap().added.is_empty(), "{name}={bad}");
+    };
+    for (name, _, _, last) in holders {
+        cases(
+            name,
+            "",
+            &format!(r#""minecraft:{last}""#),
+            r#""unknown:missing""#,
+        );
+    }
+    for name in [
+        "dye",
+        "wolf/collar",
+        "cat/collar",
+        "sheep/color",
+        "shulker/color",
+        "tropical_fish/base_color",
+        "tropical_fish/pattern_color",
+        "cushion/color",
+    ] {
+        cases(name, "", "black", "missing");
+    }
+    for (name, last) in [
+        ("tropical_fish/pattern", "clayfish"),
+        ("fox/variant", "red"),
+        ("salmon/size", "small"),
+        ("parrot/variant", "gray"),
+        ("mooshroom/variant", "red"),
+        ("rabbit/variant", "evil"),
+        ("horse/variant", "dark_brown"),
+        ("llama/variant", "gray"),
+        ("axolotl/variant", "blue"),
+    ] {
+        cases(name, "", last, "missing");
+    }
+    for (name, empty, edge, bad) in [
+        (
+            "use_effects",
+            "{}",
+            "{speed_multiplier:0f}",
+            "{speed_multiplier:-1f}",
+        ),
+        (
+            "food",
+            "",
+            "{nutrition:0,saturation:0f}",
+            "{nutrition:-1,saturation:0f}",
+        ),
+        (
+            "use_remainder",
+            "",
+            r#"{id:"minecraft:bowl",count:99}"#,
+            r#"{id:"minecraft:bowl",count:100}"#,
+        ),
+        (
+            "sulfur_cube_content",
+            "",
+            r#"{id:"minecraft:stone",count:99}"#,
+            r#"{id:"minecraft:stone",count:0}"#,
+        ),
+        ("use_cooldown", "", "{seconds:0.001f}", "{seconds:0f}"),
+        (
+            "weapon",
+            "{}",
+            "{item_damage_per_attack:0}",
+            "{item_damage_per_attack:-1}",
+        ),
+        ("enchantable", "", "{value:1}", "{value:0}"),
+        (
+            "repairable",
+            "{items:[]}",
+            r##"{items:"#minecraft:logs"}"##,
+            "{items:1}",
+        ),
+        (
+            "piercing_weapon",
+            "{}",
+            "{deals_knockback:0b}",
+            "{hit_sound:1}",
+        ),
+        (
+            "blocks_attacks",
+            "{}",
+            "{damage_reductions:[]}",
+            "{block_delay_seconds:-1f}",
+        ),
+        (
+            "damage_resistant",
+            "{types:[]}",
+            r#"{types:"minecraft:lava"}"#,
+            "{types:1}",
+        ),
+        ("minimum_attack_charge", "", "0f", "1.1f"),
+        ("potion_duration_scale", "", "0f", "-1f"),
+        ("attack_animation", "{}", "{duration:0}", "{duration:-1}"),
+        ("interact_animation", "{}", "{duration:0}", "{duration:-1}"),
+        (
+            "villager_food",
+            "",
+            "{nutrition:2147483647}",
+            "{nutrition:0}",
+        ),
+        ("compostable", "", "{layers:0}", "{layers:{}}"),
+        (
+            "cooking_fuel",
+            "",
+            "{burn_time:0,speed_multiplier:0f}",
+            "{burn_time:1}",
+        ),
+        (
+            "brewing_fuel",
+            "",
+            "{uses:0,speed_multiplier:0f}",
+            "{uses:1}",
+        ),
+        (
+            "mob_visibility",
+            "",
+            "{targeting_entity_types:[],visibility:10f}",
+            "{targeting_entity_types:[],visibility:11f}",
+        ),
+        (
+            "provides_banner_patterns",
+            "[]",
+            r#""minecraft:creeper""#,
+            "1",
+        ),
+        (
+            "pot_decorations",
+            "{}",
+            r#"{front:{id:"minecraft:stone",count:99}}"#,
+            r#"{front:{id:"minecraft:stone",count:100}}"#,
+        ),
+        ("entity_data", "", r#"{id:"minecraft:cow"}"#, "{}"),
+        ("block_entity_data", "", r#"{id:"minecraft:furnace"}"#, "{}"),
+        ("bucket_entity_data", "{}", "{x:0}", "1"),
+        ("intangible_projectile", "{}", "{x:0}", "1"),
+        (
+            "debug_stick_state",
+            "{}",
+            r#"{"minecraft:furnace":"lit"}"#,
+            r#"{"minecraft:furnace":"bogus"}"#,
+        ),
+        (
+            "recipes",
+            "[]",
+            r#"["example:a","example:b"]"#,
+            r#"["bad id"]"#,
+        ),
+        (
+            "container_loot",
+            "",
+            r#"{loot_table:"example:a",seed:9223372036854775807L}"#,
+            "{}",
+        ),
+        (
+            "map_decorations",
+            "{}",
+            r#"{a:{type:"minecraft:player",x:0d,z:0d,rotation:0f}}"#,
+            "{a:{}}",
+        ),
+        ("lock", "{}", "{count:0}", "{count:bad}"),
+        (
+            "provides_trim_material",
+            "",
+            r#"{palette_id:"example:amber",description:{text:"Amber",color:"gold"}}"#,
+            r#"{palette_id:"example:a",description:[]}"#,
+        ),
+        ("glider", "{}", "{}", "1"),
+        ("waxed", "{}", "{}", "1"),
+        ("note_block_sound", "", r#""a:b""#, r#""bad id""#),
+        (
+            "break_sound",
+            "",
+            r#"{sound_id:"example:bell",range:0f}"#,
+            r#"{sound_id:"bad id"}"#,
+        ),
+        (
+            "profile",
+            "{}",
+            r#"{name:"Steve",texture:"example:amber",model:"slim"}"#,
+            r#"{name:"invalid name"}"#,
+        ),
+    ] {
+        cases(name, empty, edge, bad);
+    }
+    check(
+        "written_book_content",
+        r#"{title:"Guide",author:"Steve",pages:["one"]}"#,
+        r#"{title:{raw:"Guide"},author:"Steve",pages:[{raw:"one"}]}"#,
+    );
+    check(
+        "written_book_content",
+        r#"{title:"",author:"",generation:3,resolved:1b,pages:[]}"#,
+        r#"{title:{raw:""},author:"",generation:3,resolved:1b}"#,
+    );
+    let filtered = r#"{title:{raw:"Guide",filtered:"G"},author:"Steve",pages:[{raw:"one"},{raw:"two",filtered:"2"}]}"#;
+    check("written_book_content", filtered, filtered);
+    let mut bad_book = Stack::new(1, 1);
+    bad_book.added.push((
+        component::WRITTEN_BOOK_CONTENT,
+        horizon_protocol::item::Component::WrittenBook(horizon_protocol::item::WrittenBook {
+            generation: 4,
+            ..Default::default()
+        }),
+    ));
+    assert!(
+        crate::item_sync::creative_stack(&bad_book, &builtin, &dynamic, Some(&blocks)).is_none()
+    );
+}
+
+#[test]
+fn nested_template_count_is_checked_before_creative_adoption() {
+    use horizon_protocol::item::Component;
+    let builtin = vanilla_registries();
+    for count in [0, 1, 99, 100] {
+        // A modded outer stack may have a larger limit. Its children still
+        // have to survive the persistent ItemStackTemplate decoder.
+        let mut wire = Stack::new(1083, 150);
+        wire.added.push((
+            component::BUNDLE_CONTENTS,
+            Component::Stacks(vec![Stack::new(1083, count)]),
+        ));
+        let saved = crate::item_sync::creative_stack(&wire, &builtin, &Dynamic::default(), None);
+        if count == 0 || count == 100 {
+            assert!(saved.is_none());
+        } else {
+            let outer = saved.unwrap();
+            assert_eq!(outer.count, 150);
+            assert_eq!(outer.data().unwrap().bundle_contents[0].count, count as u32);
+        }
+    }
+}
+
+#[test]
+fn malformed_persistent_nbt_cannot_be_adopted_by_a_creative_edit() {
+    let builtin = vanilla_registries();
+    let blocks = blocks();
+    for (kind, snbt) in [
+        (component::RECIPES, "{}"),
+        (component::RECIPES, r#"["example:a","bad id"]"#),
+        (component::CONTAINER_LOOT, "{}"),
+        (component::CONTAINER_LOOT, r#"{loot_table:"a:b",seed:"1"}"#),
+        (component::CONTAINER_LOOT, r#"{loot_table:"bad id"}"#),
+        (
+            component::DEBUG_STICK_STATE,
+            r#"{"minecraft:furnace":"axis"}"#,
+        ),
+        (component::DISPENSE_BEHAVIOR, r#""example:missing""#),
+        (component::MAP_DECORATIONS, "{a:{}}"),
+        (component::LOCK, "{items:1}"),
+        (component::LOCK, r#"{components:{"bad:id":{}}}"#),
+        (component::LOCK, r#"{predicates:{"bad:id":{}}}"#),
+    ] {
+        let mut wire = Stack::new(1083, 1);
+        let mut bytes = Writer::new();
+        bytes.nbt(&parse(snbt));
+        wire.added
+            .push((kind, horizon_protocol::item::Component::Raw(bytes.data)));
+        assert!(
+            crate::item_sync::creative_stack(&wire, &builtin, &Dynamic::default(), Some(&blocks))
+                .is_none(),
+            "{kind}={snbt}"
+        );
+    }
 }

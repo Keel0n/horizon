@@ -315,7 +315,7 @@ impl<'a> Case<'a> {
         &self,
         rule: &MaterialRule,
         shared: &mut Option<CompiledSurfaceRule<LegacyRandom>>,
-    ) -> TerrainChunk<'a, Properties> {
+    ) -> TerrainChunk<Properties> {
         let mut chunk = chunk(self.registry, MIN_Y - 1);
         let mut mask = CarvingMask::new(MIN_Y, MIN_Y + HEIGHT - 1).unwrap();
         for &[x, y, z] in &self.carved {
@@ -332,6 +332,8 @@ impl<'a> Case<'a> {
                 surface: self.columns(),
                 preliminary_surface: self.preliminary(),
                 density_context: &mut SamplerContext::cached(),
+                // Every hill and pool ends below: rows above are air.
+                rows: 96,
             },
             &test_extensions(self.root()),
             WATER,
@@ -373,7 +375,7 @@ impl<'a> Case<'a> {
         (cells, updates, top)
     }
 
-    fn per_block(&self, rule: MaterialRule) -> TerrainChunk<'a, Properties> {
+    fn per_block(&self, rule: MaterialRule) -> TerrainChunk<Properties> {
         let mut chunk = chunk(self.registry, MIN_Y - 1);
         let sources = MaterialDensitySources::new(
             self.columns(),
@@ -394,7 +396,7 @@ impl<'a> Case<'a> {
     }
     fn walk_column(
         &self,
-        chunk: &mut TerrainChunk<'_, Properties>,
+        chunk: &mut TerrainChunk<Properties>,
         worker: &mut MaterialConditions<LegacyRandom, MaterialDensitySources<Columns>>,
         rule: usize,
         x: i32,
@@ -477,7 +479,7 @@ impl<'a> Case<'a> {
     }
 }
 
-fn count(chunk: &TerrainChunk<'_, Properties>, state: BlockStateId) -> usize {
+fn count(chunk: &TerrainChunk<Properties>, state: BlockStateId) -> usize {
     (0..16 * 16 * HEIGHT)
         .filter(|i| chunk.block(i & 15, MIN_Y + (i >> 8), (i >> 4) & 15) == state)
         .count()
@@ -571,6 +573,7 @@ fn a_floor_cutoff_keeps_the_outer_temperature_error_on_the_second_block() {
             surface: case.columns(),
             preliminary_surface: case.preliminary(),
             density_context: &mut SamplerContext::default(),
+            rows: HEIGHT as usize,
         },
         &test_extensions(case.root()),
         WATER,

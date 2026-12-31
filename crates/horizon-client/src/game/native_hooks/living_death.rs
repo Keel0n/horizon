@@ -66,7 +66,8 @@ pub(super) fn capture_hit(
 ) -> Option<horizon_client::health::AcceptedHit> {
     let death = death_listened();
     let loot = mod_api::__private::listened(mod_api::HookId::LootDrops);
-    if !death && !loot {
+    // A dying player's loot table asks for the source without any listener.
+    if !death && !loot && !matches!(hurting, Hurting::Player(..)) {
         return None;
     }
     let (committed, dying) = match &hurting {

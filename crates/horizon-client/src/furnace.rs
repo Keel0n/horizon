@@ -22,14 +22,15 @@ pub struct Cooked {
 pub trait FurnaceCooking {
     /// `AbstractFurnaceBlockEntity.setItem` on the input slot: anything but
     /// the same item with the same components restarts cooking, with the
-    /// total time of the new input's recipe (200 ticks without one).
+    /// total time of the new input's recipe (200 ticks without one). Returns
+    /// whether the furnace calls `setChanged`.
     fn set_input(
         &mut self,
         context: &LoopContext,
         recipes: &Recipes,
         items: &Items,
         stack: Option<ItemStack>,
-    );
+    ) -> bool;
     /// `getRecipesToAwardAndPopExperience`'s walk of `recipesUsed`: each recipe this data
     /// pack has (`RecipeAccess.byKey`; one a save names but the pack lacks pays nothing and
     /// is not awarded), with its id, its count and its `experience`.
@@ -96,13 +97,14 @@ pub fn limit_size(items: &Items, stack: &mut ItemStack) {
 }
 
 impl FurnaceCooking for Furnace {
+    /// `AbstractFurnaceBlockEntity.setItem` for slot zero.
     fn set_input(
         &mut self,
         context: &LoopContext,
         recipes: &Recipes,
         items: &Items,
         mut stack: Option<ItemStack>,
-    ) {
+    ) -> bool {
         let same = match (&self.items[0], &stack) {
             (Some(old), Some(new)) => old.same_item_same_components(new),
             _ => false,
@@ -118,6 +120,7 @@ impl FurnaceCooking for Furnace {
                 .map_or(200, |recipe| total_time(recipe.time, self.speed));
             self.cooking_timer = 0;
         }
+        !same
     }
     fn recipe_experience(&self, recipes: &Recipes) -> Vec<(String, u32, f32)> {
         self.recipes_used

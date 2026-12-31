@@ -59,11 +59,17 @@ pub(in crate::game) fn with_types_and(
 }
 
 /// One record's save tag, the format `to_tag` writes.
-fn record_tag(type_key: &str, uuid: [i32; 4], payload: &[u8], riders: Vec<Tag>) -> Tag {
+pub(in crate::game) fn record_tag(
+    type_key: &str,
+    uuid: [i32; 4],
+    payload: &[u8],
+    riders: Vec<Tag>,
+) -> Tag {
     let mut tag = GeneralEntityRecord {
         position: [0.5, 64.0, 0.5],
         velocity: [0.0; 3],
         rotation: [0.0, 90.0],
+        on_ground: false,
         uuid,
         custom_name: None,
         custom_name_visible: false,
@@ -83,7 +89,7 @@ fn record_tag(type_key: &str, uuid: [i32; 4], payload: &[u8], riders: Vec<Tag>) 
 }
 
 /// The saved rows of one chunk, through the same walk the save uses.
-fn saved_chunk(game: &mut Game<'_>, key: ChunkKey) -> Vec<Tag> {
+pub(super) fn saved_chunk(game: &mut Game<'_>, key: ChunkKey) -> Vec<Tag> {
     let mut out: HashMap<ChunkKey, Vec<(u32, horizon_client::join_seq::JoinSeq, Tag)>> =
         HashMap::new();
     let mut keys = HashSet::new();
@@ -508,7 +514,7 @@ fn general_rider_discard_rechecks_later_edges_and_keeps_vetoes() {
         let second = game.entity(76).unwrap();
         assert!(game.entity_start_riding(first, boat, false));
         assert!(game.entity_start_riding(pig, boat, false));
-        assert!(!game.entity_start_riding(second, boat, true));
+        assert!(!game.entity_start_riding(second, boat, false));
         assert!(game.entity_discard(boat));
         assert_eq!(game.entity_is_passenger(first), Some(true));
         assert_eq!(game.entity_vehicle(pig), Some(cart));
@@ -521,10 +527,10 @@ fn general_rider_discard_rechecks_later_edges_and_keeps_vetoes() {
         assert_eq!(game.entity_is_passenger(first), Some(true));
         game.prune_entity_memory();
         assert!(game.persist.removed_vehicles.contains_key(&71));
-        assert!(!game.entity_start_riding(second, cart, true));
+        assert!(!game.entity_start_riding(second, cart, false));
         assert!(game.entity_stop_riding(pig));
         assert!(game.entity_start_riding(second, cart, false));
-        assert!(!game.entity_start_riding(pig, cart, true));
+        assert!(!game.entity_start_riding(pig, cart, false));
         assert_eq!(game.entity_passengers(cart).unwrap(), [second]);
         assert!(game.entity_start_riding(second, pig, true));
         assert_eq!(game.entity_passengers(pig).unwrap(), [second]);

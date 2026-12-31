@@ -1,8 +1,9 @@
 # Screens, the inventory key and the sign editor
 
-A client mod can close the screen a player has open, open the player's inventory, and read which sign
-the sign editor is on. The two writes take the same paths as the keys the player uses, so the server
-sees only the packets of a normal client.
+A client mod can close the screen a player has open, open the player's inventory, read which sign
+the sign editor is on and fill in its lines. Closing and opening take the same paths as the keys the
+player uses, and filled lines go out with the editor's ordinary close, so the server sees only the
+packets of a normal client.
 
 ```rust
 // Escape: close whatever is open.
@@ -18,6 +19,11 @@ if host.open_inventory() {
 // Which sign the editor is on, if any.
 if let Some(sign) = host.sign_editor() {
     let _ = (sign.pos, sign.front);
+}
+
+// Fill it in. The player sees the text and can go on editing it.
+if host.set_sign_editor_lines(["Shop", "Diamonds", "", "5 each"].map(str::to_owned)) {
+    // the four lines are in the editor, to be sent when it closes
 }
 ```
 
@@ -39,6 +45,16 @@ with its own inventory (a tamed mount or a chest boat), it sends the open-invent
 the sign's block position and whether its front side is being edited. It returns `None` with no sign
 editor open, or outside a world. A close of the sign editor always sends the sign update, however it
 closes; there is no close that skips it, because the vanilla client never omits that packet.
+
+`ClientHost::set_sign_editor_lines(lines)` replaces all four lines of the open editor, top to bottom,
+under the limits of typing them. Each line is emptied and then typed a character at a time: a
+character a sign does not take (a control character or `§`) is skipped, and so is one that would make
+the line wider than the sign allows (90 pixels, 60 on a hanging sign), while a later, narrower one may
+still fit. Read `editor_overlay` to see what stayed. The line with the cursor stays the same, with the
+cursor at its end and nothing selected. The call sends nothing and does not fire
+`screen_char_typed_pre`. It returns `false`, changing nothing, with no sign editor open, with
+something over it (a modal prompt, a book, a loading screen or its preview), or with a line longer
+than 384 UTF-16 units, the most the server takes.
 
 ## Adding buttons to vanilla and title screens
 
@@ -74,6 +90,95 @@ impl Hooks for AuthButton {
 non-positive size are ignored. Inactive widgets are greyed out and take no click. `owner` on the
 click event is always the mod whose `screen_widgets` added the widget, and only that mod is called.
 Clicks use the last drawn positions. Return `Some(true)` to consume the press so the screen below does not act on it.
+
+## Reading and decorating controls
+
+`Hooks::screen_controls` runs after `screen_render_post`, on the same screens, including a
+mod's own screen. `event.controls` is a read-only slice of this frame's registered controls.
+It includes labelled controls, disabled buttons and focus targets such as rows, sliders,
+tabs and fields. A label and its focus target
+at the same rectangle count as one control. Read `kind` for a slider's value and track
+or a tab's selection. Field contents are not exposed.
+
+```rust,ignore
+fn screen_controls(&self, _: &dyn ClientHost, event: &mut ScreenControlsEvent<'_>) {
+    if event.screen.id == "paused" {
+        for control in event.controls.iter().filter(|c| c.name == "back-to-game") {
+            let mut style = ControlPresentation::new(control.id);
+            style.outline = Some(0xff00_ff00);
+            event.presentation.push(style);
+        }
+    }
+}
+```
+
+`name` uses the registered control name when available. Otherwise the tree takes a slug
+of the label before the colon or numbers the target, as in `row-0`. Repeated labels are
+numbered in draw order. An anonymous row names a position. Keep `id` for this opening of
+the screen only. It follows layout changes and GUI scaling. Keep retained groups alive
+and update their rectangles on resize. Creating or cloning a group gives it a separate
+identity, so it can be hidden without moving its decorations to a neighbouring group.
+An id from a closed screen or
+absent from this frame is ignored.
+
+A decoration lasts until cleared or the screen closes. To clear it push
+`ControlPresentation::new(id)` without colours. The last request wins. The game keeps up
+to 64 decorations. `outline` is a one-pixel inner border and `tint` is an overlay with
+alpha capped at 64. Both use ARGB. Neither changes hit boxes, enabled state, focus,
+narration or what a button does.
+
+## Retained controls on a mod screen
+
+Keep one `mod_api::client::widgets::Widgets` per screen. Draw it from `screen_render_post`
+and forward presses, drags, releases, keys and typed characters as in
+`docs/modding/examples/wasm-widgets/src/widget_screen.rs`. Run
+`cargo horizon-mod build --wasm` from `docs/modding/examples/wasm-widgets` to package
+that example. After installing it, press F8 in a world to open the screen.
+Also pass `event.screen.mouse` and `event.scroll` to `widgets.mouse_scrolled` from
+`screen_mouse_scrolled_pre`. Cancel inputs whose `Outcome::handled()` is true.
+
+```rust
+use mod_api::{LabelLayout, Text};
+use mod_api::client::widgets::*;
+
+let mut widgets = Widgets::new();
+let panel = widgets.add_scroll_panel(ScrollPanel::new(
+    [8.0, 8.0, 156.0, 72.0], Text::literal("Audio"), 118.0,
+));
+let label = widgets.add_label(Label::new(
+    [0.0, 0.0, 150.0, 18.0], Text::literal("Playback"), LabelLayout::Wrap,
+));
+let check = widgets.add_checkbox(Checkbox::new(
+    [0.0, 20.0, 150.0, 20.0], Text::literal("Preview"), true,
+));
+let cycle = widgets.add_cycle_button(CycleButton::new(
+    [0.0, 44.0, 150.0, 20.0], vec![Text::literal("Mono"), Text::literal("Stereo")], 1,
+).unwrap());
+let volume = widgets.add_slider(Slider::new([0.0, 90.0, 150.0], Text::literal("Volume"), 0.5));
+for id in [label, check, cycle, volume] {
+    assert!(widgets.in_panel(panel, id));
+}
+let list = widgets.add_selection_list(SelectionList::new(
+    [172.0, 8.0, 132.0, 60.0], vec![Text::literal("Speakers"), Text::literal("Headset")], 20.0,
+));
+```
+
+Attach children after a panel, using content-local coordinates. Leave six pixels at
+the right for its scrollbar. Tab reveals children and pointer hits respect the viewport.
+Use `widgets.visible_bounds(id)` to anchor tooltips to the visible part of a child.
+Lists are a single Tab stop. Up/down, Home/End and Page Up/Down move the selection.
+Enter submits it. Shift reverses a cycle button. `Changed(id)` means the value actually
+changed, including keyboard nudges. Read it with `widgets.slider(id).unwrap().value()`,
+`checkbox(id).unwrap().checked`, `cycle_button(id).unwrap().index()` or
+`selection_list(id).unwrap().selected()`. A slider also returns `Settled(id)` once on
+left release, even outside the track. Use it for a final drag commit. Arrow keys only send changes.
+
+`Image::new(rect, sprite, src)` and `inscribed_sprite` centre a sprite region without
+stretching it. Use `add_image` for decoration or `add_icon(Icon::new(image, label))`
+for a narrated button returning `Pressed(id)`. For immediate drawing use
+`draw.widget_label(rect, &text, layout, argb)` with `LabelLayout::Wrap`, `Scroll` or
+`Ellipsis`, `host.text_split` for styled lines, and `draw.draw_menu_background(rect, in_world)`
+for the game's menu background. These controls and drawing calls work on native and Wasm.
 
 ## Replacing a built-in screen
 
@@ -268,9 +373,15 @@ A screen that puts the pointer on what it edits, as Create's value settings boar
 host.set_pointer([row_x + 8.0, row_y + 4.0]);
 ```
 
+- A move asked for before a frame is drawn, as from `screen_init_post`, shows in that frame: a
+  menu the server closes and opens again can be first drawn with the pointer where the player left
+  it. One asked for from `screen_render_pre` or later shows from the next frame.
+- Keep the place from `screen_render_post`'s `screen.mouse`. `screen_init_post` is raised for a
+  menu the server opens, also one of the type already open; menus opened in turn before a frame
+  are told once, and one a `screen_opening` listener refuses or replaces is not told.
 - `cursor()` reads the new position at once. The move itself follows the hook, before the next
-  input event or frame, as GLFW's cursor callback follows the call: until then `screen.mouse` is
-  where the pointer was, then the next screen mouse events, a drag if a button is held, and
+  input event or the frame after, as GLFW's cursor callback follows the call: until then `screen.mouse` is
+  where the pointer was, except in the frame that shows the move; then the next screen mouse events, a drag if a button is held, and
   `screen_render_post`'s `screen.mouse` are at `at`. A controller driving the menu keeps it: the
   move is not the mouse taking over.
 - The window's pointer goes to `at` times the GUI scale (`Window.getGuiScale`), in window pixels,
@@ -363,6 +474,24 @@ key does not cancel the separate typed-character event. In `screen_char_typed_pr
 input. Unconsumed input takes the stock editing, page navigation, close or save path and retains all
 existing text checks and server validation.
 
+### The text the editor submits
+
+`client_sign_submit` runs as the sign editor closes, on a remote server and in the window's own world, with
+the sign's `pos`, the `front` side flag and the four `lines` as typed. Change `event.lines` to submit other
+text, or return `Flow::Cancel` to submit nothing:
+
+```rust,ignore
+fn client_sign_submit(&self, _: &dyn ClientHost, event: &mut ClientSignSubmitEvent<'_>) -> Flow {
+    if event.lines[0] == ":heart:" {
+        event.lines[0] = "\u{2764}".into();
+    }
+    Flow::Continue
+}
+```
+
+A cancelled sign shows the text it had when the editor opened. A remote server is sent nothing, so it counts
+this player as the sign's editor until they move out of reach.
+
 ## Reading and interacting with a container
 
 `host.screen_menu()` returns the live menu only when its container screen is open, including the
@@ -426,6 +555,10 @@ impl Hooks for ContainerHelper {
     }
 }
 ```
+
+`MenuClick::Clone` is refused outside creative mode. Server menus often read a middle click as a
+third button, so `menu.middle_click(host, slot)` sends one in every game mode but spectator.
+Outside creative no stack changes, here or on a vanilla server.
 
 For a move plan, submit `Pickup` with `MouseButton::Left` or `Right`, `QuickMove` for
 Shift-click, or `PickupAll` to collect matching stacks onto a stack already carried (the
@@ -502,6 +635,39 @@ fn server_list_row_decorations(
 }
 ```
 
+## Reading and changing the saved servers
+
+`host.saved_servers()` gives a client mod the servers on the player's Multiplayer list, in its order, each
+a `SavedServer` with a `name` and an `address`. `add_saved_server` puts one at the end, as Add Server's Done
+does, and `remove_saved_server` takes one off. They work on the title and in a world, and an open Multiplayer
+list shows the change at once. Servers joined by Direct Connection and LAN games are not on the list.
+
+The addresses are private player data, so a native mod asks for all three in its own manifest:
+
+```toml
+[native]
+saved_servers = true
+```
+
+Without it, and for a wasm mod, each call answers `SavedServersError::NotPermitted`. The game doesn't ask the
+player before a change: add or remove a server when they choose to, and don't add again one they deleted. Do
+not log the addresses or send them off the client.
+
+A modpack that brings its own server adds it from a button on its screen:
+
+```rust,ignore
+let server = SavedServer::new("My Pack", "play.example.net");
+match host.add_saved_server(&server) {
+    Ok(()) | Err(SavedServersError::AlreadySaved) => {}
+    Err(error) => eprintln!("could not save the pack's server: {error}"),
+}
+```
+
+To remove a server, pass it as `saved_servers` gave it: it is named, not numbered, so a list that changed in
+between never loses another server. A change answers `Busy` while the player edits, deletes or drags a saved
+server, and `File` when the list can't be read in full; that file is never overwritten. Each call reads the
+file, so ask when your screen opens, not every frame.
+
 ## Quit Game
 
 A native client mod with its own Quit Game confirmation can call `host.request_client_quit()`
@@ -537,6 +703,26 @@ Draw the entire replacement with `event.draw` in GUI pixels and return
 leave the decision to the next listener or Horizon. The first replacement
 wins. This affects only the frame: mods cannot cancel, complete, or reschedule
 the save through this hook. The default widget screen ID remains `saving`.
+
+## Replacing loading and reload overlays
+
+Native and wasm client mods can use `Hooks::reload_overlay_v2` to replace
+resource-pack reloads (`ReloadOverlayCause::ResourceReload`), in-game shader
+compiles/toggles (`ShaderCompile`), and mod-requested previews (`Preview`).
+The event carries `event.state` (`cause`, `stage`, raw `progress`,
+`smoothed_progress`, `elapsed_ms`, `delta_ms`, `finishing_ms`, and the resolved
+`LoadingOverlayStyle`), the stock status `line`, and `event.draw` in GUI pixels.
+
+Return `Some(ReloadOverlayReplacement)` to claim the frame (the first
+replacement wins, running before `reload_overlay` v1 on resource reloads). Return
+`None` without drawing to fall through to `reload_overlay` v1 for
+`ResourceReload`, or directly to Horizon's stock painter for `ShaderCompile` and
+`Preview`. `opaque` controls whether world rendering is skipped underneath and
+satisfies deferred shader-swap gating; `block_input` gates input independently;
+and `keep_alive` keeps calling the hook after `finishing_ms` becomes `Some` so a
+custom exit animation can finish, capped at `MAX_RELOAD_OVERLAY_KEEP_ALIVE_MS`.
+Existing `reload_overlay` v1 listeners continue to work unchanged on resource
+reloads when no v2 listener claims the frame.
 
 ## Taking a screenshot
 
@@ -679,3 +865,21 @@ fn screen_mouse_button_pressed_pre(
   `ClientFolder` is `#[non_exhaustive]`. Returns `false` on a server, for a splitscreen guest, in
   headless mode, outside a mod call (for `Config` and `Data`), or if creating or opening the
   folder fails.
+
+## The player's resource packs
+
+`ClientHost::resource_packs()` lists the packs of the Resource Packs screen, for a pack screen of
+the mod's own or a mod that looks different when a certain pack is on:
+
+```rust,ignore
+let dark = host
+    .resource_packs()
+    .iter()
+    .any(|pack| pack.enabled && pack.id == "file/Dark GUI.zip");
+```
+
+The packs that are on come first, from the lowest priority to the highest (as `options.txt` has
+them), then the others by id. `required` packs are always on, and `hidden` ones are left out of
+the game's own screen. Each call reads the pack folder and every pack's metadata, so call it when
+a screen opens or resources reload, not every frame. The list can't be
+changed through this call. Inside `add_pack_finders` it leaves out the packs that mods add.

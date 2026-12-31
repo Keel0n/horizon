@@ -40,7 +40,7 @@ CopperGolemModel.createBodyLayer	skip:data		geometry baked into entity-models.js
 CopperGolemModel.createRunningPoseBodyLayer	skip:data		geometry baked into entity-models.json, which Horizon loads as a resource
 CopperGolemModel.createSittingPoseBodyLayer	skip:data		geometry baked into entity-models.json, which Horizon loads as a resource
 CopperGolemModel.createStarPoseBodyLayer	skip:data		geometry baked into entity-models.json, which Horizon loads as a resource
-CopperGolemModel.translateToHand	port	crates/horizon-client/src/mobs/render.rs::hand_base
+CopperGolemModel.translateToHand	port	crates/horizon-client/src/mobs/render/held.rs::hand_base
 CopperGolemModel.translateToHead	skip:other		only CustomHeadLayer calls it, and a copper golem has no head slot (its only extra slot is the antenna)
 CopperGolemModel.applyBlockOnAntennaTransform	port	crates/horizon-client/src/game/mobs/mob_blocks.rs::antenna_block_matrix	the unit cube's bottom centre to the antenna centre, then the 1.75 drop
 IronGolemModel.createBodyLayer	skip:data		geometry baked into entity-models.json, which Horizon loads as a resource
@@ -76,12 +76,12 @@ SquidModel.setupAnim	port	crates/horizon-client/src/mobs/aquatic.rs::anim	aquati
 AdultTurtleModel.createBodyLayer	skip:data		geometry baked into entity-models.json, which Horizon loads as a resource
 BabyTurtleModel.createBodyLayer	skip:data		geometry baked into entity-models.json, which Horizon loads as a resource
 TurtleModel.setupAnim	port	crates/horizon-client/src/mobs/body_anim.rs::turtle	walk swing on land, paddling in water, egg belly
-AdultWolfModel.setSittingPose	port	crates/horizon-client/src/mobs/tame.rs::anim	adult upper body raised when sitting
-AdultWolfModel.shakeOffWater	port	crates/horizon-client/src/mobs/tame.rs::anim	shake roll of head, body and tail (body_roll)
+AdultWolfModel.setSittingPose	port	crates/horizon-client/src/mobs/tame/wolf.rs::anim	adult upper body raised when sitting
+AdultWolfModel.shakeOffWater	port	crates/horizon-client/src/mobs/tame/wolf.rs::anim	shake roll of head, body and tail (body_roll)
 BabyWolfModel.createBodyLayer	skip:data		geometry baked into entity-models.json, which Horizon loads as a resource
-BabyWolfModel.shakeOffWater	port	crates/horizon-client/src/mobs/tame.rs::anim	shake roll of head, body and tail (body_roll)
-BabyWolfModel.setSittingPose	port	crates/horizon-client/src/mobs/tame.rs::anim	baby sitting pose: body xRot minus pi/2
-WolfModel.setSittingPose	port	crates/horizon-client/src/mobs/tame.rs::anim	sitting pose, adult and baby
+BabyWolfModel.shakeOffWater	port	crates/horizon-client/src/mobs/tame/wolf.rs::anim	shake roll of head, body and tail (body_roll)
+BabyWolfModel.setSittingPose	port	crates/horizon-client/src/mobs/tame/wolf.rs::anim	baby sitting pose: body xRot minus pi/2
+WolfModel.setSittingPose	port	crates/horizon-client/src/mobs/tame/wolf.rs::anim	sitting pose, adult and baby
 EvokerFangsModel.setupAnim	port	crates/horizon-client/src/game/mobs/fangs.rs::Game::fangs_geometry	jaws, base sink and pre-scale
 SpearAnimations.thirdPersonAttackHand	port	crates/horizon-client/src/spear.rs::third_person_attack_arm	what a STAB swing adds to the swinging arm's x rotation
 SpearAnimations.firstPersonAttack	port	crates/horizon-client/src/spear.rs::first_person_attack	the first-person jab, applied after the arm transform
@@ -93,7 +93,7 @@ ModelLayers.register	skip:data		layer id registry; Horizon uses string keys
 ModelLayers.registerArmorSet	skip:data		layer id registry; Horizon uses string keys
 ModelPart.storePose	skip:other		no callers in vanilla; a snapshot of the current pose that nothing reads
 ModelPart.loadPose	port	crates/horizon-client/src/mobs/model.rs::Part::parse	reads the pose from the model data; the reset per frame is Poses::reset
-ModelPart.getChild	port	crates/horizon-client-render/src/block_entity_render.rs::ModelPart::child	named child lookup (Option instead of a throw)
+ModelPart.getChild	port	crates/horizon-client-render/src/block_entity_render/model.rs::ModelPart::child	named child lookup (Option instead of a throw)
 ModelPart.compile	port	crates/horizon-client/src/mobs/render.rs::draw_normals	emits each polygon with the posed transform; skipDraw gating
 ModelPart.offsetRotation	port	crates/horizon-client/src/mobs/keyframes.rs::Animation::apply	Target::Rotation channel adds to xRot/yRot/zRot
 ModelPart.offsetScale	port	crates/horizon-client/src/mobs/keyframes.rs::Animation::apply	Target::Scale channel adds to the scale
@@ -132,7 +132,7 @@ CreeperModel.createBodyLayer	skip:data		geometry baked into entity-models.json, 
 CreeperModel.setupAnim	port	crates/horizon-client/src/mobs/anim.rs::setup	Anim::Creeper arm: head and legs
 EnderDragonModel.<init>	skip:data		geometry baked into entity-models.json, which Horizon loads as a resource
 EnderDragonModel.createBodyLayer	skip:data		geometry baked into entity-models.json, which Horizon loads as a resource
-EnderDragonModel.poseLimbs	inline	crates/horizon-client/src/game/mobs/dragon.rs::Game::dragon_geometry	leg and foot pitches inside the dragon pose
+EnderDragonModel.poseLimbs	inline	crates/horizon-client/src/game/mobs/dragon/render.rs::Game::dragon_geometry	leg and foot pitches inside the dragon pose
 EndermanModel.createBodyLayer	skip:data		geometry baked into entity-models.json, which Horizon loads as a resource
 EndermiteModel.createBodyLayer	skip:data		geometry baked into entity-models.json, which Horizon loads as a resource
 GhastModel.createBodyLayer	skip:data		geometry baked into entity-models.json, which Horizon loads as a resource
@@ -140,7 +140,7 @@ GuardianModel.createBodyLayer	skip:data		geometry baked into entity-models.json,
 GuardianModel.setupSpikes	inline	crates/horizon-client/src/mobs/guardian.rs::anim	spike offsets and positions, inside the guardian setupAnim
 GuardianModel.getSpikeOffset	inline	crates/horizon-client/src/mobs/guardian.rs::anim	spike offsets and positions, inside the guardian setupAnim
 GuardianModel.getSpikeY	inline	crates/horizon-client/src/mobs/guardian.rs::anim	spike offsets and positions, inside the guardian setupAnim
-BabyHoglinModel.animateHeadbutt	inline	crates/horizon-client/src/mobs/piglin.rs::hoglin_anim	baby head lift in the headbutt; adult head lerp is in the same fn
+BabyHoglinModel.animateHeadbutt	inline	crates/horizon-client/src/mobs/piglin/anim.rs::hoglin_anim	baby head lift in the headbutt; adult head lerp is in the same fn
 BabyHoglinModel.createBodyLayer	skip:data		geometry baked into entity-models.json, which Horizon loads as a resource
 HoglinModel.createBodyLayer	skip:data		geometry baked into entity-models.json, which Horizon loads as a resource
 IllagerModel.createBodyLayer	skip:data		geometry baked into entity-models.json, which Horizon loads as a resource

@@ -33,19 +33,7 @@ pub fn raw_tag_json(tag: &Tag) -> Value {
     }
 }
 
-/// `NbtOps.getBooleanValue`: every numeric tag is true unless its double value
-/// is zero (`NaN` and fractions are true; `-0.0` is false).
-pub fn nbt_bool(tag: &Tag) -> Option<bool> {
-    Some(match tag {
-        Tag::Byte(v) => *v != 0,
-        Tag::Short(v) => *v != 0,
-        Tag::Int(v) => *v != 0,
-        Tag::Long(v) => *v != 0,
-        Tag::Float(bits) => f32::from_bits(*bits) != 0.0,
-        Tag::Double(bits) => f64::from_bits(*bits) != 0.0,
-        _ => return None,
-    })
-}
+pub use horizon_world::item_predicate::nbt_bool;
 
 /// Converts a stack NBT component tag into the canonical JSON form its
 /// `DataComponents` codec produces.

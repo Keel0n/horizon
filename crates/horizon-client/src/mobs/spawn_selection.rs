@@ -1904,35 +1904,16 @@ mod tests {
 
     #[test]
     fn spawn_weights_do_not_overflow_u32() {
-        let entry = SpawnEntry {
-            entity: "minecraft:zombie".into(),
-            weight: i32::MAX as u32,
-            min: 1,
-            max: 1,
-            constant: true,
-        };
-        assert_eq!(
-            total_weight(&[entry.clone(), entry.clone(), entry]),
-            3 * i64::from(i32::MAX)
-        );
-        assert!(has_weight(&[
-            entry_for_test(),
-            entry_for_test(),
-            entry_for_test()
-        ]));
-        assert!(has_weight(&[entry_for_test(), entry_for_test()]));
+        let entries = [entry_for_test(), entry_for_test(), entry_for_test()];
+        assert_eq!(total_weight(&entries), 3 * i64::from(i32::MAX));
+        assert!(has_weight(&entries));
+        assert!(has_weight(&entries[..2]));
         assert!(!has_weight(&[]));
         let mut zero = entry_for_test();
         zero.weight = 0;
         assert!(!has_weight(&[zero]));
         let mut random = horizon_core::random::LegacyRandom::new(42);
-        assert!(
-            weighted_pick(
-                &[entry_for_test(), entry_for_test(), entry_for_test()],
-                &mut random
-            )
-            .is_some()
-        );
+        assert!(weighted_pick(&entries, &mut random).is_some());
     }
 
     #[test]

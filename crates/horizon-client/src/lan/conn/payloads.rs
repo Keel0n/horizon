@@ -115,7 +115,7 @@ impl PlayerSender {
         // including geometric journal growth (records are at most 256 bytes). This is
         // retained-memory accounting, not a packet count or application-body cap.
         let cost = io_pool::charge(bytes.capacity()).saturating_add(512);
-        if !self.reserve(cost) {
+        if !outbox.pending.reserve_payload(cost) {
             return Err(PayloadSendError::Backpressure);
         }
         Ok(PreparedPayload {
@@ -185,7 +185,7 @@ impl PlayerSender {
         total_cost = total_cost.saturating_add(close_cost);
         packets.push((close_delimiter, close_cost));
 
-        if !self.reserve(total_cost) {
+        if !outbox.pending.reserve_payload(total_cost) {
             return Err(PayloadSendError::Backpressure);
         }
         Ok(PreparedBundle {
@@ -240,8 +240,10 @@ impl PreparedPayload {
 }
 impl Drop for PreparedPayload {
     fn drop(&mut self) {
-        if self.bytes.is_some() {
-            self.sender.pending.fetch_sub(self.cost, Ordering::Relaxed);
+        if self.bytes.is_some()
+            && let To::Pool(outbox, _) = &self.sender.to
+        {
+            outbox.pending.refund_payload(self.cost);
         }
     }
 }
@@ -289,10 +291,10 @@ impl PreparedBundle {
 }
 impl Drop for PreparedBundle {
     fn drop(&mut self) {
-        if self.packets.is_some() {
-            self.sender
-                .pending
-                .fetch_sub(self.total_cost, Ordering::Relaxed);
+        if self.packets.is_some()
+            && let To::Pool(outbox, _) = &self.sender.to
+        {
+            outbox.pending.refund_payload(self.total_cost);
         }
     }
 }

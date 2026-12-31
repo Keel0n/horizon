@@ -1,8 +1,10 @@
-use super::{Job, Msg, RuntimeGuard};
-use std::io::{self, BufRead, BufReader, Read};
+use super::{Job, Msg, RuntimeGuard, Told};
+use crate::refusals::ExitError;
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 use std::process::Child;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, LazyLock, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 /// Maximum number of bytes retained per output line from a spawned child process.
@@ -348,42 +350,219 @@ fn reap_or_handoff(
     }
 }
 
+/// How long capture log tailers sleep between EOF polls while the child is still running.
+const CAPTURE_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Coordination flag waking capture log tailers as soon as the child exits.
+struct TailStop {
+    done: Mutex<bool>,
+    wake: Condvar,
+}
+
+impl TailStop {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            done: Mutex::new(false),
+            wake: Condvar::new(),
+        })
+    }
+
+    fn finish(&self) {
+        let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        *done = true;
+        self.wake.notify_all();
+    }
+
+    /// Waits up to `timeout` for [`Self::finish`]. Returns `true` once finished.
+    fn wait(&self, timeout: Duration) -> bool {
+        let done = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        if *done {
+            return true;
+        }
+        let (done, _) = self
+            .wake
+            .wait_timeout_while(done, timeout, |done| !*done)
+            .unwrap_or_else(|e| e.into_inner());
+        *done
+    }
+}
+
+struct FinishOnDrop(Arc<TailStop>);
+impl Drop for FinishOnDrop {
+    fn drop(&mut self) {
+        self.0.finish();
+    }
+}
+
+#[cfg(unix)]
+type FileId = (u64, u64);
+#[cfg(not(unix))]
+type FileId = ();
+
+#[cfg(unix)]
+fn file_id(meta: &std::fs::Metadata) -> FileId {
+    use std::os::unix::fs::MetadataExt;
+    (meta.dev(), meta.ino())
+}
+
+#[cfg(not(unix))]
+fn file_id(_meta: &std::fs::Metadata) -> FileId {}
+
+fn open_regular_nofollow(path: &Path) -> io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(file)
+}
+
+struct OpenCapture {
+    file: std::fs::File,
+    id: FileId,
+    offset: u64,
+}
+
+/// Best-effort live tail reader for a holder-captured `stdout.log` or `stderr.log` file.
+///
+/// Follows rotation (`stdout.log` -> `stdout.log.1`) and truncation, handles delayed file
+/// creation (the file only appears once `Capture::install` runs inside the game), and performs
+/// one final drain pass after `stop.finish()` before returning EOF. Unexpected open, seek and
+/// read errors are returned: they leave the log incomplete but never fail the child.
+struct CaptureTail {
+    path: PathBuf,
+    open: Option<OpenCapture>,
+    stop: Arc<TailStop>,
+    draining: bool,
+    poll_interval: Duration,
+}
+
+impl CaptureTail {
+    fn new(path: PathBuf, stop: Arc<TailStop>, poll_interval: Duration) -> Self {
+        Self {
+            path,
+            open: None,
+            stop,
+            draining: false,
+            poll_interval,
+        }
+    }
+}
+
+impl Read for CaptureTail {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let Some(cur) = self.open.as_mut() else {
+                match open_regular_nofollow(&self.path) {
+                    Ok(file) => {
+                        let meta = file.metadata()?;
+                        self.open = Some(OpenCapture {
+                            id: file_id(&meta),
+                            file,
+                            offset: 0,
+                        });
+                        continue;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        if self.draining {
+                            return Ok(0);
+                        }
+                        if self.stop.wait(self.poll_interval) {
+                            self.draining = true;
+                        }
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
+            };
+
+            match cur.file.read(buf) {
+                Ok(0) => {
+                    match std::fs::symlink_metadata(&self.path) {
+                        Ok(meta) if meta.is_file() && file_id(&meta) != cur.id => {
+                            // Rotated: drain any remaining bytes on the old inode before switching.
+                            match cur.file.read(buf) {
+                                Ok(n) if n > 0 => {
+                                    cur.offset += n as u64;
+                                    return Ok(n);
+                                }
+                                Ok(_) => {
+                                    self.open = None;
+                                    continue;
+                                }
+                                Err(e) => return Err(e),
+                            }
+                        }
+                        Ok(meta) if meta.is_file() && meta.len() < cur.offset => {
+                            cur.file.seek(SeekFrom::Start(0))?;
+                            cur.offset = 0;
+                            continue;
+                        }
+                        Ok(_) | Err(_) => {}
+                    }
+                    if self.draining {
+                        return Ok(0);
+                    }
+                    if self.stop.wait(self.poll_interval) {
+                        self.draining = true;
+                    }
+                }
+                Ok(n) => {
+                    cur.offset += n as u64;
+                    return Ok(n);
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
 /// Configuration for monitoring a spawned child process and its output streams.
 pub(crate) struct MonitorConfig {
     pub(crate) job: Job,
     pub(crate) direct: bool,
-    pub(crate) refused: Arc<AtomicBool>,
     pub(crate) runtime: Option<RuntimeGuard>,
     pub(crate) tx: mpsc::Sender<Msg>,
     pub(crate) reaper: Arc<Reaper>,
     pub(crate) reader_drain_grace: Duration,
     pub(crate) kill_reap_grace: Duration,
+    /// Holder capture directory whose `stdout.log` and `stderr.log` should be tailed live.
+    pub(crate) capture_dir: Option<PathBuf>,
+    /// Shared with the window's `Running`.
+    pub(crate) told: Arc<Mutex<Told>>,
 }
 
 impl MonitorConfig {
     pub(crate) fn new(
         job: Job,
         direct: bool,
-        refused: Arc<AtomicBool>,
         runtime: Option<RuntimeGuard>,
         tx: mpsc::Sender<Msg>,
     ) -> Self {
         Self {
             job,
             direct,
-            refused,
             runtime,
             tx,
             reaper: global_reaper(),
             reader_drain_grace: READER_DRAIN_GRACE,
             kill_reap_grace: KILL_REAP_GRACE,
+            capture_dir: None,
+            told: Arc::default(),
         }
     }
 }
 
-/// Spawns capped line readers for `streams` and a waiter thread that reaps `child` without
-/// blocking behind reader threads, kills the child tree on stream read errors, and sends
-/// `Msg::Exit` on `config.tx`.
+/// Spawns capped line readers for `streams` and optional holder capture log tailers, plus a
+/// waiter thread that reaps `child` without blocking behind reader threads, kills the child
+/// tree on stream read errors, and sends `Msg::Exit` on `config.tx`.
 pub(crate) fn monitor_process(
     child: Arc<Mutex<Child>>,
     streams: Vec<Box<dyn Read + Send>>,
@@ -392,20 +571,26 @@ pub(crate) fn monitor_process(
     let MonitorConfig {
         job,
         direct,
-        refused,
         runtime,
         tx,
         reaper,
         reader_drain_grace,
         kill_reap_grace,
+        capture_dir,
+        told,
     } = config;
+    let capture_files: Vec<PathBuf> = capture_dir
+        .into_iter()
+        .flat_map(|dir| [dir.join("stdout.log"), dir.join("stderr.log")])
+        .collect();
+    let tail_stop = TailStop::new();
     let (reader_tx, reader_rx) = mpsc::channel();
-    let mut pending_readers = streams.len();
+    let mut pending_readers = streams.len() + capture_files.len();
     // Serializes line forwarding with terminal publication: once the waiter sets this
     // under the lock and sends `Msg::Exit`, no reader may send further lines, so a late
     // line from a drained/blocked reader can never land after `Exit` and be mistaken
     // for the next run's output.
-    let published = Arc::new(Mutex::new(false));
+    let published = told;
     for stream in streams {
         let tx = tx.clone();
         let reader_tx = reader_tx.clone();
@@ -417,7 +602,7 @@ pub(crate) fn monitor_process(
                 match read_capped_line(&mut reader, MAX_LINE_BYTES, &mut buf) {
                     Ok(Some(line)) => {
                         let published = published.lock().unwrap_or_else(|e| e.into_inner());
-                        if !*published {
+                        if *published == Told::All {
                             let _ = tx.send(Msg::Line(job, line));
                         }
                     }
@@ -433,9 +618,41 @@ pub(crate) fn monitor_process(
             }
         });
     }
+    // Captures not yet read to a clean end. Any left at exit means the log is incomplete.
+    let captures_left = Arc::new(AtomicUsize::new(capture_files.len()));
+    for path in capture_files {
+        let captures_left = captures_left.clone();
+        let tx = tx.clone();
+        let reader_tx = reader_tx.clone();
+        let published = published.clone();
+        let tail_stop = tail_stop.clone();
+        std::thread::spawn(move || {
+            let mut reader =
+                BufReader::new(CaptureTail::new(path, tail_stop, CAPTURE_POLL_INTERVAL));
+            let mut buf = Vec::new();
+            loop {
+                match read_capped_line(&mut reader, MAX_LINE_BYTES, &mut buf) {
+                    Ok(Some(line)) => {
+                        let published = published.lock().unwrap_or_else(|e| e.into_inner());
+                        if *published == Told::All {
+                            let _ = tx.send(Msg::Line(job, line));
+                        }
+                    }
+                    end @ (Ok(None) | Err(_)) => {
+                        if end.is_ok() {
+                            captures_left.fetch_sub(1, Ordering::SeqCst);
+                        }
+                        let _ = reader_tx.send(ReaderEvent::Done);
+                        break;
+                    }
+                }
+            }
+        });
+    }
     drop(reader_tx);
 
     std::thread::spawn(move || {
+        let _finish_tailers = FinishOnDrop(tail_stop.clone());
         let mut reader_error: Option<String> = None;
         let mut status = loop {
             while let Ok(event) = reader_rx.try_recv() {
@@ -489,6 +706,8 @@ pub(crate) fn monitor_process(
             }
         };
 
+        // Wake capture tailers immediately so their final drain runs within `reader_drain_grace`.
+        tail_stop.finish();
         // Keep the Unix leader waitable until drain finishes or times out.
         if reader_error.is_none() && pending_readers > 0 {
             let drain_deadline = Instant::now() + reader_drain_grace;
@@ -517,27 +736,32 @@ pub(crate) fn monitor_process(
         }
 
         let result = if let Some(err) = reader_error {
-            Err(crate::i18n::trf(
+            Err(ExitError::Launcher(crate::i18n::trf(
                 "Could not read process output: {error}",
                 &[("error", &err)],
-            ))
+            )))
         } else {
             match status {
                 Some(Ok(s)) if s.success() => Ok(()),
-                Some(Ok(s)) => {
-                    let exit = crate::refusals::exit_error(direct, s);
-                    // Ordered before the send: the window reads it when the exit arrives.
-                    refused.store(exit.leases_refused, Ordering::SeqCst);
-                    Err(exit.text)
-                }
-                Some(Err(e)) => Err(e.to_string()),
-                None => Err(crate::i18n::tr("Process ended unexpectedly").to_string()),
+                Some(Ok(s)) => Err(crate::refusals::exit_error(direct, s)),
+                Some(Err(e)) => Err(ExitError::Launcher(e.to_string())),
+                None => Err(ExitError::Launcher(
+                    crate::i18n::tr("Process ended unexpectedly").into(),
+                )),
             }
         };
         drop(runtime);
         let mut published = published.lock().unwrap_or_else(|e| e.into_inner());
-        *published = true;
-        let _ = tx.send(Msg::Exit(job, result));
+        if *published == Told::All && captures_left.load(Ordering::SeqCst) > 0 {
+            let _ = tx.send(Msg::LogIncomplete(job));
+        }
+        let end = match std::mem::replace(&mut *published, Told::Ended) {
+            Told::Behind => {
+                Msg::BehindExit(child.lock().unwrap_or_else(|e| e.into_inner()).id(), result)
+            }
+            _ => Msg::Exit(job, result),
+        };
+        let _ = tx.send(end);
     });
 }
 
@@ -554,6 +778,21 @@ mod tests {
         match std::env::var(CHILD_MODE_ENV).as_deref() {
             Ok("sleep") => std::thread::sleep(Duration::from_secs(30)),
             Ok("exit") => {}
+            #[cfg(unix)]
+            Ok("capture") => {
+                use std::io::Write;
+                let dir = std::env::var_os("HORIZON_PROCESS_OUTPUT_CAPTURE_DIR").unwrap();
+                let cap_dir =
+                    cap_std::fs::Dir::open_ambient_dir(dir, cap_std::ambient_authority()).unwrap();
+                let _capture =
+                    horizon_platform::mod_package::output::Capture::install(&cap_dir).unwrap();
+                writeln!(io::stdout(), "after capture stdout").unwrap();
+                io::stdout().flush().unwrap();
+                writeln!(io::stderr(), "after capture stderr").unwrap();
+                io::stderr().flush().unwrap();
+                let mut line = String::new();
+                let _ = io::stdin().read_line(&mut line);
+            }
             _ => {}
         }
     }
@@ -677,7 +916,6 @@ mod tests {
     fn failing_stream_fails_the_run_and_kills_the_child() {
         let child = Arc::new(Mutex::new(spawn_helper_child("sleep")));
         let reaper = Arc::new(Reaper::new());
-        let refused = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
 
         let streams: Vec<Box<dyn Read + Send>> = vec![
@@ -693,12 +931,13 @@ mod tests {
             MonitorConfig {
                 job: Job::Prepare,
                 direct: false,
-                refused,
                 runtime: None,
                 tx,
                 reaper,
                 reader_drain_grace: Duration::from_millis(100),
                 kill_reap_grace: Duration::from_secs(2),
+                capture_dir: None,
+                told: Arc::default(),
             },
         );
 
@@ -710,7 +949,7 @@ mod tests {
             }
         };
 
-        let err = exit.expect_err("reader error must fail the run");
+        let err = String::from(exit.expect_err("reader error must fail the run"));
         assert!(
             err.contains("simulated stderr failure"),
             "unexpected error: {err}"
@@ -759,13 +998,7 @@ mod tests {
             vec![Box::new(FailingStream {
                 message: "late failure",
             })],
-            MonitorConfig::new(
-                Job::Prepare,
-                false,
-                Arc::new(AtomicBool::new(false)),
-                None,
-                tx,
-            ),
+            MonitorConfig::new(Job::Prepare, false, None, tx),
         );
         assert!(matches!(
             rx.recv_timeout(Duration::from_secs(5)),
@@ -774,6 +1007,229 @@ mod tests {
         while running() {
             assert!(Instant::now() < deadline, "descendant {pid} survived");
             std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn capture_dir_streams_live_lines_and_drains_final_partial_line_before_exit() {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let child = Arc::new(Mutex::new(spawn_helper_child("sleep")));
+        let (tx, rx) = mpsc::channel();
+        let mut config = MonitorConfig::new(Job::Client, false, None, tx);
+        config.capture_dir = Some(dir.path().to_owned());
+        config.reader_drain_grace = Duration::from_secs(2);
+        monitor_process(child.clone(), Vec::new(), config);
+
+        // Files appear after `monitor_process` starts, mirroring delayed `Capture::install`.
+        let mut stdout_log = std::fs::File::create(dir.path().join("stdout.log")).unwrap();
+        let mut stderr_log = std::fs::File::create(dir.path().join("stderr.log")).unwrap();
+        writeln!(stdout_log, "stdout live 1").unwrap();
+        stdout_log.flush().unwrap();
+        writeln!(stderr_log, "stderr live 1").unwrap();
+        stderr_log.flush().unwrap();
+
+        let mut seen = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !seen.iter().any(|l| l == "stdout live 1")
+            || !seen.iter().any(|l| l == "stderr live 1")
+        {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(left) {
+                Ok(Msg::Line(Job::Client, line)) => seen.push(line),
+                Ok(Msg::Exit(..)) => panic!("child exited before live lines arrived"),
+                Ok(_) => {}
+                Err(e) => panic!("timed out waiting for live capture lines: {e}"),
+            }
+        }
+
+        // Write a complete line plus a partial trailing line without '\n', then end the child.
+        write!(stdout_log, "stdout live 2\nfinal partial").unwrap();
+        stdout_log.flush().unwrap();
+        while !seen.iter().any(|l| l == "stdout live 2") {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(left) {
+                Ok(Msg::Line(Job::Client, line)) => seen.push(line),
+                Ok(Msg::Exit(..)) => panic!("child exited before second live line arrived"),
+                Ok(_) => {}
+                Err(e) => panic!("timed out waiting for second live capture line: {e}"),
+            }
+        }
+
+        child
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .kill()
+            .unwrap();
+        loop {
+            match rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(Msg::Line(Job::Client, line)) => seen.push(line),
+                Ok(Msg::Exit(Job::Client, _)) => break,
+                Ok(_) => {}
+                Err(e) => panic!("timed out waiting for Msg::Exit: {e}"),
+            }
+        }
+        assert!(
+            seen.iter().any(|l| l == "final partial"),
+            "final partial line missing before Msg::Exit: {seen:?}"
+        );
+        assert!(
+            rx.recv_timeout(Duration::from_millis(200)).is_err(),
+            "unexpected message after Msg::Exit"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn capture_tail_follows_rotation_and_ignores_open_errors() {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let active = dir.path().join("stdout.log");
+        let rotated = dir.path().join("stdout.log.1");
+        std::fs::write(&active, b"before rotation\n").unwrap();
+
+        let stop = TailStop::new();
+        let mut reader = BufReader::new(CaptureTail::new(
+            active.clone(),
+            stop.clone(),
+            Duration::from_millis(10),
+        ));
+        let mut buf = Vec::new();
+        assert_eq!(
+            read_capped_line(&mut reader, MAX_LINE_BYTES, &mut buf)
+                .unwrap()
+                .as_deref(),
+            Some("before rotation")
+        );
+
+        std::fs::rename(&active, &rotated).unwrap();
+        let mut next = std::fs::File::create(&active).unwrap();
+        writeln!(next, "after rotation").unwrap();
+        next.flush().unwrap();
+        stop.finish();
+
+        assert_eq!(
+            read_capped_line(&mut reader, MAX_LINE_BYTES, &mut buf)
+                .unwrap()
+                .as_deref(),
+            Some("after rotation")
+        );
+        assert_eq!(
+            read_capped_line(&mut reader, MAX_LINE_BYTES, &mut buf).unwrap(),
+            None
+        );
+
+        // An unreadable capture entry (here a directory) must never kill the running child.
+        let bad_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(bad_dir.path().join("stdout.log")).unwrap();
+        let child = Arc::new(Mutex::new(spawn_helper_child("sleep")));
+        let (tx, rx) = mpsc::channel();
+        let mut config = MonitorConfig::new(Job::Client, false, None, tx);
+        config.capture_dir = Some(bad_dir.path().to_owned());
+        monitor_process(child.clone(), Vec::new(), config);
+        assert!(
+            rx.recv_timeout(Duration::from_millis(250)).is_err(),
+            "capture open error must not terminate the child"
+        );
+        assert!(
+            matches!(
+                child.lock().unwrap_or_else(|e| e.into_inner()).try_wait(),
+                Ok(None)
+            ),
+            "child must still be running"
+        );
+        child
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .kill()
+            .unwrap();
+        let mut incomplete = false;
+        loop {
+            match rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(Msg::Exit(Job::Client, _)) => break,
+                Ok(Msg::LogIncomplete(Job::Client)) => incomplete = true,
+                Ok(_) => {}
+                Err(e) => panic!("timed out waiting for Msg::Exit: {e}"),
+            }
+        }
+        assert!(
+            incomplete,
+            "an unreadable capture must not read as a clean end"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn capture_install_output_reaches_monitor_process_live() {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--include-ignored",
+                "--exact",
+                "--nocapture",
+                "backend::process_output::tests::process_output_test_child_helper",
+            ])
+            .env(CHILD_MODE_ENV, "capture")
+            .env("HORIZON_PROCESS_OUTPUT_CAPTURE_DIR", dir.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let streams: Vec<Box<dyn Read + Send>> = [
+            child
+                .stdout
+                .take()
+                .map(|o| Box::new(o) as Box<dyn Read + Send>),
+            child
+                .stderr
+                .take()
+                .map(|e| Box::new(e) as Box<dyn Read + Send>),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let child = Arc::new(Mutex::new(child));
+        let (tx, rx) = mpsc::channel();
+        let mut config = MonitorConfig::new(Job::Client, false, None, tx);
+        config.capture_dir = Some(dir.path().to_owned());
+        config.reader_drain_grace = Duration::from_secs(2);
+        monitor_process(child, streams, config);
+
+        let mut seen = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !seen.iter().any(|l| l == "after capture stdout")
+            || !seen.iter().any(|l| l == "after capture stderr")
+        {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(left) {
+                Ok(Msg::Line(Job::Client, line)) => seen.push(line),
+                Ok(Msg::Exit(..)) => panic!("child exited before capture lines arrived: {seen:?}"),
+                Ok(_) => {}
+                Err(e) => {
+                    panic!("timed out waiting for Capture::install lines: {e}; seen={seen:?}")
+                }
+            }
+        }
+
+        writeln!(stdin, "quit").unwrap();
+        stdin.flush().unwrap();
+        drop(stdin);
+        loop {
+            match rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(Msg::Line(Job::Client, line)) => seen.push(line),
+                Ok(Msg::Exit(Job::Client, res)) => {
+                    assert_eq!(res, Ok(()));
+                    break;
+                }
+                Ok(_) => {}
+                Err(e) => panic!("timed out waiting for Msg::Exit: {e}"),
+            }
         }
     }
 
@@ -792,7 +1248,6 @@ mod tests {
     fn blocked_reader_does_not_block_child_reaping() {
         let child = Arc::new(Mutex::new(spawn_helper_child("exit")));
         let reaper = Arc::new(Reaper::new());
-        let refused = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
 
@@ -806,12 +1261,13 @@ mod tests {
             MonitorConfig {
                 job: Job::Prepare,
                 direct: false,
-                refused,
                 runtime: None,
                 tx,
                 reaper,
                 reader_drain_grace: Duration::from_millis(80),
                 kill_reap_grace: Duration::from_secs(1),
+                capture_dir: None,
+                told: Arc::default(),
             },
         );
 
@@ -875,7 +1331,6 @@ mod tests {
             MonitorConfig {
                 job: Job::Prepare,
                 direct: false,
-                refused: Arc::new(AtomicBool::new(false)),
                 runtime: None,
                 tx,
                 reaper: Arc::new(Reaper::new()),
@@ -883,6 +1338,8 @@ mod tests {
                 // drain deadline publishes the exit.
                 reader_drain_grace: Duration::from_secs(2),
                 kill_reap_grace: Duration::from_secs(1),
+                capture_dir: None,
+                told: Arc::default(),
             },
         );
 

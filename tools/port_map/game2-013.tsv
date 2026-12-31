@@ -15,7 +15,7 @@ CopperGolemStatueBlock.isPathfindable	skip:data		path types come from the per-st
 CopperGolemStatueBlock.getCloneItemStack	port	crates/horizon-client/src/game/blocks/block_items.rs::Game::picked_stack	the statue's pose goes into the item's block_state (copper_golem_pose), picked with or without the block data
 CopperGolemStatueBlock.getFluidState	skip:data		waterlogged water source comes from the per-state fluid facts table (Level::fluid)
 CopperGolemStatueBlock.updateShape	port	crates/horizon-world/src/level/shapes.rs::Sim::update_shape_class	statue arm runs waterlogged_tick then the default shape update
-CrafterBlock.getAnalogOutputSignal	port	crates/horizon-client/src/game/blocks/machines/mod.rs::Containers::signal	crafter signal is the filled or disabled slot count from the block entity
+CrafterBlock.getAnalogOutputSignal	port	crates/horizon-client/src/game/blocks/machines/containers.rs::Containers::signal	crafter signal is the filled or disabled slot count from the block entity
 CrafterBlock.getStateForPlacement	port	crates/horizon-world/src/level/place.rs::Sim::placement_class	Crafter arm sets orientation from look direction and triggered from neighbour signal
 CrafterBlock.setPlacedBy	port	crates/horizon-world/src/level/place.rs::Sim::set_placed_by	schedules the 4-tick crafter tick when triggered
 CrafterBlock.rotate	skip:data		rotation results come from the exported BlockState rotate table (worldgen/structure.rs)
@@ -40,7 +40,7 @@ DecoratedPotBlock.getStateForPlacement	port	crates/horizon-world/src/level/place
 DecoratedPotBlock.useWithoutItem	port	crates/horizon-client/src/game/blocks/decorated_pot.rs::Game::use_decorated_pot	empty-hand path plays insert_fail, negative wobble and block change
 DecoratedPotBlock.createBlockStateDefinition	skip:data		facing, waterlogged and cracked properties come from the block state tables
 DecoratedPotBlock.getFluidState	skip:data		waterlogged water source comes from the per-state fluid facts table (Level::fluid)
-DecoratedPotBlock.onProjectileHit	port	crates/horizon-client/src/game/mobs/creatures/mod.rs::Game::projectile_breaks_block	the pot is cracked first, then shattered
+DecoratedPotBlock.onProjectileHit	port	crates/horizon-client/src/game/mobs/creatures/projectile_hits.rs::Game::projectile_breaks_block	the pot is cracked first, then shattered
 DecoratedPotBlock.getCloneItemStack	port	crates/horizon-client/src/game/blocks/block_items.rs::Game::picked_stack	ticked in arismoko/horizon#3516; `DecoratedPotBlock.getCloneItemStack` is cited at crates/horizon-client/src/game/blocks/block_items.rs:135 (in a comment, so `where` names the enclosing fn)
 DecoratedPotBlock.rotate	skip:data		rotation results come from the exported BlockState rotate table (worldgen/structure.rs)
 DetectorRailBlock.entityInside	port	crates/horizon-world/src/level/hooks.rs::Sim::entity_inside	when not powered, checks for minecarts inside the search box
@@ -60,7 +60,7 @@ DiodeBlock.getSignal	skip:data		the facing check and output per side come from t
 DiodeBlock.setPlacedBy	port	crates/horizon-world/src/level/place.rs::Sim::set_placed_by	schedules the 1-tick update when the diode should turn on
 DiodeBlock.updateNeighborsInFront	port	crates/horizon-world/src/level/redstone.rs::Sim::diode_update_neighbors_in_front	neighbour notify on the block behind the output
 DiodeBlock.shouldPrioritize	port	crates/horizon-world/src/level/redstone.rs::Sim::diode_should_prioritize	checks for a diode facing back at it
-DispenserBlock.registerProjectileBehavior	inline	crates/horizon-client/src/game/blocks/dispenser.rs::Game::dispense_item	egg, snowball and wind charge dispense as projectiles in dispense_item
+DispenserBlock.getDispenseMethods	port	crates/horizon-client/src/game/blocks/dispenser/behavior.rs::Game::dispense_methods	A disabled item drops. Otherwise read the effective dispense_behavior component.
 DispenserBlock.neighborChanged	port	crates/horizon-world/src/level/redstone.rs::Sim::dispenser_neighbor_changed	a signal at the block or above starts a 4-tick dispense and sets triggered
 DispenserBlock.rotate	skip:data		rotation results come from the exported BlockState rotate table (worldgen/structure.rs)
 DispenserBlock.createBlockStateDefinition	skip:data		facing and triggered properties come from the block state tables
@@ -84,7 +84,7 @@ DoublePlantBlock.canSurvive	port	crates/horizon-world/src/level/survive.rs::Sign
 DoublePlantBlock.copyWaterloggedFrom	inline	crates/horizon-world/src/level/place.rs::Sim::set_placed_by	upper half waterlogged from the water at its spot, inline in set_placed_by
 DoublePlantBlock.playerWillDestroy	port	crates/horizon-world/src/level/hooks.rs::Sim::player_destroy	gap: minor: only the creative bottom-half removal is read here, the drop branch is not
 DoublePlantBlock.preventDropFromBottomPart	inline	crates/horizon-world/src/level/hooks.rs::Sim::player_destroy	bottom half removed without drops on a creative break of the upper half
-DoublePlantBlock.getSeed	port	crates/horizon-client-render/src/mesher.rs::offset	gap: minor: the jitter seed uses y 0 for every block, vanilla uses the lower half's y, so tall grass and flower offsets differ
+DoublePlantBlock.getSeed	port	crates/horizon-client-render/src/mesher/padded.rs::offset	gap: minor: the jitter seed uses y 0 for every block, vanilla uses the lower half's y, so tall grass and flower offsets differ
 DriedGhastBlock.createBlockStateDefinition	skip:data		facing, hydration_level and waterlogged properties come from the block state tables
 DriedGhastBlock.updateShape	port	crates/horizon-world/src/level/shapes.rs::Sim::update_shape_class	DriedGhast arm: waterlogged tick, then the default shape update
 DriedGhastBlock.tickWaterlogged	inline	crates/horizon-world/src/level/timeline.rs::Sim::dried_ghast_tick	waterlogged branch: transition sound and hydration plus one, or the ghastling spawn event at full hydration
@@ -96,7 +96,7 @@ EndGatewayBlock.getPortalDestination	port	crates/horizon-client/src/game/world/e
 EndPortalFrameBlock.getStateForPlacement	port	crates/horizon-world/src/level/place.rs::Sim::placement_class	EndPortalFrame arm: facing opposite the player and eye set to false
 EndPortalFrameBlock.rotate	skip:data		rotation results come from the exported BlockState rotate table (worldgen/structure.rs)
 EndPortalFrameBlock.createBlockStateDefinition	skip:data		facing and eye properties come from the block state tables
-EntityBlock.getListener	inline	crates/horizon-client/src/game/blocks/sculk.rs::Game::post_game_event	gap: minor: listeners within reach are found in post_game_event, which reads only the sculk listener tables
+EntityBlock.getListener	inline	crates/horizon-client/src/game/blocks/sculk/dispatch.rs::Game::post_game_event	gap: minor: listeners within reach are found in post_game_event, which reads only the sculk listener tables
 EyeblossomBlock.randomTick	port	crates/horizon-world/src/level/timeline.rs::Sim::eyeblossom_tick	random tick runs tryChangingState and picks the long switch sound
 FaceAttachedHorizontalDirectionalBlock.canAttach	inline	crates/horizon-world/src/level/survive.rs::Signals::can_survive_class	the sturdy-face test on the attached side is inline in the FaceAttached arm
 FaceAttachedHorizontalDirectionalBlock.getStateForPlacement	port	crates/horizon-world/src/level/place.rs::Sim::placement_class	FaceAttached arm: tries the nearest looking directions and keeps the first that survives

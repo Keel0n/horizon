@@ -1,7 +1,7 @@
-ExperienceCommand.addExperience	port	crates/horizon-client/src/game/administration/commands/mod.rs::Game::change_experience	add branch of the per-player change; loop and feedback in cmd_experience
-ExperienceCommand.setExperience	port	crates/horizon-client/src/game/administration/commands/mod.rs::Game::change_experience	set branch; refuses points that do not fit the level; loop and feedback in cmd_experience
-ExperienceCommand.Type.<init>	inline	crates/horizon-client/src/game/administration/commands/mod.rs::Game::cmd_experience	per-unit (points or levels) keys chosen in cmd_experience
-ExperienceCommand.Type.queryResponse	inline	crates/horizon-client/src/game/administration/commands/mod.rs::Game::cmd_experience	query message built in the query branch of cmd_experience
+ExperienceCommand.addExperience	port	crates/horizon-client/src/game/administration/commands/player_state.rs::Game::change_experience	add branch of the per-player change; loop and feedback in cmd_experience
+ExperienceCommand.setExperience	port	crates/horizon-client/src/game/administration/commands/player_state.rs::Game::change_experience	set branch; refuses points that do not fit the level; loop and feedback in cmd_experience
+ExperienceCommand.Type.<init>	inline	crates/horizon-client/src/game/administration/commands/player_state.rs::Game::cmd_experience	per-unit (points or levels) keys chosen in cmd_experience
+ExperienceCommand.Type.queryResponse	inline	crates/horizon-client/src/game/administration/commands/player_state.rs::Game::cmd_experience	query message built in the query branch of cmd_experience
 FetchProfileCommand.resolveName	port	crates/horizon-client/src/game/administration/commands/extra.rs::Game::cmd_fetchprofile	the name lookup is queued on the profile resolver and answered on a later tick with commands.fetchprofile.name.success or .failure
 FetchProfileCommand.resolveId	port	crates/horizon-client/src/game/administration/commands/extra.rs::Game::cmd_fetchprofile	the id is parsed with the selector's UUID reader and queued the same way, answered with commands.fetchprofile.id.success or .failure
 FetchProfileCommand.printForEntity	port	crates/horizon-client/src/game/administration/commands/extra.rs::Game::cmd_fetchprofile	entity branch: player profile links; other entities get no_profile error
@@ -10,37 +10,37 @@ FillBiomeCommand.register	port	crates/horizon-command/src/tree_world.rs::fillbio
 FillBiomeCommand.quantize	inline	crates/horizon-gameplay/src/commands/fillbiome.rs::fillbiome	quart snap (v >> 2) << 2 done in cmd_fillbiome
 FillBiomeCommand.makeResolver	inline	crates/horizon-gameplay/src/commands/fillbiome.rs::fillbiome	biome cells inside the box set in cmd_fillbiome, filter honoured
 FillCommand.register	port	crates/horizon-command/src/vanilla.rs::registered	fill literal with replace/keep/filter/mode branches
-FillCommand.fillBlocks	port	crates/horizon-client/src/game/administration/commands/mod.rs::Game::cmd_fill	fill with area limit, hollow/outline/destroy/strict/keep modes
+FillCommand.fillBlocks	port	crates/horizon-client/src/game/administration/commands/block_cmds.rs::Game::cmd_fill	fill with area limit, hollow/outline/destroy/strict/keep modes
 FillCommand.wrapWithMode	port	crates/horizon-command/src/vanilla.rs::fill_modes	the mode literals outline, hollow, destroy and strict laid over the fill node
 ForceLoadCommand.register	port	crates/horizon-command/src/tree_world.rs::forceload	syntax of /forceload add|remove|query
 ForceLoadCommand.queryForceLoad	port	crates/horizon-gameplay/src/commands/forceload.rs::forceload	query branch of cmd_forceload
 ForceLoadCommand.removeAll	port	crates/horizon-gameplay/src/commands/forceload.rs::forceload	remove.all branch of cmd_forceload
 ForceLoadCommand.changeForceLoad	port	crates/horizon-gameplay/src/commands/forceload.rs::forceload	add/remove over a chunk box with the 256-chunk limit
 FunctionCommand.register	port	crates/horizon-command/src/tree_misc.rs::function	syntax of /function incl. with <source> [path]
-FunctionCommand.getArgumentTag	inline	crates/horizon-client/src/game/administration/functions.rs::Game::cmd_function	with <path> branch reads the tag and rejects non-compound
-FunctionCommand.queueFunctions	inline	crates/horizon-client/src/game/administration/functions.rs::Game::cmd_function	no-return path runs in cmd_function; return path goes through run_return_run
-FunctionCommand.instantiateAndQueueFunctions	port	crates/horizon-client/src/game/administration/functions.rs::Game::run_function	instantiates with arguments and runs; instantiation failure reported
-FunctionCommand.decorateOutputIfNeeded	inline	crates/horizon-client/src/game/administration/functions.rs::Game::cmd_function	per-function result feedback for explicit values and return fail (zero); failure callback remains false/0 and no-return functions stay silent; command-exec function return feedback controls
+FunctionCommand.getArgumentTag	inline	crates/horizon-client/src/game/administration/functions/execution.rs::Game::cmd_function	with <path> branch reads the tag and rejects non-compound
+FunctionCommand.queueFunctions	inline	crates/horizon-client/src/game/administration/functions/execution.rs::Game::cmd_function	no-return path runs in cmd_function; return path goes through run_return_run
+FunctionCommand.instantiateAndQueueFunctions	port	crates/horizon-client/src/game/administration/functions/execution.rs::Game::run_function	instantiates with arguments and runs; instantiation failure reported
+FunctionCommand.decorateOutputIfNeeded	inline	crates/horizon-client/src/game/administration/functions/execution.rs::Game::cmd_function	per-function result feedback for explicit values and return fail (zero); failure callback remains false/0 and no-return functions stay silent; command-exec function return feedback controls
 FunctionCommand.queueFunctionsAsReturn	port	crates/horizon-client/src/game/administration/commands/execute.rs::Game::run_return_run	gap: minor: several functions under 'return run' return their sum; vanilla hands each result to the frame
-FunctionCommand.queueFunctionsNoReturn	inline	crates/horizon-client/src/game/administration/functions.rs::Game::cmd_function	sums results into the caller's callback
+FunctionCommand.queueFunctionsNoReturn	inline	crates/horizon-client/src/game/administration/functions/execution.rs::Game::cmd_function	sums results into the caller's callback
 GameModeCommand.register	port	crates/horizon-command/src/vanilla.rs::registered	gamemode literal with gamemode and target arguments
 GameModeCommand.setMode	port	crates/horizon-client/src/game/administration/commands/mod.rs::Game::cmd_gamemode	sets each target's mode and counts changes
 GameRuleCommand.buildRuleArguments	port	crates/horizon-command/src/vanilla.rs::registered	one literal per rule (name and minecraft: id) with a value argument
 GameRuleCommand.setRule	port	crates/horizon-gameplay/src/commands/gamerule.rs::gamerule	set branch: refuses an unchanged value
 GameRuleCommand.queryRule	port	crates/horizon-gameplay/src/commands/gamerule.rs::gamerule	query branch of cmd_gamerule
 GiveCommand.register	port	crates/horizon-command/src/vanilla.rs::registered	give literal with targets, item and count
-GiveCommand.giveItem	port	crates/horizon-client/src/game/administration/commands/mod.rs::Game::cmd_give	stack limit x100, overflow dropped at the player, pickup sound
+GiveCommand.giveItem	port	crates/horizon-client/src/game/administration/commands/item_cmds.rs::Game::cmd_give	stack limit x100, overflow dropped at the player, pickup sound
 HelpCommand.register	port	crates/horizon-command/src/vanilla.rs::registered	help literal; usage text is commands::help::help in horizon-gameplay
 JfrCommand.startJfr	skip:server		JVM flight recorder profiler; Horizon has its own /jfr in extra.rs
 KillCommand.register	port	crates/horizon-command/src/vanilla.rs::registered	kill literal with optional targets
-KillCommand.kill	port	crates/horizon-client/src/game/administration/commands/mod.rs::Game::cmd_kill	kills each target and reports the count
+KillCommand.kill	port	crates/horizon-client/src/game/administration/commands/entity_cmds.rs::Game::cmd_kill	kills each target and reports the count
 ListPlayersCommand.register	port	crates/horizon-command/src/vanilla.rs::registered	list literal with uuids branch
 ListPlayersCommand.listPlayersWithUuids	inline	crates/horizon-client/src/game/administration/commands/mod.rs::Game::execute_command	gap: minor: the 'list' arm always shows the one local player out of 8 (hard-coded), no server player list
 ListPlayersCommand.format	inline	crates/horizon-client/src/game/administration/commands/mod.rs::Game::execute_command	gap: minor: same hard-coded 1 of 8 summary as the list arm
-LocateCommand.getHolders	port	crates/horizon-client/src/game/administration/commands/mod.rs::Game::structure_tag	gap: minor: resolves a #tag to its structures; an unknown id is not validated here
-LocateCommand.showLocateResult	inline	crates/horizon-client/src/game/administration/commands/mod.rs::Game::cmd_locate	distance (2D for structures, 3D for biomes) and the success message
-LocateCommand.dist	inline	crates/horizon-client/src/game/administration/commands/mod.rs::Game::cmd_locate	floored horizontal distance computed in cmd_locate
-LocateCommand.locatePoi	port	crates/horizon-client/src/game/administration/commands/mod.rs::Game::cmd_locate_poi	PoiManager.findClosestWithType within 256 blocks of the source, over the loaded chunks
+LocateCommand.getHolders	port	crates/horizon-client/src/game/administration/commands/locate.rs::Game::structure_tag	gap: minor: resolves a #tag to its structures; an unknown id is not validated here
+LocateCommand.showLocateResult	inline	crates/horizon-client/src/game/administration/commands/locate.rs::Game::cmd_locate	distance (2D for structures, 3D for biomes) and the success message
+LocateCommand.dist	inline	crates/horizon-client/src/game/administration/commands/locate.rs::Game::cmd_locate	floored horizontal distance computed in cmd_locate
+LocateCommand.locatePoi	port	crates/horizon-client/src/game/administration/commands/locate.rs::Game::cmd_locate_poi	PoiManager.findClosestWithType within 256 blocks of the source, over the loaded chunks
 LookAt.LookAtEntity.perform	port	crates/horizon-gameplay/src/commands/rotate.rs::rotate	facing-entity branch of cmd_rotate; look_at does the yaw and pitch math
 LootCommand.register	port	crates/horizon-command/src/tree_world.rs::loot	loot literal with loot/mine/kill/fish/replace/insert/give/spawn
 LootCommand.addTargets	port	crates/horizon-command/src/tree_world.rs::loot	replace entity|block, insert, give, spawn subcommands
@@ -52,7 +52,7 @@ LootCommand.playerGive	inline	crates/horizon-client/src/game/administration/comm
 LootCommand.setSlots	inline	crates/horizon-client/src/game/administration/commands/terrain_cmds.rs::Game::cmd_loot	replace entity branch of cmd_loot
 LootCommand.entityReplace	inline	crates/horizon-client/src/game/administration/commands/terrain_cmds.rs::Game::cmd_loot	replace entity branch of cmd_loot
 LootCommand.dropInWorld	inline	crates/horizon-client/src/game/administration/commands/terrain_cmds.rs::Game::cmd_loot	spawn branch: items with pickup delay 10
-LootCommand.getSourceHandItem	port	crates/horizon-client/src/game/administration/commands/terrain_cmds.rs::Game::tool_stack	mainhand or offhand of the source, or the tool argument
+LootCommand.getSourceHandItem	port	crates/horizon-gameplay/src/commands/loot.rs::tool_stack	mainhand or offhand of the source, or the tool argument
 LootCommand.dropBlockLoot	inline	crates/horizon-client/src/game/administration/commands/terrain_cmds.rs::Game::cmd_loot	loot.mine branch of cmd_loot
 LootCommand.dropKillLoot	inline	crates/horizon-client/src/game/administration/commands/terrain_cmds.rs::Game::cmd_loot	loot.kill branch of cmd_loot
 LootCommand.dropChestLoot	inline	crates/horizon-client/src/game/administration/commands/terrain_cmds.rs::Game::cmd_loot	loot.loot branch of cmd_loot
@@ -103,18 +103,18 @@ RandomCommand.resetAllSequencesAndSetNewDefaults	port	crates/horizon-client/src/
 RecipeCommand.register	port	crates/horizon-command/src/tree_world.rs::recipe	recipe give|take literals with recipe and * arguments
 RecipeCommand.giveRecipes	port	crates/horizon-gameplay/src/commands/recipe.rs::recipe	give branch; recipes added through change_recipes
 RecipeCommand.takeRecipes	port	crates/horizon-gameplay/src/commands/recipe.rs::recipe	take branch; recipes removed through change_recipes
-ReloadCommand.discoverNewPacks	port	crates/horizon-client/src/game/administration/functions.rs::Game::reload_datapacks	gap: minor: enables newly found packs that are not disabled; no NeoForge reorder of new packs
+ReloadCommand.discoverNewPacks	port	crates/horizon-client/src/game/administration/functions/pack_load.rs::Game::reload_datapacks	gap: minor: enables newly found packs that are not disabled; no NeoForge reorder of new packs
 ReloadCommand.register	port	crates/horizon-command/src/tree_misc.rs::register	reload literal
-ReloadCommand.reloadPacks	port	crates/horizon-client/src/game/administration/functions.rs::Game::apply_pack_change	no message of its own; the content tables are reloaded with the functions
-ReturnCommand.ReturnFailCustomExecutor.run	port	crates/horizon-client/src/game/administration/functions.rs::Game::cmd_return	return fail branch: finish_return with no value
+ReloadCommand.reloadPacks	port	crates/horizon-client/src/game/administration/functions/datapack_cmds.rs::Game::apply_pack_change	no message of its own; the content tables are reloaded with the functions
+ReturnCommand.ReturnFailCustomExecutor.run	port	crates/horizon-client/src/game/administration/functions/execution.rs::Game::cmd_return	return fail branch: finish_return with no value
 ReturnCommand.ReturnFromCommandCustomModifier.apply	port	crates/horizon-client/src/game/administration/commands/execute.rs::Game::run_return_run	return run: the command's result becomes the frame's return
-ReturnCommand.ReturnValueCustomExecutor.run	port	crates/horizon-client/src/game/administration/functions.rs::Game::cmd_return	return value branch: finish_return with the value
-RideCommand.mount	port	crates/horizon-client/src/game/administration/commands/world_cmds.rs::Game::cmd_ride	mount branch with already-riding, player and loop checks
-RideCommand.dismount	port	crates/horizon-client/src/game/administration/commands/world_cmds.rs::Game::cmd_ride	dismount branch
+ReturnCommand.ReturnValueCustomExecutor.run	port	crates/horizon-client/src/game/administration/functions/execution.rs::Game::cmd_return	return value branch: finish_return with the value
+RideCommand.mount	port	crates/horizon-client/src/game/administration/commands/world_cmds/ride.rs::Game::cmd_ride	mount branch with already-riding, player and loop checks
+RideCommand.dismount	port	crates/horizon-client/src/game/administration/commands/world_cmds/ride.rs::Game::cmd_ride	dismount branch
 RotateCommand.register	port	crates/horizon-command/src/tree_world.rs::rotate_swing	rotate literal with entity, facing and rotation syntax
 SaveAllCommand.register	port	crates/horizon-client/src/game/world/autosave.rs::Game::save_game_metadata	gap: minor: the full save exists here (level, advancements, scoreboard, world state) but no /save-all literal reaches it
 SayCommand.register	port	crates/horizon-command/src/vanilla.rs::registered	say literal; message delivery is Game::cmd_say
-ScheduleCommand.remove	port	crates/horizon-client/src/game/administration/functions.rs::Game::cmd_schedule	schedule.clear branch: removes by id, failure when none
+ScheduleCommand.remove	port	crates/horizon-client/src/game/administration/functions/execution.rs::Game::cmd_schedule	schedule.clear branch: removes by id, failure when none
 ScoreboardCommand.createRenderTypeModify	port	crates/horizon-command/src/tree_scoreboard.rs::scoreboard	rendertype literal per render type
 ScoreboardCommand.suggestTriggers	port	crates/horizon-command/src/lib.rs::Suggests::suggest	lists trigger objectives that are unlocked for the targets
 ScoreboardCommand.getScore	port	crates/horizon-client/src/scoreboard_cmd.rs::players	players get branch
@@ -141,17 +141,17 @@ ServerPackCommand.sendToAllConnections	port	crates/horizon-client/src/game/admin
 ServerPackCommand.pushPack	port	crates/horizon-client/src/game/administration/commands/world_cmds.rs::Game::cmd_serverpack	push arm: name-UUID of the url when no uuid is given, empty hash, not required, no prompt; a hash over 40 UTF-16 units fails before anything is sent
 ServerPackCommand.popPack	port	crates/horizon-client/src/game/administration/commands/world_cmds.rs::Game::cmd_serverpack	pop arm: ResourcePackPop naming the given uuid
 SetBlockCommand.register	port	crates/horizon-command/src/vanilla.rs::registered	setblock literal with destroy, keep, replace and strict
-SetBlockCommand.setBlock	port	crates/horizon-client/src/game/administration/commands/mod.rs::Game::cmd_setblock	destroy, keep, replace, strict and block entity NBT
+SetBlockCommand.setBlock	port	crates/horizon-client/src/game/administration/commands/block_cmds.rs::Game::cmd_setblock	destroy, keep, replace, strict and block entity NBT
 SetPlayerIdleTimeoutCommand.register	port	crates/horizon-client/src/game/administration/commands/mod.rs::Game::execute_command	the node (the literal, its permission level and the `minutes` argument from 0) comes from the data generator's commands.json through lan/commands.rs, which lists `setidletimeout` as dedicated-only; this branch is its execute
 SetPlayerIdleTimeoutCommand.setIdleTimeout	port	crates/horizon-gameplay/src/commands/profiles.rs::setidle_timeout	the minutes go to the live sweep and to server.properties; the reply names them, or says the timeout is off, and the result is the minute count
-SetSpawnCommand.setSpawn	port	crates/horizon-client/src/game/administration/commands/mod.rs::Game::cmd_spawnpoint	forced spawn per target, overworld spawn or respawn anchor by dimension
-SetWorldSpawnCommand.setSpawn	port	crates/horizon-client/src/game/administration/commands/mod.rs::Game::cmd_setworldspawn	world spawn with angle and the fallback respawn update
+SetSpawnCommand.setSpawn	port	crates/horizon-client/src/game/administration/commands/player_state.rs::Game::cmd_spawnpoint	forced spawn per target, overworld spawn or respawn anchor by dimension
+SetWorldSpawnCommand.setSpawn	port	crates/horizon-client/src/game/administration/commands/player_state.rs::Game::cmd_setworldspawn	world spawn with angle and the fallback respawn update
 SpawnArmorTrimsCommand.register	port	crates/horizon-command/src/vanilla.rs::registered_with_features	spawn_armor_trims literal (dev builds, LEVEL_GAMEMASTERS) with *_lag_my_game and a trim_pattern <pattern>
 SpawnArmorTrimsCommand.spawnArmorTrim	port	crates/horizon-client/src/game/administration/commands/world_cmds.rs::Game::cmd_spawn_armor_trims	one pattern: its material plane of stands around the executing player; an unregistered pattern fails with Invalid pattern before anything spawns
 SpawnArmorTrimsCommand.spawnArmorTrims	port	crates/horizon-client/src/game/administration/commands/world_cmds.rs::Game::cmd_spawn_armor_trims	grid sorted by vanilla's pattern/material orders (unknown entries first), first item's stands named in the material's colour; gap: pattern/material lists and descriptions are read from the resources' data folders, not the server registries, so a world datapack's own trim entries are not spawned
 SpawnArmorTrimsCommand.findEquippableItemsWithAssets	port	crates/horizon-client/src/game/administration/commands/world_cmds.rs::Game::cmd_spawn_armor_trims	items with a humanoid-armor equippable slot and an equipment asset, in item registry order
-SpreadPlayersCommand.spreadPlayers	port	crates/horizon-client/src/game/administration/commands/world_cmds.rs::Game::cmd_spreadplayers	spreads targets around the centre with spread distance, max range and max height
-SpreadPlayersCommand.getNumberOfTeams	inline	crates/horizon-client/src/game/administration/commands/world_cmds.rs::Game::cmd_spreadplayers	team count via team_of in respectTeams mode
-SpreadPlayersCommand.spreadPositions	inline	crates/horizon-client/src/game/administration/commands/world_cmds.rs::Game::cmd_spreadplayers	collision loop with the 10000-iteration cap, clamp and safe-spot check
-SpreadPlayersCommand.setPlayerPositions	inline	crates/horizon-client/src/game/administration/commands/world_cmds.rs::Game::cmd_spreadplayers	teleports each target and computes the average distance
-SpreadPlayersCommand.createInitialPositions	inline	crates/horizon-client/src/game/administration/commands/world_cmds.rs::Game::cmd_spreadplayers	random start points in the box
+SpreadPlayersCommand.spreadPlayers	port	crates/horizon-client/src/game/administration/commands/world_cmds/spreadplayers.rs::Game::cmd_spreadplayers	spreads targets around the centre with spread distance, max range and max height
+SpreadPlayersCommand.getNumberOfTeams	inline	crates/horizon-client/src/game/administration/commands/world_cmds/spreadplayers.rs::Game::cmd_spreadplayers	team count via team_of in respectTeams mode
+SpreadPlayersCommand.spreadPositions	inline	crates/horizon-client/src/game/administration/commands/world_cmds/spreadplayers.rs::Game::cmd_spreadplayers	collision loop with the 10000-iteration cap, clamp and safe-spot check
+SpreadPlayersCommand.setPlayerPositions	inline	crates/horizon-client/src/game/administration/commands/world_cmds/spreadplayers.rs::Game::cmd_spreadplayers	teleports each target and computes the average distance
+SpreadPlayersCommand.createInitialPositions	inline	crates/horizon-client/src/game/administration/commands/world_cmds/spreadplayers.rs::Game::cmd_spreadplayers	random start points in the box

@@ -31,6 +31,7 @@ pub(super) struct StartupMenu {
     selection: AppendSelection,
     /// Narrator candidate, admitted only once Game can supply a ClientHost.
     pending_narrator_toast: Option<horizon_client::toasts::SystemToast>,
+    pub(super) left_exclusive: bool,
     /// The screens' narration, handed to the game with the title (which
     /// stays the screen already opened).
     narration: horizon_client::screen_narrator::ScreenNarrator,
@@ -147,9 +148,7 @@ impl StartupMenu {
         additional_data: Arc<[Arc<horizon_client::datapack::DataPack>]>,
         splashes: &str,
     ) {
-        horizon_client::ui::load_metadata(
-            &horizon_assets::resource_source::ResourceSource::directory(root.to_path_buf()),
-        );
+        horizon_client::ui::load_metadata(&source);
         self.source = Some(source);
         horizon_client::lang::set(self.load_language(&settings.language));
         self.root = root;
@@ -192,7 +191,29 @@ impl StartupMenu {
             }
             None => game.title = None,
         }
+        if self.left_exclusive {
+            use horizon_client::{text::Text, toasts::SystemToast};
+            let notice = SystemToast::new(
+                Text::tr("horizon.window.recovered_title", &[]),
+                Some(Text::tr("horizon.window.recovered_message", &[])),
+            );
+            if let Some(toast) = game.add_system_toast(notice)
+                && let Some(title) = &mut game.title
+            {
+                title.apply_toast(toast);
+            }
+        }
         game.pending_entry = self.pending.take();
+        // The player went elsewhere while the game loaded.
+        if !matches!(
+            game.pending_entry,
+            Some(PendingWorldEntry::Server {
+                quick_play: true,
+                ..
+            })
+        ) {
+            horizon_client::net::early_login::cancel();
+        }
         game.perf = std::mem::take(&mut self.perf);
         game.mod_jobs = std::mem::take(&mut self.mod_jobs);
         game.cursor = self.cursor;
@@ -515,6 +536,7 @@ pub(super) fn spawn_loader(
                     let prepared = root.prepared().to_path_buf();
                     super::resource_load::load_resources_with_source(
                         root,
+                        Some(&mod_sources),
                         super::pack_finders::data_packs(&mod_sources),
                         world.as_deref(),
                         &vanilla_root,
@@ -548,7 +570,7 @@ impl Loading {
         // Once `Done` arrived the generation is over: the caller may have taken
         // its result, and the finished loader's channel is closed.
         if self.loaded.is_none() && !self.delivered {
-            loop {
+            while !self.waiting_for_surface() {
                 match self.receiver.try_recv() {
                     Ok(LoaderMsg::Ui(gui, root, source)) => self.set_ui(gui, root, source),
                     Ok(LoaderMsg::Done(mut result)) => {
@@ -689,6 +711,11 @@ impl Loading {
     }
 
     fn menu_option_events(&mut self, events: Vec<Event>) {
+        // After cancelling an entry, the player can change the graphics or packs.
+        // Keep drawing, but build from the new selection at handoff.
+        if self.menu.pending.is_none() && !events.is_empty() {
+            self.world_renderer_time = None;
+        }
         for event in events {
             match event {
                 // No world debug list exists before Game construction.
@@ -795,7 +822,7 @@ impl Loading {
                         self.save_menu_settings();
                     }
                     self.settings.shader_packs =
-                        horizon_client::shader_pack_list::scan(&Game::shader_packs_dir());
+                        horizon_client::shader_pack_list::list(&Game::shader_packs_dir());
                 }
                 Event::ShaderPack => self.save_menu_settings(),
                 Event::OpenShaderOptions => {
@@ -948,7 +975,10 @@ impl Loading {
             Action::Sounds => self.open_menu_options(Page::Sound),
             Action::Credits => self.open_menu_options(Page::Credits),
             Action::Mods => {
-                list_menu_mods(&mut self.settings.mods);
+                if let Some(options) = &self.options {
+                    let native = &options.mods.native;
+                    list_menu_mods(&mut self.settings.mods, &Game::game_dir(), native);
+                }
                 self.open_menu_options(Page::Mods);
             }
             Action::OpenUri(uri) => super::packs::open_uri(&uri),
@@ -1209,6 +1239,18 @@ impl Loading {
         self.menu.key_synthetic = was;
     }
 
+    /// Losing focus or replacing the window can swallow key and mouse releases.
+    pub(super) fn release_menu_input(&mut self) {
+        self.menu.release_keys();
+        self.menu.dragging = false;
+        if let Some(title) = &mut self.menu.title {
+            title.release();
+            title.release_field();
+        }
+        let events = self.menu.options.release();
+        self.menu_option_events(events);
+    }
+
     pub(super) fn menu_event(
         &mut self,
         event_loop: &dyn EventLoopCtl,
@@ -1286,22 +1328,13 @@ impl Loading {
                         .drop_pack(path, &gui.atlas, (batch.width, batch.height));
                 }
             }
-            WindowEvent::Focused(false) => {
-                self.menu.modifiers = ModifiersState::empty();
-                self.menu.physical_keys.clear();
-                self.menu.dragging = false;
-                if let Some(title) = &mut self.menu.title {
-                    title.release();
-                    title.release_field();
-                }
-                let events = self.menu.options.release();
-                self.menu_option_events(events);
-            }
+            WindowEvent::Focused(false) => self.release_menu_input(),
             WindowEvent::KeyboardInput { event, .. }
                 if event.state == ElementState::Pressed && self.menu.pending.is_some() =>
             {
                 if event.physical_key == PhysicalKey::Code(KeyCode::Escape) {
                     self.menu.pending = None;
+                    horizon_client::net::early_login::cancel();
                 }
             }
             _ if self.gui.is_none() || self.menu.pending.is_some() => {}
@@ -1483,6 +1516,13 @@ impl Loading {
                 &self.vanilla_root,
                 &self.settings.sound_device,
             );
+            if cfg!(feature = "horizon-extras") {
+                horizon_client::ui_theme::draw_boot_log(
+                    &self.boot,
+                    batch,
+                    &horizon_client::logging::recent_lines(),
+                );
+            }
             return;
         };
         // Players can also take over after a mouse tab switch, before another key.
@@ -1623,6 +1663,7 @@ impl Loading {
             }
         }
         self.loaded = None;
+        self.world_renderer_time = None;
         self.delivered = false;
         if let Some(handle) = self.handle.take() {
             handle.join().map_err(|payload| {
@@ -1647,18 +1688,21 @@ impl Loading {
 }
 
 /// The Mods screen before a game exists lists the installed packages as `Game::start_mods`
-/// does, without what loading finds out (refusals, the native mods built in).
-pub(super) fn list_menu_mods(mods: &mut horizon_client::mod_list::ModList) {
-    use horizon_client::mod_list::{DIR, Installed, ModInfo};
+/// does, without what loading finds out (the content mods' refusals, the native mods' settings).
+pub(super) fn list_menu_mods(
+    mods: &mut horizon_client::mod_list::ModList,
+    dir: &std::path::Path,
+    native: &horizon_mod_package::runtime::Runtime,
+) {
+    use horizon_client::mod_list::{DIR, Installed, NATIVE_DIR, NativePage};
     mods.installed.clear();
     mods.info.clear();
-    for path in horizon_mod_package::find(&Game::game_dir().join(DIR)) {
+    for path in horizon_mod_package::find(&dir.join(DIR)) {
         let Ok(package) = horizon_mod_package::Package::read(&path) else {
             continue;
         };
         let m = &package.manifest;
-        mods.info
-            .insert(m.id.clone(), ModInfo::of(m, package.icon.as_ref()));
+        super::mods::list_package_info(&mut mods.info, m, package.icon.as_ref());
         mods.installed.push(Installed {
             id: m.id.clone(),
             title: format!("{} {}", m.name, m.version),
@@ -1668,11 +1712,31 @@ pub(super) fn list_menu_mods(mods: &mut horizon_client::mod_list::ModList) {
             native: None,
         });
     }
+    for package in native.packages().iter().chain(native.refused()) {
+        let m = &package.manifest;
+        if !m.default_enabled {
+            mods.default_off.insert(m.id.clone());
+        }
+        super::mods::list_package_info(&mut mods.info, m, package.icon.as_ref());
+        // A mod with a native version built in is that one.
+        mods.installed.retain(|row| row.id != m.id);
+        mods.installed.push(Installed {
+            id: m.id.clone(),
+            title: format!("{} {}", m.name, m.version),
+            description: m.description.clone(),
+            problem: crate::entry::code_refusal(&m.id)
+                .map(|why| horizon_client::lang::tr("horizon.mods.screen.not_loaded", &[&why])),
+            dev: false,
+            native: Some(NativePage::default()),
+        });
+    }
+    super::mods::not_built(&dir.join(NATIVE_DIR), native.built(), mods);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::game::event_loop::NoEventLoop;
     use crate::game::native_entity_refs::tests::with_client_game;
 
     #[test]
@@ -1942,10 +2006,81 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    /// Serializes tests that write the process-wide `SCALING` table through
+    /// `set_root` (directly, or via `Loading::set_ui`): holding it across the
+    /// whole test, not just the `set_root` call, keeps a parallel writer from
+    /// replacing the metadata before the assertions run.
+    static METADATA_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// `set_root` installs the nine-slice metadata from the resolved source,
+    /// not from the prepared directory alone: a pack's override wins over
+    /// vanilla's (Faithful's tooltip/frame border 12, vanilla's 10) and a
+    /// base-only sprite keeps its own metadata.
+    #[test]
+    fn set_root_loads_nine_slice_metadata_from_the_resolved_source() {
+        let _metadata = METADATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!(
+            "horizon-startup-menu-metadata-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let vanilla = root.join("vanilla");
+        let pack = root.join("pack");
+        let write_mcmeta = |dir: &std::path::Path, rel: &str, body: &str| {
+            let path = dir.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        };
+        write_mcmeta(
+            &vanilla,
+            "assets/minecraft/textures/gui/sprites/tooltip/frame.png.mcmeta",
+            r#"{"gui":{"scaling":{"type":"nine_slice","width":100,"height":100,"border":10,"stretch_inner":true}}}"#,
+        );
+        write_mcmeta(
+            &vanilla,
+            "assets/minecraft/textures/gui/sprites/widget/button.png.mcmeta",
+            r#"{"gui":{"scaling":{"type":"nine_slice","width":20,"height":12,"border":3}}}"#,
+        );
+        write_mcmeta(
+            &pack,
+            "assets/minecraft/textures/gui/sprites/tooltip/frame.png.mcmeta",
+            r#"{"gui":{"scaling":{"type":"nine_slice","width":100,"height":100,"border":12,"stretch_inner":true}}}"#,
+        );
+        let pack_obj = horizon_client::packs::Pack::mod_layer(
+            "file/Pack".into(),
+            horizon_client::packs::Source::Dir(pack.clone()),
+        );
+        let source = horizon_client::packs::resources(
+            horizon_assets::resource_source::ResourceSource::directory(vanilla.clone()),
+            &[pack_obj],
+        )
+        .unwrap();
+        let mut menu = StartupMenu::default();
+        menu.set_root(
+            vanilla.clone(),
+            source,
+            &Settings::default(),
+            Arc::from([]),
+            "",
+        );
+        assert_eq!(
+            horizon_client::ui::installed_nine_slice("gui/sprites/tooltip/frame"),
+            Some((100, 100, [12; 4], true)),
+            "the pack's frame metadata wins over vanilla's"
+        );
+        assert_eq!(
+            horizon_client::ui::installed_nine_slice("gui/sprites/widget/button"),
+            Some((20, 12, [3; 4], false)),
+            "a base-only sprite keeps its metadata"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     fn loading(receiver: Receiver<LoaderMsg>) -> Loading {
         Loading {
             window: None,
             renderer: None,
+            world_renderer_time: None,
             boot: horizon_client::hud::HudAtlas::boot(),
             gui: None,
             settings: Settings::default(),
@@ -1972,11 +2107,6 @@ mod tests {
 
     #[test]
     fn tab_shortcuts_precede_startup_focus_and_discard_its_old_state() {
-        struct Loop;
-        impl EventLoopCtl for Loop {
-            fn exit(&self) {}
-            fn set_control_flow(&self, _: winit::event_loop::ControlFlow) {}
-        }
         let scratch = tempfile::tempdir().unwrap();
         let mut title = Title::new(scratch.path().join("saves"), scratch.path(), "");
         title.mode = horizon_client::title::Mode::Create {
@@ -2017,7 +2147,7 @@ mod tests {
                 } else {
                     ModifiersState::empty()
                 };
-            assert!(loading.menu_key_focus(&Loop, KeyCode::Tab));
+            assert!(loading.menu_key_focus(&NoEventLoop, KeyCode::Tab));
             let horizon_client::title::Mode::Create { options, .. } =
                 &loading.menu.title.as_ref().unwrap().mode
             else {
@@ -2144,11 +2274,6 @@ mod tests {
         let previous_dir = std::env::current_dir().unwrap();
         let scratch = tempfile::tempdir().unwrap();
         std::env::set_current_dir(scratch.path()).unwrap();
-        struct Loop;
-        impl EventLoopCtl for Loop {
-            fn exit(&self) {}
-            fn set_control_flow(&self, _: winit::event_loop::ControlFlow) {}
-        }
         let root =
             PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").expect("prepared resources"));
         let game_dir = std::env::current_dir().unwrap();
@@ -2173,7 +2298,10 @@ mod tests {
         loading.vanilla_root = root.clone();
         loading.open_menu_options(Page::Packs);
         loading
-            .menu_event(&Loop, WindowEvent::DroppedFile(source.join("Startup pack")))
+            .menu_event(
+                &NoEventLoop,
+                WindowEvent::DroppedFile(source.join("Startup pack")),
+            )
             .unwrap();
         assert!(
             loading
@@ -2224,7 +2352,7 @@ mod tests {
                 .expect("a checkable past instant");
             game.last_input = stale;
             game.handle_window_event_inner(
-                &Loop,
+                &NoEventLoop,
                 WindowEvent::DroppedFile(source.join("Game pack")),
             );
             assert!(
@@ -2278,6 +2406,9 @@ mod tests {
 
     #[test]
     fn menu_is_usable_while_the_core_worker_is_blocked() {
+        // `set_ui` below installs metadata through `set_root`; keep the
+        // process-wide `SCALING` table stable while this test runs.
+        let _metadata = METADATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let root = std::env::temp_dir().join("horizon-startup-menu-no-world-resources");
         let (sender, receiver) = std::sync::mpsc::channel();
         let (release, wait) = std::sync::mpsc::channel();

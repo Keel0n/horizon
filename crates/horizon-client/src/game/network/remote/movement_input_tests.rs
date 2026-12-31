@@ -2,7 +2,12 @@
 use super::*;
 use crate::game::native_entity_refs::tests::with_client_game;
 use horizon_client::motion::PlayerMotion;
-use mod_api::{ClientHost, Hooks, MovementInputEvent};
+use mod_api::prelude::ServicesClientHost as _;
+use mod_api::{ClientHost, Hooks, ModEntry, MovementInputEvent, MovementInputV2Event};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU8, AtomicUsize, Ordering},
+};
 use winit::keyboard::KeyCode;
 
 #[path = "../../../../../horizon-mod-wasm/tests/fixture/src/movement.rs"]
@@ -197,6 +202,123 @@ fn matrix(mods: mod_api::Mods) {
     });
 }
 
+/// What [`Editing`] does to the tick's input.
+const PASSIVE: u8 = 0;
+const PRESS_SPRINT: u8 = 1;
+const HOLD_OFF: u8 = 2;
+
+/// A `movement_input_v2` listener that also implements the hook it replaces.
+struct Editing {
+    does: Arc<AtomicU8>,
+    old_calls: Arc<AtomicUsize>,
+}
+#[mod_api::__subscriptions]
+impl Hooks for Editing {
+    fn movement_input_v2(&self, _: &dyn ClientHost, event: &mut MovementInputV2Event) {
+        assert!(!event.hold_sprint_off);
+        match self.does.load(Ordering::Relaxed) {
+            PRESS_SPRINT => event.sprint = true,
+            HOLD_OFF => event.hold_sprint_off = true,
+            _ => {}
+        }
+    }
+    fn movement_input(&self, _: &dyn ClientHost, _: &mut MovementInputEvent) {
+        self.old_calls.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// A `movement_input` listener that only reads.
+struct Reading;
+#[mod_api::__subscriptions]
+impl Hooks for Reading {
+    fn movement_input(&self, _: &dyn ClientHost, _: &mut MovementInputEvent) {}
+}
+
+fn sprinting(game: &Game<'_>) -> bool {
+    game.player.as_ref().unwrap().sprinting
+}
+
+/// Presses forward, releases it and presses it again, a tick each.
+fn double_tap(game: &mut Game<'_>) {
+    reset_player(game, 20);
+    game.keys.insert(KeyCode::KeyW);
+    tick(game);
+    assert!(!sprinting(game), "one press walks");
+    game.keys.clear();
+    tick(game);
+    game.keys.insert(KeyCode::KeyW);
+    tick(game);
+}
+
+#[test]
+#[ignore = "daily"]
+fn movement_input_v2_leaves_sprint_to_the_game() {
+    let does = Arc::new(AtomicU8::new(PASSIVE));
+    let old_calls = Arc::new(AtomicUsize::new(0));
+    let editing = Editing {
+        does: does.clone(),
+        old_calls: old_calls.clone(),
+    };
+    let mods = vec![ModEntry::new("editing", Box::new(editing))].into();
+    mod_platform::testing::with_mods(mods, || {
+        with_client_game(|game| {
+            let server = connect(game);
+            double_tap(game);
+            assert!(sprinting(game), "vanilla double tap");
+
+            reset_player(game, 20);
+            game.keys.insert(KeyCode::KeyW);
+            game.keys.insert(KeyCode::ControlLeft);
+            tick(game);
+            game.keys.remove(&KeyCode::ControlLeft);
+            tick(game);
+            assert!(sprinting(game), "vanilla latch");
+
+            does.store(HOLD_OFF, Ordering::Relaxed);
+            game.keys.insert(KeyCode::ControlLeft);
+            tick(game);
+            assert!(!sprinting(game), "held off");
+            assert_eq!(game.remote.as_ref().unwrap().last_input, 1);
+            double_tap(game);
+            assert!(!sprinting(game), "no double tap while held off");
+
+            does.store(PRESS_SPRINT, Ordering::Relaxed);
+            reset_player(game, 20);
+            game.keys.insert(KeyCode::KeyW);
+            tick(game);
+            assert!(sprinting(game), "a pressed sprint key");
+            assert_eq!(game.remote.as_ref().unwrap().last_input, 1 | 64);
+            assert_eq!(old_calls.load(Ordering::Relaxed), 0, "replaced");
+            server.shutdown();
+        });
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_movement_input_listener_still_takes_sprint_beside_v2() {
+    let editing = Editing {
+        does: Arc::new(AtomicU8::new(PASSIVE)),
+        old_calls: Arc::default(),
+    };
+    let mods = vec![
+        ModEntry::new("editing", Box::new(editing)),
+        ModEntry::new("reading", Box::new(Reading)),
+    ]
+    .into();
+    mod_platform::testing::with_mods(mods, || {
+        with_client_game(|game| {
+            let server = connect(game);
+            double_tap(game);
+            assert!(!sprinting(game));
+            assert!(mod_api::__private::set_mod_enabled("reading", false));
+            double_tap(game);
+            assert!(sprinting(game));
+            server.shutdown();
+        });
+    });
+}
+
 #[test]
 #[ignore = "daily"]
 fn native_movement_input_keys_axes_and_sprint() {
@@ -227,9 +349,9 @@ fn wasm_movement_input_keys_axes_and_sprint() {
             }],
         );
         assert!(loaded.refused.is_empty(), "{:?}", loaded.refused);
-        assert_eq!(loaded.mods.len(), 1);
+        assert_eq!(loaded.manifests().len(), 1);
         loaded.initialize(&[info]).unwrap();
-        matrix(loaded.mods.into());
+        matrix(loaded.into_mods().into());
     });
 }
 
@@ -531,3 +653,126 @@ mod player_world_edge_tests;
 
 #[path = "player_world_edge_parity_tests.rs"]
 mod player_world_edge_parity_tests;
+
+/// Cancels the movement packets while its flag is up.
+struct Withhold(Arc<std::sync::atomic::AtomicBool>);
+#[mod_api::__subscriptions]
+impl Hooks for Withhold {
+    fn client_packet_send(
+        &self,
+        _: &dyn ClientHost,
+        event: &mut mod_api::ClientPacketSendEvent<'_>,
+    ) -> mod_api::Flow {
+        if self.0.load(Ordering::Relaxed) && event.packet.id.path().starts_with("move_player") {
+            mod_api::Flow::Cancel
+        } else {
+            mod_api::Flow::Continue
+        }
+    }
+}
+
+/// `connect`, with the server's side of the handshake done: until play, no packet leaves.
+fn connect_to_play(game: &mut Game<'_>) -> horizon_protocol::connection::Connection {
+    let mut server = horizon_protocol::connection::Connection::local(
+        crate::game::native_client_session::tests::logged_client(game),
+    );
+    server
+        .reader
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    local_rotation_tests::finish_login(&mut server);
+    let remote = game.remote.as_mut().unwrap();
+    // What the play login sets: a mod's `send_packet` is refused before it.
+    remote.joined = true;
+    remote.loaded_sent = true;
+    remote.level_load.finish();
+    game.screen = Screen::Playing;
+    game.streaming
+        .insert_remote(&mut game.world, horizon_client::chunk::Chunk::empty(0, 0));
+    server
+}
+
+#[test]
+#[ignore = "daily"]
+fn client_sent_movement_is_what_the_server_was_told() {
+    let withheld = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mods = vec![ModEntry::new(
+        "withhold",
+        Box::new(Withhold(withheld.clone())),
+    )]
+    .into();
+    mod_platform::testing::with_mods(mods, || {
+        with_client_game(|game| {
+            assert_eq!(game.client_session().client_sent_movement(), None);
+            let server = connect_to_play(game);
+            assert_eq!(
+                game.client_session().client_sent_movement(),
+                None,
+                "none sent"
+            );
+
+            reset_player(game, 20);
+            game.yaw = 30.0;
+            game.pitch = 10.0;
+            tick(game);
+            let player = game.player.as_ref().unwrap();
+            let at = player.position;
+            let first = game.client_session().client_sent_movement().unwrap();
+            assert_eq!(first.position, mod_api::Vec3::new(at.x, at.y, at.z));
+            assert_eq!((first.yaw, first.pitch), (30.0, 10.0));
+            assert_eq!(first.on_ground, player.ground.on_ground);
+            assert!(!first.sneak);
+
+            game.keys.insert(KeyCode::ShiftLeft);
+            tick(game);
+            assert!(game.client_session().client_sent_movement().unwrap().sneak);
+
+            // A cancelled report never reached the server.
+            let before = game.client_session().client_sent_movement().unwrap();
+            withheld.store(true, Ordering::Relaxed);
+            game.yaw = 75.0;
+            tick(game);
+            assert_eq!(
+                game.client_session().client_sent_movement().unwrap(),
+                before
+            );
+            withheld.store(false, Ordering::Relaxed);
+
+            // A teleport's answer counts, and says nothing about standing.
+            let stood = game.client_session().client_sent_movement().unwrap();
+            game.handle_packet(C::PlayerPosition(play::PlayerPosition {
+                teleport: 1,
+                position: [1.5, 70.0, -2.5],
+                delta: [0.0; 3],
+                yaw: -90.0,
+                pitch: 45.0,
+                relatives: 0,
+            }))
+            .unwrap();
+            let told = game.client_session().client_sent_movement().unwrap();
+            assert_eq!(told.position, mod_api::Vec3::new(1.5, 70.0, -2.5));
+            assert_eq!((told.yaw, told.pitch), (-90.0, 45.0));
+            assert_eq!(told.on_ground, stood.on_ground);
+
+            // So does a packet a mod sends itself.
+            let look = S::MovePlayerRot(play::MovePlayerRot {
+                yaw: 12.0,
+                pitch: -3.0,
+                flags: 0,
+            })
+            .encode();
+            mod_api::prelude::NetworkClientHost::send_packet(
+                game,
+                mod_api::ServerboundPlayPacket::new(
+                    mod_api::Identifier::parse("minecraft:move_player_rot").unwrap(),
+                    look[1..].to_vec(),
+                ),
+            )
+            .unwrap();
+            let told = game.client_session().client_sent_movement().unwrap();
+            assert_eq!(told.position, mod_api::Vec3::new(1.5, 70.0, -2.5));
+            assert_eq!((told.yaw, told.pitch, told.on_ground), (12.0, -3.0, false));
+            drop(server);
+        });
+    });
+}

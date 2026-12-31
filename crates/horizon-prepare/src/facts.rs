@@ -306,6 +306,11 @@ pub fn pack_facts(resources: &Path, out: &Path, log: Log) -> Result<PathBuf, Str
     Ok(out.to_path_buf())
 }
 
+/// The most a facts archive's index may unpack to.
+const MAX_INDEX: u64 = 16 << 20;
+/// The most a facts archive's tables may unpack to together.
+const MAX_TABLES: u64 = 1 << 30;
+
 /// A facts archive's index, read and checked against the files it names.
 struct Facts {
     manifest: Value,
@@ -317,7 +322,8 @@ struct Facts {
 /// version, every named file a computed table, and no member the index does not name.
 fn read_facts(path: &Path) -> Result<Facts, String> {
     let mut archive = crate::open_zip(path)?;
-    let text = crate::zip_text(&mut archive, INDEX)?;
+    let text = crate::zip_bytes_within(&mut archive, INDEX, MAX_INDEX)?;
+    let text = String::from_utf8(text).map_err(|e| format!("{INDEX}: {e}"))?;
     let index = pyjson::loads(&text).map_err(|e| format!("{}: {e}", path.display()))?;
     if index.get("schema").and_then(Value::as_i64) != Some(FACTS_SCHEMA) {
         return Err(format!(
@@ -397,12 +403,7 @@ fn read_facts(path: &Path) -> Result<Facts, String> {
         return Err(format!(
             "{} holds members its index does not name: {}",
             path.display(),
-            members
-                .iter()
-                .filter(|m| !expected.contains(m))
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(", ")
+            unnamed(&members, &expected)
         ));
     }
     Ok(Facts {
@@ -412,10 +413,33 @@ fn read_facts(path: &Path) -> Result<Facts, String> {
     })
 }
 
-/// Every table in `facts` is the one its index hashed.
-fn verify(archive: &mut crate::Jar, facts: &Facts) -> Result<(), String> {
+/// The first few of `members` that aren't in `expected`, which is sorted, and how many more there are.
+fn unnamed(members: &[String], expected: &[String]) -> String {
+    const SHOWN: usize = 10;
+    let mut rest = members
+        .iter()
+        .filter(|member| expected.binary_search(member).is_err());
+    let shown: Vec<&str> = rest.by_ref().take(SHOWN).map(String::as_str).collect();
+    let mut text = shown.join(", ");
+    let more = rest.count();
+    if more > 0 {
+        text += &format!(" and {more} more");
+    }
+    text
+}
+
+/// Every table in `facts` is the one its index hashed, and together they are at most `limit` bytes.
+fn verify(archive: &mut crate::Jar, facts: &Facts, limit: u64) -> Result<(), String> {
+    let mut total = 0;
     for (name, hash) in &facts.files {
         let data = crate::zip_bytes(archive, name)?;
+        total += data.len() as u64;
+        if total > limit {
+            return Err(format!(
+                "the facts archive's tables are over {} MiB unpacked",
+                limit >> 20
+            ));
+        }
         if crate::sha256_hex(&data) != *hash {
             return Err(format!("{name} is not the table the facts index names"));
         }
@@ -449,7 +473,7 @@ pub fn assemble(
     let facts = read_facts(sources.facts)?;
     let mut archive = crate::open_zip(sources.facts)?;
     // Nothing is written from a damaged or foreign archive.
-    verify(&mut archive, &facts)?;
+    verify(&mut archive, &facts, MAX_TABLES)?;
     let client_sha256 = crate::digest(sources.client_jar, "sha256")?;
     if let Some(pinned) = facts.manifest.get("client_sha256").and_then(Value::as_str) {
         if pinned != client_sha256 {
@@ -829,6 +853,44 @@ mod tests {
     }
 
     #[test]
+    fn preparing_again_restores_a_texture_missing_from_the_data_file() {
+        let dir = folder("repair");
+        let client = dir.join("client.jar");
+        let client_sha = client_jar(&client);
+        let resources = preparation("repair-prep", &client_sha);
+        let index = asset_index(&dir);
+        let facts = dir.join("facts.zip");
+        pack_facts(&resources, &facts, &empty_log).unwrap();
+        let out = dir.join("out");
+        let sources = Sources {
+            facts: &facts,
+            client_jar: &client,
+            asset_index: &index,
+            assets_dir: None,
+        };
+        assemble(&sources, &out, &empty_log, &empty_progress).unwrap();
+        use horizon_core::prepared_files;
+        let manifest = fs::read(out.join(MANIFEST)).unwrap();
+        let texture = out.join("assets/minecraft/textures/block/stone.png");
+        fs::remove_file(&texture).unwrap();
+        prepared_files::write(&out).unwrap();
+        assert!(prepared_files::usable(&out));
+        let cache = out.join(prepared_files::FILE_NAME);
+        let shared = dir.join("shared.bin");
+        fs::hard_link(&cache, &shared).unwrap();
+        let original = fs::read(&shared).unwrap();
+        let held = fs::File::open(&cache).unwrap();
+
+        assemble(&sources, &out, &empty_log, &empty_progress).unwrap();
+        assert_eq!(fs::read(out.join(MANIFEST)).unwrap(), manifest);
+        assert_eq!(fs::read(&texture).unwrap(), b"jar stone");
+        assert_eq!(prepared_files::read(&texture).unwrap(), b"jar stone");
+        assert_eq!(fs::read(shared).unwrap(), original);
+        drop(held);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn assemble_rebuilds_a_preparation_without_java() {
         let dir = folder("assemble");
         let client = dir.join("client.jar");
@@ -1010,6 +1072,36 @@ mod tests {
     }
 
     #[test]
+    fn a_facts_archive_that_unpacks_to_too_much_is_refused() {
+        let dir = folder("too-much");
+        let resources = preparation("too-much-prep", "c");
+        let facts = dir.join("facts.zip");
+        pack_facts(&resources, &facts, &empty_log).unwrap();
+        let read = read_facts(&facts).unwrap();
+        let mut zip = crate::open_zip(&facts).unwrap();
+        let total: u64 = read
+            .files
+            .iter()
+            .map(|(name, _)| zip.by_name(name).unwrap().size())
+            .sum();
+        assert!(verify(&mut zip, &read, total).is_ok());
+        let error = verify(&mut zip, &read, total - 1).unwrap_err();
+        assert!(error.contains("tables are over"), "{error}");
+
+        // An index of spaces is small in the archive.
+        let padded = dir.join("padded.zip");
+        let mut zip = zip::ZipWriter::new(fs::File::create(&padded).unwrap());
+        zip.start_file(INDEX, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(&vec![b' '; MAX_INDEX as usize + 1]).unwrap();
+        zip.finish().unwrap();
+        assert!(fs::metadata(&padded).unwrap().len() < 1 << 20);
+        let error = read_facts(&padded).err().unwrap();
+        assert_eq!(error, format!("{INDEX} is over 16 MiB unpacked"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn assemble_refuses_a_damaged_archive() {
         let dir = folder("damaged");
         let client = dir.join("client.jar");
@@ -1054,5 +1146,23 @@ mod tests {
         );
         assert!(!out.exists());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn members_an_index_does_not_name_are_found_in_a_large_one() {
+        // As many as an index of `MAX_INDEX` can name: comparing each with each took minutes.
+        let expected: Vec<String> = (0..160_000)
+            .map(|i| format!("worldgen/blocks/{i:06}.json"))
+            .collect();
+        assert_eq!(unnamed(&expected, &expected), "");
+        let mut members = expected.clone();
+        members.extend(["a".into(), "b".into()]);
+        members.sort();
+        assert_eq!(unnamed(&members, &expected), "a, b");
+        let extra: Vec<String> = (10..25).map(|i| i.to_string()).collect();
+        assert_eq!(
+            unnamed(&extra, &expected),
+            "10, 11, 12, 13, 14, 15, 16, 17, 18, 19 and 5 more"
+        );
     }
 }

@@ -18,7 +18,6 @@ import argparse
 import json
 import math
 import os
-from pathlib import Path
 import random
 import struct
 import subprocess
@@ -223,7 +222,6 @@ def vanilla_quads(submits, lit=(L0, L1), shaded=False):
 
 
 def area(q):
-    import itertools
     p = [v[:3] for v in q]
     a = [p[1][i] - p[0][i] for i in range(3)]
     b = [p[2][i] - p[0][i] for i in range(3)]

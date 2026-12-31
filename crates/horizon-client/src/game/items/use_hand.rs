@@ -1,4 +1,5 @@
 use super::*;
+use horizon_world::loot::LootPlace;
 
 impl Game<'_> {
     /// `Level.playSound(player, …, SoundSource.BLOCKS, …)`: a guest's client
@@ -15,6 +16,22 @@ impl Game<'_> {
             self.audio
                 .play_on(blocks.index(), sound, Some(at), 1.0, pitch);
         }
+    }
+
+    /// `PlaceOnFluidBlockItem` and items that inherit its placement binding.
+    pub(super) fn places_on_fluid(&self, stack: &ItemStack) -> bool {
+        self.res
+            .behaviours()
+            .item_binding(&stack.item)
+            .is_some_and(|binding| binding.kind == horizon_world::level::ItemKind::PlaceOnWater)
+    }
+
+    /// `PlaceOnFluidBlockItem.use`: move the SOURCE_ONLY hit up one cell,
+    /// keeping the ray's face, location and inside flag.
+    pub(super) fn fluid_placement_hit(&self) -> Option<Hit> {
+        let mut hit = self.bucket_hit()?;
+        hit.pos[1] += 1;
+        Some(hit)
     }
 
     /// One hand's turn in `startUseItem`: `useItemOn` the block aimed at,
@@ -441,6 +458,17 @@ impl Game<'_> {
         if let Some(used) = self.use_item_fallthrough(&stack, on_block) {
             return Ok(used);
         }
+        if info.block.is_some() && self.places_on_fluid(&stack) {
+            // PlaceOnFluidBlockItem.useOn always passes. Only use casts the ray
+            // and calls BlockItem.useOn directly, without a second ItemStack
+            // adventure check. A miss falls through to the ordinary Item.use.
+            if on_block {
+                return Ok(false);
+            }
+            if let Some(hit) = self.fluid_placement_hit() {
+                return self.place_held_block(&hit, stack, &info, false);
+            }
+        }
         // LeadItem.useOn follows the block and the item's override, including
         // when sneaking bypassed the block's useWithoutItem.
         if block_hit.is_some() && &*stack.item == "minecraft:lead" && self.interact_knot() {
@@ -631,25 +659,8 @@ impl Game<'_> {
         if self.use_ender_eye(&stack, block_hit.is_some())? {
             return Ok(true);
         }
-        // PlaceOnWaterBlockItem.use: the lily pad and frogspawn aim at the block
-        // or water source the SOURCE_ONLY ray meets and are placed on the
-        // position above it.
-        let water_placement = matches!(&*stack.item, "minecraft:lily_pad" | "minecraft:frogspawn");
-        let water_hit;
-        let hit = if water_placement {
-            let Some(h) = self.pick_fluid() else {
-                return Ok(false);
-            };
-            water_hit = Hit {
-                pos: [h.pos[0], h.pos[1] + 1, h.pos[2]],
-                ..h
-            };
-            &water_hit
-        } else {
-            let Some(hit) = block_hit else {
-                return Ok(false);
-            };
-            hit
+        let Some(hit) = block_hit else {
+            return Ok(false);
         };
         if info.block.is_none() {
             return Ok(false);
@@ -658,6 +669,18 @@ impl Game<'_> {
             // ItemStack.useOn passes in adventure mode; useItem eats.
             return Ok(!on_block && self.start_eating(&info));
         }
+        self.place_held_block(hit, stack, &info, true)
+    }
+
+    /// `BlockItem.useOn` after the item has chosen its target. A failed
+    /// `useOn` ends the click, while a failed `use` leaves the other hand a turn.
+    fn place_held_block(
+        &mut self,
+        hit: &Hit,
+        stack: ItemStack,
+        info: &horizon_client::items::ItemInfo,
+        on_block: bool,
+    ) -> Result<bool> {
         let face = match hit.face {
             [0, 1, 0] => Direction::Up,
             [0, -1, 0] => Direction::Down,
@@ -680,12 +703,11 @@ impl Game<'_> {
             item: stack.item.to_string(),
             can_use_game_master_blocks: self.can_use_game_master_blocks(),
         };
-        let outcome = if self.player_placement_canceled(&ctx) {
-            PlaceOutcome::Failed
-        } else {
+        let review = self.review_player_placement(&ctx, &stack);
+        if !matches!(review, native_hooks::PlacementReview::Canceled) {
             self.sculk_prepare();
-            self.with_level(|b, level, ticks| b.place_block(level, ticks, &ctx))
-        };
+        }
+        let outcome = self.place_reviewed(&ctx, &stack, &review);
         let too_high = match outcome {
             PlaceOutcome::FailedTooHigh { limit } => Some(limit),
             _ => None,
@@ -699,14 +721,18 @@ impl Game<'_> {
             }
             // BlockItem.useOn: a consumable that could not be placed is used,
             // which ItemStack.useOn counts as a use of the item.
-            if self.start_eating(&info) {
+            if self.start_eating(info) {
                 self.award_stat("used", &stack.item, 1);
-            } else {
-                // BlockItem.place's FAIL.
-                self.use_failed = true;
+                return Ok(true);
             }
-            return Ok(true);
+            // PlaceOnFluidBlockItem.use reports its own target above maxY.
+            if !on_block && hit.pos[1] >= self.world.shape.max_y() {
+                self.build_limit_overlay(self.world.shape.max_y() - 1);
+            }
+            self.use_failed = true;
+            return Ok(on_block);
         };
+        self.blocks_placed = self.blocks_placed.wrapping_add(1);
         let target = [pos.x, pos.y, pos.z];
         let game_master = self.can_use_game_master_blocks();
         let state = self.lectern_placed(target, state, &stack, game_master)?;
@@ -740,7 +766,7 @@ impl Game<'_> {
                         .front
                         .has_editable_text(self.acting_player_text_filtering()) =>
             {
-                self.open_text_edit(key, true)
+                self.open_text_edit(key, true, true)
             }
             _ => {}
         }
@@ -804,9 +830,12 @@ impl Game<'_> {
         } else {
             self.consume_placed_slot(source_slot, solid_bucket);
         }
-        // ItemStack.useOn applies the pre-use stack's component side effects
-        // after the successful placement and its hand replacement.
-        self.apply_use_cooldown(&stack);
+        if on_block {
+            self.apply_use_cooldown(&stack);
+        } else if self.use_duration(&stack) <= 0 {
+            // ItemStack.use transforms only an instant use.
+            self.apply_after_use_components(&stack);
+        }
         Ok(true)
     }
 
@@ -984,7 +1013,8 @@ impl Game<'_> {
         // and only when at least one arrow was drawn, so a spread effect's
         // random draws happen after the ammo_use draws, never for an empty
         // volley.
-        let count = self.bow_projectile_count(stack);
+        let shooter = self.player_enchantment_place();
+        let count = self.bow_projectile_count(stack, &shooter);
         // `useAmmo` for the first drawn arrow: `processAmmoUse` over 1 (0 for
         // creative, whose materials are infinite), never for the rest. Over
         // the stack's count it returns empty; 0 draws an intangible arrow;
@@ -993,7 +1023,7 @@ impl Game<'_> {
         let ammo_use = if self.creative || count == 0 {
             0
         } else {
-            self.process_ammo_use(stack, &ammo.item)
+            self.process_ammo_use(stack, &ammo)
         };
         let ammo_count = i32::try_from(ammo.count).unwrap_or(i32::MAX);
         let first_empty = ammo_use < 0 || ammo_use > ammo_count;
@@ -1010,7 +1040,7 @@ impl Game<'_> {
         };
         // `shoot` evaluates the spread only for a non-empty volley.
         let spread = if drawn_count > 0 {
-            self.bow_projectile_spread(stack)
+            self.bow_projectile_spread(stack, &shooter)
         } else {
             0.0
         };
@@ -1032,6 +1062,7 @@ impl Game<'_> {
         };
         let offset = (drawn_count.saturating_sub(1) % 2) as f32 * step / 2.0;
         let mut direction = 1.0f32;
+        let mut piercing_place = None;
         for index in 0..drawn_count {
             let intangible = !first_drawn || index > 0 || ammo_use == 0;
             let angle = offset + direction * index.div_ceil(2) as f32 * step;
@@ -1041,8 +1072,6 @@ impl Game<'_> {
                 p,
                 Some(horizon_client::mobs::Who::Player),
             );
-            // AbstractArrow's constructor asks the weapon for its piercing count.
-            let pierce = self.bow_pierce(stack, &ammo);
             // ProjectileWeaponItem.useAmmo: an amount of 0 (creative, or
             // Infinity's `ammo_use` set 0 for this ammo) draws the arrow
             // intangible, so it is CREATIVE_ONLY; the extra arrows of a
@@ -1057,6 +1086,10 @@ impl Game<'_> {
                 },
                 intangible,
             );
+            // AbstractArrow's constructor asks the weapon for its piercing count,
+            // with one of the drawn arrows as the ammo (`ArrowItem.createArrow`).
+            let place = piercing_place.get_or_insert_with(|| self.hit_place(None));
+            let pierce = self.bow_pierce(stack, &Self::one_of(&drawn), place);
             if let Some(a) = arrow.arrow.as_mut() {
                 a.set_item(&drawn);
                 a.set_owner(Some(horizon_client::mobs::Who::Player));
@@ -1137,15 +1170,12 @@ impl Game<'_> {
     /// `EnchantmentHelper.processProjectileCount` for `weapon`: the arrows a
     /// shot draws (1, plus Multishot's 2). `ProjectileWeaponItem.draw`
     /// evaluates this before the first projectile's `ammo_use`.
-    fn bow_projectile_count(&mut self, weapon: &ItemStack) -> usize {
+    fn bow_projectile_count(&mut self, weapon: &ItemStack, place: &LootPlace) -> usize {
         let ctx = horizon_client::enchant::EffectContext {
             this: Some("minecraft:player"),
             items: Some(world_items!(self)),
-            // `Enchantment.entityContext`: ORIGIN is the player's position.
-            origin: self
-                .player
-                .as_ref()
-                .map(|p| [p.position.x, p.position.y, p.position.z]),
+            origin: place.origin,
+            place: Some(place),
             ..Default::default()
         };
         let count = world_stations!(self).enchantments.modify_value(
@@ -1161,15 +1191,12 @@ impl Game<'_> {
     /// the drawn arrows fan over (0, plus Multishot's 10 degrees).
     /// `ProjectileWeaponItem.shoot` evaluates this after the draw, only for
     /// a non-empty volley.
-    fn bow_projectile_spread(&mut self, weapon: &ItemStack) -> f32 {
+    fn bow_projectile_spread(&mut self, weapon: &ItemStack, place: &LootPlace) -> f32 {
         let ctx = horizon_client::enchant::EffectContext {
             this: Some("minecraft:player"),
             items: Some(world_items!(self)),
-            // `Enchantment.entityContext`: ORIGIN is the player's position.
-            origin: self
-                .player
-                .as_ref()
-                .map(|p| [p.position.x, p.position.y, p.position.z]),
+            origin: place.origin,
+            place: Some(place),
             ..Default::default()
         };
         let spread = world_stations!(self).enchantments.modify_value(
@@ -1183,9 +1210,10 @@ impl Game<'_> {
     }
     /// `EnchantmentHelper.getPiercingCount` for `ammo`: the weapon's
     /// `projectile_piercing` (Piercing, one entity per level).
-    fn bow_pierce(&mut self, weapon: &ItemStack, ammo: &ItemStack) -> u8 {
+    fn bow_pierce(&mut self, weapon: &ItemStack, ammo: &ItemStack, place: &LootPlace) -> u8 {
         let ctx = horizon_client::enchant::EffectContext {
-            tool: Some(&ammo.item),
+            place: Some(place),
+            tool: Some(ammo),
             items: Some(world_items!(self)),
             ..Default::default()
         };

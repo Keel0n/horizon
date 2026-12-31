@@ -22,8 +22,8 @@ pub(super) fn install(
     let from = backend::version_dir(base);
     // Its own staging folder, as a release install's: two builds of the version never share one.
     let dir = target.directory(version);
-    let staging =
-        backend::installation::staging(dir.parent().ok_or("no versions folder")?, version)?;
+    let root = dir.parent().ok_or("no versions folder")?;
+    let staging = backend::installation::staging(root, version)?;
     let partial = staging.path().join("build");
     fs::create_dir_all(&partial).map_err(|e| e.to_string())?;
     // The base whole: an install of the same tag meanwhile waits for the copy.
@@ -50,35 +50,85 @@ pub(super) fn install(
         )?;
     }
     check_cancelled()?;
-    publish(&partial, &dir, progress)?;
-    crate::run_leases::publish(&dir).map_err(cache_error)?;
-    fs::write(dir.join(".installed"), "").map_err(|e| e.to_string())
+    let _replacing = backend::installation::version_lock_in(root, version, true)?;
+    check_cancelled()?;
+    replace(
+        staging,
+        &partial,
+        &dir,
+        |attempt| publish(attempt, &dir, progress),
+        || {
+            check_cancelled()?;
+            crate::run_leases::publish(&dir).map_err(cache_error)?;
+            check_cancelled()?;
+            fs::write(dir.join(".installed"), "").map_err(|e| e.to_string())
+        },
+    )?;
+    if target == Target::Client {
+        backend::version_files_changed();
+    }
+    Ok(())
 }
 
-/// Moves the finished build `partial` into place as `dir`. Windows refuses to rename a folder
+/// Keep the old installation whole through retries and until both the lease and marker exist.
+/// Only undo a move we made; on a failed rollback the staging sweep protects `replaced`.
+fn replace(
+    staging: backend::installation::Staging,
+    partial: &Path,
+    dir: &Path,
+    move_in: impl FnOnce(&mut dyn FnMut() -> io::Result<()>) -> Result<(), String>,
+    complete: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let aside = staging.path().join(backend::installation::REPLACED);
+    let mut saved = false;
+    let moved = move_in(&mut || {
+        if !saved {
+            match fs::rename(dir, &aside) {
+                Ok(()) => saved = true,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        fs::rename(partial, dir)
+    });
+    let result = moved.and_then(|()| {
+        complete().inspect_err(|_| {
+            // Move the unmarked build out whole, just as we moved the old one.
+            let _ = fs::rename(dir, partial);
+        })
+    });
+    if let Err(error) = result {
+        if saved && fs::rename(&aside, dir).is_err() {
+            let kept = staging.keep().join(backend::installation::REPLACED);
+            return Err(format!(
+                "{error} (the old version is in {})",
+                kept.display()
+            ));
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Retries the move into `dir`. Windows refuses to rename a folder
 /// while another program, usually an antivirus scanning the new libraries, has a file in it open:
 /// that is waited out for up to [`HELD_FOR`], told as [`Step::Held`], and the player can stop it.
-fn publish(partial: &Path, dir: &Path, progress: &dyn Fn(Step)) -> Result<(), String> {
+fn publish(
+    attempt: &mut dyn FnMut() -> io::Result<()>,
+    dir: &Path,
+    progress: &dyn Fn(Step),
+) -> Result<(), String> {
     let mut told = false;
-    let moved = while_held(
-        HELD_FOR,
-        held,
-        || {
-            // Again on each try: what a scan held of an old build may have stayed.
-            let _ = fs::remove_dir_all(dir);
-            fs::rename(partial, dir)
-        },
-        |pause| {
-            if !std::mem::replace(&mut told, true) {
-                progress(Step::Held);
-                // Only a note: a log that can't be written doesn't end the wait.
-                let _ = append_log(&Step::Held.label());
-            }
-            check_cancelled()?;
-            std::thread::sleep(pause);
-            check_cancelled()
-        },
-    );
+    let moved = while_held(HELD_FOR, held, attempt, |pause| {
+        if !std::mem::replace(&mut told, true) {
+            progress(Step::Held);
+            // Only a note: a log that can't be written doesn't end the wait.
+            let _ = append_log(&Step::Held.label());
+        }
+        check_cancelled()?;
+        std::thread::sleep(pause);
+        check_cancelled()
+    });
     let folder = dir.display().to_string();
     match moved {
         Ok(()) => Ok(()),
@@ -152,6 +202,95 @@ mod tests {
     /// A test stand-in for a refusal Windows gives while a file is held.
     fn busy(error: &io::Error) -> bool {
         error.kind() == io::ErrorKind::PermissionDenied
+    }
+
+    fn previous(root: &Path) -> (backend::installation::Staging, PathBuf, PathBuf) {
+        let dir = root.join("native-test");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join(".installed"), "").unwrap();
+        fs::write(dir.join("game"), "working").unwrap();
+        let staging = backend::installation::staging(root, "native-test").unwrap();
+        let partial = staging.path().join("build");
+        (staging, partial, dir)
+    }
+
+    #[test]
+    fn cancelled_retry_restores_complete_native_build() {
+        let root = tempfile::tempdir().unwrap();
+        let (staging, partial, dir) = previous(root.path());
+        // Missing staged folder forces a real rename error after the old one moved aside.
+        let error = replace(
+            staging,
+            &partial,
+            &dir,
+            |attempt| {
+                let result = while_held(
+                    HELD_FOR,
+                    |e| e.kind() == io::ErrorKind::NotFound,
+                    attempt,
+                    |_| {
+                        assert!(!dir.exists());
+                        Err(CANCELLED.into())
+                    },
+                );
+                let Err(Refused::Stopped(reason)) = result else {
+                    panic!("expected an interrupted retry: {result:?}");
+                };
+                Err(reason)
+            },
+            || panic!("never moved in"),
+        )
+        .unwrap_err();
+        assert_eq!(error, CANCELLED);
+        assert!(dir.join(".installed").is_file());
+        assert_eq!(fs::read(dir.join("game")).unwrap(), b"working");
+    }
+
+    #[test]
+    fn failed_marker_restores_complete_native_build() {
+        let root = tempfile::tempdir().unwrap();
+        let (staging, partial, dir) = previous(root.path());
+        fs::create_dir_all(partial.join(".installed")).unwrap();
+        fs::write(partial.join("game"), "replacement").unwrap();
+        replace(
+            staging,
+            &partial,
+            &dir,
+            |attempt| attempt().map_err(|e| e.to_string()),
+            || {
+                assert_eq!(fs::read(dir.join("game")).unwrap(), b"replacement");
+                fs::write(dir.join(".installed"), "").map_err(|e| e.to_string())
+            },
+        )
+        .unwrap_err();
+        assert!(dir.join(".installed").is_file());
+        assert_eq!(fs::read(dir.join("game")).unwrap(), b"working");
+    }
+
+    #[test]
+    fn failed_rollback_keeps_and_names_complete_native_build() {
+        let root = tempfile::tempdir().unwrap();
+        let (staging, partial, dir) = previous(root.path());
+        let kept = staging.path().join(backend::installation::REPLACED);
+        fs::create_dir(&partial).unwrap();
+        fs::write(partial.join("game"), "replacement").unwrap();
+        let error = replace(
+            staging,
+            &partial,
+            &dir,
+            |attempt| attempt().map_err(|e| e.to_string()),
+            || {
+                // A folder with a file in it: Windows lets a rename replace a plain file.
+                fs::create_dir(&partial).unwrap();
+                fs::write(partial.join("blocked"), "").unwrap();
+                Err("publication failed".into())
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains(&kept.display().to_string()), "{error}");
+        let _next = backend::installation::staging(root.path(), "native-test").unwrap();
+        assert!(kept.join(".installed").is_file());
+        assert_eq!(fs::read(kept.join("game")).unwrap(), b"working");
     }
 
     /// A folder held for a while (here 5 refusals) is moved once it is let go, after short waits.

@@ -27,7 +27,7 @@ ChatComponent.DrawingFocusedGraphicsAccess.updatePose	skip:ui		pose bookkeeping;
 ChatComponent.DrawingFocusedGraphicsAccess.handleMessage	port	crates/horizon-client-render/src/chat.rs::Chat::style_at	gap: player: no pointing-hand cursor over clickable chat text; only widgets set the cursor (widgets.rs:28)
 ChatComponent.DrawingFocusedGraphicsAccess.isMouseOver	inline	crates/horizon-client-render/src/chat.rs::Chat::focused_tags	the cursor test of the tag bar and its icons, folded into the tag lookup
 ChatComponent.DrawingFocusedGraphicsAccess.handleTagIcon	port	crates/horizon-client-render/src/chat.rs::Chat::focused_tags	the modified-message tags under the cursor: the tooltip of the bar or icon, and the icons of the message the cursor is over
-ChatComponent.DrawingFocusedGraphicsAccess.showTooltip	port	crates/horizon-client/src/game/interface/chat.rs::Game::draw_chat_screen	gap: minor: every indicator shows the systemSinglePlayer text as its tooltip
+ChatComponent.DrawingFocusedGraphicsAccess.showTooltip	port	crates/horizon-client/src/game/interface/chat/screen.rs::Game::draw_chat_screen	gap: minor: every indicator shows the systemSinglePlayer text as its tooltip
 Checkbox.adjustWidth	port	crates/horizon-client/src/dialog_screen.rs::input	gap: minor: width not capped, label not wrapped
 Checkbox.overflowsRowLimit	missing		minor: no tooltip for a label that wraps past two rows; Horizon dialog labels never wrap
 Checkbox.onPress	port	crates/horizon-client/src/game/interface/dialogs.rs::Game::dialog_click	toggles the boolean input value (dialogs.rs:448)
@@ -62,12 +62,12 @@ ContainerObjectSelectionList.Entry.setFocused	missing		minor: focus moves betwee
 ContainerObjectSelectionList.Entry.focusPathAtIndex	missing		minor: unsure: no per-row focus path; see focus_step
 ContainerObjectSelectionList.Entry.nextFocusPath	port	crates/horizon-client-input/src/gamepad.rs::focus_step	gap: minor: moves by nearest target rectangle, not by child index within the row
 ContainerObjectSelectionList.Entry.updateNarration	port	crates/horizon-client/src/screen_narrator.rs::narrate_row	the row widget findNarratableWidget picks (inactive ones too), with narrator.position.object_list when the row has more than one
-CycleButton.extractContents	port	crates/horizon-client-render/src/options_ui/draw.rs::OptionsUi::draw_standard_contents	option button sprite and its label
-CycleButton.onPress	port	crates/horizon-client-render/src/options_ui.rs::Opt::cycle	click cycles forward; the back flag comes from the caller
+CycleButton.extractContents	port	crates/horizon-client-ui/src/options_ui/draw.rs::OptionsUi::draw_standard_contents	option button sprite and its label
+CycleButton.onPress	port	crates/horizon-client-ui/src/options_ui/opt.rs::Opt::cycle	click cycles forward; the back flag comes from the caller
 CycleButton.getCycledValue	skip:other		only feeds the narration of the next value
-CycleButton.mouseScrolled	port	crates/horizon-client-render/src/options_ui.rs::OptionsUi::wheel	the wheel over a cycle button outside a list takes its step (up goes back); a list keeps the wheel (AbstractScrollArea.mouseScrolled) unless the Horizon extra is on
-CycleButton.updateValue	inline	crates/horizon-client-render/src/options_ui.rs::Opt::cycle	labels are read live from Settings (Opt::label), so no cached message needs updating
-CycleButton.createLabelForValue	port	crates/horizon-client-render/src/options_ui.rs::Opt::label	value label or full name, from the setting
+CycleButton.mouseScrolled	port	crates/horizon-client-ui/src/options_ui/input.rs::OptionsUi::wheel	the wheel over a cycle button outside a list takes its step (up goes back); a list keeps the wheel (AbstractScrollArea.mouseScrolled) unless the Horizon extra is on
+CycleButton.updateValue	inline	crates/horizon-client-ui/src/options_ui/opt.rs::Opt::cycle	labels are read live from Settings (Opt::label), so no cached message needs updating
+CycleButton.createLabelForValue	port	crates/horizon-client-ui/src/options_ui/opt.rs::Opt::label	value label or full name, from the setting
 CycleButton.updateWidgetNarration	inline	crates/horizon-client/src/screen_narrator.rs::narrate	narrate's cycle arm: gui.narrate.button(name: value), then narration.cycle_button.usage.{focused,hovered} with the value a click moves to
 CycleButton.createDefaultNarrationMessage	inline	crates/horizon-client/src/screen_narrator.rs::narrate	the gui.narrate.button wrap of narrate's cycle arm; the name and value it wraps are built where the widget is recorded (options.generic_value in the screen's label)
 CycleButton.builder	skip:java		builder
@@ -84,21 +84,21 @@ DebugScreenOverlay.getLevel	inline	crates/horizon-client/src/game/interface/debu
 DebugScreenOverlay.getServerChunk	port	crates/horizon-client/src/game/interface/debug_lines.rs::Game::server_debug_lines	the integrated server's half of the F3 lines for the dimension at the feet: heightmaps, local difficulty, spawn counts and the chunk source's counts
 DebugScreenOverlay.getClientChunk	inline	crates/horizon-client/src/game/interface/debug_lines.rs::Game::debug_heightmap_lines	the client chunk's heightmaps, then the server chunk's
 DebugScreenOverlay.showDebugScreen	port	crates/horizon-client/src/game/interface/debug_keys.rs::Game::draw_debug_overlay	debug on and (HUD shown or a screen open)
-DebugScreenOverlay.showProfilerChart	inline	crates/horizon-client/src/debug_chart.rs::DebugCharts::draw	the charts the corners hold are drawn from the toggles: frame and tick times, bandwidth and ping; the predicate is folded into the draw
-DebugScreenOverlay.showNetworkCharts	port	crates/horizon-client/src/debug_chart.rs::DebugCharts::draw	network chart drawn when its flag is set
-DebugScreenOverlay.showFpsCharts	port	crates/horizon-client/src/debug_chart.rs::DebugCharts::draw	fps chart drawn when its flag is set
+DebugScreenOverlay.showProfilerChart	inline	crates/horizon-client-debug/src/debug_chart.rs::DebugCharts::draw	the charts the corners hold are drawn from the toggles: frame and tick times, bandwidth and ping; the predicate is folded into the draw
+DebugScreenOverlay.showNetworkCharts	port	crates/horizon-client-debug/src/debug_chart.rs::DebugCharts::draw	network chart drawn when its flag is set
+DebugScreenOverlay.showFpsCharts	port	crates/horizon-client-debug/src/debug_chart.rs::DebugCharts::draw	fps chart drawn when its flag is set
 DebugScreenOverlay.showLightmapTexture	port	crates/horizon-client/src/game/interface/debug_keys.rs::Game::lightmap_shown	whether the lightmap_texture entry is enabled
-DebugScreenOverlay.toggleNetworkCharts	port	crates/horizon-client/src/debug_chart.rs::DebugCharts::toggle_network	toggles the network chart and clears the others
-DebugScreenOverlay.toggleFpsCharts	port	crates/horizon-client/src/debug_chart.rs::DebugCharts::toggle_fps	toggles the fps chart and clears the others
+DebugScreenOverlay.toggleNetworkCharts	port	crates/horizon-client-debug/src/debug_chart.rs::DebugCharts::toggle_network	toggles the network chart and clears the others
+DebugScreenOverlay.toggleFpsCharts	port	crates/horizon-client-debug/src/debug_chart.rs::DebugCharts::toggle_fps	toggles the fps chart and clears the others
 DebugScreenOverlay.toggleLightmapTexture	port	crates/horizon-client/src/game/interface/debug_keys.rs::Game::run_debug_action	sets lightmap_texture in the overlay or never, and opens the overlay when turning it on
-DebugScreenOverlay.toggleProfilerChart	port	crates/horizon-client/src/debug_chart.rs::DebugCharts::toggle_fps	the chart key turns the FPS chart on (and the F3 overlay with it), turning the network charts off
+DebugScreenOverlay.toggleProfilerChart	port	crates/horizon-client-debug/src/debug_chart.rs::DebugCharts::toggle_fps	the chart key turns the FPS chart on (and the F3 overlay with it), turning the network charts off
 DebugScreenOverlay.logRemoteSample	missing		minor: unsure: the debug_sample packet is only named in horizon-protocol/src/ids.rs, so a server's samples are not logged
 EditBox.createNarrationMessage	inline	crates/horizon-client/src/screen_narrator.rs::narrate	narrate's edit-box arm: gui.narrate.editBox(message, value); Narratable::edit_box is recorded by ui::EditBox::draw and screen_draw's field
 EditBox.setInvertHighlightedTextColor	port	crates/horizon-client-render/src/ui.rs::EditBox::draw_with_skin	the selected text inverts unless the box turns it off (the anvil's rename box does)
 EditBox.getHighlighted	port	crates/horizon-client-render/src/ui.rs::EditBox::selected_text	the text between cursor and highlight
 EditBox.moveCursorTo	port	crates/horizon-client-render/src/ui.rs::EditBox::set_cursor	sets the cursor and keeps the highlight unless extending
 EditBox.setCursorPosition	port	crates/horizon-client-render/src/ui.rs::EditBox::set_cursor	clamps and scrolls to the cursor
-EditBox.canConsumeInput	port	crates/horizon-client-render/src/options_ui.rs::OptionsUi::typing	whether the focused widget is a text field taking the keys; the narrator and the screens route typing through the same check
+EditBox.canConsumeInput	port	crates/horizon-client-ui/src/options_ui.rs::OptionsUi::typing	whether the focused widget is a text field taking the keys; the narrator and the screens route typing through the same check
 EditBox.preeditUpdated	port	crates/horizon-client-render/src/preedit.rs::set_preedit	the composition is kept once for the focused field and drawn by the overlay, the field reporting its caret each frame
 EditBox.selectWord	port	crates/horizon-client-render/src/ui.rs::EditBox::click	a double click selects the word (the double flag)
 EditBox.applyFormat	port	crates/horizon-client-render/src/ui.rs::EditBox::draw	the format text passed to draw
@@ -133,14 +133,14 @@ ItemDisplayWidget.updateWidgetNarration	inline	crates/horizon-client/src/game/in
 LoadingDotsWidget.extractWidgetRenderState	port	crates/horizon-client/src/multiplayer.rs::Screen::draw	the scanning label and the animated dots under it on the LAN row
 LockIconButton.createNarrationMessage	inline	crates/horizon-client/src/game/network/lan_screen.rs::WorldOptions::narration	gui.narrate.button(narrator.button.difficulty_lock) joined for narration with narrator.button.difficulty_lock.locked or .unlocked (Button::Lock)
 LockIconButton.extractContents	port	crates/horizon-client/src/game/network/lan_screen.rs::Game::draw_options_view	lock or unlock sprite by state
-LogoRenderer.extractRenderState	port	crates/horizon-client/src/title.rs::draw_logo	logo top 44 rows and edition banner; gap: minor: no easter-egg logo variant
+LogoRenderer.extractRenderState	port	crates/horizon-client/src/title/logo.rs::draw_logo	logo top 44 rows and edition banner; gap: minor: no easter-egg logo variant
 MultiLineEditBox.updateWidgetNarration	inline	crates/horizon-client/src/screen_narrator.rs::narrate	narrate's edit-box arm: gui.narrate.editBox(message, value), the two things MultiLineEditBox adds; books and dialogs record their multi-line boxes as Narratable::edit_box
 MultiLineEditBox.onClick	port	crates/horizon-client-render/src/screen_draw.rs::TextField::click	a click places the caret, a double click selects the word (EditBox.onClick's getWordPosition bounds)
-MultiLineEditBox.onDrag	port	crates/horizon-client-render/src/multiline_edit.rs::MultiLineEdit::drag	the selection follows the pointer, or the held scroll bar does
+MultiLineEditBox.onDrag	port	crates/horizon-client-ui/src/multiline_edit.rs::MultiLineEdit::drag	the selection follows the pointer, or the held scroll bar does
 MultiLineEditBox.charTyped	port	crates/horizon-client-render/src/screen_draw.rs::TextField::insert_text	typed text replaces the selection or goes at the cursor
 MultiLineEditBox.preeditUpdated	port	crates/horizon-client-render/src/preedit.rs::set_preedit	the composition is kept once for the focused field and drawn by the overlay, the box reporting its caret each frame
 MultiLineEditBox.extractContents	port	crates/horizon-client-render/src/screen_draw.rs::TextField::draw	placeholder, lines, caret and selection highlight
-MultiLineEditBox.extractDecorations	port	crates/horizon-client-render/src/multiline_edit.rs::MultiLineEdit::draw	a limited box prints its character count under the box, right-aligned to it
+MultiLineEditBox.extractDecorations	port	crates/horizon-client-ui/src/multiline_edit.rs::MultiLineEdit::draw	a limited box prints its character count under the box, right-aligned to it
 MultiLineEditBox.scrollToCursor	port	crates/horizon-client-render/src/screen_draw.rs::TextField::scroll_to	keeps the cursor line in view
 MultiLineEditBox.seekCursorScreen	port	crates/horizon-client-render/src/screen_draw.rs::TextField::click	maps the pointer to a cursor position
 MultiLineEditBox.setFocused	inline	crates/horizon-client-render/src/screen_draw.rs::TextField::draw	gap: minor: focus does not restart the caret blink here; the caller passes the blink clock

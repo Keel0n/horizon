@@ -222,28 +222,16 @@ impl Game<'_> {
         menu: &mut Menu,
         op: impl FnOnce(&mut Menu, &Env) -> R,
     ) -> Option<R> {
-        self.lan.as_ref()?;
-        // Crafting and cartography read and derive this level's saved maps.
-        let maps = matches!(
-            menu.kind(),
-            Kind::Cartography | Kind::Crafting | Kind::Inventory
-        )
-        .then(|| {
-            let g = &self.lan.as_ref().unwrap().hub.guests[gi];
-            (0..menu.slot_count())
-                .filter_map(|s| menu.slot(s).cloned())
-                .chain(g.inventory.iter().flatten().cloned())
-                .chain(g.carried.clone())
-                .collect::<Vec<_>>()
-        })
-        .filter(|held| {
-            menu.kind() == Kind::Cartography
-                || held
-                    .iter()
-                    .filter_map(super::maps::map_id)
-                    .any(|id| self.map(id).is_some())
-        })
-        .map(|held| self.level_maps(&held));
+        let host = self.lan.as_ref()?;
+        let opened = host.hub.guests[gi].menu.as_ref();
+        let limits = opened
+            .map(|opened| opened.slots.stack_limits(&self.world, opened.size))
+            .unwrap_or_default();
+        let pos = opened.and_then(|opened| opened.pos);
+        menu.set_container_limits(limits);
+        menu.set_block_pos(pos.map(|(x, y, z)| [x, y, z]));
+        self.with_own_items(gi, |host| load_player(menu, &host.hub.guests[gi]))?;
+        let maps = self.level_maps();
         let host = self.lan.as_ref()?;
         // `ArmorSlot.mayPlace` asks the parts with the game as `Host`: the menu is the guest's own.
         let parts = self.menu_can_equip();
@@ -252,7 +240,7 @@ impl Game<'_> {
             player: Some(host.hub.guests[gi].uuid),
             player_entity_id: Some(host.hub.guests[gi].entity_id),
             loop_context: &self.loop_context,
-            maps: maps.as_ref().map(|m| m as &dyn horizon_client::menu::Maps),
+            maps: Some(&maps),
             limited_crafting: host.hub.limited_crafting,
             can_equip: Some(&parts),
             known_recipes: Some(&host.hub.guests[gi].recipe_book),
@@ -261,20 +249,6 @@ impl Game<'_> {
             stonecutting: host.hub.stonecutter_table(host.hub.guests[gi].uuid),
             ..self.menu_env()
         };
-        let limits = host.hub.guests[gi]
-            .menu
-            .as_ref()
-            .map(|opened| opened.slots.stack_limits(&self.world, opened.size))
-            .unwrap_or_default();
-        menu.set_container_limits(limits);
-        menu.set_block_pos(
-            host.hub.guests[gi]
-                .menu
-                .as_ref()
-                .and_then(|opened| opened.pos)
-                .map(|(x, y, z)| [x, y, z]),
-        );
-        load_player(menu, &host.hub.guests[gi]);
         menu.brewed_potion_hook = !mod_api::__private::mods().is_empty();
         menu.item_smelted_hook = menu.brewed_potion_hook;
         menu.prepare_result_hook = match menu.kind() {
@@ -286,10 +260,8 @@ impl Game<'_> {
         };
         let result = op(menu, &env);
         drop(parts);
+        let made = maps.finish();
         self.guest_bundle_sounds(gi, std::mem::take(&mut menu.player_sounds));
-        if let Some(maps) = maps {
-            self.register_made_maps(maps);
-        }
         // A taken anvil result waits for AnvilCraftEvent.Pre: what the click
         // dropped waits with it (lan_station_op throws it or refuses the take).
         let dropped = if menu.anvil_craft.is_some() {
@@ -302,13 +274,15 @@ impl Game<'_> {
         let brewed_potion_takes = std::mem::take(&mut menu.brewed_potion_takes);
         let crafted = std::mem::take(&mut menu.crafted);
         let item_crafted = std::mem::take(&mut menu.item_crafted);
-        let crafted_counts = std::mem::take(&mut menu.crafted_counts);
+        let crafted_counts = menu.take_crafted_counts();
         menu.drops.clear();
-        let host = self.lan.as_mut()?;
-        host.hub
-            .guests
-            .update(gi, |guest| store_player(menu, guest));
-        let guest = &host.hub.guests[gi];
+        self.with_own_items(gi, |host| {
+            host.hub
+                .guests
+                .update(gi, |guest| store_player(menu, guest));
+        })?;
+        self.register_made_maps(made);
+        let guest = &self.lan.as_ref()?.hub.guests[gi];
         let (conn, uuid, entity_id) = (guest.conn, guest.uuid, guest.entity_id);
         if !brewed.is_empty() || !brewed_potion_takes.is_empty() {
             self.as_guest(conn, |g| {
@@ -367,9 +341,10 @@ impl Game<'_> {
             let inputs = menu.crafting_inputs();
             self.native_prepare_item_craft_result(player, name, pos, inputs, &mut result);
         }
-        let changed = menu.slot(menu.mod_crafting().map_or(0, |c| c.result)) != result.as_ref();
+        let slot = menu.mod_crafting().map_or(0, |c| c.result);
+        let before = menu.slot(slot).cloned();
         menu.set_prepared_craft(result);
-        changed
+        menu.slot(slot) != before.as_ref()
     }
 
     fn prepare_guest_craft(
@@ -530,9 +505,8 @@ impl Game<'_> {
                 .map(|s| menu.slot(s).cloned())
                 .collect();
             let _ = menu.click(env, i32::from(p.slot), i32::from(p.button), input(p.input));
-            transformed = !menu.crafted_counts.is_empty()
-                || !menu.item_crafted.is_empty()
-                || !menu.crafted.is_empty();
+            transformed =
+                menu.took_result() || !menu.item_crafted.is_empty() || !menu.crafted.is_empty();
             (0..menu.slot_count())
                 .filter(|&s| menu.slot(s) != before[s].as_ref())
                 .collect::<Vec<_>>()
@@ -647,6 +621,8 @@ impl Game<'_> {
             .filter(|(window, m)| *window == p.container && m.kind() == kind)
             .map_or_else(|| Box::new(Menu::new(kind)), |(_, m)| m);
         menu.set_registry_id(Some(&menu_id));
+        menu.mod_result_hook = matches!(kind, Kind::Mod(_))
+            && mod_api::__private::listened(mod_api::HookId::MenuSlotTake);
         for &slot in &hidden {
             menu.hide_slot(slot);
         }
@@ -682,7 +658,7 @@ impl Game<'_> {
                 .collect();
             let _ = menu.click(env, i32::from(p.slot), i32::from(p.button), input(p.input));
             transformed = matches!(kind, Kind::Mod(_))
-                && (!menu.crafted_counts.is_empty()
+                && (menu.took_result()
                     || !menu.item_crafted.is_empty()
                     || !menu.crafted.is_empty());
             (0..menu.slot_count())
@@ -789,6 +765,7 @@ impl Game<'_> {
         {
             changed.push(slot);
         }
+        let mod_result_takes = menu.take_mod_result_notices();
         if let Some(host) = self.lan.as_mut() {
             *host.menus.entry(conn).or_default().crafting.machine = Some((p.container, menu));
             host.hub.inventory_clicked(conn, p, &self.world, &changed);
@@ -804,6 +781,19 @@ impl Game<'_> {
             }
         }
         self.provenance_click_after(observation, p);
+        // The inventory, block and linked slots are committed, and the click's
+        // provenance has been observed. A listener's own writes are not part
+        // of the click and no snapshot copy-back can overwrite them.
+        for (slot, taken, left) in &mod_result_takes {
+            self.native_menu_slot_take(
+                uuid,
+                &menu_id,
+                Some([pos.0, pos.1, pos.2]),
+                *slot,
+                taken,
+                left.as_ref(),
+            );
+        }
         true
     }
 
@@ -1467,9 +1457,8 @@ impl Game<'_> {
                     .map(|s| menu.slot(s).cloned())
                     .collect();
                 let _ = menu.click(env, i32::from(p.slot), i32::from(p.button), input(p.input));
-                transformed = !menu.crafted_counts.is_empty()
-                    || !menu.item_crafted.is_empty()
-                    || !menu.crafted.is_empty();
+                transformed =
+                    menu.took_result() || !menu.item_crafted.is_empty() || !menu.crafted.is_empty();
                 (0..menu.slot_count())
                     .filter(|&s| menu.slot(s) != before[s].as_ref())
                     .collect::<Vec<_>>()
@@ -2029,17 +2018,21 @@ impl Game<'_> {
     }
 
     pub(super) fn guest_return_retained_inputs(&mut self, gi: usize) {
-        let Some(guest) = self.lan.as_ref().map(|host| &host.hub.guests[gi]) else {
-            return;
-        };
-        if guest.retained_inputs.is_empty() || guest.inventory.iter().all(Option::is_some) {
+        if self
+            .lan
+            .as_ref()
+            .is_none_or(|host| host.hub.guests[gi].retained_inputs.is_empty())
+        {
             return;
         }
-        let items = self.res.items();
-        let host = self.lan.as_mut().unwrap();
-        host.hub
-            .guests
-            .update(gi, |guest| return_retained_inputs(guest, items));
+        let res = self.res.clone();
+        self.with_own_items(gi, |host| {
+            if host.hub.guests[gi].inventory.iter().any(Option::is_none) {
+                host.hub
+                    .guests
+                    .update(gi, |guest| return_retained_inputs(guest, res.items()));
+            }
+        });
     }
 
     /// `AbstractContainerMenu.dropOrPlaceInInventory` of `stacks` for guest `gi`:
@@ -2133,7 +2126,7 @@ fn host_recipe_test(game: &mut Game<'_>, name: &str, guest_commands: bool) {
 #[cfg(test)]
 mod machine_recipe_placement_tests {
     use super::*;
-    use horizon_client::lan::{Joined, PlayerSender, guest::Guest};
+    use horizon_client::lan::{Joined, PlayerSender};
     use horizon_core::position::ChunkPos;
     use horizon_protocol::packets::{
         configuration::ClientInformation,
@@ -2404,7 +2397,7 @@ mod recipe_check_tests {
     use super::*;
     use horizon_client::{
         containers::{ModBlockEntity, ModBlockEntityFields, ModCrafting},
-        lan::{Joined, Out, PlayerSender, guest::Guest, menu::Menu as HubMenu},
+        lan::{Joined, Out, PlayerSender, menu::Menu as HubMenu},
     };
     use horizon_protocol::packets::configuration::ClientInformation;
     use std::sync::{Arc, atomic::AtomicI32, mpsc};
@@ -2631,6 +2624,10 @@ mod recipe_check_tests {
 mod lending_tests;
 
 #[cfg(test)]
+#[path = "lan_crafting/mod_result_take_tests.rs"]
+mod mod_result_take_tests;
+
+#[cfg(test)]
 #[path = "lan_crafting/stonecutter_stat_tests.rs"]
 mod stonecutter_stat_tests;
 
@@ -2661,7 +2658,7 @@ mod empty_ingredient_placement_tests {
     }
 
     use super::*;
-    use horizon_client::lan::{Joined, PlayerSender, guest::Guest};
+    use horizon_client::lan::{Joined, PlayerSender};
     use horizon_protocol::packets::{configuration::ClientInformation, recipes::PlaceRecipe};
     use std::sync::{Arc, atomic::AtomicI32, mpsc};
 

@@ -200,6 +200,31 @@ impl Game<'_> {
         }
         self.unscoped_game_stack(place)
     }
+    /// Make the item's actual components available for fitting without publishing a map yet.
+    pub(super) fn prepare_map_handout(
+        &self,
+        stack: &mut ItemStack,
+    ) -> Vec<super::cartography::MadeMap> {
+        let maps = self.level_maps();
+        horizon_client::menu::Menu::map_crafted(Some(&maps), stack);
+        maps.finish()
+    }
+
+    /// A slot assignment can be a no-op, a count edit, or a new hand-out.
+    pub(super) fn prepare_slot_handout(
+        &self,
+        held: Option<&ItemStack>,
+        value: &mut Option<ItemStack>,
+    ) -> (Vec<super::cartography::MadeMap>, u32) {
+        if let Some(item) = value
+            && item.data().is_some_and(|d| d.map_post_processing.is_some())
+            && !held.is_some_and(|old| old.same_item_same_components(item))
+        {
+            return (self.prepare_map_handout(item), item.count);
+        }
+        (Vec::new(), 0)
+    }
+
     /// `ItemAccess.insert` at a player's place, an item entity's or an entity's slot: up to
     /// `stack.count` of `stack`, into the place where it's empty or holds the same item and
     /// components, up to the item's stack size. The rest goes where vanilla puts an item split
@@ -241,15 +266,37 @@ impl Game<'_> {
             };
             let put = room.min(rest.count);
             if put > 0 {
-                *slot = Some(ItemStack {
-                    count: held + put,
-                    ..rest.clone()
-                });
+                if let Some(existing) = slot.as_mut().filter(|s| s.count > 0) {
+                    existing.count += put;
+                } else {
+                    *slot = Some(ItemStack {
+                        count: put,
+                        ..rest.clone()
+                    });
+                }
                 rest.count -= put;
             }
         };
         let mut rest = stack.clone();
         if let ItemPlace::MenuSlot { menu, slot } = place {
+            if &*stack.item == "minecraft:filled_map"
+                && stack
+                    .data()
+                    .is_some_and(|data| data.map_post_processing.is_some())
+            {
+                use super::api_values::TryIntoApi;
+                let maps = self.prepare_map_handout(&mut rest);
+                if maps.is_empty() {
+                    // With no source the original directive still belongs to the caller.
+                    return 0;
+                }
+                let Ok(processed) = rest.try_into_api() else {
+                    return 0;
+                };
+                let moved = place.insert(self, tx, &mod_api::ItemResource::of(&processed), amount);
+                self.accept_map_handout(menu.fields().player.uuid(), maps, moved);
+                return moved;
+            }
             // The slot alone: what doesn't fit stays out.
             if self.native_menu_storage(*menu, *slot).is_none() {
                 return 0;
@@ -329,21 +376,41 @@ impl Game<'_> {
             }
             went = stack.count;
             g.journal_player(player);
+            let maps = g.prepare_map_handout(&mut rest);
             if g.creative && matches!(place, ItemPlace::PlayerHand { .. }) {
                 let have = g.inventory.iter().flatten();
-                if !have.clone().any(|h| h.same_item_same_components(&stack)) {
-                    g.add_stack_to_inventory(ItemStack { count: 1, ..stack });
+                if !have.clone().any(|h| h.same_item_same_components(&rest)) {
+                    let one = ItemStack { count: 1, ..rest };
+                    if maps.is_empty() {
+                        g.add_stack_to_inventory(one);
+                    } else if g
+                        .add_stack_to_inventory_with_instabuild(one, false)
+                        .is_some()
+                    {
+                        went = 0;
+                    } else {
+                        g.accept_map_handout(player, maps, 1);
+                    }
                 }
                 return;
             }
             let mut written = g.player_place(place).cloned().flatten();
             fill(&mut written, &mut rest);
             g.write_player_place(place, written);
-            if let Some(rest) = (rest.count > 0)
-                .then(|| g.add_stack_to_inventory(rest))
-                .flatten()
+            // A full cursor is not a refusal: inventory and then a player drop are the
+            // remaining destinations of this same hand-out, sharing its id and credit.
+            if maps.is_empty() {
+                if rest.count > 0
+                    && let Some(rest) = g.add_stack_to_inventory(rest)
+                {
+                    g.drop_after_commit(player, rest);
+                }
+            } else if rest.count > 0
+                && let Some(rest) = g.add_stack_to_inventory_with_instabuild(rest, false)
             {
-                g.drop_after_commit(player, rest);
+                went = g.spill_map_handout(player, maps, stack.count, rest, None);
+            } else {
+                g.accept_map_handout(player, maps, stack.count);
             }
         });
         went
@@ -572,18 +639,28 @@ impl Game<'_> {
 include!("native_item_places/tick_item_read.rs");
 
 #[cfg(test)]
+#[path = "native_item_places/map_handout_tests.rs"]
+mod map_handout_tests;
+
+#[cfg(test)]
 pub(super) mod tests {
     use super::super::BlockEntity;
     use super::super::api_values::TryIntoApi;
+    use super::super::minecarts::{CartKind, Minecart};
     use super::super::native_entity_refs::tests::with_game;
+    use horizon_client::{chunk::Chunk, lan::menu::Slots};
     use horizon_client::{
         items::ItemStack,
         lan::{Joined, NetConfig, PlayerSender, guest::Guest, hub::HubConfig},
     };
     use horizon_core::geometry::Direction;
+    use horizon_core::geometry::Vec3;
     use horizon_protocol::packets::configuration::ClientInformation;
     use mod_api::HostTransaction;
     use mod_api::ServerHost;
+    use mod_api::{
+        BlockUpdateFlags, EquipmentSlot, FLUIDS, ITEM_FLUIDS, ModEntry, Registrar, move_resources,
+    };
     use mod_api::{ENTITY_AUTOMATION, ENTITY_ITEMS, ItemPlace, ItemResource, MenuRef};
     use std::sync::{Arc, atomic::AtomicI32, mpsc};
 
@@ -794,7 +871,7 @@ pub(super) mod tests {
     #[test]
     #[ignore = "daily"]
     fn editing_worn_equipment_updates_in_place_without_reequipping() {
-        use mod_api::{EquipmentSlot, HostTransaction, ItemPlace, Tag};
+        use mod_api::Tag;
         with_game(|game| {
             let kind = game
                 .res
@@ -802,12 +879,8 @@ pub(super) mod tests {
                 .get("minecraft:zombie")
                 .unwrap()
                 .clone();
-            let mut mob = horizon_client::mobs::Mob::new(
-                9010,
-                kind,
-                horizon_core::geometry::Vec3::new(0.5, 64.0, 0.5),
-                0.0,
-            );
+            let mut mob =
+                horizon_client::mobs::Mob::new(9010, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
             mob.first_tick = false;
             assert!(mob.set_equipment_stack(
                 EquipmentSlot::Chest as usize,
@@ -872,8 +945,6 @@ pub(super) mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_bucket_fills_and_empties_whole_through_its_place_and_splits_off_its_stack() {
-        use horizon_client::chunk::Chunk;
-        use mod_api::{BlockUpdateFlags, FLUIDS, ITEM_FLUIDS, move_resources};
         with_game(|game| {
             open_to_lan(game);
             game.world
@@ -955,8 +1026,6 @@ pub(super) mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_glass_bottle_fills_and_empties_whole_through_its_place_and_splits_off_its_stack() {
-        use horizon_client::chunk::Chunk;
-        use mod_api::{BlockUpdateFlags, FLUIDS, ITEM_FLUIDS, move_resources};
         with_game(|game| {
             open_to_lan(game);
             game.world
@@ -1107,11 +1176,7 @@ pub(super) mod tests {
     #[ignore = "daily"]
     fn stand_equipment_effects_wait_for_root_commit() {
         with_game(|game| {
-            let mut stand = horizon_client::entities::ArmorStand::new(
-                40,
-                horizon_core::geometry::Vec3::ZERO,
-                0.0,
-            );
+            let mut stand = horizon_client::entities::ArmorStand::new(40, Vec3::ZERO, 0.0);
             stand.first_tick = false;
             game.armor_stands.push(stand);
             game.audio.capture = Some(Vec::new());
@@ -1187,7 +1252,7 @@ pub(super) mod tests {
         game.mobs.push(horizon_client::mobs::Mob::new(
             30,
             kind,
-            horizon_core::geometry::Vec3::new(0.5, 64.0, 0.5),
+            Vec3::new(0.5, 64.0, 0.5),
             0.0,
         ));
         30
@@ -1272,7 +1337,6 @@ pub(super) mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_committed_equipment_write_matches_set_equipments() {
-        use mod_api::EquipmentSlot;
         with_game(|game| {
             zombie(game);
             game.mobs.push(horizon_client::mobs::Mob::new(
@@ -1282,7 +1346,7 @@ pub(super) mod tests {
                     .get("minecraft:zombie")
                     .unwrap()
                     .clone(),
-                horizon_core::geometry::Vec3::new(2.5, 64.0, 0.5),
+                Vec3::new(2.5, 64.0, 0.5),
                 0.0,
             ));
             let host: &mut dyn ServerHost = game;
@@ -1363,17 +1427,11 @@ pub(super) mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_kept_handler_reaches_nothing_once_its_cart_is_removed() {
-        use super::super::{
-            commands::Target,
-            minecarts::{CartKind, Minecart},
-        };
+        use super::super::commands::Target;
         with_game(|game| {
             game.options.dedicated = Some(Vec::new());
-            game.carts.push(Minecart::new(
-                500,
-                CartKind::Chest,
-                horizon_core::geometry::Vec3::ZERO,
-            ));
+            game.carts
+                .push(Minecart::new(500, CartKind::Chest, Vec3::ZERO));
             let host: &mut dyn ServerHost = game;
             let entity = host.entity(500).unwrap();
             let items = entity.capability(host, &ENTITY_ITEMS, ()).unwrap();
@@ -1469,14 +1527,10 @@ pub(super) mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_kept_handler_reaches_nothing_once_its_world_closes() {
-        use super::super::minecarts::{CartKind, Minecart};
         with_game(|game| {
             game.options.dedicated = Some(Vec::new());
-            game.carts.push(Minecart::new(
-                500,
-                CartKind::Chest,
-                horizon_core::geometry::Vec3::ZERO,
-            ));
+            game.carts
+                .push(Minecart::new(500, CartKind::Chest, Vec3::ZERO));
             let host: &mut dyn ServerHost = game;
             let entity = host.entity(500).unwrap();
             let items = entity.capability(host, &ENTITY_ITEMS, ()).unwrap();
@@ -1522,9 +1576,75 @@ pub(super) mod tests {
 
     #[test]
     #[ignore = "daily"]
+    fn a_double_chest_menus_second_half_slots_write_that_half() {
+        with_game(|game| {
+            open_to_lan(game);
+            game.world
+                .chunks
+                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+            let level = game.level("minecraft:overworld").unwrap();
+            let chest = game.pack.assets.registry.default_state("minecraft:chest");
+            // Facing north, the right half is east of the left one and comes first in the menu.
+            let (right, left) = ((1, 64, 0), (0, 64, 0));
+            for (pos, half) in [(left, "left"), (right, "right")] {
+                let registry = &game.pack.assets.registry;
+                let mut state = registry.state(chest.unwrap()).unwrap().clone();
+                state.properties.insert("type".into(), half.into());
+                let state = registry.resolve(&state).unwrap();
+                assert_eq!(
+                    game.level_set_block(
+                        level,
+                        [pos.0, pos.1, pos.2],
+                        state,
+                        BlockUpdateFlags::NONE
+                    ),
+                    Ok(true)
+                );
+            }
+            let fill = |game: &mut super::Game<'_>, pos, item: &str| {
+                let Some(BlockEntity::Chest(items)) = game.world.block_entities.get_mut(&pos)
+                else {
+                    panic!("no chest")
+                };
+                items[0] = Some(ItemStack::new(item, 5));
+            };
+            fill(game, right, "minecraft:dirt");
+            fill(game, left, "minecraft:stick");
+            game.lan.as_mut().unwrap().hub.guests.push(guest(1));
+            let title = horizon_core::nbt::Tag::String("chest".into());
+            game.lan.as_mut().unwrap().hub.open_container(
+                1,
+                "minecraft:generic_9x6",
+                None,
+                title,
+                right,
+                Slots::Double(right, left),
+                vec![None; 54],
+                None,
+            );
+            let menu = menu_of(game);
+            let held = |game: &super::Game<'_>, pos, slot: usize| {
+                let Some(BlockEntity::Chest(items)) = game.world.block_entities.get(&pos) else {
+                    panic!("no chest")
+                };
+                items[slot].as_ref().map(|s| (s.item.clone(), s.count))
+            };
+            let first = ItemPlace::MenuSlot { menu, slot: 27 };
+            let second = ItemPlace::MenuSlot { menu, slot: 28 };
+            assert_eq!(write(game, &first, "minecraft:stick", -2, false), 2);
+            assert_eq!(held(game, left, 0).unwrap().1, 5, "an abort puts it back");
+            assert_eq!(write(game, &first, "minecraft:stick", -2, true), 2);
+            assert_eq!(write(game, &second, "minecraft:stick", 4, true), 4);
+            assert_eq!(held(game, left, 0).unwrap().1, 3);
+            assert_eq!(held(game, left, 1).unwrap().1, 4);
+            assert_eq!(held(game, right, 0).unwrap().1, 5, "the right half is left");
+            assert_eq!(held(game, right, 1), None);
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
     fn a_chest_menus_slots_write_the_chest_and_the_inventory_and_an_abort_puts_them_back() {
-        use horizon_client::{chunk::Chunk, lan::menu::Slots};
-        use mod_api::BlockUpdateFlags;
         with_game(|game| {
             open_to_lan(game);
             game.world
@@ -1607,8 +1727,6 @@ pub(super) mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_chests_menu_over_the_furnace_set_in_its_place_reaches_none_of_its_slots() {
-        use horizon_client::{chunk::Chunk, lan::menu::Slots};
-        use mod_api::BlockUpdateFlags;
         with_game(|game| {
             open_to_lan(game);
             game.world
@@ -1782,8 +1900,6 @@ pub(super) mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_furnace_menus_fuel_slot_takes_one_bucket_as_its_slot_does() {
-        use horizon_client::{chunk::Chunk, lan::menu::Slots};
-        use mod_api::BlockUpdateFlags;
         with_game(|game| {
             open_to_lan(game);
             game.world
@@ -2061,7 +2177,6 @@ pub(super) mod tests {
     #[ignore = "daily"]
     fn scoped_boat_slots_use_the_open_menu_and_refuse_a_removed_owner() {
         use super::super::boats::Boat;
-        use horizon_core::geometry::Vec3;
         with_game(|game| {
             let mut boat = Boat::new(600, "oak".into(), Vec3::new(1.0, 65.0, 2.0), 0.0);
             boat.chest = true;
@@ -2103,10 +2218,9 @@ pub(super) mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_chest_minecarts_items_are_its_slots() {
-        use super::super::minecarts::{CartKind, Minecart};
         with_game(|game| {
             game.options.dedicated = Some(Vec::new());
-            let position = horizon_core::geometry::Vec3::new(0.5, 65.0, 0.5);
+            let position = Vec3::new(0.5, 65.0, 0.5);
             game.carts
                 .push(Minecart::new(500, CartKind::Chest, position));
             let host: &mut dyn ServerHost = game;
@@ -2148,8 +2262,7 @@ pub(super) mod tests {
     #[test]
     #[ignore = "daily"]
     fn cart_slot_edits_prefer_the_menu_and_refuse_a_removed_owner() {
-        use super::super::minecarts::{CART_KEY_Y, CartKind, Minecart};
-        use horizon_core::geometry::Vec3;
+        use super::super::minecarts::CART_KEY_Y;
         with_game(|game| {
             let mut cart = Minecart::new(600, CartKind::Chest, Vec3::new(1.0, 65.0, 2.0));
             cart.items[0] = Some(ItemStack::new("minecraft:stone", 4));
@@ -2197,10 +2310,52 @@ pub(super) mod tests {
     struct Bin {
         held: Arc<std::sync::Mutex<Option<(String, u32)>>>,
         sides: Arc<std::sync::Mutex<Vec<Option<Direction>>>>,
+        reads: Arc<std::sync::Mutex<BinReads>>,
+        /// What minecart 701 holds, apart from the others.
+        beside: Arc<std::sync::Mutex<Option<(String, u32)>>>,
+    }
+
+    impl Bin {
+        fn of(&self, cart: mod_api::EntityRef) -> Self {
+            let mut bin = self.clone();
+            if cart.id() == 701 {
+                bin.held = self.beside.clone();
+                bin.reads = Arc::default();
+            }
+            bin
+        }
+    }
+
+    /// What asking a [`Bin`] for its size does besides.
+    #[derive(Default)]
+    struct BinReads {
+        /// Commits an empty transaction.
+        commits: bool,
+        /// Adds an item to what it holds.
+        grows: bool,
+        /// Puts a stick beside, once.
+        spills: bool,
+        /// How often it may still be asked while it does any of these.
+        left: u32,
     }
 
     impl mod_api::ResourceHandler<ItemResource> for Bin {
-        fn size(&self, _: &mut dyn ServerHost) -> usize {
+        fn size(&self, host: &mut dyn ServerHost) -> usize {
+            let mut reads = self.reads.lock().unwrap();
+            if reads.commits {
+                reads.left = reads
+                    .left
+                    .checked_sub(1)
+                    .expect("the menu is read for ever");
+                if reads.grows {
+                    self.held.lock().unwrap().as_mut().unwrap().1 += 1;
+                }
+                if std::mem::take(&mut reads.spills) {
+                    *self.beside.lock().unwrap() = Some(("minecraft:stick".into(), 1));
+                }
+                drop(reads);
+                let _: Result<(), ()> = host.transaction(|_, _| Ok(()));
+            }
             1
         }
         fn resource(&self, _: &mut dyn ServerHost, _: usize) -> Option<ItemResource> {
@@ -2264,9 +2419,10 @@ pub(super) mod tests {
         }
     }
 
-    /// Runs `test` with a mod answering `ENTITY_AUTOMATION` for pigs with `bin`.
+    /// Runs `test` with a mod answering `ENTITY_AUTOMATION` for pigs and plain minecarts, and
+    /// `ENTITY_ITEMS` for the minecarts, with `bin`.
     fn with_bin_pigs(bin: &Bin, test: impl FnOnce(&mut super::Game<'_>)) {
-        use mod_api::{self, Hooks, ModEntry, Mods, Registrar};
+        use mod_api::{self, Hooks, Mods};
         struct Pigs(Bin);
         #[mod_api::__subscriptions]
         impl Hooks for Pigs {
@@ -2274,6 +2430,15 @@ pub(super) mod tests {
                 let bin = self.0.clone();
                 r.entity_capability(&ENTITY_AUTOMATION, "minecraft:pig", move |_, _, side| {
                     bin.sides.lock().unwrap().push(side);
+                    Some(Box::new(bin.clone()))
+                });
+                // A plain minecart has no items of the game's own.
+                let bin = self.0.clone();
+                r.entity_capability(&ENTITY_ITEMS, "minecraft:minecart", move |_, cart, ()| {
+                    Some(Box::new(bin.of(cart)))
+                });
+                let bin = self.0.clone();
+                r.entity_capability(&ENTITY_AUTOMATION, "minecraft:minecart", move |_, _, _| {
                     Some(Box::new(bin.clone()))
                 });
             }
@@ -2285,7 +2450,6 @@ pub(super) mod tests {
 
     /// A hopper at (0, 64, 0) facing `facing` holding `stack`, in an otherwise empty world.
     fn hopper_with(game: &mut super::Game<'_>, facing: &str, stack: Option<ItemStack>) {
-        use horizon_client::chunk::Chunk;
         game.options.dedicated = Some(Vec::new());
         game.world
             .chunks
@@ -2310,7 +2474,7 @@ pub(super) mod tests {
         game.mobs.push(horizon_client::mobs::Mob::new(
             id,
             kind,
-            horizon_core::geometry::Vec3::new(0.5, y, 0.5),
+            Vec3::new(0.5, y, 0.5),
             0.0,
         ));
     }
@@ -2345,10 +2509,290 @@ pub(super) mod tests {
         });
     }
 
+    /// Two players look into a mod entity's items, which only its own handler knows: what a
+    /// hopper puts in and what one of them takes out shows to both, without a click of theirs.
+    #[test]
+    #[ignore = "daily"]
+    fn a_menu_backed_by_a_mod_entitys_items_shows_what_others_move() {
+        use mod_api::__private::game::Fields;
+        let bin = Bin::default();
+        with_bin_pigs(&bin, |game| {
+            open_to_lan(game);
+            hopper_with(game, "down", Some(ItemStack::new("minecraft:stick", 3)));
+            let at = Vec3::new(0.5, 63.0, 0.5);
+            game.carts.push(Minecart::new(700, CartKind::Rideable, at));
+            let mut menus = Vec::new();
+            for conn in [1, 2] {
+                game.lan.as_mut().unwrap().hub.guests.push(guest(conn));
+                let uuid = u128::from(conn) + 122;
+                let host: &mut dyn ServerHost = game;
+                let window = host
+                    .open_menu(
+                        uuid,
+                        3,
+                        mod_api::Text::literal("bin"),
+                        Vec::new(),
+                        mod_api::MenuReplace::CloseFirst,
+                    )
+                    .unwrap()
+                    .unwrap();
+                let entity = host.entity(700).unwrap();
+                let player = host.menu(uuid, window).unwrap().fields().player;
+                let places = vec![mod_api::MenuSlotPlace::EntityItems { entity, slot: 0 }];
+                assert_eq!(
+                    game.player_back_mod_menu_slots(player, window, places),
+                    Ok(())
+                );
+                menus.push((conn, uuid, window));
+            }
+            let shown = |game: &super::Game<'_>| {
+                [1, 2].map(|conn| {
+                    let guest = game.lan.as_ref().unwrap().hub.guest(conn).unwrap();
+                    guest.native_menu[0].as_ref().map_or(0, |stack| stack.count)
+                })
+            };
+            let queued = |game: &super::Game<'_>| {
+                let hub = &game.lan.as_ref().unwrap().hub;
+                hub.native_menu_events.len()
+            };
+            game.run_native_menu_events();
+            assert_eq!(shown(game), [0, 0]);
+
+            // An aborted transaction asks for no look.
+            let host: &mut dyn ServerHost = game;
+            let _: Result<(), ()> = host.transaction(|_, _| Err(()));
+            assert_eq!(queued(game), 0);
+
+            // Two pushes in a row, one look at each menu.
+            game.hopper_try_move_items((0, 64, 0));
+            game.hoppers.clear();
+            game.hopper_try_move_items((0, 64, 0));
+            assert_eq!(bin.held.lock().unwrap().as_ref().unwrap().1, 2);
+            assert_eq!(queued(game), 2);
+            game.run_native_menu_events();
+            assert_eq!(shown(game), [2, 2]);
+
+            // One player takes them out; the other sees them go.
+            let (_, uuid, window) = menus[0];
+            assert!(game.place_menu_click(uuid, window, 0, 0, 0));
+            game.run_native_menu_events();
+            assert_eq!(shown(game), [0, 0]);
+            assert_eq!(queued(game), 0);
+        });
+    }
+
+    /// Opens a menu over the first items of `carts` for a new guest `conn`: their UUID and the
+    /// window.
+    fn open_bin_menu(game: &mut super::Game<'_>, conn: u32, carts: &[u32]) -> (u128, i32) {
+        use mod_api::__private::game::Fields;
+        let mut guest = guest(conn);
+        guest.dimension = game.dim.id().into();
+        game.lan.as_mut().unwrap().hub.guests.push(guest);
+        let uuid = u128::from(conn) + 122;
+        let host: &mut dyn ServerHost = game;
+        let title = mod_api::Text::literal("bin");
+        let window = host
+            .open_menu(uuid, 3, title, Vec::new(), mod_api::MenuReplace::CloseFirst)
+            .unwrap()
+            .unwrap();
+        let places = carts
+            .iter()
+            .map(|&cart| mod_api::MenuSlotPlace::EntityItems {
+                entity: host.entity(cart).unwrap(),
+                slot: 0,
+            })
+            .collect();
+        let player = host.menu(uuid, window).unwrap().fields().player;
+        assert_eq!(
+            game.player_back_mod_menu_slots(player, window, places),
+            Ok(())
+        );
+        (uuid, window)
+    }
+
+    /// How many items the first slot of the guest's window shows; None once the window or its
+    /// backing is gone.
+    fn bin_shown(game: &super::Game<'_>, conn: u32) -> Option<i32> {
+        let lan = game.lan.as_ref().unwrap();
+        let guest = lan.hub.guest(conn).unwrap();
+        let window = guest.menu.as_ref()?.window;
+        (!game.menu_places_snapshot(conn, window).0.is_empty()).then(|| {
+            guest.native_menu[0]
+                .as_ref()
+                .map_or(0, |stack| stack.count as i32)
+        })
+    }
+
+    fn menu_events(game: &super::Game<'_>) -> usize {
+        game.lan.as_ref().unwrap().hub.native_menu_events.len()
+    }
+
+    /// An entity answers only in its own level: a commit in another one asks for no look at its
+    /// menus, and a look that comes up there waits, rather than closing the window as if the
+    /// entity were gone.
+    #[test]
+    #[ignore = "daily"]
+    fn a_commit_in_another_level_leaves_a_menu_over_a_mod_entity_open() {
+        use super::super::Dim;
+        let bin = Bin::default();
+        with_bin_pigs(&bin, |game| {
+            open_to_lan(game);
+            let home = game.dim;
+            game.enter_level(Dim::Nether).unwrap();
+            let at = Vec3::new(0.5, 63.0, 0.5);
+            game.carts.push(Minecart::new(700, CartKind::Rideable, at));
+            open_bin_menu(game, 1, &[700]);
+            game.run_native_menu_events();
+            assert_eq!(bin_shown(game, 1), Some(0));
+
+            game.enter_level(home).unwrap();
+            let host: &mut dyn ServerHost = game;
+            let _: Result<(), ()> = host.transaction(|_, _| Ok(()));
+            assert_eq!(menu_events(game), 0);
+            game.run_native_menu_events();
+            assert_eq!(bin_shown(game, 1), Some(0));
+
+            // A change in the entity's own level, looked at only after the level was left.
+            game.enter_level(Dim::Nether).unwrap();
+            *bin.held.lock().unwrap() = Some(("minecraft:stick".into(), 4));
+            let host: &mut dyn ServerHost = game;
+            let _: Result<(), ()> = host.transaction(|_, _| Ok(()));
+            assert_eq!(menu_events(game), 1);
+            game.enter_level(home).unwrap();
+            game.run_native_menu_events();
+            assert_eq!(bin_shown(game, 1), Some(0));
+            game.enter_level(Dim::Nether).unwrap();
+            game.run_native_menu_events();
+            assert_eq!(bin_shown(game, 1), Some(4));
+            assert_eq!(menu_events(game), 0);
+
+            // Gone from its own level, it closes the menu.
+            game.carts.remove(0);
+            let host: &mut dyn ServerHost = game;
+            let _: Result<(), ()> = host.transaction(|_, _| Ok(()));
+            game.run_native_menu_events();
+            assert_eq!(bin_shown(game, 1), None);
+        });
+    }
+
+    /// A menu over two entities, one of which went to another level: a commit in either level
+    /// leaves it open, to be told apart at the next click.
+    #[test]
+    #[ignore = "daily"]
+    fn a_commit_leaves_a_menu_over_mod_entities_in_two_levels_open() {
+        use super::super::Dim;
+        let bin = Bin::default();
+        with_bin_pigs(&bin, |game| {
+            open_to_lan(game);
+            let home = game.dim;
+            let at = Vec3::new(0.5, 63.0, 0.5);
+            for id in [700, 701] {
+                game.carts.push(Minecart::new(id, CartKind::Rideable, at));
+            }
+            open_bin_menu(game, 1, &[700, 701]);
+            game.run_native_menu_events();
+            let gone = game.carts.remove(1);
+            game.enter_level(Dim::Nether).unwrap();
+            game.carts.push(gone);
+            for level in [Dim::Nether, home] {
+                game.enter_level(level).unwrap();
+                let host: &mut dyn ServerHost = game;
+                let _: Result<(), ()> = host.transaction(|_, _| Ok(()));
+                game.run_native_menu_events();
+                assert_eq!(bin_shown(game, 1), Some(0), "{level:?}");
+            }
+        });
+    }
+
+    /// Reading one menu may change what another shows, with no change to its own slots or with
+    /// its own menu closing meanwhile: the other menu shows it all the same.
+    #[test]
+    #[ignore = "daily"]
+    fn what_a_handler_moves_while_it_is_read_shows_in_other_menus() {
+        for closes in [false, true] {
+            let bin = Bin::default();
+            with_bin_pigs(&bin, |game| {
+                open_to_lan(game);
+                let at = Vec3::new(0.5, 63.0, 0.5);
+                for id in [700, 701, 702] {
+                    game.carts.push(Minecart::new(id, CartKind::Rideable, at));
+                }
+                // Guest 2's menu is looked at before guest 3's, which stirs it.
+                open_bin_menu(game, 2, &[701]);
+                open_bin_menu(game, 3, &[700, 702]);
+                game.run_native_menu_events();
+                *bin.reads.lock().unwrap() = BinReads {
+                    commits: true,
+                    spills: true,
+                    left: 100,
+                    ..Default::default()
+                };
+                if closes {
+                    game.carts.retain(|cart| cart.id != 702);
+                }
+                let host: &mut dyn ServerHost = game;
+                let _: Result<(), ()> = host.transaction(|_, _| Ok(()));
+                game.run_native_menu_events();
+                game.run_native_menu_events();
+                assert_eq!(bin_shown(game, 2), Some(1), "closes: {closes}");
+                assert_eq!(bin_shown(game, 3), (!closes).then_some(0));
+                game.run_native_menu_events();
+                assert_eq!(menu_events(game), 0);
+            });
+        }
+    }
+
+    /// A handler may commit a transaction while it is only read: that asks for no further look,
+    /// or the looks would never end. One that changes as it is read is looked at again, a round
+    /// at a time.
+    #[test]
+    #[ignore = "daily"]
+    fn a_handler_that_commits_while_it_is_read_does_not_refresh_its_menu_for_ever() {
+        let bin = Bin::default();
+        with_bin_pigs(&bin, |game| {
+            open_to_lan(game);
+            hopper_with(game, "down", Some(ItemStack::new("minecraft:stick", 3)));
+            let at = Vec3::new(0.5, 63.0, 0.5);
+            game.carts.push(Minecart::new(700, CartKind::Rideable, at));
+            open_bin_menu(game, 1, &[700]);
+            open_bin_menu(game, 2, &[700]);
+            game.run_native_menu_events();
+            *bin.reads.lock().unwrap() = BinReads {
+                commits: true,
+                left: 100,
+                ..Default::default()
+            };
+            game.hopper_try_move_items((0, 64, 0));
+            game.run_native_menu_events();
+            assert_eq!([1, 2].map(|conn| bin_shown(game, conn)), [Some(1); 2]);
+            // The looks changed what is shown, so there is one more round, which finds nothing.
+            game.run_native_menu_events();
+            assert_eq!(menu_events(game), 0);
+
+            // A real change still shows.
+            game.hoppers.clear();
+            game.hopper_try_move_items((0, 64, 0));
+            game.run_native_menu_events();
+            assert_eq!([1, 2].map(|conn| bin_shown(game, conn)), [Some(2); 2]);
+
+            // A handler that never settles gets its look each round, and each round ends.
+            bin.reads.lock().unwrap().grows = true;
+            let host: &mut dyn ServerHost = game;
+            let _: Result<(), ()> = host.transaction(|_, _| Ok(()));
+            let mut last = 2;
+            for _ in 0..3 {
+                game.run_native_menu_events();
+                let now = bin_shown(game, 1).unwrap();
+                assert!(now > last, "{now} after {last}");
+                last = now;
+            }
+        });
+    }
+
     #[test]
     #[ignore = "daily"]
     fn a_hopper_pushes_into_a_block_with_no_block_entity_whose_provider_voids_the_items() {
-        use mod_api::{self, Hooks, ModEntry, Mods, Registrar};
+        use mod_api::{self, Hooks, Mods};
         /// A trash can's one slot: it takes anything and keeps nothing.
         struct Voids;
         impl mod_api::ResourceHandler<ItemResource> for Voids {
@@ -2465,12 +2909,11 @@ pub(super) mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_hopper_still_fills_a_chest_minecart_and_a_player_is_not_reached() {
-        use super::super::minecarts::{CartKind, Minecart};
         let bin = Bin::default();
         with_bin_pigs(&bin, |game| {
             open_to_lan(game);
             hopper_with(game, "down", Some(ItemStack::new("minecraft:stick", 3)));
-            let position = horizon_core::geometry::Vec3::new(0.5, 63.0, 0.5);
+            let position = Vec3::new(0.5, 63.0, 0.5);
             game.carts
                 .push(Minecart::new(500, CartKind::Chest, position));
             // A guest standing in the same cell, and no pig anywhere.
@@ -2499,7 +2942,6 @@ pub(super) mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_dropper_puts_into_a_mod_entity_in_front_of_it() {
-        use horizon_client::chunk::Chunk;
         let bin = Bin::default();
         with_bin_pigs(&bin, |game| {
             game.options.dedicated = Some(Vec::new());
@@ -2542,9 +2984,7 @@ pub(super) mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_crafter_puts_into_a_mod_entity_and_dispenses_only_what_it_refuses() {
-        use horizon_client::chunk::Chunk;
         use horizon_core::{position::BlockPos, random::RandomSource as _};
-        use mod_api::BlockUpdateFlags;
 
         let bin = Bin::default();
         with_bin_pigs(&bin, |game| {
@@ -2612,9 +3052,7 @@ pub(super) mod tests {
     #[ignore = "daily"]
     fn a_mod_without_an_automation_provider_leaves_hoppers_on_the_vanilla_path() {
         use horizon_core::random::RandomSource as _;
-        use mod_api::{
-            self, ENTITY_ENERGY, Hooks, ModEntry, Mods, Registrar, has_entity_providers,
-        };
+        use mod_api::{self, ENTITY_ENERGY, Hooks, Mods, has_entity_providers};
         struct Energy;
         #[mod_api::__subscriptions]
         impl Hooks for Energy {
@@ -2653,8 +3091,6 @@ pub(super) mod tests {
     #[ignore = "daily"]
     fn an_armor_stands_equipment_moves_through_the_handler() {
         use horizon_client::entities::ArmorStand;
-        use horizon_core::geometry::Vec3;
-        use mod_api::EquipmentSlot;
         with_game(|game| {
             game.armor_stands.push(ArmorStand::new(40, Vec3::ZERO, 0.0));
             game.armor_stands.push(ArmorStand::new(41, Vec3::ZERO, 0.0));
@@ -2753,8 +3189,6 @@ pub(super) mod tests {
 
     /// A chunk at the origin, open to LAN, with a full water cauldron at (2, 64, 0).
     fn with_cauldron(game: &mut super::Game<'_>) -> mod_api::LevelRef {
-        use horizon_client::chunk::Chunk;
-        use mod_api::BlockUpdateFlags;
         open_to_lan(game);
         game.world
             .chunks
@@ -2776,7 +3210,6 @@ pub(super) mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_scratch_stack_lives_in_its_transaction_and_keeps_its_item() {
-        use mod_api::{FLUIDS, ITEM_FLUIDS, move_resources};
         with_game(|game| {
             let level = with_cauldron(game);
             let cauldron = game.world.block(2, 64, 0);
@@ -2851,8 +3284,6 @@ pub(super) mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_strict_slot_refuses_what_the_plain_slot_spreads() {
-        use horizon_client::chunk::Chunk;
-        use mod_api::BlockUpdateFlags;
         with_game(|game| {
             open_to_lan(game);
             game.world
@@ -2905,7 +3336,6 @@ pub(super) mod tests {
     #[test]
     #[ignore = "daily"]
     fn one_by_one_shows_one_bucket_of_sixteen_and_fills_one() {
-        use mod_api::{FLUIDS, ITEM_FLUIDS, move_resources};
         with_game(|game| {
             let level = with_cauldron(game);
             let mut player = guest(1);

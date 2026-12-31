@@ -216,15 +216,33 @@ def item_harnesses(path, classes, mapping, limit=8):
     return sorted(sorted(covering, key=lambda h: (-covering[h], len(harnesses[h]["classes"]), h))[:limit])
 
 
+def specialized_classes(diff):
+    """The changed, removed or added classes an emitted rank-1 protocol or save-format item already lists.
+    A class is left out of the normal grouping only when one of those items actually covers it."""
+    covered = set()
+    classes = diff["classes"]
+    if diff["packets"]:
+        for kind in ("added", "removed", "changed"):
+            covered.update(c for c in classes[kind] if c.startswith(PROTOCOL))
+    if "world_version" in diff["facts"]:
+        covered.update(c for c in classes["changed"] if c.startswith(DATAFIX))
+        covered.update(c for c in classes["added"]
+                       if c.startswith(DATAFIX) and "/schemas/V" in c and "$" not in c)
+        covered.update(c for c in classes["added"]
+                       if c.startswith(DATAFIX) and "/fixes/" in c and "$" not in c)
+    return covered
+
+
 def code_items(diff, mapping, results=None):
     """Ranks 2, 3 and 5 from the changed and removed vanilla classes, one item per Horizon file that ports
     them (classes many files name in passing go by vanilla package)."""
     classes = diff["classes"]
+    covered = specialized_classes(diff)
     groups = defaultdict(lambda: {"classes": {}, "files": set(), "precise": 0, "methods": 0})
     unported = Counter()
     for name in list(classes["changed"]) + classes["removed"]:
-        if name.startswith((PROTOCOL, DATAFIX)):
-            continue  # The protocol and save-format items have them.
+        if name in covered:
+            continue  # An emitted protocol or save-format item lists it.
         entry = classes["horizon"].get(name)
         if not entry:
             unported[name.rsplit("/", 1)[0]] += 1
@@ -269,9 +287,10 @@ def content_items(diff, mapping):
         if entries:
             items.append(item(4, "content", f"New {registry.split(':')[1]}: {len(entries)} entries", entries=entries))
     ported_packages = Counter(c.rsplit("/", 1)[0] for c, e in mapping["classes"].items() if e["rust"])
+    covered = specialized_classes(diff)
     by_package = defaultdict(list)
     for name in diff["classes"]["added"]:
-        if not re.search(r"\$\d", name) and not name.startswith((PROTOCOL, DATAFIX)):
+        if not re.search(r"\$\d", name) and name not in covered:
             by_package[name.rsplit("/", 1)[0]].append(name)
     elsewhere = Counter()
     for package, names in sorted(by_package.items()):
@@ -309,6 +328,14 @@ def harness_items(ran, items, new):
     return found
 
 
+def result_harness_items(results, items, new):
+    """Rank 2 for each failed harness from an explicit results file that no code item names, so none is lost."""
+    named = {h for i in items for h in i.get("failed", [])}
+    return [item(2, "harness-failed", f"Harness {harness}: fails on {new}", harnesses=[harness],
+                 failed=[harness], score=1000)
+            for harness, status in sorted(results.items()) if status != "pass" and harness not in named]
+
+
 def build(diff, mapping, old, new, pinned_facts, results=None, root=ROOT, regen=None, harnesses=None):
     """The report: summary, ranked items and what came out clean. pinned_facts: the facts of the version the
     code states today (to find where it states them); results: {harness: "pass" | "fail"} against NEW; regen:
@@ -320,6 +347,8 @@ def build(diff, mapping, old, new, pinned_facts, results=None, root=ROOT, regen=
     items += code_items(diff, mapping, results) + content_items(diff, mapping)
     if harnesses:
         items += harness_items(harnesses, items, new)
+    elif results:
+        items += result_harness_items(results, items, new)
     items.sort(key=lambda i: (i["rank"], -i.get("score", 0), i["title"]))
     for number, entry in enumerate(items, 1):
         entry["id"] = number

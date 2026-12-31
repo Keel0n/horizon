@@ -5,6 +5,7 @@
 //! Colors are float vectors as in 26.3 (`Vector3fc`, `Vector4fc` with alpha last), and all math
 //! is `f32` in Java's order of operations.
 use serde_json::Value as Json;
+use std::sync::Arc;
 
 /// `AttributeTypes`. The types without a ported codec are `Other`: their values are kept as
 /// JSON and can only be overridden.
@@ -423,7 +424,7 @@ impl Attribute {
     }
 
     /// `EnvironmentAttribute.valueCodec`: the type's codec, then `AttributeRange.validate`.
-    fn value(&self, json: &Json) -> Result<Value, String> {
+    pub fn value(&self, json: &Json) -> Result<Value, String> {
         let value = match self.kind {
             Kind::Boolean => Value::Bool(boolean(json)?),
             Kind::TriState => Value::TriState(TriState::parse(json)?),
@@ -858,9 +859,10 @@ fn java_max(a: f32, b: f32) -> f32 {
     }
 }
 
-/// `EnvironmentAttributeMap`: at most one entry per attribute.
+/// `EnvironmentAttributeMap`: at most one entry per attribute. Roll
+/// snapshots can keep an immutable biome map without copying its entries.
 #[derive(Clone, Default)]
-pub struct AttributeMap(Vec<(&'static Attribute, Entry)>);
+pub struct AttributeMap(Arc<Vec<(&'static Attribute, Entry)>>);
 
 impl std::fmt::Debug for AttributeMap {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -880,8 +882,8 @@ impl AttributeMap {
                 let entry = Entry::parse(attribute, entry).map_err(|e| format!("{id}: {e}"))?;
                 Ok((attribute, entry))
             })
-            .collect::<Result<_, _>>()
-            .map(Self)
+            .collect::<Result<Vec<_>, _>>()
+            .map(|entries| Self(Arc::new(entries)))
     }
 
     /// A map built in code (`EnvironmentAttributeMap.Builder`); a later entry for the same
@@ -889,25 +891,35 @@ impl AttributeMap {
     pub fn from_entries(entries: impl IntoIterator<Item = (&'static Attribute, Entry)>) -> Self {
         let mut map = Self::default();
         for (attribute, entry) in entries {
-            map.0.retain(|(a, _)| a.id != attribute.id);
-            map.0.push((attribute, entry));
+            map.set(attribute, entry);
         }
         map
     }
 
     /// Sets the attribute's entry, replacing the one it had.
     pub fn set(&mut self, attribute: &'static Attribute, entry: Entry) {
-        self.0.retain(|(a, _)| a.id != attribute.id);
-        self.0.push((attribute, entry));
+        let entries = Arc::make_mut(&mut self.0);
+        entries.retain(|(a, _)| a.id != attribute.id);
+        entries.push((attribute, entry));
     }
 
     /// Drops the attribute's entry.
     pub fn remove(&mut self, attribute: &Attribute) {
-        self.0.retain(|(a, _)| a.id != attribute.id);
+        Arc::make_mut(&mut self.0).retain(|(a, _)| a.id != attribute.id);
     }
 
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    /// Whether both maps hold the same entries in the same order, every number to its bits: `==`
+    /// tells two functions apart, and the printed form 0.0 from -0.0.
+    pub fn same_entries(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+            || self.0.len() == other.0.len()
+                && self.0.iter().zip(other.0.iter()).all(|((a, x), (b, y))| {
+                    a.id == b.id && x == y && format!("{x:?}") == format!("{y:?}")
+                })
     }
 
     pub fn get(&self, attribute: &Attribute) -> Option<&Entry> {
@@ -941,6 +953,18 @@ pub enum Lerp {
 }
 
 impl Attribute {
+    /// `EnvironmentAttribute.isPositional`. Only these two registrations opt
+    /// out in `EnvironmentAttributes`.
+    pub fn positional(&self) -> bool {
+        !matches!(self.id, "gameplay/sky_light_level" | "gameplay/fast_lava")
+    }
+
+    /// `AttributeType.toFloat`. 26.4.1 registers no attribute of type
+    /// INTEGER, the only type with a `toInt` conversion.
+    pub fn numeric(&self) -> bool {
+        matches!(self.kind, Kind::Float | Kind::AngleDegrees)
+    }
+
     /// `EnvironmentAttribute.isSpatiallyInterpolated`: mixed across nearby biomes.
     pub fn spatially_interpolated(&self) -> bool {
         self.id.starts_with("visual/")

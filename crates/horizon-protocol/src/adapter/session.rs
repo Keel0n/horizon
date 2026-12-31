@@ -144,7 +144,7 @@ impl Session {
     pub fn writing(&self) -> State {
         from_u8(self.writing.load(Ordering::Acquire))
     }
-    fn set_reading(&self, state: State) {
+    pub(super) fn set_reading(&self, state: State) {
         self.reading.store(to_u8(state), Ordering::Release);
     }
     fn set_writing(&self, state: State) {
@@ -338,6 +338,35 @@ mod tests {
         (0..256)
             .find(|&id| version.clientbound_id(State::Play, id) == Some(pinned))
             .unwrap()
+    }
+
+    #[test]
+    fn configuration_sends_the_vanilla_mod_list_only_since_26_4() {
+        use crate::packets::configuration::{CustomPayload, Serverbound};
+
+        let message = |channel: &str, data: &[u8]| {
+            Serverbound::CustomPayload(CustomPayload {
+                channel: channel.into(),
+                data: data.to_vec(),
+            })
+            .encode()
+        };
+        let brand = message("minecraft:brand", b"\x07vanilla");
+        let mods = message("minecraft:mod_list", &[0]);
+        for (version, sends_list) in [
+            (ServerVersion::V26_4, true),
+            (ServerVersion::V26_3, false),
+            (ServerVersion::V1_21_11, false),
+        ] {
+            let session = Session::new(version);
+            session.set_writing(State::Configuration);
+            assert_eq!(session.serverbound(&brand).unwrap().as_ref(), Some(&brand));
+            assert_eq!(
+                session.serverbound(&mods).unwrap().as_ref(),
+                sends_list.then_some(&mods),
+                "{version:?}"
+            );
+        }
     }
 
     #[test]

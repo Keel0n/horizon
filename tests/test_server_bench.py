@@ -9,11 +9,13 @@ import tempfile
 import tomllib
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
+from tests.environment import patched_environment
 from tests.symlinks import symlink_or_skip
-from tools.server_bench import drain, engine_memory, parse_args, spread, spread_points, worker_utilization
-from tools.server_bench import (DONE, PERF, PUMPKIN_READY, RUN_RECORD, TICK_AVERAGE, TICK_PERCENTILES, finish_profile,
-                                pumpkin_config, report_line, start_profile, stopped_lines, work)
+from tools.server_bench import drain, engine_memory, horizon_server_env, parse_args, spread, spread_points, worker_utilization
+from tools.server_bench import (DONE, PERF, PUMPKIN_READY, RUN_RECORD, TICK_AVERAGE, TICK_PERCENTILES, TickSampler,
+                                finish_profile, pumpkin_config, report_line, start_profile, stopped_lines, tick_report, work)
 
 
 def run(server, bots, sent, new, waited=0.0, behaviour="mixed"):
@@ -72,6 +74,132 @@ class ServerBenchLogTests(unittest.TestCase):
     def test_pumpkin_is_up_once_it_listens(self):
         line = "16:39:19  INFO Server is now running. Connect using port: Java Edition: 127.0.0.1:39811"
         self.assertTrue(re.search(PUMPKIN_READY, line))
+
+
+class ServerBenchTickReportTests(unittest.TestCase):
+    def test_regions_on_overrides_inherited_switches_that_disable_regions(self):
+        switches = ('HORIZON_REGIONS', 'HORIZON_PARALLEL_TICK', 'HORIZON_REGION_THREADS')
+        with patched_environment(dict.fromkeys(switches, '0')):
+            env = horizon_server_env(regions_on=True, region_profile=False)
+        self.assertEqual([env[key] for key in switches], ['1', '1', '1'])
+
+    def test_regions_off_disables_regions_and_preserves_parallel_tick(self):
+        with patched_environment({'HORIZON_REGIONS': 'true', 'HORIZON_PARALLEL_TICK': 'auto'}):
+            env = horizon_server_env(regions_on=False, region_profile=False)
+        self.assertEqual(env['HORIZON_REGIONS'], '0')
+        self.assertEqual(env['HORIZON_PARALLEL_TICK'], 'auto')
+
+    def sample(self, sampler, clock, ms):
+        sampler.begin()
+        sampler.server.flush_markers()
+        if clock is not None:
+            sampler.server.lines.append(f'The game time is {clock} tick(s)')
+        sampler.server.lines.append(f'Average time per tick: {ms}ms')
+        sampler.poll()
+        sampler.server.lines.append(f'P50: {ms - 1}ms P95: {ms + 5}ms P99: {ms + 10}ms. Sample: 100')
+        sampler.poll()
+
+    def test_short_first_interval_and_longer_query_weight_by_game_ticks(self):
+        server = FakeServer(['The game time is 5 tick(s)'])  # warmup
+        sampler = TickSampler(server)
+        server.lines.append('The game time is 1000 tick(s)')
+        # One second at 20 TPS, then six seconds at 10 TPS. Both rings say 100.
+        self.sample(sampler, 1020, 20)
+        self.sample(sampler, 1080, 100)
+        self.assertEqual(tick_report(sampler.samples, False), {
+            'mspt': {'average': 80, 'p50': 79, 'p95': 85, 'p99': 90},
+            'mspt_worst_p99': 110, 'tps': 12.5})
+
+    def test_missing_clock_breaks_both_intervals_and_reset_or_stationary_clock_has_no_weight(self):
+        server = FakeServer()
+        sampler = TickSampler(server)
+        server.lines.append('The game time is 0 tick(s)')
+        for clock in (None, 50, 50, 10):
+            self.sample(sampler, clock, 100)
+        report = tick_report(sampler.samples, False)
+        self.assertIsNone(report['mspt']['average'])
+        self.assertIsNone(report['tps'])
+        self.sample(sampler, 30, 10)
+        report = tick_report(sampler.samples, False)
+        self.assertEqual(report['mspt']['average'], 10)
+        self.assertEqual(report['mspt_worst_p99'], 110)
+        self.assertEqual(report['tps'], 20)
+
+    def test_late_baseline_does_not_inflate_the_next_interval(self):
+        server = FakeServer()
+        sampler = TickSampler(server)
+        sampler.begin()
+        server.lines.extend(['The game time is 100 tick(s)', 'The game time is 120 tick(s)',
+                             'Average time per tick: 80ms', 'P50: 70ms P95: 90ms P99: 95ms. Sample: 100'])
+        sampler.poll()
+        self.sample(sampler, 140, 20)
+        self.sample(sampler, 160, 100)
+        self.assertEqual(tick_report(sampler.samples, False)['mspt']['average'], 60)
+
+    def test_timeout_uses_only_the_clock_available_at_the_deadline(self):
+        for on_time, expected in ((True, 60), (False, 100)):
+            with self.subTest(on_time=on_time):
+                server = FakeServer()
+                sampler = TickSampler(server)
+                server.lines.append('The game time is 100 tick(s)')
+                with patch('tools.server_bench.time.monotonic', return_value=0) as clock:
+                    sampler.begin()
+                    if on_time:
+                        server.lines.append('The game time is 140 tick(s)')
+                    clock.return_value = 5
+                    sampler.poll()  # No tick query reply by the deadline.
+                if not on_time:
+                    server.lines.append('The game time is 140 tick(s)')
+                self.sample(sampler, 160, 20)
+                self.sample(sampler, 180, 100)
+                # The first 20-tick interval counts only if its start was known at timeout.
+                self.assertEqual(len(sampler.samples), 2)
+                self.assertEqual(tick_report(sampler.samples, False)['mspt']['average'], expected)
+
+    def test_late_tick_reply_cannot_complete_the_next_query(self):
+        for early_poll in (False, True):
+            with self.subTest(early_poll=early_poll):
+                server = FakeServer()
+                sampler = TickSampler(server)
+                server.lines.append('The game time is 100 tick(s)')
+                with patch('tools.server_bench.time.monotonic', return_value=0) as clock:
+                    sampler.begin()
+                    server.lines.append('The game time is 120 tick(s)')
+                    clock.return_value = 5
+                    sampler.poll()
+                sampler.begin()
+                server.lines.extend(['Average time per tick: 20ms', 'P50: 19ms P95: 25ms P99: 30ms'])
+                if early_poll:
+                    sampler.poll()
+                    self.assertEqual(sampler.samples, [])
+                server.flush_markers()
+                server.lines.extend(['The game time is 180 tick(s)', 'Average time per tick: 100ms',
+                                     'P50: 99ms P95: 105ms P99: 110ms'])
+                sampler.poll()
+                report = tick_report(sampler.samples, False)
+                self.assertEqual(report['mspt']['average'], 100)
+                self.assertEqual(report['tps'], 10)
+                self.assertEqual(sampler.samples[0]['ticks'], 60)
+
+    def test_no_game_clock_preserves_query_means(self):
+        sampler = TickSampler(FakeServer())
+        self.sample(sampler, None, 60)
+        self.sample(sampler, None, 100)
+        self.assertEqual(tick_report(sampler.samples, False)['mspt']['average'], 80)
+
+    def test_fast_global_ticks_do_not_supply_region_tps(self):
+        ticks = [{'average': 0.4, 'p50': 0.3, 'p95': 0.8, 'p99': 1.0}]
+        report = tick_report(ticks, regions_on=True)
+        self.assertNotIn('tps', report)
+        self.assertIn('global server thread', report['tps_unavailable_reason'])
+        self.assertEqual(report['mspt_scope'], 'global_server_thread')
+        self.assertEqual(report['mspt']['average'], 0.4)
+
+    def test_single_threaded_report_still_estimates_tps(self):
+        ticks = [{'average': 100.0, 'p50': 90.0, 'p95': 150.0, 'p99': 200.0}]
+        report = tick_report(ticks, regions_on=False)
+        self.assertEqual(report['tps'], 10.0)
+        self.assertNotIn('tps_unavailable_reason', report)
 
 
 # A configuration in the shape Pumpkin writes (made up here: the keys this tool sets).
@@ -200,10 +328,20 @@ class FakeServer:
 
     def __init__(self, lines=()):
         self.typed = []
+        self.markers = []
         self.lines = list(lines)
+
+    def count(self):
+        return len(self.lines)
 
     def console(self, line):
         self.typed.append(line)
+        if line.startswith('say '):
+            self.markers.append('[Server] ' + line[4:])
+
+    def flush_markers(self):
+        self.lines.extend(self.markers)
+        self.markers.clear()
 
     def since(self, n):
         return self.lines[n:]
@@ -215,6 +353,33 @@ class FakeServer:
 
 SAVED_LINE = ('[10:02:11] [Server thread/INFO]: Horizon: Saved reports/profile-20261108-100211Z.hzperf '
               '(the file stays on your computer)')
+
+
+class ServerStopTests(unittest.TestCase):
+    def test_a_killed_game_is_seen_when_its_line_comes_after_the_server_ended(self):
+        from tools.server_bench import Server
+        # The child prints the line half a second after the server process itself has ended.
+        late = "import time; time.sleep(0.5); print('WARN The game did not stop within 120 s: killing it')"
+        killing = f"import subprocess, sys; input(); subprocess.Popen([sys.executable, '-c', {late!r}])"
+        with tempfile.TemporaryDirectory() as tmp:
+            for code, killed in (("input()", False), (killing, True)):
+                with self.subTest(killed=killed):
+                    server = Server([sys.executable, "-c", code], tmp, Path(tmp) / "server.log")
+                    self.assertEqual(server.stop(), killed)
+                    self.assertTrue(server.process.stdin.closed)
+                    self.assertTrue(server.process.stdout.closed)
+
+    def test_stop_handles_a_server_that_shut_its_console_first(self):
+        from tools.server_bench import Server
+        code = "import os, threading; os.close(0); print('ready', flush=True); threading.Event().wait(60)"
+        with tempfile.TemporaryDirectory() as tmp:
+            server = Server([sys.executable, "-c", code], tmp, Path(tmp) / "server.log")
+            try:
+                server.wait_for("ready", timeout=30)
+            finally:
+                killed = server.stop()
+            self.assertTrue(killed)
+            self.assertIsNotNone(server.process.poll())
 
 
 class ServerBenchProfileTests(unittest.TestCase):
@@ -470,7 +635,10 @@ class ServerBenchWorldTests(unittest.TestCase):
                   region_windows={'region_ticks': {'ticks': 600}}, mspt={'average': 15, 'p95': 40, 'p99': 90})
         [pair] = region_pairs([on, off])
         self.assertEqual(pair['cpu_change_pct'], -25)
-        self.assertEqual(pair['p99_change_pct'], 50)
+        self.assertEqual(pair['rss_change_pct'], 0)
+        # The global thread leaves work to region workers in only one of these runs.
+        for key in ('mspt_change_pct', 'p95_change_pct', 'p99_change_pct'):
+            self.assertNotIn(key, pair)
         for change in [{'chunks_per_second': 30}, {'unique_per_second': None}, {'cpu_ms_per_player_second': None},
                        {'region_windows': None}, {'error': 'failed'}]:
             [pair] = region_pairs([dict(on, **change), off])
@@ -514,6 +682,14 @@ class ServerBenchWorldTests(unittest.TestCase):
         # Bots on another machine need the server to listen beyond this one.
         self.assertEqual(tomllib.loads(harden_toml(text, bots_via=True))['server']['bind'], '')
 
+    def test_cloning_players_requires_a_source_world(self):
+        with self.assertRaises(SystemExit) as error:
+            parse_args(['--clone-players'])
+        self.assertEqual(error.exception.code, 2)
+        args = parse_args(['--clone-players', '--world', 'source'])
+        self.assertTrue(args.clone_players)
+        self.assertEqual(args.world, Path('source'))
+
     def test_a_world_is_copied_whole_and_without_its_lock(self):
         from tools.server_bench import copy_world
         with tempfile.TemporaryDirectory() as tmp:
@@ -544,6 +720,53 @@ class ServerBenchWorldTests(unittest.TestCase):
             (target / 'level.dat').write_bytes(b'changed by the run')
             self.assertEqual({f.name: f.read_bytes() for f in world.iterdir()},
                              {'level.dat': b'original', 'session.lock': b'original'})
+
+    def test_a_world_copy_rejects_escaping_or_unresolvable_nested_links(self):
+        from tools.server_bench import copy_world
+        for case in ("external directory", "absolute internal directory", "external file", "dangling", "cycle"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                folder = Path(tmp)
+                source = folder / 'source'
+                source.mkdir()
+                (source / 'level.dat').write_bytes(b'level')
+                (source / 'session.lock').write_bytes(b'lock')
+                external = folder / 'external'
+                external.mkdir()
+                (external / 'record.dat').write_bytes(b'original')
+                internal = source / 'data'
+                internal.mkdir()
+                (internal / 'record.dat').write_bytes(b'local')
+                link = source / 'players'
+                if case == "external directory":
+                    symlink_or_skip(link, external, target_is_directory=True)
+                elif case == "absolute internal directory":
+                    symlink_or_skip(link, internal, target_is_directory=True)
+                elif case == "external file":
+                    symlink_or_skip(link, external / 'record.dat')
+                elif case == "dangling":
+                    symlink_or_skip(link, Path('missing'))
+                else:
+                    symlink_or_skip(link, Path('players'))
+                with self.assertRaisesRegex(RuntimeError, r'world copy.*players'):
+                    copy_world(source, folder / 'copy')
+                self.assertEqual((external / 'record.dat').read_bytes(), b'original')
+                self.assertEqual((internal / 'record.dat').read_bytes(), b'local')
+                self.assertEqual((source / 'session.lock').read_bytes(), b'lock')
+                self.assertTrue(link.is_symlink())
+
+    def test_a_relative_internal_link_stays_inside_the_world_copy(self):
+        from tools.server_bench import copy_world
+        with tempfile.TemporaryDirectory() as tmp:
+            source, target = Path(tmp) / 'source', Path(tmp) / 'copy'
+            (source / 'data').mkdir(parents=True)
+            (source / 'level.dat').write_bytes(b'level')
+            (source / 'data' / 'record.dat').write_bytes(b'original')
+            symlink_or_skip(source / 'players', Path('data'), target_is_directory=True)
+            copy_world(source, target)
+            self.assertEqual((target / 'players').resolve(), (target / 'data').resolve())
+            (target / 'players' / 'record.dat').write_bytes(b'changed')
+            self.assertEqual((source / 'data' / 'record.dat').read_bytes(), b'original')
+            self.assertEqual((target / 'data' / 'record.dat').read_bytes(), b'changed')
 
     def test_regions_alternate_in_the_opposite_order_every_second_round(self):
         from tools.server_bench import sides

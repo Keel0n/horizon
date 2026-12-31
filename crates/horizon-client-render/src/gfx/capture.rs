@@ -78,6 +78,7 @@ fn copy(mesh: &SectionMesh) -> SectionMesh {
         packed_far: mesh.packed_far,
         narrow: mesh.narrow,
         narrow_sourced: mesh.narrow_sourced,
+        narrow_looks: mesh.narrow_looks.clone(),
         translucent_packed: mesh.translucent_packed.clone(),
         solid_tints: Vec::new(),
         solid_greedy: Vec::new(),
@@ -105,7 +106,6 @@ pub struct Request {
 pub struct Settings {
     /// `GraphicsApi`'s variant name.
     pub graphics_api: String,
-    pub translucent_batching: bool,
     /// `textureFiltering` and `maxAnisotropyBit` (`Renderer::set_texture_filtering`).
     pub texture_filtering: i32,
     pub anisotropy_bit: i32,
@@ -557,6 +557,7 @@ impl Scene {
             static_block_entities: &[],
             visible_static_block_entity_sections: &[],
             static_block_entity_stats: Default::default(),
+            still_skulls: None,
             entity_motion: &[],
             entity_motion_posed: &[],
             entity_spans: &[],

@@ -2331,10 +2331,19 @@ name = "horizon-addresses"
 version = "0.1.0"
 
 [[package]]
+name = "horizon-agent-session-game"
+version = "0.1.0"
+dependencies = [
+ "horizon-game",
+ "horizon-mod-api",
+]
+
+[[package]]
 name = "horizon-anticheat"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "serde_json",
  "toml",
 ]
 
@@ -2421,6 +2430,7 @@ dependencies = [
  "horizon-world",
  "rayon",
  "tempfile",
+ "xxhash-rust",
 ]
 
 [[package]]
@@ -2452,10 +2462,12 @@ dependencies = [
  "horizon-bench",
  "horizon-chat-filter",
  "horizon-client-core",
+ "horizon-client-debug",
  "horizon-client-gameplay",
  "horizon-client-input",
  "horizon-client-lib",
  "horizon-client-render",
+ "horizon-client-ui",
  "horizon-command",
  "horizon-core",
  "horizon-cosmetics",
@@ -2486,8 +2498,10 @@ dependencies = [
  "horizon-shaders",
  "horizon-system",
  "horizon-telemetry",
+ "horizon-test-macros",
  "horizon-threads",
  "horizon-voxel-lod",
+ "horizon-winit-ios",
  "horizon-world",
  "log",
  "naga",
@@ -2497,6 +2511,7 @@ dependencies = [
  "png",
  "pollster",
  "rustix 1.1.6",
+ "sdl3",
  "serde",
  "serde_json",
  "sha1 0.10.7",
@@ -2524,15 +2539,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "horizon-client-debug"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "horizon-client-core",
+ "horizon-client-input",
+ "horizon-client-perf",
+ "horizon-client-render",
+ "horizon-core",
+ "horizon-mod-vocab",
+ "horizon-protocol",
+ "horizon-threads",
+ "horizon-world",
+ "log",
+ "serde_json",
+]
+
+[[package]]
 name = "horizon-client-gameplay"
 version = "0.1.0"
 dependencies = [
  "glam",
+ "horizon-bench",
  "horizon-client-lib",
+ "horizon-client-render",
  "horizon-core",
+ "horizon-protocol",
+ "horizon-threads",
  "horizon-world",
  "log",
+ "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "wgpu",
 ]
 
 [[package]]
@@ -2545,6 +2586,7 @@ dependencies = [
  "horizon-mod-api-macros",
  "horizon-theme",
  "horizon-threads",
+ "horizon-winit-ios",
  "log",
  "png",
  "winit",
@@ -2560,7 +2602,6 @@ dependencies = [
  "cap-std",
  "chrono",
  "crc32fast",
- "dunce",
  "flate2",
  "fs4",
  "getrandom 0.3.4",
@@ -2570,12 +2611,14 @@ dependencies = [
  "horizon-assets",
  "horizon-bench",
  "horizon-client-core",
+ "horizon-client-debug",
  "horizon-client-input",
  "horizon-client-perf",
  "horizon-client-render",
+ "horizon-client-services",
+ "horizon-client-ui",
  "horizon-command",
  "horizon-core",
- "horizon-engine-slots",
  "horizon-game-discovery",
  "horizon-guest-stack",
  "horizon-hooks",
@@ -2594,10 +2637,12 @@ dependencies = [
  "horizon-server-files",
  "horizon-shader-api",
  "horizon-shaders",
+ "horizon-simd",
  "horizon-system",
  "horizon-telemetry",
  "horizon-theme",
  "horizon-threads",
+ "horizon-winit-ios",
  "horizon-world",
  "log",
  "mio",
@@ -2605,7 +2650,6 @@ dependencies = [
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
- "open",
  "png",
  "pollster",
  "rayon",
@@ -2662,6 +2706,7 @@ dependencies = [
  "horizon-assets",
  "horizon-client-core",
  "horizon-client-input",
+ "horizon-client-ui",
  "horizon-command",
  "horizon-controllers",
  "horizon-core",
@@ -2689,6 +2734,7 @@ dependencies = [
  "horizon-theme",
  "horizon-threads",
  "horizon-voxel-lod",
+ "horizon-winit-ios",
  "horizon-world",
  "image-webp",
  "indexmap",
@@ -2698,6 +2744,7 @@ dependencies = [
  "naga",
  "png",
  "pollster",
+ "pp-rs",
  "rustix 1.1.6",
  "serde",
  "serde_json",
@@ -2712,6 +2759,52 @@ dependencies = [
  "winit",
  "zip",
  "zune-jpeg",
+]
+
+[[package]]
+name = "horizon-client-services"
+version = "0.1.0"
+dependencies = [
+ "dunce",
+ "flate2",
+ "horizon-client-core",
+ "horizon-core",
+ "horizon-mod-vocab",
+ "horizon-protocol",
+ "horizon-threads",
+ "log",
+ "open",
+ "serde_json",
+ "xxhash-rust",
+]
+
+[[package]]
+name = "horizon-client-ui"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "horizon-assets",
+ "horizon-client-core",
+ "horizon-client-input",
+ "horizon-client-render",
+ "horizon-core",
+ "horizon-hooks",
+ "horizon-mod-package",
+ "horizon-mod-vocab",
+ "horizon-narrator",
+ "horizon-pvp-hud",
+ "horizon-splitscreen",
+ "horizon-system",
+ "horizon-theme",
+ "horizon-threads",
+ "horizon-winit-ios",
+ "png",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "wgpu",
+ "winit",
+ "zip",
 ]
 
 [[package]]
@@ -2741,6 +2834,7 @@ dependencies = [
  "serde",
  "serde_json",
  "unicode_names2",
+ "winapi-util",
 ]
 
 [[package]]
@@ -2750,6 +2844,7 @@ dependencies = [
  "base64 0.22.1",
  "glam",
  "horizon-addresses",
+ "horizon-platform",
  "png",
  "serde",
  "serde_json",
@@ -2859,6 +2954,9 @@ dependencies = [
 name = "horizon-gameplay"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
+ "chrono",
+ "glam",
  "horizon-assets",
  "horizon-client-core",
  "horizon-client-lib",
@@ -2873,7 +2971,10 @@ dependencies = [
  "horizon-threads",
  "horizon-world",
  "log",
+ "png",
+ "serde",
  "serde_json",
+ "zip",
 ]
 
 [[package]]
@@ -2889,6 +2990,8 @@ version = "0.1.0"
 dependencies = [
  "ash",
  "log",
+ "objc2 0.6.5",
+ "objc2-metal 0.3.2",
  "wayland-backend",
  "wayland-client",
  "wayland-protocols",
@@ -2928,6 +3031,18 @@ name = "horizon-inventory"
 version = "0.1.0"
 dependencies = [
  "horizon-mod-api",
+]
+
+[[package]]
+name = "horizon-ios"
+version = "0.1.0"
+dependencies = [
+ "horizon-client",
+ "horizon-game",
+ "horizon-mod-host",
+ "horizon-mod-package",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
 ]
 
 [[package]]
@@ -3119,7 +3234,6 @@ dependencies = [
  "bytemuck",
  "glam",
  "horizon-client-render",
- "horizon-engine-slots",
  "horizon-mod-api",
  "horizon-mod-api-gen",
  "horizon-mod-api-macros",
@@ -3225,6 +3339,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "horizon-modrinth"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "horizon-name-tag"
 version = "0.1.0"
 dependencies = [
@@ -3256,6 +3377,7 @@ dependencies = [
  "horizon-inventory",
  "horizon-name-tag",
  "horizon-official-servers",
+ "horizon-pack-browser",
  "horizon-perf-share",
  "horizon-platform",
  "horizon-pregen",
@@ -3283,6 +3405,18 @@ dependencies = [
  "log",
  "regex",
  "zip",
+]
+
+[[package]]
+name = "horizon-pack-browser"
+version = "0.1.0"
+dependencies = [
+ "horizon-addresses",
+ "horizon-modrinth",
+ "horizon-platform",
+ "serde_json",
+ "sha1 0.10.7",
+ "ureq",
 ]
 
 [[package]]
@@ -3321,6 +3455,7 @@ dependencies = [
  "prost-build",
  "prost-types",
  "protox",
+ "serde",
 ]
 
 [[package]]
@@ -3333,6 +3468,7 @@ dependencies = [
  "open",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "ureq",
  "url",
 ]
@@ -3354,6 +3490,10 @@ dependencies = [
  "horizon-server-files",
  "horizon-system",
  "horizon-world",
+ "quote",
+ "serde_json",
+ "sha2 0.10.9",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -3372,6 +3512,7 @@ dependencies = [
  "horizon-mod-api",
  "horizon-mod-api-gen",
  "horizon-mod-package",
+ "horizon-modrinth",
  "serde",
  "serde_json",
  "sha1 0.10.7",
@@ -3388,6 +3529,7 @@ version = "0.1.0"
 dependencies = [
  "horizon-addresses",
  "horizon-port-pack",
+ "serde_json",
 ]
 
 [[package]]
@@ -3410,6 +3552,7 @@ name = "horizon-prepare"
 version = "0.1.0"
 dependencies = [
  "crc32fast",
+ "horizon-core",
  "libc",
  "regex",
  "sha1 0.10.7",
@@ -3435,6 +3578,7 @@ dependencies = [
  "idna_adapter",
  "ipconfig",
  "log",
+ "mio",
  "nix 0.31.4",
  "serde_json",
  "sha1 0.10.7",
@@ -3476,6 +3620,7 @@ dependencies = [
  "ab_glyph",
  "base64 0.22.1",
  "chrono",
+ "dunce",
  "getrandom 0.3.4",
  "horizon-addresses",
  "horizon-chunk-codec",
@@ -3494,6 +3639,7 @@ dependencies = [
  "sha1 0.10.7",
  "sha2 0.10.9",
  "toml",
+ "tungstenite",
  "ureq",
  "windows-sys 0.61.2",
  "xxhash-rust",
@@ -3546,6 +3692,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "toml",
+ "unicode-ident",
  "zip",
 ]
 
@@ -3570,6 +3717,7 @@ version = "0.1.0"
 name = "horizon-splitscreen"
 version = "0.1.0"
 dependencies = [
+ "horizon-winit-ios",
  "winit",
 ]
 
@@ -3607,6 +3755,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "horizon-test-macros"
+version = "0.1.0"
+
+[[package]]
 name = "horizon-theme"
 version = "0.1.0"
 
@@ -3634,6 +3786,24 @@ dependencies = [
  "flate2",
  "lz4_flex",
  "xxhash-rust",
+]
+
+[[package]]
+name = "horizon-winit-ios"
+version = "0.30.13"
+dependencies = [
+ "bitflags 2.13.2",
+ "block2 0.5.1",
+ "cfg_aliases",
+ "core-foundation 0.9.4",
+ "cursor-icon",
+ "dpi",
+ "objc2 0.5.3",
+ "objc2-foundation 0.2.2",
+ "objc2-ui-kit",
+ "raw-window-handle",
+ "smol_str",
+ "tracing",
 ]
 
 [[package]]
@@ -6245,6 +6415,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "rpkg-config"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f68021f55790e02c96e9400cf0efb213796842e7d7ce4cc5d33c6d45fd176e0"
+
+[[package]]
 name = "rusqlite"
 version = "0.41.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6484,6 +6660,100 @@ dependencies = [
  "memmap2",
  "smithay-client-toolkit",
  "tiny-skia",
+]
+
+[[package]]
+name = "sdl3"
+version = "0.23.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d8c027bfc0fd205c8bde53b3f1d48d04fef9ed991c479909cc9b120d1d4f998f"
+dependencies = [
+ "bitflags 2.13.2",
+ "libc",
+ "sdl3-image-sys",
+ "sdl3-mixer-sys",
+ "sdl3-sys",
+ "sdl3-ttf-sys",
+]
+
+[[package]]
+name = "sdl3-image-src"
+version = "3.4.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "611122b43f22731a218363c40162ead9c22935af26faa44fb47d2100d3c3f921"
+
+[[package]]
+name = "sdl3-image-sys"
+version = "0.7.2+SDL-image-3.4.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6de3a605b3c338ed231a7171c6be802d9973471cba7bd52c71beaa8374006967"
+dependencies = [
+ "cmake",
+ "pkg-config",
+ "rpkg-config",
+ "sdl3-image-src",
+ "sdl3-sys",
+ "vcpkg",
+]
+
+[[package]]
+name = "sdl3-mixer-src"
+version = "3.2.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3879e5ff30c2328cbfee1d21fbfdc614d08a20041f492094ca4616febdf63a9d"
+
+[[package]]
+name = "sdl3-mixer-sys"
+version = "0.7.1+SDL-mixer-3.2.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a08b399e5473cd8fbcbe72892f945f3d10ecfd0587638c0b447aed0366662f50"
+dependencies = [
+ "cmake",
+ "pkg-config",
+ "rpkg-config",
+ "sdl3-mixer-src",
+ "sdl3-sys",
+ "vcpkg",
+]
+
+[[package]]
+name = "sdl3-src"
+version = "3.4.22"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2cbd7913d7516da9b6b06701ef3b0b6f0aaba998d3ab8845c87cddd649ba30bd"
+
+[[package]]
+name = "sdl3-sys"
+version = "0.7.4+SDL-3.4.22"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bc59faf6b7d40cad5afe0c52d75a5d0b32dd147fa1dede33dc938fa34c892aec"
+dependencies = [
+ "cc",
+ "cmake",
+ "pkg-config",
+ "rpkg-config",
+ "sdl3-src",
+ "vcpkg",
+]
+
+[[package]]
+name = "sdl3-ttf-src"
+version = "3.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f28923d2ce72ff317d8eb7cec97ddfb8f351c330d7bcbf8c76e91332122c93b3"
+
+[[package]]
+name = "sdl3-ttf-sys"
+version = "0.7.3+SDL-ttf-3.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32ae0949caf9fe36f1db73e80e3791c4cef717bdab0915673197a35e7411de3b"
+dependencies = [
+ "cmake",
+ "pkg-config",
+ "rpkg-config",
+ "sdl3-sys",
+ "sdl3-ttf-src",
+ "vcpkg",
 ]
 
 [[package]]
@@ -8898,6 +9168,7 @@ dependencies = [
  "horizon-mod-api-gen",
  "horizon-mod-package",
  "horizon-theme",
+ "serde_json",
 ]
 
 [[package]]

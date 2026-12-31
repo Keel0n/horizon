@@ -18,11 +18,11 @@ ServerScoreboard.updatePlayerWaypoint	port	crates/horizon-client/src/lan/waypoin
 ServerScoreboard.updateTeamWaypoints	port	crates/horizon-client/src/lan/waypoints.rs::Waypoints::tick_level	every player on a changed team, via the per-tick diff
 ServerScoreboard.load	port	crates/horizon-client-core/src/scoreboard.rs::Scoreboard::unpack	the saved data's Objectives, Scores, DisplaySlots and Teams read back
 ServerScoreboard.store	port	crates/horizon-client-core/src/scoreboard.rs::Scoreboard::pack	ScoreboardSaveData.Packed's fields, those equal to their codec default left out
-ServerTickRateManager.updateJoiningPlayer	port	crates/horizon-client/src/lan/hub.rs::Hub::send_level_info	sends ticking state and step to the joining guest
+ServerTickRateManager.updateJoiningPlayer	port	crates/horizon-client/src/lan/hub/join.rs::Hub::send_level_info	sends ticking state and step to the joining guest
 ServerTickRateManager.updateStepTicks	inline	crates/horizon-client/src/lan/hub.rs::Hub::sync_ticking	a step's revision change broadcasts TickingStep, and the same fn sends the ticking state when the rate or the freeze changed
 SuppressedExceptionCollector.addEntry	skip:server		feeds the system report's suppressed-exception section; no player-facing behaviour
 SuppressedExceptionCollector.dump	skip:server		system report section only
-WorldLoader.PackConfig.createResourceManager	port	crates/horizon-client/src/game/administration/functions.rs::Game::reload_datapacks	discovers packs and rebuilds the data store; no resource manager object
+WorldLoader.PackConfig.createResourceManager	port	crates/horizon-client/src/game/administration/functions/pack_load.rs::Game::reload_datapacks	discovers packs and rebuilds the data store; no resource manager object
 AdvancementVisibilityEvaluator.evaluateVisibility	port	crates/horizon-client/src/advancements.rs::Tree::visible	done, ancestors and near unhidden advancements in one walk
 AdvancementVisibilityEvaluator.evaluateVisibilityRule	inline	crates/horizon-client/src/advancements.rs::Tree::visible	rule match inside the walk
 AdvancementVisibilityEvaluator.evaluateVisiblityForUnfinishedNode	inline	crates/horizon-client/src/advancements.rs::Tree::visible	two-level check on the top three rules, in the walk
@@ -47,22 +47,22 @@ ChaseServer.runAcceptor	skip:debug		/chase remote-control server, a developer to
 ChaseServer.getPlayerPosition	skip:debug		/chase remote-control server, a developer tool
 ChaseServer.PlayerPosition.format	skip:debug		/chase remote-control wire format, a developer tool
 AdvancementCommands.performCriterion	port	crates/horizon-client/src/game/interface/advancements/mod.rs::Game::grant_advancement	grant path with a criterion; the revoke path is Game::revoke_advancement
-AdvancementCommands.getAdvancements	inline	crates/horizon-client/src/game/administration/commands/mod.rs::Game::cmd_advancement	parents, target, then children, walked inside cmd_advancement
-AdvancementCommands.addChildren	inline	crates/horizon-client/src/game/administration/commands/mod.rs::Game::cmd_advancement	subtree walk (nested add fn) inside cmd_advancement
-AdvancementCommands.Action.<init>	inline	crates/horizon-client/src/game/administration/commands/mod.rs::Game::cmd_advancement	per-action message keys built from grant/revoke inside cmd_advancement
-AdvancementCommands.Action.perform	port	crates/horizon-client/src/game/administration/commands/mod.rs::Game::cmd_advancement	loops the targets, counts changes, quiet when no single advancement
+AdvancementCommands.getAdvancements	inline	crates/horizon-client/src/game/administration/commands/player_state.rs::Game::cmd_advancement	parents, target, then children, walked inside cmd_advancement
+AdvancementCommands.addChildren	inline	crates/horizon-client/src/game/administration/commands/player_state.rs::Game::cmd_advancement	subtree walk (nested add fn) inside cmd_advancement
+AdvancementCommands.Action.<init>	inline	crates/horizon-client/src/game/administration/commands/player_state.rs::Game::cmd_advancement	per-action message keys built from grant/revoke inside cmd_advancement
+AdvancementCommands.Action.perform	port	crates/horizon-client/src/game/administration/commands/player_state.rs::Game::cmd_advancement	loops the targets, counts changes, quiet when no single advancement
 ArgProvider.buildList	skip:java		list builder; tree_data.rs providers builds the entity, block and storage branches directly
 AttributeCommand.register	port	crates/horizon-command/src/tree_world.rs::attribute	attribute syntax tree
-AttributeCommand.getAttributeInstance	inline	crates/horizon-client/src/game/administration/commands/world_cmds.rs::Game::cmd_attribute	instance lookup and no-attribute error inside cmd_attribute
-AttributeCommand.getLivingEntity	inline	crates/horizon-client/src/game/administration/commands/world_cmds.rs::Game::cmd_attribute	non-living target error inside cmd_attribute
-AttributeCommand.getEntityWithAttribute	inline	crates/horizon-client/src/game/administration/commands/world_cmds.rs::Game::cmd_attribute	has-attribute check inside cmd_attribute
-AttributeCommand.getAttributeValue	port	crates/horizon-client/src/game/administration/commands/world_cmds.rs::Game::cmd_attribute	get arm, value times scale
-AttributeCommand.getAttributeBase	port	crates/horizon-client/src/game/administration/commands/world_cmds.rs::Game::cmd_attribute	base get arm, base times scale
-AttributeCommand.getAttributeModifier	port	crates/horizon-client/src/game/administration/commands/world_cmds.rs::Game::cmd_attribute	modifier value get arm
-AttributeCommand.setAttributeBase	port	crates/horizon-client/src/game/administration/commands/world_cmds.rs::Game::cmd_attribute	base set arm
-AttributeCommand.resetAttributeBase	port	crates/horizon-client/src/game/administration/commands/world_cmds.rs::Game::cmd_attribute	base reset arm
-AttributeCommand.addModifier	port	crates/horizon-client/src/game/administration/commands/world_cmds.rs::Game::cmd_attribute	modifier add arm, already-present error
-AttributeCommand.removeModifier	port	crates/horizon-client/src/game/administration/commands/world_cmds.rs::Game::cmd_attribute	modifier remove arm
+AttributeCommand.getAttributeInstance	inline	crates/horizon-client/src/game/administration/commands/world_cmds/attribute.rs::Game::cmd_attribute	instance lookup and no-attribute error inside cmd_attribute
+AttributeCommand.getLivingEntity	inline	crates/horizon-client/src/game/administration/commands/world_cmds/attribute.rs::Game::cmd_attribute	non-living target error inside cmd_attribute
+AttributeCommand.getEntityWithAttribute	inline	crates/horizon-client/src/game/administration/commands/world_cmds/attribute.rs::Game::cmd_attribute	has-attribute check inside cmd_attribute
+AttributeCommand.getAttributeValue	port	crates/horizon-client/src/game/administration/commands/world_cmds/attribute.rs::Game::cmd_attribute	get arm, value times scale
+AttributeCommand.getAttributeBase	port	crates/horizon-client/src/game/administration/commands/world_cmds/attribute.rs::Game::cmd_attribute	base get arm, base times scale
+AttributeCommand.getAttributeModifier	port	crates/horizon-client/src/game/administration/commands/world_cmds/attribute.rs::Game::cmd_attribute	modifier value get arm
+AttributeCommand.setAttributeBase	port	crates/horizon-client/src/game/administration/commands/world_cmds/attribute.rs::Game::cmd_attribute	base set arm
+AttributeCommand.resetAttributeBase	port	crates/horizon-client/src/game/administration/commands/world_cmds/attribute.rs::Game::cmd_attribute	base reset arm
+AttributeCommand.addModifier	port	crates/horizon-client/src/game/administration/commands/world_cmds/attribute.rs::Game::cmd_attribute	modifier add arm, already-present error
+AttributeCommand.removeModifier	port	crates/horizon-client/src/game/administration/commands/world_cmds/attribute.rs::Game::cmd_attribute	modifier remove arm
 BanIpCommands.register	inline	crates/horizon-client/src/game/administration/commands/mod.rs::Game::execute_command	"ban-ip" and "pardon-ip" are dispatched to cmd_ip_bans on a dedicated server (dedicated_lists is vanilla's DEDICATED selection); lan/command_order.rs lists them
 BanIpCommands.banIpOrName	port	crates/horizon-client/src/game/administration/commands/profiles.rs::Game::cmd_ip_bans	an address, or a name resolved through the guests' own addresses, goes in the ip ban list with its source and reason; a target that is neither gets commands.banip.invalid
 BanListCommands.register	inline	crates/horizon-client/src/game/administration/commands/mod.rs::Game::execute_command	"banlist", "banlist.ips" and "banlist.players" are dispatched to cmd_banlist on a dedicated server
@@ -101,10 +101,10 @@ CommandResponseTracker.MessagesWithArgs.throwIfZero	skip:java		zero-target error
 ComputeCommand.computeAsFloat	port	crates/horizon-client/src/game/administration/commands/compute.rs::Game::cmd_compute	float value, floor(value * scale), exact and inexact feedback
 ComputeCommand.throwInvalidValue	inline	crates/horizon-client/src/game/administration/commands/compute.rs::Game::cmd_compute	invalid-value message closure inside cmd_compute
 DamageCommand.register	port	crates/horizon-command/src/tree_world.rs::damage	damage syntax tree
-DataPackCommand.createPack	port	crates/horizon-client/src/game/administration/functions.rs::Game::create_pack	the name is checked as a path segment, then pack.mcmeta with the pack format, data/ and the folder are written under the world's datapacks/
-DataPackCommand.enablePack	port	crates/horizon-client/src/game/administration/functions.rs::Game::cmd_datapack	datapack.enable arm; apply_pack_change reloads
-DataPackCommand.disablePack	port	crates/horizon-client/src/game/administration/functions.rs::Game::cmd_datapack	disable branch; apply_pack_change reloads
-DataPackCommand.getPack	port	crates/horizon-client/src/game/administration/functions.rs::Game::cmd_datapack	unknown, already enabled or disabled, and feature checks
+DataPackCommand.createPack	port	crates/horizon-client/src/game/administration/functions/datapack_cmds.rs::Game::create_pack	the name is checked as a path segment, then pack.mcmeta with the pack format, data/ and the folder are written under the world's datapacks/
+DataPackCommand.enablePack	port	crates/horizon-client/src/game/administration/functions/datapack_cmds.rs::Game::cmd_datapack	datapack.enable arm; apply_pack_change reloads
+DataPackCommand.disablePack	port	crates/horizon-client/src/game/administration/functions/datapack_cmds.rs::Game::cmd_datapack	disable branch; apply_pack_change reloads
+DataPackCommand.getPack	port	crates/horizon-client/src/game/administration/functions/datapack_cmds.rs::Game::cmd_datapack	unknown, already enabled or disabled, and feature checks
 DeOpCommands.register	inline	crates/horizon-client/src/game/administration/commands/mod.rs::Game::execute_command	"deop" reaches the deop arm of cmd_profiles on a dedicated server: the op entry goes, commands.deop.success is said, and a player left unlisted is kicked
 DebugCommand.start	port	crates/horizon-gameplay/src/commands/profiler.rs::debug	profiler start, already-running error
 DebugCommand.stop	port	crates/horizon-gameplay/src/commands/profiler.rs::debug	profiler stop, ticks and tps
@@ -138,10 +138,10 @@ net/minecraft/server/commands/ExecuteCommand#wrapStores	port	crates/horizon-comm
 net/minecraft/server/commands/ExecuteCommand#storeValue	port	crates/horizon-client/src/game/administration/commands/execute.rs::Game::store_value	score and bossbar store targets
 net/minecraft/server/commands/ExecuteCommand#storeData	port	crates/horizon-client/src/game/administration/commands/execute.rs::Game::store_value	data target store with int, float, short, long, double tags
 net/minecraft/server/commands/ExecuteCommand#isChunkLoaded	port	crates/horizon-client/src/game/administration/commands/execute.rs::Game::command_chunk_loaded	ENTITY_TICKING loading status, resident FULL column and completed saved-entity application
-net/minecraft/server/commands/ExecuteCommand#countItems	port	crates/horizon-client/src/game/administration/commands/items.rs::Game::condition_items	item count predicate
+net/minecraft/server/commands/ExecuteCommand#countItems	port	crates/horizon-client/src/game/administration/commands/items/execute.rs::Game::condition_items	item count predicate
 net/minecraft/server/commands/ExecuteCommand#checkScore	port	crates/horizon-client/src/game/administration/commands/execute.rs::Game::condition_score	score comparison, both score holders
 net/minecraft/server/commands/ExecuteCommand#checkStopwatch	port	crates/horizon-client/src/game/administration/commands/execute.rs::Game::condition_stopwatch	stopwatch range check
-net/minecraft/server/commands/ExecuteCommand#checkCustomPredicate	port	crates/horizon-client/src/game/administration/functions.rs::Game::check_predicate	Inline SNBT or named predicate through the existing source-context evaluator; gap: partial predicate-family codecs/evaluation and nested holder references remain unverified.
+net/minecraft/server/commands/ExecuteCommand#checkCustomPredicate	port	crates/horizon-client/src/game/administration/functions/datapack_cmds.rs::Game::check_predicate	Inline SNBT or named predicate through the existing source-context evaluator; gap: partial predicate-family codecs/evaluation and nested holder references remain unverified.
 net/minecraft/server/commands/ExecuteCommand#addConditional	port	crates/horizon-client/src/game/administration/commands/execute.rs::Game::run_conditional_terminal	terminal pass/count feedback; CommandSourceStack.handleError uses the existing fork flag for failures, including one-source forks; callbacks retained
 net/minecraft/server/commands/ExecuteCommand#addIfBlocksConditional	port	crates/horizon-client/src/game/administration/commands/execute.rs::Game::run_conditional_terminal	if and unless blocks through the shared terminal
 net/minecraft/server/commands/ExecuteCommand#checkIfRegions	inline	crates/horizon-client/src/game/administration/commands/execute.rs::Game::run_conditional_terminal	pass_count message folded into the terminal

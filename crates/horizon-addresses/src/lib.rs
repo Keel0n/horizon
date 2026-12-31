@@ -34,6 +34,12 @@ pub const LAUNCHER_DOWNLOAD: &str = "https://playhorizon.dev/download";
 /// The CurseForge website, where the launcher opens a project's listing.
 pub const CURSEFORGE: &str = "https://www.curseforge.com";
 
+/// Modrinth's public v2 API base URL.
+pub const MODRINTH_API: &str = "https://api.modrinth.com/v2";
+
+/// Modrinth's website base URL, for project pages and listing validation.
+pub const MODRINTH_SITE: &str = "https://modrinth.com";
+
 /// Minecraft's product links, offered by the official build's Mods screen.
 pub const MINECRAFT_WEBSITE: &str = "https://minecraft.net";
 pub const MINECRAFT_ISSUES: &str = "https://bugs.mojang.com";
@@ -60,6 +66,9 @@ pub const GITLAB_REPO_PREFIX: &str = "https://gitlab.com/horizon-rust/horizon/-/
 /// [`GITLAB_REPO_PREFIX`] links move to.
 pub const GITHUB_REPO_PREFIX: &str = "https://github.com/horizon-rust/horizon/";
 
+/// Raw repository files, followed by the commit and source path.
+pub const GITHUB_RAW_REPO_PREFIX: &str = "https://raw.githubusercontent.com/horizon-rust/horizon/";
+
 /// Modpack file hosts, including GitHub's release redirects and the loader's Maven repository.
 /// The launcher and porting CLI pass this policy to the platform's checked downloader.
 pub const MODPACK_DOWNLOAD_HOSTS: &[&str] = &[
@@ -79,6 +88,11 @@ pub const COSMETICS_API: &str = "https://cosmetics2.playhorizon.dev";
 /// The telemetry ingest server (`crates/horizon-telemetry-server`): opt-in telemetry, the
 /// "I'm playing" ping, benchmark uploads (`HORIZON_TELEMETRY_URL` overrides it).
 pub const TELEMETRY: &str = "https://telemetry.playhorizon.dev";
+
+/// Where the launcher reads "N playing now" (`GET /v1/live`, nothing else is served there). The
+/// telemetry server's count under a name of its own, so showing a number isn't taken for sending
+/// telemetry (`HORIZON_TELEMETRY_URL` overrides it too).
+pub const PLAYER_COUNT: &str = "https://players.playhorizon.dev";
 
 /// The performance viewer page a saved capture opens in (`HORIZON_PERF_VIEWER` overrides it).
 pub const PERF_VIEWER: &str = "https://playhorizon.dev/perf";
@@ -108,6 +122,14 @@ pub const LAUNCHER_ABOUT: &str = "https://playhorizon.dev";
 
 /// Cargo's canonical source identity for the crates.io registry.
 pub const CARGO_CRATES_IO_SOURCE: &str = "registry+https://github.com/rust-lang/crates.io-index";
+
+/// What cargo downloads a native mod's build from: the crates, and the repositories of patched ones.
+pub const CARGO_HOSTS: &[&str] = &[
+    "index.crates.io",
+    "static.crates.io",
+    "crates.io",
+    "github.com",
+];
 
 /// Where Horizon's signed lists and the files they pin are fetched from, tried in order: URL
 /// templates with `{tag}` and `{file}` (`horizon_release_sign::dist::fill`). The lists name their

@@ -77,7 +77,10 @@ impl Renderer {
         if section.is_none() && !facts.empty && !had_upload_time {
             self.section_uploaded.remove(&key);
         }
-        if let Some(s) = section.as_mut().filter(|_| self.ray_looks) {
+        if let Some(s) = section
+            .as_mut()
+            .filter(|_| self.terrain_encoding.looks.rays)
+        {
             s.ray_looks = [&mesh.solid_looks, &mesh.translucent_looks].map(|l| l[..].into());
         }
         if let (Some(mesh_terrain), Some(s)) = (&mut self.mesh_terrain, section.as_ref())
@@ -159,6 +162,25 @@ impl Renderer {
                 .insert_marked(key, section, mesh.bounds, marked);
         }
     }
+    /// Moves the pages whose larger buffer a worker finished (`arena::Ahead`).
+    pub(super) fn grow_arenas_ahead(&mut self) {
+        let arenas = [
+            Some(&mut self.arena),
+            self.translucent_arena.as_mut(),
+            Some(&mut self.sorted_indices),
+        ];
+        for arena in arenas.into_iter().flatten() {
+            if arena.ahead_ready() {
+                let encoder = self.section_copies.get_or_insert_with(|| {
+                    self.device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("Section uploads"),
+                        })
+                });
+                arena.grow_ahead(&self.device, encoder);
+            }
+        }
+    }
     pub(super) fn upload_mesh(&mut self, mesh: &SectionMesh, uv_steps: u16) -> Option<SectionGpu> {
         let solid = (mesh.solid.len() / 4) as u32;
         let translucent = (mesh.translucent.len() / 4) as u32;
@@ -173,6 +195,7 @@ impl Renderer {
             self.indices = Self::quad_indices(&self.device, quads)?;
             self.index_quads = quads;
         }
+        let pack_sources = self.pack_needs_solid_sources();
         let encoder = self.section_copies.get_or_insert_with(|| {
             self.device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -185,23 +208,18 @@ impl Renderer {
         // mesher made it and the passes read it (`packed_quads`).
         // A narrow layout meshed before the renderer left it goes up as vertices. So does a
         // layout without the sources a pack reads (`narrow::source_quads`).
-        let pack = self.pack_post.as_ref().is_some_and(|p| p.1.is_some());
-        let narrow_ok = if mesh.packed_far {
-            self.far_narrow_quads && !self.terrain_looks
-        } else {
-            self.narrow_quads && !self.terrain_looks
-        };
-        let packed = self.packed_quads
-            && !mesh.packed.is_empty()
-            && solid > 0
-            && (!mesh.narrow || narrow_ok)
-            && (!pack || mesh.narrow_sourced || mesh.packed_far);
+        // One still building draws these sections too: nothing uploads them again for it.
+        let pack =
+            self.pack_post.as_ref().is_some_and(|p| p.1.is_some()) || self.pack_loading.is_some();
+        let [packed, water] = self.terrain_encoding.record_uploads(mesh, pack_sources);
         let solid_slots = if packed {
             mesh.packed.len() as u64
         } else {
             mesh.solid.len() as u64
         };
-        let translucent_packed = self.water_records && !mesh.translucent_packed.is_empty();
+        // A mesh finished during a pack switch can still lack the new pack's sources.
+        let translucent_packed =
+            water && (!pack || self.pack_terrain_flat && !mesh.translucent_sources.is_empty());
         let translucent_slots = if translucent_packed {
             mesh.translucent_packed.len() as u64
         } else {
@@ -329,7 +347,7 @@ impl Renderer {
             );
         }
         if attributes.is_none() && translucent_slots > 0 {
-            // Nothing reads records' sources or looks, as narrow ones'.
+            // The records carry their sources, as narrow ones do.
             let sources: &[_] = if translucent_packed || !pack {
                 &[]
             } else {
@@ -348,11 +366,15 @@ impl Renderer {
                     sources,
                 );
         }
-        if self.terrain_looks {
+        if self.terrain_encoding.looks.terrain {
             let slots = looks::per_slot;
             let uploads = &mut self.section_uploads;
-            let looks = slots(&mesh.solid_looks, packed, solid_slots);
-            (self.arena).write_looks(encoder, uploads, page, start, solid_slots, &looks);
+            let looks = if packed && mesh.narrow {
+                &mesh.narrow_looks
+            } else {
+                &slots(&mesh.solid_looks, packed, solid_slots)
+            };
+            (self.arena).write_looks(encoder, uploads, page, start, solid_slots, looks);
             let looks = slots(&mesh.translucent_looks, false, translucent_slots);
             let (at_page, at) = translucent_at;
             (self.translucent_arena.as_ref().unwrap_or(&self.arena)).write_looks(
@@ -751,6 +773,60 @@ impl Renderer {
             .flat_map(camera_section_blocks)
     }
 
+    /// [`Self::block_entities_for_gpu_cache`] with the still heads sorted out: `still` takes
+    /// each section's block entities and gives back those left to draw one by one. `hidden`
+    /// says whether the terrain hides the heads of the section with that lowest block.
+    pub fn block_entities_around_still_skulls(
+        &self,
+        fade_seconds: f32,
+        camera: DVec3,
+        frustum: Option<JoinedFrusta>,
+        marks: &Arc<[u8]>,
+        live: impl Fn([i32; 3], u32) -> bool,
+        hidden: impl Fn([i32; 3]) -> bool,
+        still: impl for<'b> FnOnce(Vec<SkullCandidates<'b>>) -> (Vec<Rest<'b>>, StillSkullFrame),
+    ) -> (
+        Vec<BlockEntityBlock>,
+        Vec<BlockEntityBlock>,
+        StillSkullFrame,
+    ) {
+        let min_y = self.layout.min_y();
+        let sections: Vec<_> = self
+            .block_entity_sections(fade_seconds, camera, frustum, Some(marks), true)
+            .filter(|(blocks, ..)| !blocks.is_empty())
+            .collect();
+        let candidates = sections
+            .iter()
+            .map(|&(blocks, _, visibility)| {
+                let [x, y, z] = blocks[0].0;
+                let section = [x >> 4, (y - min_y) >> 4, z >> 4];
+                let corner = [section[0] * 16, min_y + section[1] * 16, section[2] * 16];
+                SkullCandidates {
+                    section,
+                    blocks,
+                    revision: self
+                        .block_entity_section_revision(section)
+                        .unwrap_or_default(),
+                    in_view: !matches!(visibility, SectionVisibility::CacheOnly) && !hidden(corner),
+                }
+            })
+            .collect();
+        let (rest, frame) = still(candidates);
+        let (visible, cached) = collect_block_entities(
+            rest.iter()
+                .zip(&sections)
+                .map(|(rest, &(_, nearby, visibility))| (&**rest, nearby, visibility)),
+            camera,
+            frustum.as_ref(),
+            marks,
+            live,
+        );
+        (
+            visible.into_iter().copied().collect(),
+            cached.into_iter().copied().collect(),
+            frame,
+        )
+    }
     /// The GPU cache warms nearby sections even behind the camera. Long-range
     /// renderers can draw beyond that radius without warming their sections.
     pub fn block_entities_for_gpu_cache<'a>(
@@ -1114,16 +1190,13 @@ impl Renderer {
     /// tile, as a new renderer has none, and changes the sorted indices' arena with
     /// them (large pages beside the translucent arena, else pages flat draws bind):
     /// the game meshes them again (`take_dropped_sections`).
-    pub(super) fn follow_translucent_layout(&mut self) {
-        if self.world_held {
-            return;
-        }
+    pub(super) fn follow_translucent_layout(&mut self, terrain_looks: bool) {
         let pack = self.pack_post.as_ref().and_then(|p| p.1.as_ref());
         let split = translucent_split(
             self.translucent_batching,
             (self.flat.is_some() && self.flat_on)
                 || (pack.is_some() && self.pack_terrain_input() == TerrainInput::Section),
-            pack.is_some_and(pack_post::PackPost::has_terrain),
+            pack.is_some_and(|p| p.has_terrain() || p.has_water()),
             // One of Horizon's own packs with `[shadow]` draws from the same lists (`shadow_view`).
             pack.is_some_and(pack_post::PackPost::has_shadow) || self.native_shadow(),
         );
@@ -1138,7 +1211,7 @@ impl Renderer {
             std::mem::size_of::<TerrainVertex>() as u64,
             self.flat.is_some(),
             split,
-            self.terrain_looks,
+            terrain_looks,
         );
         if let Some(arena) = &mut self.translucent_arena {
             arena.set_attributes(self.arena.attributes());
@@ -1147,120 +1220,31 @@ impl Renderer {
             flat.set_translucent_page_vertices(arena.page_vertices());
         }
     }
-    /// Uploads solid quads in the compact layout (`packed_quads`) unless a pack reads the
-    /// arena's vertices as `TerrainVertex`es: a `shaders/` pack's terrain and shadow
-    /// programs outside flat draws (flat ones unpack the records, narrow ones with their
-    /// quads' sources, via `pack_atlas::PULL_FLAT`).
-    /// Leaving it drops every section and far tile for the game to mesh again.
-    pub(super) fn follow_packed_layout(&mut self) {
-        if self.world_held {
-            return;
-        }
-        let pack = self.pack_post.as_ref().and_then(|p| p.1.as_ref()).is_some();
-        // The ray scene stores a quad's corners with UVs in 16 bits: no repeats.
-        if packed::set_greedy_decodable(!pack && self.ray_scene.is_none())
-            && crate::mesher::merges_faces()
-        {
-            self.sections_dropped = true;
-            self.clear_sections(self.layout);
-        }
-        let want = want_packed_layout(
-            self.flat.is_some(),
-            pack,
-            self.pack_terrain_flat,
-            self.packed_on,
-        );
-        narrow::source_quads(pack);
-        // Sections uploaded before a pack drew carry no sources for it: the first world
-        // frame with one meshes them all again.
-        if pack != self.pack_laid_out {
-            self.pack_laid_out = pack;
-            if pack && !self.sections.is_empty() {
-                self.sections_dropped = true;
-                self.clear_sections(self.layout);
-            }
-        }
-        self.follow_narrow_layout(want);
-        self.follow_far_narrow_layout(want);
-        if want == self.packed_quads {
-            return;
-        }
-        log::info!(
-            "Horizon: compact solid terrain {}",
-            if want { "on" } else { "off" }
-        );
-        self.packed_quads = want;
-        packed::pack_quads(want);
-        crate::mesher::meshlet::pack_meshlets(self.mesh_terrain.is_some());
-        let laid_out = self.sections.values().any(|s| s.packed)
-            || self.lods.values().any(|t| t.holds_packed());
-        if !want && laid_out {
-            self.sections_dropped = true;
-            self.clear_sections(self.layout);
-        }
+    /// GLSL cannot decode repeated UVs. Only opt-in greedy meshes can drop solid
+    /// sources, and only if neither camera has a pack program for the solid list.
+    /// `gbuffers_water` and `shadow_water` read the separate translucent sources.
+    pub(super) fn pack_needs_solid_sources(&self) -> bool {
+        self.pack_post
+            .as_ref()
+            .and_then(|(_, post)| post.as_ref())
+            .is_some_and(|post| {
+                !crate::mesher::greedy_meshing()
+                    || self.ray_scene.is_some()
+                    || post.has_terrain()
+                    || post.has_solid_shadow()
+            })
     }
-    /// Meshes compact records in their 12-byte form (`mesher::narrow`) while nothing reads
-    /// per-slot side data: no looks, no visibility buffer. Leaving it drops narrow sections
-    /// for the game to mesh again.
-    fn follow_narrow_layout(&mut self, compact: bool) {
-        let want = compact && !self.terrain_looks && self.visbuf.is_none();
-        if want == self.narrow_quads {
-            return;
-        }
-        self.narrow_quads = want;
-        narrow::narrow_quads(want);
-        if !want && self.sections.values().any(|s| s.narrow) {
-            self.sections_dropped = true;
-            self.clear_sections(self.layout);
-        }
-    }
-    /// Uploads translucent quads as records (`mesher::fluid_records`) while solid ones go
-    /// narrow and nothing else reads their vertices: the ray scene and a material's
-    /// pipelines do, and so does a shader pack. Leaving it drops the sections that hold
-    /// records.
-    pub(super) fn follow_water_records(&mut self) {
-        if self.world_held {
-            return;
-        }
-        let material = self.external.as_deref().and_then(|e| e.terrain_layers());
-        let want = self.narrow_quads
-            && !self.pack_laid_out
-            && self.ray_scene.is_none()
-            && material.is_none();
-        if want != self.water_records {
-            self.water_records = want;
-            if !want && self.sections.values().any(|s| s.translucent_packed) {
-                self.sections_dropped = true;
-                self.clear_sections(self.layout);
-            }
-        }
-    }
-    /// Meshes compact far records in their 12-byte form (`lod::packed::narrow`) while no
-    /// looks or visibility buffer read per-slot side data. Flat shader packs stay enabled
-    /// because far tiles carry no `solid_sources` and `PULL_FLAT` decodes `FAR_NARROW_BASE`.
-    fn follow_far_narrow_layout(&mut self, compact: bool) {
-        let want = compact && !self.terrain_looks && self.visbuf.is_none();
-        if want == self.far_narrow_quads {
-            return;
-        }
-        self.far_narrow_quads = want;
-        crate::lod::packed::far_narrow_quads(want);
-        if !want && self.lods.values().any(|t| t.holds_narrow()) {
-            self.sections_dropped = true;
-            self.clear_sections(self.layout);
-        }
-    }
+
     /// Allows the compact layout of solid quads or not, for A/B checks: every section and far
     /// tile is meshed again in the layout that follows. Replies whether sections now use it.
     pub fn set_packed_layout(&mut self, on: bool) -> bool {
         if on != self.packed_on {
             self.packed_on = on;
-            self.follow_packed_layout();
-            self.follow_water_records();
+            self.follow_packed_layout(self.terrain_encoding.looks);
             self.sections_dropped = true;
             self.clear_sections(self.layout);
         }
-        self.packed_quads
+        self.terrain_encoding.packed()
     }
     /// Whether every section and far tile was dropped since the last call, to be
     /// laid out again (`follow_translucent_layout`): the game meshes them again,
@@ -1380,7 +1364,11 @@ impl Renderer {
             self.remove_columns_at_once(&columns);
             return;
         }
-        let mut released = Vec::new();
+        let mut released = if self.lods.is_empty() && self.lod_cutout.is_empty() {
+            Vec::with_capacity(self.sections.count_in_columns(&columns))
+        } else {
+            Vec::new()
+        };
         let mut block_entities = false;
         for (x, z) in columns {
             if self.detail_columns.remove(&(x, z)) == Some(self.complete_column()) {
@@ -1388,21 +1376,34 @@ impl Renderer {
             }
             self.occlusion.remove_column(x, z);
             self.deferred_sections.remove_column((x, z));
+            self.section_uploaded.remove_column((x, z));
             let retiring = !self.lod_cutout.is_empty() && self.lod_cutout.contains(&(x, z));
+            let fade = retiring || !self.lods.is_empty();
+            if !fade {
+                self.sections
+                    .remove_column((x, z), self.layout.sections() as i32, &mut released);
+            }
             for sy in 0..self.layout.sections() as i32 {
                 let key = (x, sy, z);
-                block_entities |= self.block_entities.remove(&key).is_some();
-                self.block_entity_section_revisions.remove(&key);
-                self.block_entity_membership_revisions.remove(&key);
-                self.block_entity_marks.borrow_mut().sections.remove(&key);
+                // Only sections with a membership revision can own block
+                // entities or cached marks, even after the last block was removed.
+                if self
+                    .block_entity_membership_revisions
+                    .remove(&key)
+                    .is_some()
+                {
+                    block_entities |= self.block_entities.remove(&key).is_some();
+                    self.block_entity_section_revisions.remove(&key);
+                    self.block_entity_marks.get_mut().sections.remove(&key);
+                }
                 if self.light_blocks.remove(&key).is_some() {
                     self.light_revision += 1;
                 }
-                self.section_uploaded.remove(&key);
+                if !fade {
+                    continue;
+                }
                 // A column retained over far terrain no longer fades in.
-                if (retiring || !self.lods.is_empty())
-                    && let Some(section) = self.sections.find_mut(key)
-                {
+                if let Some(section) = self.sections.find_mut(key) {
                     section.uploaded = None;
                 }
                 if retiring {
@@ -1411,11 +1412,9 @@ impl Renderer {
                     if let Some(gpu) = &mut self.gpu_culling {
                         hold_fading(&mut self.sections, &mut gpu.records, key);
                     }
-                } else if !self.lods.is_empty() && self.sections.contains(key) {
+                } else if self.sections.contains(key) {
                     // Far terrain draws the column: it fades out over it.
                     self.leave_section(key);
-                } else if let Some(section) = self.sections.remove(key) {
-                    released.push(section);
                 }
             }
         }
@@ -1447,7 +1446,8 @@ impl Renderer {
         let before = self.light_blocks.len();
         self.light_blocks.retain(|key, _| kept(key));
         self.light_revision += (before - self.light_blocks.len()) as u64;
-        self.section_uploaded.retain(|key, _| kept(key));
+        self.section_uploaded
+            .retain_columns(|column| !gone.contains(&column));
         let released = self.sections.remove_columns(&gone);
         self.release_meshes(released);
     }

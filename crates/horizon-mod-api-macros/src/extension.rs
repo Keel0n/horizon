@@ -144,11 +144,35 @@ pub(crate) fn expand(attribute: TokenStream, item: ItemTrait) -> syn::Result<Tok
     let mut proxies = Vec::new();
     let mut serves = Vec::new();
     let mut identity = Vec::new();
-    let mut index = 0u32;
+    // Each method's number, under the method's `cfg`s, and whether any has one.
+    let mut numbers = Vec::new();
+    let mut conditional = false;
+    // The methods a macro makes can't be seen here, so the proxy would answer them by their
+    // defaults. One that is compiled out makes none: the error is under the item's own `cfg`s.
+    let mut refused = Vec::new();
+    let mut members = Vec::new();
     for member in &item.items {
+        let cfgs = match member {
+            TraitItem::Macro(made) => crate::cfg_attributes(&made.attrs),
+            TraitItem::Verbatim(_) => Vec::new(),
+            _ => {
+                members.push(member);
+                continue;
+            }
+        };
+        let error = error(
+            member,
+            "a method made by a macro can't cross: write it in the trait",
+        );
+        if cfgs.is_empty() {
+            return Err(error);
+        }
+        let error = error.into_compile_error();
+        refused.push(quote!(#(#cfgs)* #error));
+    }
+    for (index, member) in (0u32..).zip(members) {
         let method = match member {
             TraitItem::Fn(method) => method,
-            TraitItem::Macro(_) | TraitItem::Verbatim(_) => continue,
             other => {
                 return Err(error(
                     other,
@@ -157,6 +181,7 @@ pub(crate) fn expand(attribute: TokenStream, item: ItemTrait) -> syn::Result<Tok
             }
         };
         let sig = &method.sig;
+        let cfgs = crate::cfg_attributes(&method.attrs);
         let method_name = &sig.ident;
         let method_text = method_name.to_string();
         let call_name = format!("{name}::{method_text}");
@@ -199,10 +224,18 @@ pub(crate) fn expand(attribute: TokenStream, item: ItemTrait) -> syn::Result<Tok
             let arg = format_ident!("__arg{position}");
             let ty = &input.ty;
             params.push(quote!(#arg: #ty));
+            let take = quote! {
+                match __reader.take() {
+                    ::std::result::Result::Ok(__value) => __value,
+                    ::std::result::Result::Err(__error) => {
+                        return #krate::extension_invalid_arguments(#call_name, __error);
+                    }
+                }
+            };
             match classify(ty)? {
                 Arg::Owned(owned) => {
                     encode.push(quote!(__args.put_owned(#arg);));
-                    decode.push(quote!(let #arg: #owned = __reader.take().ok()?;));
+                    decode.push(quote!(let #arg: #owned = #take;));
                     pass.push(quote!(#arg));
                     layouts.push(owned);
                 }
@@ -213,7 +246,7 @@ pub(crate) fn expand(attribute: TokenStream, item: ItemTrait) -> syn::Result<Tok
                         }
                         None => quote!(__args.put(#arg);),
                     });
-                    decode.push(quote!(let #arg: #owned = __reader.take().ok()?;));
+                    decode.push(quote!(let #arg: #owned = #take;));
                     pass.push(quote!(&#arg));
                     layouts.push(owned);
                 }
@@ -235,9 +268,7 @@ pub(crate) fn expand(attribute: TokenStream, item: ItemTrait) -> syn::Result<Tok
                         }
                         ::std::option::Option::None => __args.put(&#krate::wire::OPTION_NONE),
                     }));
-                    decode.push(
-                        quote!(let #arg: ::std::option::Option<#owned> = __reader.take().ok()?;),
-                    );
+                    decode.push(quote!(let #arg: ::std::option::Option<#owned> = #take;));
                     pass.push(if deref {
                         quote!(#arg.as_deref())
                     } else {
@@ -259,13 +290,18 @@ pub(crate) fn expand(attribute: TokenStream, item: ItemTrait) -> syn::Result<Tok
         }
         let output = &sig.output;
         proxies.push(quote! {
+            #(#cfgs)*
             fn #method_name(&self, __host: #host_ty, #(#params),*) #output {
                 let mut __args = #krate::wire::Writer::new();
                 #(#encode)*
                 let __answer = #krate::ExtensionHandler::call(&*self.0, __host, #index, __args.bytes());
-                __answer
-                    .and_then(|bytes| #krate::wire::Reader::decode::<#answer>(&bytes).ok())
-                    .unwrap_or_else(|| #krate::extension_unanswered(__host, #call_name))
+                match __answer {
+                    ::std::option::Option::None => #krate::extension_unanswered(__host, #call_name),
+                    ::std::option::Option::Some(__bytes) => {
+                        #krate::wire::Reader::decode::<#answer>(&__bytes)
+                            .unwrap_or_else(|__error| #krate::extension_malformed_reply(__host, #call_name, __error))
+                    }
+                }
             }
         });
         let is_unit = matches!(&answer, Type::Tuple(tuple) if tuple.elems.is_empty());
@@ -285,29 +321,55 @@ pub(crate) fn expand(attribute: TokenStream, item: ItemTrait) -> syn::Result<Tok
             }
         };
         serves.push(quote! {
+            #(#cfgs)*
             #index => {
                 let mut __reader = #krate::wire::Reader::new(__args);
                 #(#decode)*
                 if !__reader.rest().is_empty() {
-                    return ::std::option::Option::None;
+                    return #krate::extension_invalid_arguments(#call_name, #krate::wire::WireError::Trailing);
                 }
                 #reply
             }
         });
-        identity.push(quote! {
+        // A method that is compiled out keeps its number and leaves the identity, so sides that differ
+        // in it are two handler types.
+        let mix = quote! {
             __id = #krate::wire::layout_mix(__id, #krate::wire::layout_name(#method_text));
             #(__id = #krate::wire::layout_mix(__id, <#layouts as #krate::wire::Wire>::layout(&mut ::std::vec::Vec::new()));)*
             __id = #krate::wire::layout_mix(__id, <#answer as #krate::wire::Wire>::layout(&mut ::std::vec::Vec::new()));
+        };
+        identity.push(if cfgs.is_empty() {
+            mix
+        } else {
+            quote!(#(#cfgs)* { #mix })
         });
-        index += 1;
+        numbers.push(quote!(#(#cfgs)* #index));
+        conditional |= !cfgs.is_empty();
+    }
+    // Where a method is compiled out, the numbers after it don't follow from the names alone.
+    if conditional {
+        identity.push(quote! {
+            let __numbers: &[u32] = &[#(#numbers),*];
+            for (__place, &__number) in __numbers.iter().enumerate() {
+                if __place != __number as usize {
+                    __id = #krate::wire::layout_mix(__id, __number as u64);
+                }
+            }
+        });
     }
     let proxy = format_ident!("__{}ExtensionProxy", name);
     Ok(quote! {
+        #(#refused)*
         #item
         #[doc(hidden)]
         struct #proxy(::std::boxed::Box<dyn #krate::ExtensionHandler>);
         impl #name for #proxy {
             #(#proxies)*
+        }
+        impl<__Part: #name + 'static> #krate::PartImplementation<__Part> for dyn #name {
+            fn boxed_part(part: __Part) -> ::std::boxed::Box<Self> {
+                ::std::boxed::Box::new(part)
+            }
         }
         impl #krate::Extension for dyn #name {
             const NAME: &'static str = #name_text;
@@ -334,4 +396,53 @@ pub(crate) fn expand(attribute: TokenStream, item: ItemTrait) -> syn::Result<Tok
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn expanded(source: &str) -> Result<String, String> {
+        expand(TokenStream::new(), syn::parse_str(source).unwrap())
+            .map(|tokens| tokens.to_string())
+            .map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn a_method_made_by_a_macro_is_refused() {
+        let source = "trait T: Send + Sync {
+            fn a(&self, host: &mut dyn ServerHost);
+            more! { fn b(&self, host: &mut dyn ServerHost) {} }
+        }";
+        let error = expanded(source).unwrap_err();
+        assert!(error.contains("made by a macro"), "{error}");
+    }
+
+    #[test]
+    fn a_macro_that_is_compiled_out_is_refused_only_where_it_is_not() {
+        let source = r#"trait T: Send + Sync {
+            #[cfg(feature = "x")] more!();
+            fn a(&self, host: &mut dyn ServerHost);
+        }"#;
+        let expanded = expanded(source).unwrap();
+        let gated = quote!(#[cfg(feature = "x")] ::core::compile_error!).to_string();
+        assert!(expanded.starts_with(&gated), "{expanded}");
+    }
+
+    #[test]
+    fn a_methods_cfg_is_on_all_that_is_made_for_it() {
+        let with = |attribute: &str| {
+            let source = format!(
+                "trait T: Send + Sync {{
+                    {attribute} fn a(&self, host: &mut dyn ServerHost);
+                    fn b(&self, host: &mut dyn ServerHost);
+                }}"
+            );
+            expanded(&source).unwrap()
+        };
+        let cfg = quote!(#[cfg(feature = "x")]).to_string();
+        // The trait's own method, the proxy's, the server's arm, the identity and the number.
+        assert_eq!(with(r#"#[cfg(feature = "x")]"#).matches(&cfg).count(), 5);
+        assert!(!with("/// Documented.").contains("cfg"));
+    }
 }

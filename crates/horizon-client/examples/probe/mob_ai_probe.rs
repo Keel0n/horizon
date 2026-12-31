@@ -73,6 +73,7 @@ struct Scenario {
     spawning: bool,
     /// The day time moves on with every tick.
     daycycle: bool,
+    sweep: bool,
     /// The player hits a mob for 1 at the start of a tick: (tick, mob index).
     hurts: Vec<(i32, usize)>,
     /// The player feeds an animal at the start of a tick (Animal.mobInteract):
@@ -91,7 +92,7 @@ fn parse(text: &str) -> Vec<Scenario> {
         if f.is_empty() || f[0].starts_with('#') {
             continue;
         }
-        let s = cur.get_or_insert_with(Scenario::default);
+        let s = cur.get_or_insert_default();
         match f[0] {
             "scenario" => {
                 s.name = f[1].to_owned();
@@ -108,6 +109,7 @@ fn parse(text: &str) -> Vec<Scenario> {
                         "levelseed" => {}
                         "spawning" => s.spawning = true,
                         "daycycle" => s.daycycle = true,
+                        "sweep" => s.sweep = true,
                         _ => panic!("unknown scenario option {kv}"),
                     }
                 }
@@ -305,7 +307,7 @@ fn villager_flag(m: &mut Mob, flag: &str) {
         }
         "level" => m.extra.villager_level = v.parse().unwrap(),
         "xp" => {
-            m.extra.trade.get_or_insert_with(Default::default).xp = v.parse().unwrap();
+            m.extra.trade.get_or_insert_default().xp = v.parse().unwrap();
         }
         "food" => villager::ext_mut(m).food_level = v.parse().unwrap(),
         "inv" => {
@@ -696,34 +698,15 @@ fn player_hurt(player: Option<&PlayerView>, e: &MobEvent) -> bool {
     let Some(p) = player.filter(|p| !p.creative) else {
         return false;
     };
-    match e {
-        MobEvent::AttackPlayer(amount, ..)
-        | MobEvent::CubeHurtPlayer { amount, .. }
-        | MobEvent::Sting {
-            target: Who::Player,
-            amount,
-            ..
-        }
-        | MobEvent::AttackPlayerWithEffect { amount, .. }
-        | MobEvent::DamagePlayer { amount, .. }
-        | MobEvent::IronGolemHit {
-            target: Who::Player,
-            amount,
-            ..
-        } => *amount > 0.0,
-        MobEvent::SonicBoom {
-            target: Who::Player,
-            ..
-        } => true,
-        // ServerExplosion.hurtEntities: within twice the radius every hit does damage.
-        MobEvent::Explode(at, radius, _, _) => {
-            let d = Vec3::new(at[0], at[1], at[2])
-                .distance_squared(p.position)
-                .sqrt();
-            let r = 2.0 * f64::from(*radius);
-            d / r <= 1.0 && d != 0.0
-        }
-        _ => false,
+    // ServerExplosion.hurtEntities: within twice the radius every hit does damage.
+    if let MobEvent::Explode(at, radius, _, _) = e {
+        let d = Vec3::new(at[0], at[1], at[2])
+            .distance_squared(p.position)
+            .sqrt();
+        let r = 2.0 * f64::from(*radius);
+        d / r <= 1.0 && d != 0.0
+    } else {
+        player_damage(e) > 0.0
     }
 }
 
@@ -987,7 +970,7 @@ pub fn main() -> horizon_client::Result<()> {
     }
     let root = Path::new(&args[0]);
     let assets = Assets::load(root)?;
-    let registry = assets.registry;
+    let registry = &assets.registry;
     let facts = BlockFacts::load(root, registry)?;
     let motion = horizon_client::motion::MotionResources::load(root, &assets)?;
     let data = MobData::load(
@@ -1277,6 +1260,7 @@ pub fn main() -> horizon_client::Result<()> {
                 legs: None,
                 feet: None,
                 armor_cover: 0.0,
+                mob_visibility: Vec::new(),
                 invisible: false,
                 spectator: false,
                 hidden: false,
@@ -1307,8 +1291,10 @@ pub fn main() -> horizon_client::Result<()> {
         // The level random for eating sounds: only goats and sniffers draw
         // from it, and the scenarios feed neither.
         let mut level_random = LegacyRandom::new(0);
-        for (i, m) in mobs.iter().enumerate() {
-            print(&mut out, 0, i, m, s.creative, world.game_time);
+        if !s.sweep {
+            for (i, m) in mobs.iter().enumerate() {
+                print(&mut out, 0, i, m, s.creative, world.game_time);
+            }
         }
         // No player has a chest open in the scenarios.
         let lid_openers = std::collections::HashMap::new();
@@ -1344,6 +1330,7 @@ pub fn main() -> horizon_client::Result<()> {
                     player_selection: None,
                     controlling_player_movement: None,
                     nearest_player: player.as_ref().filter(|p| !p.spectator).map(|p| p.position),
+                    fake_despawn_distance_sqr: None,
                     others: $snapshot,
                     live_mobs: None,
                     dragons: Vec::new(),
@@ -1359,6 +1346,7 @@ pub fn main() -> horizon_client::Result<()> {
                     species_slots: None,
                     others_solid: None,
                     solid_entities: &[],
+                    vehicles: None,
                     daylight: (world.day_time.rem_euclid(24000)) < 12000,
                     monsters_burn: !(12542..23460).contains(&world.day_time.rem_euclid(24000)),
                     entity_tags: None,
@@ -1470,6 +1458,34 @@ pub fn main() -> horizon_client::Result<()> {
             let mut grid = SeenGrid::new(snapshot.iter().map(|e| e.bounds));
             let w = mob_world!(&snapshot);
             let mut events = Vec::new();
+            if s.sweep {
+                // Isolate the contact tick from targeting and starting a new attack.
+                let m = &mut mobs[0];
+                m.ai.target = Some(Who::Player);
+                m.extra.flag = true;
+                let mut goals = std::mem::take(&mut m.ai.goals);
+                let mut cx = horizon_client::mobs::goals::Cx {
+                    w: &w,
+                    level: &mut test_level.level(),
+                    events: &mut events,
+                };
+                goals.remove_all(|g| g.name() != "SweepAttack", m, &mut cx);
+                assert!(goals.has("SweepAttack"));
+                goals.tick(m, &mut cx);
+                m.ai.goals = goals;
+                let damage = events.iter().map(player_damage).fold(0.0, |a, b| a + b);
+                let bites = events
+                    .iter()
+                    .filter(|e| matches!(e, MobEvent::LevelEvent { id: 1039, .. }))
+                    .count();
+                let _ = writeln!(
+                    out,
+                    "{t} 0\tdamage {}\tbites {bites}\tcircling {}",
+                    f(damage),
+                    !m.extra.flag
+                );
+                continue;
+            }
             let mut heart_events = Vec::new();
             let mut added = Vec::new();
             for &(tick, i) in &s.hurts {

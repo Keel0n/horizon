@@ -73,6 +73,7 @@ fn load(game: &mut Game<'_>, path: &str, count: i32, first_uuid: i32) -> Vec<u32
                 position: [4.5 + f64::from(n % 8), 64.0, 4.5 + f64::from(n / 8)],
                 velocity: [0.0; 3],
                 rotation: [0.0, 0.0],
+                on_ground: false,
                 uuid,
                 custom_name: None,
                 custom_name_visible: false,
@@ -101,7 +102,8 @@ fn load(game: &mut Game<'_>, path: &str, count: i32, first_uuid: i32) -> Vec<u32
 /// spawnable chunks, with one player in chunk (0, 0) and the level's own entities counted.
 fn next_pass(game: &Game<'_>) -> (SpawnState, Vec<Category>) {
     let level = game.natural_level();
-    let counted = game.natural_counted();
+    let catalog = crate::game::general::general_type_catalog();
+    let counted = game.natural_counted(&catalog);
     let player = vec![SpawnPlayer {
         position: [8.0, 64.0, 8.0],
         spectator: false,

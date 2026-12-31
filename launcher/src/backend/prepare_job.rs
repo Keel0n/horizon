@@ -69,6 +69,20 @@ impl Preparation {
         })
     }
 
+    /// Like `start`, but the picker still owns the unpublished version.
+    pub(crate) fn pending(tag: String, minecraft: PathBuf, tx: mpsc::Sender<Msg>) -> Self {
+        Self::spawn(tag, tx, move |tag, log, stop| {
+            run(
+                tag,
+                &minecraft,
+                MinecraftFrom::Install,
+                log,
+                Some(&mut |_, line| log(line)),
+                &Stop::Pending(stop.downloads()),
+            )
+        })
+    }
+
     fn spawn(
         tag: String,
         tx: mpsc::Sender<Msg>,
@@ -91,13 +105,15 @@ impl Preparation {
                 let _ = tx.send(Msg::Line(Job::Prepare, line));
             };
             let stop = Stop::Window(&control.stopped);
-            let result = work(&tag, &log, &stop).and_then(|status| {
-                if status.success() {
-                    Ok(())
-                } else {
-                    Err(crate::refusals::exit_error(false, status).text)
-                }
-            });
+            let result = work(&tag, &log, &stop)
+                .map_err(crate::refusals::ExitError::Launcher)
+                .and_then(|status| {
+                    if status.success() {
+                        Ok(())
+                    } else {
+                        Err(crate::refusals::exit_error(false, status))
+                    }
+                });
             drop(finished);
             let _ = tx.send(Msg::Exit(Job::Prepare, result));
         });
@@ -138,13 +154,14 @@ pub fn cancelled() -> String {
 
 pub(super) enum Stop<'a> {
     Window(&'a AtomicBool),
+    Pending(&'a AtomicBool),
     Terminal(Cell<Option<i32>>, AtomicBool),
 }
 
 impl Stop<'_> {
     pub(super) fn downloads(&self) -> &AtomicBool {
         match self {
-            Self::Window(flag) => flag,
+            Self::Window(flag) | Self::Pending(flag) => flag,
             Self::Terminal(_, flag) => flag,
         }
     }
@@ -155,7 +172,7 @@ impl Stop<'_> {
 
     fn interrupt_code(&self) -> Option<i32> {
         match self {
-            Self::Window(_) => None,
+            Self::Window(_) | Self::Pending(_) => None,
             Self::Terminal(signal, _) => signal.get().map(|number| 128 + number),
         }
     }
@@ -192,24 +209,69 @@ fn run(
     output: Option<&mut Lines<'_>>,
     stop: &Stop<'_>,
 ) -> Result<ExitStatus, String> {
-    let (cmd, minecraft) = super::preparer(tag, minecraft, from, log, stop)?;
-    if stop.requested() {
-        return Err(cancelled());
+    #[cfg(target_os = "android")]
+    {
+        let _ = (tag, minecraft, from);
+        let mut lines = output;
+        let ended = execute(
+            crate::android::setup()?,
+            Some(
+                &mut |stderr, line| match (&mut lines, crate::android::said(&line)) {
+                    (Some(lines), Some(line)) => lines(stderr, line),
+                    (None, Some(line)) => log(line),
+                    (_, None) => {}
+                },
+            ),
+            stop,
+        );
+        crate::android::setup_ended();
+        ended
     }
-    if output.is_some() {
-        super::sounds(tag, &minecraft, log, stop);
-    } else {
-        super::sounds(tag, &minecraft, &|line| println!("{line}"), stop);
+    #[cfg(not(target_os = "android"))]
+    {
+        let (cmd, minecraft) = super::preparer(tag, minecraft, from, log, stop)?;
+        if stop.requested() {
+            return Err(cancelled());
+        }
+        // An older child takes the preparer's lock itself. Serialize the whole
+        // launcher job separately, including the time on either side of it.
+        let version = super::version_dir(tag);
+        let local = version.join(".local");
+        let lock = local.join(".launcher-prepare.lock");
+        let job = std::fs::create_dir_all(&local)
+            .and_then(|_| {
+                std::fs::File::options()
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(&lock)
+            })
+            .map_err(|e| format!("{}: {e}", lock.display()))?;
+        job.try_lock()
+            .map_err(|e| format!("{}: {e}", lock.display()))?;
+        let resources = super::resources_at(&version);
+        let say = |line: &str| log(line.to_string());
+        let id = getrandom::u64().map_err(|e| e.to_string())?;
+        super::prepare::before_prepare(&resources, id, &say)?;
+        if output.is_some() {
+            super::sounds(tag, &minecraft, log, stop);
+        } else {
+            super::sounds(tag, &minecraft, &|line| println!("{line}"), stop);
+        }
+        if stop.requested() {
+            return Err(cancelled());
+        }
+        super::set_prepare_step(super::PrepareStep::Prepare);
+        let (cmd, mut runtime) = super::prepare_command(cmd)?;
+        if let Some(warning) = runtime.warning.take() {
+            log(warning);
+        }
+        let status = execute(cmd, output, stop)?;
+        if status.success() {
+            super::prepare::after_prepare(&resources, id, &say)?;
+        }
+        Ok(status)
     }
-    if stop.requested() {
-        return Err(cancelled());
-    }
-    super::set_prepare_step(super::PrepareStep::Prepare);
-    let (cmd, mut runtime) = super::prepare_command(cmd)?;
-    if let Some(warning) = runtime.warning.take() {
-        log(warning);
-    }
-    execute(cmd, output, stop)
 }
 
 // A source-matched release still uses the launcher's linked preparer, not an
@@ -353,17 +415,39 @@ pub(super) fn execute(
     supervise(cmd, output, || stop.requested(), fail)
 }
 
-struct ManagedChild {
+pub(crate) struct ManagedChild {
     child: Option<Child>,
     tree: tree::Tree,
 }
 
 impl ManagedChild {
-    fn child_mut(&mut self) -> &mut Child {
+    fn new((child, tree): (Child, tree::Tree)) -> Self {
+        Self {
+            child: Some(child),
+            tree,
+        }
+    }
+
+    pub(crate) fn spawn_build(cmd: Command) -> io::Result<Self> {
+        #[cfg(unix)]
+        let spawned = tree::spawn(cmd);
+        // Installing the job replaces creation_flags. Retain rust_toolchain::low_priority.
+        #[cfg(windows)]
+        let spawned = crate::launch::hook::tree::spawn_with_flags(
+            cmd,
+            windows_sys::Win32::System::Threading::BELOW_NORMAL_PRIORITY_CLASS,
+        );
+        spawned.map(Self::new)
+    }
+
+    pub(crate) fn child_mut(&mut self) -> &mut Child {
         self.child.as_mut().expect("child still owned")
     }
 
-    fn finish_exited(&mut self) -> io::Result<Option<ExitStatus>> {
+    pub(crate) fn try_finish(&mut self) -> io::Result<Option<ExitStatus>> {
+        if !tree::exited(self.child_mut())? {
+            return Ok(None);
+        }
         let child = self.child.as_mut().expect("child still owned");
         // A helper can still hold the pipes and locks. On Unix we haven't
         // reaped yet: the group ID cannot have been reused.
@@ -375,7 +459,7 @@ impl ManagedChild {
         Ok(status)
     }
 
-    fn terminate_and_reap(&mut self) -> Option<ExitStatus> {
+    pub(crate) fn terminate_and_reap(&mut self) -> Option<ExitStatus> {
         let mut child = self.child.take()?;
         #[cfg(unix)]
         self.tree.terminate(&child);
@@ -413,11 +497,7 @@ fn supervise(
     stopped: impl Fn() -> bool,
     fail: impl Fn(io::Error) -> String,
 ) -> Result<ExitStatus, String> {
-    let (child, tree) = tree::spawn(cmd).map_err(&fail)?;
-    let mut managed = ManagedChild {
-        child: Some(child),
-        tree,
-    };
+    let mut managed = ManagedChild::new(tree::spawn(cmd).map_err(&fail)?);
     drop(managed.child_mut().stdin.take());
     let (tx, rx) = mpsc::sync_channel(64);
     if let Some(stdout) = managed.child_mut().stdout.take() {
@@ -440,17 +520,10 @@ fn supervise(
                 break;
             }
         } else {
-            match tree::exited(managed.child_mut()) {
-                Ok(false) => {}
-                Ok(true) => {
-                    match managed.finish_exited() {
-                        Ok(Some(exit)) => status = Some(exit),
-                        Ok(None) => break,
-                        Err(e) => {
-                            error = Some(fail(e));
-                            break;
-                        }
-                    }
+            match managed.try_finish() {
+                Ok(None) => {}
+                Ok(Some(exit)) => {
+                    status = Some(exit);
                     drained_by = Some(Instant::now() + GRACE);
                     continue;
                 }

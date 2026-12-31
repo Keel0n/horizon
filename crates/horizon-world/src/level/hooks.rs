@@ -12,6 +12,12 @@ use {
     horizon_core::neighbour_update::NeighbourUpdate,
 };
 
+/// The part of `BigDripleafBlock.canEntityTilt` that depends only on
+/// the entity's feet. The leaf, its signal and the tilt hook stay live.
+pub fn feet_can_tilt_big_dripleaf(on_ground: bool, feet_y: f64, leaf_y: i32) -> bool {
+    on_ground && feet_y > f64::from(leaf_y) + f64::from(0.6875_f32)
+}
+
 impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     /// `BlockState.handleNeighborChanged`.
     pub fn neighbor_changed(
@@ -674,6 +680,15 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         }
     }
 
+    /// `FrogspawnBlock.entityInside` for a falling block: the spawn at `pos` is
+    /// destroyed without drops (`Level.destroyBlock(pos, false)`), on a client too.
+    pub(crate) fn falling_block_inside(&mut self, pos: BlockPos) {
+        let state = self.state(pos);
+        if self.b.breaks_for_falling_block(state) && !self.level.template_suppressed(state) {
+            self.destroy_block(pos, false, super::flags::UPDATE_LIMIT);
+        }
+    }
+
     // ---- misc helpers ----
 
     /// `BaseFireBlock.onPlace`: a fire inside an empty obsidian frame (in the
@@ -818,7 +833,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         if !b.data(state).is(Class::BigDripleaf)
             || self.level.template_suppressed(state)
             || b.table.text(state, b.props.tilt) != "none"
-            || !(on_ground && feet_y > f64::from(pos.y) + f64::from(0.6875_f32))
+            || !feet_can_tilt_big_dripleaf(on_ground, feet_y, pos.y)
             || self.has_neighbor_signal(pos)
             || !self
                 .level

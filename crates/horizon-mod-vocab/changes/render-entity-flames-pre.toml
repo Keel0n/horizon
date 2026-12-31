@@ -1,0 +1,3 @@
+ids = ["hook:render_entity_flames_pre", "type:RenderEntityFlamesPreEvent"]
+why = "Adds a client hook asked before the flames on a burning entity are drawn (#28845), so a mod can leave them out per entity. Cancelling render_living_pre or render_player_pre keeps the flames, as NeoForge's events do."
+migrate = "Additive. Register render_entity_flames_pre(id, kind, canceled) and cancel for the entities whose flames you hide. With no listener nothing changes."

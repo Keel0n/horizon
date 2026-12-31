@@ -6,6 +6,7 @@ import java.nio.file.*;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.world.entity.*;
 import net.minecraft.world.entity.ai.attributes.*;
+import net.minecraft.world.entity.monster.cubemob.AbstractCubeMob;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.item.ItemStack;
 
@@ -14,6 +15,7 @@ import net.minecraft.world.item.ItemStack;
  * detached ServerLevel, equips it and runs LivingEntity.collectEquipmentChanges, then prints the
  * attribute values and bases asked for and the saved `attributes` list, as exact double bits.
  * A bee case instead prints the saved bee and anger numbers after the load, at the case's game time.
+ * An effect case gives, reloads and removes status effects after the equipment pass.
  */
 public final class VanillaMobAttributeNbtOracle {
     static final class Level extends ServerLevel {
@@ -111,6 +113,22 @@ public final class VanillaMobAttributeNbtOracle {
                     }
                     if (changed != null) for (var en : changed.entrySet()) last.put(en.getKey(), en.getValue().copy());
                     if (!c.getAsJsonObject("then").isEmpty()) collect.invoke(living, last);
+                    // Status effects given, removed, or kept through a save and a load.
+                    if (c.has("effects")) for (var step : c.getAsJsonArray("effects")) {
+                        var s = step.getAsJsonObject();
+                        if (s.get("op").getAsString().equals("reload")) {
+                            var kept = net.minecraft.world.level.storage.TagValueOutput.createWithContext(net.minecraft.util.ProblemReporter.DISCARDING, level.registryAccess());
+                            e.saveWithoutId(kept);
+                            e = type.create(level, EntitySpawnReason.LOAD);
+                            e.load(net.minecraft.world.level.storage.TagValueInput.create(net.minecraft.util.ProblemReporter.DISCARDING, level.registryAccess(), kept.buildResult()));
+                            living = (LivingEntity) e;
+                            continue;
+                        }
+                        var effect = BuiltInRegistries.MOB_EFFECT.get(net.minecraft.resources.Identifier.parse(s.get("id").getAsString())).get();
+                        if (s.get("op").getAsString().equals("remove")) living.removeEffect(effect);
+                        else living.addEffect(new net.minecraft.world.effect.MobEffectInstance(effect, s.get("duration").getAsInt(), s.get("amplifier").getAsInt()));
+                    }
+                    if (living instanceof AbstractCubeMob cube) sb.append("\tcube size ").append(cube.getSize());
                     var map = living.getAttributes();
                     for (var name : c.getAsJsonArray("read")) {
                         var holder = attrs.get(net.minecraft.resources.Identifier.parse(name.getAsString())).get();
@@ -120,6 +138,7 @@ public final class VanillaMobAttributeNbtOracle {
                     var output = net.minecraft.world.level.storage.TagValueOutput.createWithContext(net.minecraft.util.ProblemReporter.DISCARDING, level.registryAccess());
                     e.saveWithoutId(output);
                     var savedTag = output.buildResult();
+                    if (living instanceof AbstractCubeMob) sb.append("\tsaved Size ").append(savedTag.getInt("Size").orElseThrow());
                     if ("minecraft:bee".equals(c.get("entity").getAsString())) {
                         sb.append("\tbee HasNectar ").append(savedTag.getByteOr("HasNectar", (byte) 0));
                         sb.append("\tbee HasStung ").append(savedTag.getByteOr("HasStung", (byte) 0));

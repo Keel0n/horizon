@@ -383,7 +383,9 @@ impl<T: ?Sized + 'static> ItemCapabilityKey<T> {
     /// `ItemCapability` registration is by item. It answers for the type: a provider may still
     /// give nothing for one stack. A game default that reads the stack itself ([`ITEM_ITEMS`]'s
     /// bundle contents) is not counted. Vanilla shulker box items are counted by type, as
-    /// buckets are for [`ITEM_FLUIDS`](crate::ITEM_FLUIDS). An item energy key counts its 32-bit
+    /// buckets are for [`ITEM_FLUIDS`](crate::ITEM_FLUIDS), and a declared `item_container`
+    /// by its registration, without evaluating its slot callback. [`ITEM_STORAGE`](crate::ITEM_STORAGE)
+    /// counts [`ITEM_ITEMS`]' coverage too, as its default wraps those slots. An item energy key counts its 32-bit
     /// or 64-bit twin's coverage too, as its lookup falls back to the twin.
     pub fn covers(&self, host: &dyn crate::Host, item: crate::ItemKey) -> bool {
         item_capability_covers(host, self.name, item)
@@ -399,7 +401,21 @@ fn item_capability_covers(host: &dyn crate::Host, name: &str, item: crate::ItemK
         .is_some()
         || crate::content::registry_keys::item_id(item).is_some_and(|id| {
             crate::parts::installation::builtin_item_capability_registered(name, id)
+                // A declared `item_container` answers ITEM_ITEMS by type, and so
+                // ITEM_STORAGE through its default; its dynamic slot callback is
+                // not evaluated to ask.
+                || ((name == ITEM_ITEMS.name || name == crate::ITEM_STORAGE.name)
+                    && crate::parts::DefaultCapabilitiesCapabilityProviders::item_container_provider(
+                        host.capability_providers(),
+                        id,
+                        &mut 0,
+                    )
+                    .is_some())
         })
+        // ITEM_STORAGE's default wraps ITEM_ITEMS, so a slot-only provider answers
+        // by kind too.
+        || crate::item::storage::item_default_source(name)
+            .is_some_and(|source| item_capability_covers(host, source, item))
 }
 
 /// Items held by an item, as NeoForge 26.3's `Capabilities.Item.ITEM`: a handler for the item at
@@ -664,6 +680,12 @@ impl ItemPlace {
     /// (`forHandlerIndex`, refused instead around [`Strict`](Self::Strict)); a mod's place's
     /// where its [`PlaceProvider`] puts it; a [`Scratch`](Self::Scratch) stack's nowhere; a
     /// [`ScratchSlots`](Self::ScratchSlots) stack's into its second slot.
+    ///
+    /// Handing a filled map with `minecraft:map_post_processing` to a menu, cursor or player
+    /// processes the accepted quantity as a crafted result. Its new map and crafted statistic
+    /// commit with the write. On overflow `item_toss` sees the source stack before
+    /// this call returns. Only items placed, dropped or refunded count as accepted.
+    /// A zero return leaves the original resource available to retry.
     pub fn insert(
         &self,
         host: &mut dyn ServerHost,
@@ -837,7 +859,43 @@ impl ItemPlace {
         insert: bool,
         spills: bool,
     ) -> u32 {
-        let _ = tx;
+        // Resolve a crafted map before testing the slot rules or dispatching to any of
+        // the possible backing handlers. The game reinserts the finished resource (no
+        // directive) through the ordinary path, keeping all placement and spill rules.
+        let handout = insert
+            && matches!(
+                self,
+                ItemPlace::MenuSlot { .. }
+                    | ItemPlace::PlayerCursor { .. }
+                    | ItemPlace::PlayerSlot { .. }
+                    | ItemPlace::PlayerHand { .. }
+            )
+            && resource
+                .as_stack()
+                .components()
+                .and_then(|patch| {
+                    horizon_core::nbt::compound_field(
+                        patch.as_nbt(),
+                        "minecraft:map_post_processing",
+                    )
+                })
+                .is_some()
+            && host.item_key(&crate::Identifier::parse("minecraft:filled_map").unwrap())
+                == Some(resource.item());
+        if handout && host.transaction_depth(tx).is_none() {
+            return 0;
+        }
+        if handout && matches!(self, ItemPlace::MenuSlot { .. }) {
+            return host
+                .transaction(|host, tx| {
+                    let moved = backend_mut_of(host)
+                        .ok_or(())?
+                        .game_insert(self, resource, amount, tx)
+                        .map_err(|_| ())?;
+                    (moved != 0).then_some(moved).ok_or(())
+                })
+                .unwrap_or(0);
+        }
         // A menu slot's own rules come before its storage's: `Slot.mayPlace` and
         // `getMaxStackSize` for what goes in, `Slot.mayPickup` for what comes out.
         let amount = match self {
@@ -915,7 +973,10 @@ impl ItemPlace {
                         (player.capability(host, &ENTITY_ITEMS, ()), index)
                     }
                     MenuSlotBacking::BlockEntity { level, pos, slot } => {
-                        (level.capability(host, &ITEMS, pos, None), slot)
+                        let handler = level.capability(host, &ITEMS, pos, None).ok_or(())?;
+                        let backing = crate::StorageSlot::new(level, pos, slot);
+                        let index = backed_index(&handler, host, backing).ok_or(())?;
+                        (Some(handler), index)
                     }
                     MenuSlotBacking::Entity { entity, slot } => {
                         (entity.capability(host, &ENTITY_ITEMS, ()), slot)
@@ -973,6 +1034,25 @@ impl ItemPlace {
         });
         moved.unwrap_or(0)
     }
+}
+
+/// The index of `handler` that writes `backing`: a double chest's handler covers both halves,
+/// so there a slot of the second half sits past the first half's. When no index names it, the
+/// slot itself is the index, as for a handler without [`ResourceHandler::backing`], unless the
+/// handler names another slot there: then `None`, as writing it would change that slot.
+fn backed_index(
+    handler: &Capability<dyn ResourceHandler<ItemResource>>,
+    host: &mut dyn ServerHost,
+    backing: crate::StorageSlot,
+) -> Option<usize> {
+    let wanted = Some(backing);
+    let numeric = handler.backing(host, backing.slot);
+    if numeric == wanted {
+        return Some(backing.slot);
+    }
+    (0..handler.size(host))
+        .find(|&index| handler.backing(host, index) == wanted)
+        .or_else(|| numeric.is_none().then_some(backing.slot))
 }
 
 /// `forInfiniteMaterials` while `player` has infinite materials, reaching `inner`: an extract

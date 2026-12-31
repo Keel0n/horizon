@@ -18,8 +18,13 @@ pub struct SectionScene<'a> {
 
 impl SectionScene<'_> {
     /// An opaque block whose section has a settled mesh, so it can hide what is behind it.
-    pub fn occluder_ready(&self, pos: [i32; 3]) -> bool {
-        let state = self.world.block(pos[0], pos[1], pos[2]);
+    /// `GHOSTS`: the world has ghost blocks, asked once before the loop that calls this.
+    pub fn occluder_ready<const GHOSTS: bool>(&self, pos: [i32; 3]) -> bool {
+        let state = if GHOSTS {
+            self.world.drawn_block(pos[0], pos[1], pos[2])
+        } else {
+            self.world.block(pos[0], pos[1], pos[2])
+        };
         if !opaque(self.facts.get(state)) {
             return false;
         }

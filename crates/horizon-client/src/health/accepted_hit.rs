@@ -1,4 +1,5 @@
-//! The accepted DamageSource and weapon, retained only for listeners that need them.
+//! The accepted DamageSource and weapon, retained for a dying player's loot table and for
+//! listeners that need them.
 use super::{Attack, HurtSource};
 use crate::{items::ItemStack, mobs::Damage};
 
@@ -9,6 +10,8 @@ pub struct AcceptedHit {
     causing: i32,
     direct: i32,
     position: Option<[f64; 3]>,
+    /// The type of the projectile that is the direct entity: it is gone before the death is run.
+    pub projectile: Option<&'static str>,
     pub weapon: Option<ItemStack>,
     /// A mob's committed source; synthetic replacements cannot inherit an old weapon.
     pub committed: Option<(Damage, i64)>,
@@ -24,6 +27,10 @@ impl AcceptedHit {
             causing: source.causing,
             direct: source.direct,
             position: source.position,
+            projectile: attack
+                .projectile_entity
+                .filter(|_| attack.is_projectile(source.direct))
+                .map(|(kind, _)| kind),
             weapon: attack.weapon_of(source.direct).cloned(),
             committed,
         }

@@ -142,6 +142,32 @@ fn from_ycocg(c: vec3<f32>) -> vec3<f32> {
     return max(vec3(c.x + c.y - c.z, c.x + c.z, c.x - c.y - c.z), vec3(0.0));
 }
 
+// The picture is a pack's linear light (`Post::set_taa_source`), not the 2.2-encoded world: a
+// pipeline of its own, so the world's TAA does none of its work.
+override linear_light: bool = false;
+
+// Linear light is blended by its tone-mapped weight, or one very bright sample would outweigh
+// every other in the mean, the box and the blend. The 2.2-encoded world is left as it is.
+fn weigh(c: vec3<f32>) -> vec3<f32> {
+    if !linear_light {
+        return c;
+    }
+    // A pack's floats may be negative, NaN or infinite, which the history would keep: black,
+    // as the tonemap takes the first, and a half float's largest. NaN is told by its bits: a
+    // driver may assume there is none in a comparison (AMD's Vulkan gave 65504 for it).
+    let nan = (bitcast<vec3<u32>>(c) & vec3(0x7fffffffu)) > vec3(0x7f800000u);
+    let light = select(clamp(c, vec3(0.0), vec3(65504.0)), vec3(0.0), nan);
+    return light / (1.0 + max(light.r, max(light.g, light.b)));
+}
+
+// `weigh`'s inverse; a half float's largest value bounds it.
+fn unweigh(c: vec3<f32>) -> vec3<f32> {
+    if !linear_light {
+        return c;
+    }
+    return c / max(1.0 - max(c.r, max(c.g, c.b)), 1.0 / 65505.0);
+}
+
 // Moves `c` toward the box's centre until it lies inside (clipping keeps the
 // colour's hue where a per-channel clamp would shift it).
 fn clip_box(c: vec3<f32>, lo: vec3<f32>, hi: vec3<f32>) -> vec3<f32> {
@@ -159,7 +185,7 @@ fn clip_box(c: vec3<f32>, lo: vec3<f32>, hi: vec3<f32>) -> vec3<f32> {
 // It runs at the history's size, which upscaling makes larger than the world's.
 // The history is unjittered: each output pixel takes the world pixel whose
 // jittered sample lands nearest its centre, weighted by how near it lands.
-@fragment fn fs_taa(in: PostOut) -> @location(0) vec4<f32> {
+fn resolve_taa(in: PostOut) -> vec4<f32> {
     let size = vec2<f32>(textureDimensions(world));
     // The jitter moved the scene by `jitter` in clip space: where this pixel's
     // point was drawn, in world pixels.
@@ -167,7 +193,9 @@ fn clip_box(c: vec3<f32>, lo: vec3<f32>, hi: vec3<f32>) -> vec3<f32> {
     let last = vec2<i32>(size) - 1;
     let p = clamp(vec2<i32>(floor(drawn)), vec2(0), last);
     let centre = textureLoad(world, p, 0);
-    var lo = to_ycocg(centre.rgb);
+    let now = weigh(centre.rgb);
+    var lo = to_ycocg(now);
+    var brightest = 0.0;
     var hi = lo;
     // Mean and spread of the 3x3 (YCoCg): the history is clipped to a box around
     // the mean a few deviations wide, tighter than min..max, so that what changed
@@ -180,7 +208,11 @@ fn clip_box(c: vec3<f32>, lo: vec3<f32>, hi: vec3<f32>) -> vec3<f32> {
     for (var y = -1; y <= 1; y++) {
         for (var x = -1; x <= 1; x++) {
             let q = clamp(p + vec2(x, y), vec2(0), last);
-            let c = to_ycocg(textureLoad(world, q, 0).rgb);
+            let light = weigh(textureLoad(world, q, 0).rgb);
+            if linear_light {
+                brightest = max(brightest, max(light.r, max(light.g, light.b)));
+            }
+            let c = to_ycocg(light);
             lo = min(lo, c);
             hi = max(hi, c);
             m1 += c;
@@ -195,7 +227,7 @@ fn clip_box(c: vec3<f32>, lo: vec3<f32>, hi: vec3<f32>) -> vec3<f32> {
     }
     let uv = vec2(0.5, -0.5) * previous.xy / previous.w + 0.5;
     if taa.jitter.z > 0.0 || any(uv != clamp(uv, vec2(0.0), vec2(1.0))) {
-        return vec4(centre.rgb, centre.a);
+        return vec4(unweigh(now), centre.a);
     }
     // How far this pixel moved since the last frame, in output pixels.
     let speed = length((uv - in.uv) * vec2<f32>(textureDimensions(history)));
@@ -203,12 +235,46 @@ fn clip_box(c: vec3<f32>, lo: vec3<f32>, hi: vec3<f32>) -> vec3<f32> {
     let mean = m1 / 9.0;
     let sigma = sqrt(max(m2 / 9.0 - mean * mean, vec3(0.0)));
     let wide = mix(1.25, 0.75, moving) * sigma;
-    let past = from_ycocg(clip_box(to_ycocg(sample_history(uv)), max(lo, mean - wide), min(hi, mean + wide)));
+    var past = from_ycocg(clip_box(to_ycocg(weigh(sample_history(uv))), max(lo, mean - wide), min(hi, mean + wide)));
+    if linear_light {
+        // A corner of the YCoCg box can be brighter than any of its colours, which `unweigh` blows up.
+        past = min(past, vec3(brightest));
+    }
     // How far the sample landed from this pixel's centre, in output pixels: a
     // Gaussian of it scales the new frame's share, so that frames whose sample
     // fell far away (most of them when upscaling) barely move the pixel. Under
     // motion the history is resampled every frame and blurs, so new frames weigh more.
     let off = (drawn - (vec2<f32>(p) + 0.5)) * vec2<f32>(textureDimensions(history)) / size;
     let share = mix(0.1, 0.3, moving) * exp(-2.0 * dot(off, off));
-    return vec4(mix(past, centre.rgb, share), centre.a);
+    return vec4(unweigh(mix(past, now, share)), centre.a);
+}
+
+@fragment fn fs_taa(in: PostOut) -> @location(0) vec4<f32> {
+    return resolve_taa(in);
+}
+
+struct TaaOutputs {
+    @location(0) history: vec4<f32>,
+    @location(1) screen: vec4<f32>,
+}
+
+// These round up to powers of two on a nearest store, and down on a
+// truncating store. Test the actual attachment conversion, not pack2x16float.
+@fragment fn fs_taa_rounding() -> @location(0) vec4<f32> {
+    return vec4(0.9999, 0.49995, 0.249975, 0.1249875);
+}
+
+override taa_unorm: bool = false;
+
+// At 1:1 the screen used to sample the just-written half-float history.
+@fragment fn fs_taa_screen(in: PostOut) -> TaaOutputs {
+    let color = resolve_taa(in);
+    // Two float targets can do the same conversion themselves. For an
+    // tested truncating store, keep the ten fraction bits of a half float
+    // before unorm conversion. Half subnormals all display as zero here.
+    var screen = color;
+    if taa_unorm {
+        screen = bitcast<vec4<f32>>(bitcast<vec4<u32>>(color) & vec4(0xffffe000u));
+    }
+    return TaaOutputs(color, screen);
 }

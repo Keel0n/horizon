@@ -1153,11 +1153,7 @@ fn a_missing_or_unreadable_location_is_reported_before_the_window_opens() {
         game: temp.0.join("unplugged/game"),
         build: temp.0.join("unplugged/build"),
     };
-    let pointer = serde_json::to_vec(&Location {
-        version: 1,
-        roots: roots.clone(),
-    })
-    .unwrap();
+    let pointer = serde_json::to_vec(&Location { version: 1, roots }).unwrap();
     fs::write(&bootstrap, &pointer).unwrap();
     let error = startup_error_at(&bootstrap).expect("a missing folder must reach the window");
     assert!(error.contains("is missing"), "{error}");

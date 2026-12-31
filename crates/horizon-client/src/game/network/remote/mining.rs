@@ -285,10 +285,10 @@ impl Game<'_> {
     /// player has infinite materials.
     pub(super) fn remote_use_block_body(&mut self, hand: Hand) -> bool {
         let before = self.with_hand(hand, |g| g.held().map(|s| s.count));
-        let swings = self.swings_started;
+        let swings = self.swings_asked;
         let done = self.remote_use_item_on(hand);
         if done
-            && self.swings_started != swings
+            && self.swings_asked != swings
             && let Some(after) = self.with_hand(hand, |g| g.held().map(|s| s.count))
             && (Some(after) != before || self.creative)
         {
@@ -302,8 +302,7 @@ impl Game<'_> {
     /// `playSound(player, ...)`: the server sends them to the others only):
     /// honeycomb waxing copper, and an axe, hoe or shovel transforming a
     /// block (stripping, scraping, removing wax, tilling, making a path).
-    /// A cushion succeeds where it may be placed and spawns on the server, a
-    /// firework rocket wherever it may be used, and the server launches it.
+    /// A firework rocket succeeds wherever it may be used, and the server launches it.
     /// Whether the item's use succeeded, which ends the click.
     /// The caller has selected Item.useOn after cooldown and adventure gates.
     pub(super) fn predict_item_on_block_body(
@@ -323,7 +322,7 @@ impl Game<'_> {
         ];
         if &*stack.item == "minecraft:honeycomb" {
             // HoneycombItem.useOn.
-            let registry = self.pack.assets.registry;
+            let registry = &self.pack.assets.registry.clone();
             let clicked = self.world.block(hit.pos[0], hit.pos[1], hit.pos[2]);
             let old = registry.state(clicked);
             let waxes = old
@@ -359,15 +358,6 @@ impl Game<'_> {
                 LevelSound::new(&sound, at, 1.0, 1.0).in_source(mod_api::SoundSource::Blocks),
             );
             true
-        } else if self
-            .res
-            .items()
-            .get(&stack.item)
-            .is_some_and(|i| i.cushion_color.is_some())
-        {
-            // CushionItem.useOn on a client level: SUCCESS once
-            // `canBePlacedAt` holds, before the server's own checks.
-            self.cushion_spawn(hit).is_some()
         } else if &*stack.item == "minecraft:painting" {
             // HangingEntityItem.useOn on a client level: SUCCESS once
             // `Painting.create` finds a surviving variant, before the
@@ -415,7 +405,7 @@ impl Game<'_> {
     /// MultiPlayerGameMode.useItemOn inside startPrediction: the blocks the
     /// use changed on this client's level at once, each kept as predicted
     /// under the use's sequence until the server acknowledges it (a use the
-    /// server refused goes back). Only the blocks a hand opens or flips: a
+    /// server refused goes back). Besides eating, predict blocks a hand opens or flips: a
     /// wooden or copper door, trapdoor or fence gate, a lever or a button;
     /// whatever else the use changes waits for the server. A button or a
     /// comparator that changes more, a wire beside it, is still kept itself:
@@ -438,6 +428,31 @@ impl Game<'_> {
         let Some(&(clicked, used)) = changes.first() else {
             return;
         };
+        // A successful bite changes plain or candle cake to sliced plain cake
+        // (air for the last slice). Placing or extinguishing a candle does neither.
+        use horizon_world::level::classes::Class;
+        let pos = [clicked.x, clicked.y, clicked.z];
+        let before = behaviours.data(self.world.block(clicked.x, clicked.y, clicked.z));
+        let plain = before.is(Class::Cake);
+        if (plain || before.is(Class::CandleCake))
+            && (behaviours.data(used).is(Class::Cake) || (plain && used == facts.air))
+        {
+            if let (Some(remote), Some(player)) = (&mut self.remote, &mut self.player) {
+                let food = &mut player.health.food;
+                let cake = remote
+                    .cake_prediction
+                    .get_or_insert_with(|| CakePrediction {
+                        confirmed: *food,
+                        bites: HashMap::new(),
+                    });
+                cake.bites.entry(pos).or_default().push(used);
+                Self::eat_cake_slice(food);
+                (remote.health.1, remote.health.2) = (food.food, food.saturation);
+            }
+            // Neighbor updates are the server's.
+            self.predict_blocks(&vec![(clicked, used)], seq);
+            return;
+        }
         let hive = |state: BlockStateId| {
             matches!(
                 facts.get(state).name.trim_start_matches("minecraft:"),

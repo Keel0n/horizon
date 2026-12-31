@@ -206,7 +206,7 @@ pub struct Skull {
 /// with the `skins/<sha1>` sprite it downloads to, and the
 /// `DefaultPlayerSkin` drawn until that sprite is there (steve for a
 /// profile with no id).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Hash)]
 pub struct SkullSkin {
     pub download: Option<(String, String)>,
     /// `ResolvableProfile.nameOrId` when the profile is `Dynamic` (a name or

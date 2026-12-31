@@ -17,9 +17,13 @@ use horizon_client::{
 };
 use horizon_core::jmath;
 use horizon_protocol::{packets::configuration::ResourcePackPush, servers};
+use mod_api::ServerPackChoice;
 use std::{
     path::{Path, PathBuf},
-    sync::mpsc::{Receiver, TryRecvError},
+    sync::{
+        Arc, Mutex,
+        mpsc::{Receiver, TryRecvError},
+    },
 };
 
 /// `ClientCommonPacketListenerImpl.PackConfirmScreen`: the packs it asks
@@ -162,6 +166,10 @@ pub(super) struct ServerPackState {
     user: (String, u128),
     /// The packs loaded on top of the player's own, bottom first.
     pub(super) active: Vec<packs::Pack>,
+    /// [`Self::active`] as it was before the reload in progress.
+    loaded: Vec<packs::Pack>,
+    /// Held by the worker of a reload: one given up may still be running when the next starts.
+    pub(super) staging: Arc<Mutex<()>>,
     /// The download batches' notifiers, oldest first.
     notifiers: Vec<PackNotifier>,
     /// `SystemToastId.PACK_LOAD_FAILURE`: the toast `Minecraft.clearResourcePacksOnError` adds.
@@ -350,11 +358,19 @@ fn save_server_pack_setting(
     setting: Option<bool>,
 ) {
     let _guard = servers::lock();
-    let (mut list, mut hidden) = servers::load_all(servers_file);
-    if let Some(accept) = setting {
-        save_pack_setting(&mut list, &mut hidden, server_name, address, Some(accept));
-    }
-    if let Err(e) = servers::save_all(servers_file, &list, &hidden) {
+    let result = servers::ServerList::load_for_update(servers_file).and_then(|mut list| {
+        if let Some(accept) = setting {
+            save_pack_setting(
+                &mut list.shown,
+                &mut list.hidden,
+                server_name,
+                address,
+                Some(accept),
+            );
+        }
+        list.save()
+    });
+    if let Err(e) = result {
         log::warn!("Horizon: could not save {}: {e}", servers_file.display());
     }
 }
@@ -443,6 +459,32 @@ impl Game<'_> {
             self.send_pack_status(p.id, action::INVALID_URL);
             return;
         }
+        match self.mod_pack_choice(&p) {
+            Some(ServerPackChoice::Skip)
+                if !p.required
+                    && !self
+                        .server_packs
+                        .prompt
+                        .as_ref()
+                        .is_some_and(|open| open.requests.iter().any(|(id, _, _)| *id == p.id))
+                    && !self.server_packs.packs.holds(
+                        p.id,
+                        &p.url,
+                        parse_sha1(&p.hash).as_deref(),
+                    ) =>
+            {
+                self.server_packs.packs.decline(p.id);
+                // Said at once, as for a refused URL.
+                for (id, status) in self.server_packs.packs.take_replies() {
+                    self.send_pack_status(id, status);
+                }
+                return;
+            }
+            choice => self
+                .server_packs
+                .packs
+                .set_without_shaders(p.id, choice == Some(ServerPackChoice::WithoutShaders)),
+        }
         let prompt = self.server_packs.packs.prompt();
         if prompt != Prompt::Pending && (!p.required || prompt != Prompt::Declined) {
             self.server_packs
@@ -478,8 +520,36 @@ impl Game<'_> {
         self.keys.clear();
         self.capture(false);
     }
+    /// `server_resource_pack_push`: what a mod does with this push, if it does not
+    /// leave it to the game.
+    fn mod_pack_choice(&mut self, p: &ResourcePackPush) -> Option<ServerPackChoice> {
+        if !mod_api::__private::listened(mod_api::HookId::ServerResourcePackPush) {
+            return None;
+        }
+        let prompt = p
+            .prompt
+            .as_ref()
+            .map(|t| comp_text(&tag_to_json(t)).plain());
+        let mut choice = None;
+        self.native_server_resource_pack_push(
+            p.id,
+            &p.url,
+            &p.hash,
+            p.required,
+            prompt.as_deref(),
+            &mut choice,
+        );
+        choice
+    }
     /// `handleResourcePackPop`: one pack, or all of them.
     pub(super) fn handle_pack_pop(&mut self, id: Option<u128>) {
+        if mod_api::__private::listened(mod_api::HookId::ServerResourcePackPop) {
+            let mut keep = false;
+            self.native_server_resource_pack_pop(id, &mut keep);
+            if keep {
+                return;
+            }
+        }
         match id {
             Some(id) => self.server_packs.packs.pop(id),
             None => self.server_packs.packs.pop_all(),
@@ -557,6 +627,10 @@ impl Game<'_> {
             if !tick.download.is_empty() {
                 self.start_pack_downloads(tick.download);
             }
+            if tick.keep {
+                self.server_packs.active = std::mem::take(&mut self.server_packs.loaded);
+                self.give_up_pack_reload();
+            }
             if let Some(load) = tick.reload {
                 self.start_pack_reload(&load);
             }
@@ -609,14 +683,22 @@ impl Game<'_> {
     fn start_pack_reload(&mut self, load: &[(u128, PathBuf)]) {
         let server: Option<Vec<_>> = load
             .iter()
-            .map(|(id, path)| packs::server_pack(*id, path))
+            .map(|(id, path)| {
+                let pack = packs::server_pack(*id, path)?;
+                if self.server_packs.packs.loads_without_shaders(*id, path) {
+                    // A pack that can't be listed fails the reload, like an unreadable one.
+                    packs::without_shaders(pack).ok()
+                } else {
+                    Some(pack)
+                }
+            })
             .collect();
         let Some(server) = server else {
             log::warn!("Horizon: invalid pack metadata in a server pack, ignoring all");
             self.finish_pack_reload(false);
             return;
         };
-        self.server_packs.active = server;
+        self.server_packs.loaded = std::mem::replace(&mut self.server_packs.active, server);
         if let Err(e) = self.spawn_pack_reload(ReloadKind::Server) {
             log::error!("Horizon: could not start the pack reload worker: {e}");
             self.finish_pack_reload(false);
@@ -914,6 +996,17 @@ mod tests {
         assert_eq!(shown[0].accept_textures, Some(false));
         assert_eq!(shown[1].accept_textures, Some(true));
         assert_eq!(shown[2].accept_textures, Some(false));
+    }
+
+    #[test]
+    fn server_list_corruption_survives_pack_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("servers.dat");
+        std::fs::write(&file, b"not nbt").unwrap();
+        for setting in [None, Some(true), Some(false)] {
+            save_server_pack_setting(&file, None, "example.org", setting);
+            assert_eq!(std::fs::read(&file).unwrap(), b"not nbt");
+        }
     }
 
     #[test]

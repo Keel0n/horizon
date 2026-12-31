@@ -282,7 +282,8 @@ def main():
     merging.add_argument('--expect', type=int, help='exit 3, after the table, unless this many shards had a whole result')
     run_slices = commands.add_parser('slices')
     run_slices.add_argument('--family', required=True,
-                            choices=['blockdata', 'commands', 'items', 'persist', 'retype', 'shulker', 'spawn'])
+                            choices=['blockdata', 'commands', 'freeze', 'items', 'persist', 'player', 'retype',
+                                     'ride', 'shulker', 'spawn'])
     run_slices.add_argument('--seed', type=int, default=1, help='the first seed of the first slice')
     run_slices.add_argument('--count', type=int, default=50, help='seeds per slice')
     run_slices.add_argument('--seeds', type=lambda text: [int(seed) for seed in text.split(',')],

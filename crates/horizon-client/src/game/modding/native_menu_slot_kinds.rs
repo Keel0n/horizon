@@ -101,6 +101,7 @@ fn layout_kinds(
                 | "minecraft:generic_9x6"
                 | "minecraft:generic_3x3"
                 | "minecraft:shulker_box"
+                | "minecraft:jukebox"
                 | "minecraft:hopper" => Storage,
                 m if m.starts_with("horizon:mount") => {
                     if slot < 2 {

@@ -5,6 +5,13 @@ testboxes (16 vCPU shared VMs, no GPU) with `tools/server_bench.py --servers hor
 `d89cc79506`) against the branch, alternating, 2 rounds each (`tools/chunk_cache_matrix.sh`,
 `tools/chunk_cache_summary.py`). Absolute numbers differ between boxes; compare the two rows of one table.
 
+Cache statistics are logged periodically (the matrix uses 10 seconds by default). For hit rates,
+saved time and compression time, the summary subtracts the last sample before measurement from
+the last sample at report time, after disconnects and any linger. These are deltas over the available
+log interval, not exact measurement-window totals; if no fresh end sample arrives, zero logged
+time delta does not prove zero work. Older reports without a before snapshot use lifetime counters.
+The kept bytes, peaks and waste ratio come from the end snapshot.
+
 ## What is retained
 
 | Representation | Where | Before |

@@ -21,7 +21,7 @@ impl WorldField {
             Self::BlendOffset | Self::Beardifier => Interval::INFINITE,
         }
     }
-    fn fallback(self) -> f32 {
+    pub(super) fn fallback(self) -> f32 {
         match self {
             Self::BlendAlpha => 1.0,
             Self::BlendOffset | Self::Beardifier => 0.0,

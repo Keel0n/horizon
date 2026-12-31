@@ -10,7 +10,7 @@ use winit::window::Window;
 pub struct Compositor {
     /// Before `surface`: fields drop in order.
     _finish: gpu_wait::FinishOnDrop,
-    surface: wgpu::Surface<'static>,
+    surface: Option<wgpu::Surface<'static>>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
@@ -57,7 +57,7 @@ impl Renderer {
         *self
             .spare_surface
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(compositor.surface);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = compositor.surface;
     }
 }
 
@@ -125,23 +125,36 @@ impl Compositor {
             view_formats: vec![],
             color_space: wgpu::SurfaceColorSpace::default(),
         };
-        gpu_wait::before_surface_change(device);
-        surface.configure(device, &config);
+        let suspended = !super::drawable_size(size[0], size[1], max);
+        if !cfg!(target_os = "android") || !suspended {
+            gpu_wait::before_surface_change(device);
+            surface.configure(device, &config);
+        }
         Ok(Compositor {
             _finish: gpu_wait::FinishOnDrop(Some(device.clone())),
-            surface,
+            surface: Some(surface),
             device: device.clone(),
             queue: queue.clone(),
             config,
             present_modes: caps.present_modes,
-            suspended: !super::drawable_size(size[0], size[1], max),
+            suspended,
             draw: (!copies).then(|| Draw::new(device, format)),
         })
     }
 
     fn configure(&self) {
-        gpu_wait::before_surface_change(&self.device);
-        self.surface.configure(&self.device, &self.config);
+        if let Some(surface) = &self.surface {
+            gpu_wait::before_surface_change(&self.device);
+            surface.configure(&self.device, &self.config);
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn suspend_android_surface(&mut self) {
+        if let Some(surface) = self.surface.take() {
+            gpu_wait::before_surface_change(&self.device);
+            drop(surface);
+        }
     }
 
     /// Whether presenting here waits for the display: the effective mode
@@ -179,7 +192,9 @@ impl Compositor {
         };
         if mode != self.config.present_mode {
             self.config.present_mode = mode;
-            self.configure();
+            if !cfg!(target_os = "android") || !self.suspended {
+                self.configure();
+            }
         }
     }
 
@@ -201,7 +216,10 @@ impl Compositor {
         if self.suspended {
             return false;
         }
-        let frame = match self.surface.get_current_texture() {
+        let Some(surface) = &self.surface else {
+            return false;
+        };
+        let frame = match surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(f)
             | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {

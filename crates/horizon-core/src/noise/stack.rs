@@ -1,3 +1,4 @@
+use super::perlin::{MIN_LAYER_BATCH, sum_layers_y0};
 use super::{DensityError, DensityVolume, NanRange, PerlinNoise, SimplexNoise, SmearedPerlinNoise};
 use std::any::Any;
 use std::sync::Arc;
@@ -90,7 +91,7 @@ impl Noise for PerlinNoise {
         PerlinNoise::add_to_needed(self, buffer, volume, xz_scale, y_scale, amplitude, needed)
     }
     fn sample_points(&self, xs: &[f64], ys: &[f64], zs: &[f64], out: &mut [f32]) {
-        let isa = super::perlin::perlin_wisdom_isa();
+        let isa = super::perlin::perlin_point_isa();
         self.sample_points_with_isa(xs, ys, zs, out, isa);
     }
 }
@@ -141,10 +142,10 @@ impl Noise for SimplexNoise {
 }
 
 #[derive(Clone, Debug)]
-struct TypedLayer<T> {
-    noise: Arc<T>,
-    frequency: f64,
-    amplitude: f32,
+pub(super) struct TypedLayer<T> {
+    pub(super) noise: Arc<T>,
+    pub(super) frequency: f64,
+    pub(super) amplitude: f32,
 }
 
 /// Homogeneous devirtualized layer storage for stacks whose layers are all a
@@ -253,6 +254,11 @@ impl Noise for NoiseStack {
         match &self.fast {
             FastLayers::Perlin(layers) => {
                 if y == 0.0 && self.y0_fast_path {
+                    // A normal noise has two layers per octave, and density graphs sample many
+                    // single points: evaluate the layers side by side.
+                    if layers.len() >= MIN_LAYER_BATCH {
+                        return sum_layers_y0(super::perlin::perlin_point_isa(), layers, x, z);
+                    }
                     for layer in layers {
                         value += layer.amplitude
                             * layer
@@ -313,7 +319,7 @@ impl Noise for NoiseStack {
         match &self.fast {
             FastLayers::Perlin(layers) => {
                 out.fill(0.0);
-                let isa = super::perlin::perlin_wisdom_isa();
+                let isa = super::perlin::perlin_point_isa();
                 if self.y0_fast_path && ys.iter().all(|&y| y == 0.0) {
                     for layer in layers {
                         layer.noise.add_points_y0_with_isa(
@@ -524,8 +530,11 @@ impl NoiseStackBuilder {
         };
         let y0_fast_path = match &fast {
             FastLayers::Perlin(layers) => layers.iter().all(|layer| {
+                let offsets = layer.noise.table().offsets();
                 layer.frequency.is_finite()
-                    && layer.noise.table().offsets()[1].to_bits() != (-0.0_f64).to_bits()
+                    && offsets[1].to_bits() != (-0.0_f64).to_bits()
+                    // Always true of a random source's draws; `sum_layers_y0` relies on it.
+                    && offsets.iter().all(|offset| (0.0..=256.0).contains(offset))
             }),
             _ => false,
         };
@@ -541,7 +550,7 @@ impl NoiseStackBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::random::LegacyRandom;
+    use crate::random::{LegacyRandom, RandomSource};
 
     #[derive(Debug)]
     struct OffsetPerlin {
@@ -713,6 +722,86 @@ mod tests {
         outer_builder.add(Arc::new(inner_stack), 2.0, 0.5);
         let outer = outer_builder.build().unwrap();
         assert!(matches!(outer.fast, FastLayers::Dynamic));
+    }
+
+    /// Stacks shorter than, equal to and longer than a vector, against the scalar reference
+    /// summed in layer order, at seeded points, cell edges, and wrapped and non-finite coordinates.
+    #[test]
+    fn batched_layers_match_the_layer_by_layer_sum() {
+        let mut random = LegacyRandom::new(0x1a7e_0b5e);
+        let layers: Vec<(Arc<PerlinNoise>, f64, f32)> = (0..34)
+            .map(|i: i32| {
+                let noise = Arc::new(PerlinNoise::new(&mut random));
+                let frequency =
+                    2.0_f64.powi(i % 11 - 9) * [1.0, 1.018_126_888_217_522_7][i as usize % 2];
+                // Uneven sizes and signs, so that adding in another order would round differently.
+                let amplitude = [0.73_f32, -0.011, 1.9, 0.0, 0.37][i as usize % 5];
+                (noise, frequency, amplitude)
+            })
+            .collect();
+        let half = f64::from_bits(16_777_216.0_f64.to_bits() - 1);
+        let [ox, _, oz] = *layers[0].0.table().offsets();
+        let mut points: Vec<(f64, f64)> = [
+            0.0,
+            -0.0,
+            half,
+            -half,
+            16_777_216.0,
+            1.0e9,
+            -1.0e300,
+            f64::from_bits(1),
+            f64::MAX,
+            f64::INFINITY,
+            f64::NAN,
+        ]
+        .into_iter()
+        .flat_map(|v| [(v, 1.5), (-2.25, v), (v, v)])
+        .collect();
+        // Exact lattice corners of the first layer, on both sides of the permutation mirror.
+        for cell in [-257.0, -256.0, -1.0, 0.0, 255.0, 256.0] {
+            let scale = 1.0 / layers[0].1;
+            points.push(((cell - ox) * scale, (cell - oz) * scale));
+        }
+        for _ in 0..500 {
+            let mut coordinate =
+                || f64::from(random.next_int_bound(2_000_001).unwrap() - 1_000_000);
+            points.push((coordinate() * 0.25, coordinate() * 0.25));
+        }
+
+        for count in [0, 1, 3, 4, 5, 6, 7, 8, 9, 11, 12, 15, 16, 17, 18, 20, 34] {
+            let mut builder = NoiseStack::builder();
+            for (noise, frequency, amplitude) in &layers[..count] {
+                builder.add(Arc::clone(noise) as Arc<dyn Noise>, *frequency, *amplitude);
+            }
+            let stack = builder.build().unwrap();
+            assert!(stack.y0_fast_path);
+            let FastLayers::Perlin(typed) = &stack.fast else {
+                panic!("expected FastLayers::Perlin, got {:?}", stack.fast);
+            };
+            for &(x, z) in &points {
+                let mut expected = 0.0_f32;
+                for (noise, frequency, amplitude) in &layers[..count] {
+                    expected += amplitude
+                        * crate::noise::reference::ref_perlin_get3(
+                            noise.table(),
+                            x * frequency,
+                            0.0,
+                            z * frequency,
+                        );
+                }
+                let check = |got: f32, label: &str| {
+                    assert!(
+                        got.to_bits() == expected.to_bits() || (got.is_nan() && expected.is_nan()),
+                        "{label} layers={count} ({x:?}, {z:?}): got {got:?}, expected {expected:?}"
+                    );
+                };
+                check(stack.get3(x, 0.0, z), "get3");
+                check(stack.get3(x, -0.0, z), "get3 -0.0");
+                for isa in horizon_simd::Isa::supported_list() {
+                    check(sum_layers_y0(isa, typed, x, z), isa.as_str());
+                }
+            }
+        }
     }
 
     #[test]

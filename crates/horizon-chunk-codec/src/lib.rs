@@ -28,7 +28,8 @@ const NATIVE_ZSTD: u8 = 0x42;
 const NBT_ZSTD: u8 = 0x20;
 const NBT_LZ4: u8 = 0x22;
 const NBT_NONE: u8 = 0x23;
-const MAX_BYTES: usize = 64 * 1024 * 1024;
+/// [`Limits::chunks`]'s byte cap: a record converted from Anvil keeps what Anvil held.
+const MAX_BYTES: usize = 1 << 30;
 const DEFAULT_ZSTD_LEVEL: i32 = 1;
 
 /// Whether a record uses the native chunk frame rather than the NBT frame.
@@ -107,11 +108,11 @@ pub(crate) fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
-/// The Anvil path's saved-chunk node and depth bounds under the record byte cap.
+/// The Anvil path's chunk node and depth bounds under the record byte cap.
 fn nbt_limits() -> Limits {
     Limits {
         max_bytes: MAX_BYTES,
-        ..Limits::saved()
+        ..Limits::chunks()
     }
 }
 
@@ -166,12 +167,60 @@ pub(crate) fn parse_nbt(bytes: &[u8]) -> io::Result<NamedTag> {
 /// Write vanilla NBT, for a proto chunk or a record from entities or POI.
 pub fn encode_tag(tag: &NamedTag, codec: Codec) -> io::Result<Vec<u8>> {
     let bytes = nbt::write_named(tag, nbt_limits()).map_err(|err| invalid(err.to_string()))?;
+    frame_nbt(codec, &bytes)
+}
+
+/// A vanilla entity-region tag in the same frame as [`encode_tag`].
+#[cfg(feature = "chunk")]
+pub fn encode_entity_tag(tag: &NamedTag, codec: Codec) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    horizon_client_lib::entity_nbt::write_entity_chunk_into(tag, nbt_limits(), &mut bytes)
+        .map_err(|err| invalid(err.to_string()))?;
+    frame_nbt(codec, &bytes)
+}
+
+#[cfg(feature = "chunk")]
+pub fn encode_entity_tag_with_data(
+    tag: &NamedTag,
+    data: &horizon_client_lib::entity_nbt::EntityData,
+    codec: Codec,
+) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    horizon_client_lib::entity_nbt::write_entity_chunk_with_data(
+        tag,
+        data,
+        nbt_limits(),
+        &mut bytes,
+    )
+    .map_err(|err| invalid(err.to_string()))?;
+    frame_nbt(codec, &bytes)
+}
+
+#[cfg(feature = "chunk")]
+pub fn read_entity_tag(
+    record: &[u8],
+    data: &mut horizon_client_lib::entity_nbt::EntityData,
+) -> io::Result<NamedTag> {
+    use horizon_client_lib::entity_nbt::{CUSTOM_DATA_NAME, EntityData};
+    read_nbt_with(record, |bytes| {
+        let (tag, order, used) =
+            nbt::read_named_with_field_order(bytes, nbt_limits(), CUSTOM_DATA_NAME)
+                .map_err(|err| invalid(err.to_string()))?;
+        if used != bytes.len() {
+            return Err(invalid("trailing bytes after record NBT"));
+        }
+        *data = EntityData::capture(&tag.tag, &order);
+        Ok(tag)
+    })
+}
+
+fn frame_nbt(codec: Codec, bytes: &[u8]) -> io::Result<Vec<u8>> {
     let format = match codec {
         Codec::None => NBT_NONE,
         Codec::Lz4 => NBT_LZ4,
         Codec::Zstd { .. } => NBT_ZSTD,
     };
-    codec.frame(format, &bytes)
+    codec.frame(format, bytes)
 }
 
 /// Read a full record's tag without a delta. See [`read_tag_with_delta`].
@@ -220,10 +269,17 @@ pub fn read_tag_for_position(
 }
 
 fn read_nbt_record(record: &[u8]) -> io::Result<NamedTag> {
+    read_nbt_with(record, parse_nbt)
+}
+
+fn read_nbt_with(
+    record: &[u8],
+    decode: impl FnOnce(&[u8]) -> io::Result<NamedTag>,
+) -> io::Result<NamedTag> {
     match checked_frame(record)?.split_first() {
-        Some((&NBT_NONE, bytes)) => parse_nbt(bytes),
-        Some((&NBT_LZ4, bytes)) => parse_nbt(&inflate_lz4(bytes)?),
-        Some((&NBT_ZSTD, bytes)) => parse_nbt(&inflate_zstd(bytes)?),
+        Some((&NBT_NONE, bytes)) => decode(bytes),
+        Some((&NBT_LZ4, bytes)) => decode(&inflate_lz4(bytes)?),
+        Some((&NBT_ZSTD, bytes)) => decode(&inflate_zstd(bytes)?),
         _ => Err(invalid("unknown NBT chunk format")),
     }
 }

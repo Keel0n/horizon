@@ -1,5 +1,5 @@
 //! `panorama PATH [--size N] [--format cube|equirect]` and the client host's `panorama`
-//! (docs/agent-control.md): a 360-degree capture of the world from the player's eye, drawn by the
+//! (docs/agent-control.md): a 360-degree capture of the world, drawn by the
 //! renderer as six world views on six frames (`gfx::cube_capture`: no HUD, hand, screen or
 //! overlay pass runs for it), then written on a worker thread, so the window's frames never wait.
 
@@ -186,7 +186,17 @@ impl Game<'_> {
         if self.panorama.is_some() || !self.panorama_writing.is_empty() {
             return Err("a panorama is already pending".into());
         }
-        renderer.start_cube_capture(size, self.yaw)?;
+        // Pin the control pose at request time, before the first frame supplies the
+        // player's eye. A mod's own capture always uses the player, even during a path.
+        let camera = match origin {
+            Origin::Control(_) => self.control_camera,
+            Origin::Mod(_) => None,
+        };
+        renderer.start_cube_capture(size, camera.map_or(self.yaw, |c| c.yaw))?;
+        if let Some(camera) = camera {
+            let p = camera.position;
+            renderer.set_cube_capture_eye(glam::DVec3::new(p.x, p.y, p.z));
+        }
         renderer.hold_cube_capture(true);
         self.panorama = Some(Capture {
             path,

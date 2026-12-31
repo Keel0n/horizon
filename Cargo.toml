@@ -1,9 +1,10 @@
 [workspace]
-exclude = ["crates/horizon-telemetry-server", "launcher", "crates/horizon-mod-registry", "third_party/wgpu-hal", "third_party/naga", "third_party/pp-rs", "third_party/libmimalloc-sys", "tools/fixtures/paper-trace-mod"]
+exclude = ["crates/horizon-telemetry-server", "launcher", "crates/horizon-mod-registry", "third_party/wgpu-hal", "third_party/naga", "third_party/pp-rs", "third_party/libmimalloc-sys", "ios/rust/winit", "tools/fixtures/paper-trace-mod"]
 members = [
     "crates/horizon-guest-stack",
     "crates/horizon-mod-vocab",
     "crates/horizon-game-discovery",
+    "crates/horizon-test-macros",
     "crates/horizon-cosmetics",
     "crates/horizon-telemetry",
     "crates/horizon-hooks",
@@ -13,6 +14,8 @@ members = [
     "extras/mods/inventory",
     "crates/horizon-heartbeat",
     "crates/horizon-name-tag",
+    "crates/horizon-modrinth",
+    "crates/horizon-pack-browser",
     "crates/horizon-pregen",
     "crates/horizon-pregen-runner",
     "crates/horizon-pvp-hud",
@@ -42,9 +45,12 @@ members = [
     "crates/horizon-gameplay",
     "crates/horizon-client-gameplay",
     "crates/horizon-client-core",
+    "crates/horizon-client-debug",
     "crates/horizon-client-input",
     "crates/horizon-client-perf",
     "crates/horizon-client-render",
+    "crates/horizon-client-ui",
+    "crates/horizon-client-services",
     "crates/horizon-controllers",
     "crates/horizon-splitscreen",
     "crates/horizon-pack-formats",
@@ -79,6 +85,7 @@ members = [
     "crates/horizon-stage",
     "crates/horizon-mod-api",
     "crates/horizon-mod-dimension-game",
+    "tools/fixtures/agent_session",
     "crates/horizon-hot-paths-game",
     "crates/horizon-mod-api-macros",
     "crates/horizon-mod-source",
@@ -89,6 +96,7 @@ members = [
     "crates/horizon-port-pack",
     "crates/horizon-port-pack-cli",
     "crates/horizon-shaders",
+    "ios/rust/horizon-ios",
     "crates/horizon-optifine",
     "crates/horizon-polytone",
     "crates/horizon-shader-api",
@@ -119,6 +127,13 @@ large_enum_variant = "allow"
 # skips DXGI adapters without IDXGIAdapter4/IDXGIAdapter3, reports desktop GL's
 # max_texture_units, blits depth/stencil copies on GLES, skips legacy Intel checks on
 # Metal, and guards Metal hosting_window off the main thread.
+# Metal returns a device error if it cannot create a command queue (#30050).
+# Vulkan returns a device error when vkCreateDevice refuses a feature or extension (#28521).
+# Desktop OpenGL 4.3 draws an indirect list with one glMultiDrawElementsIndirect, and
+# EGL asks for the newest desktop GL version first, as WGL does.
+# GL fence queries skip making the context current when no sync can advance the fence.
+# WGL waits 6 seconds for the context's lock, as EGL does, not 1: a slow driver ended the game.
+# Below GLSL 4.20 it offers no compute or storage and assigns the binding slots after linking.
 # Drop this and the folder once a wgpu release has these fixes.
 [patch.crates-io]
 wgpu-hal = { path = "third_party/wgpu-hal" }
@@ -191,6 +206,19 @@ opt-level = 3
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# The game's largest crates in 16 units each: one unit kept a single core busy for most of a release build.
+# Thin LTO still optimises across the units. horizon-client-lib and horizon-world stay whole: the dedicated server runs
+# them too, and it made chunks 1 to 3% slower with both split. The SDK's game is built without LTO and puts every crate
+# back to one unit (tools/prebuilt_game.py, `one_unit`).
+[profile.release.package.horizon-client]
+codegen-units = 16
+[profile.release.package.horizon-client-render]
+codegen-units = 16
+[profile.release.package.horizon-mod-vocab]
+codegen-units = 16
+[profile.release.package.horizon-mod-wasm]
+codegen-units = 16
 
 # Optimized but quick-to-link builds for iteration: cargo build --profile fast
 [profile.fast]

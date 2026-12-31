@@ -35,6 +35,47 @@ fn rejected_boat_passengers_fill_actual_capacity_without_becoming_resident() {
     });
 }
 
+/// Even an unpushable type may shove an empty boat or cart on its own turn.
+/// It never boards or receives a push from either.
+#[test]
+#[ignore = "daily"]
+fn content_push_rules_apply_to_boats_and_carts() {
+    use super::super::minecarts::{CartKind, Minecart};
+    use std::sync::Arc;
+    for pushes in [false, true] {
+        let mut resources = None;
+        let mut game = super::super::game_tests::tests::server_game(&mut resources);
+        let mut kind = game
+            .res
+            .mob_types()
+            .get("minecraft:zombie")
+            .unwrap()
+            .clone();
+        let flags = &mut Arc::make_mut(&mut kind).flags;
+        flags.is_pushable = Some(false);
+        flags.skip_do_push = !pushes;
+        for (id, x) in [(1, 0.75), (2, 10.75)] {
+            game.mobs
+                .push(Mob::new(id, kind.clone(), Vec3::new(x, 64.0, 0.5), 0.0));
+        }
+        game.boats
+            .push(Boat::new(3, "oak".into(), Vec3::new(0.5, 64.0, 0.5), 0.0));
+        game.carts.push(Minecart::new(
+            4,
+            CartKind::Chest,
+            Vec3::new(10.5, 64.0, 0.5),
+        ));
+        game.boat_contacts(0);
+        game.tick_carts();
+        assert_eq!(game.boats[0].velocity.x < 0.0, pushes);
+        assert_eq!(game.carts[0].velocity.x < 0.0, pushes);
+        for mob in game.mobs.iter() {
+            assert_eq!(mob.extra.mount, None);
+            assert_eq!(mob.velocity.x, 0.0);
+        }
+    }
+}
+
 #[test]
 fn push_is_capped_and_scaled() {
     // One block apart on x: the full 0.05 along x.
@@ -221,6 +262,82 @@ fn a_vehicles_box_query_matches_a_walk_over_every_mob() {
     assert!(met > 100, "the boxes met {met} mobs");
 }
 
+/// A vehicle's box query over more boats and minecarts than it walks names the ones a walk
+/// over every box names, in list order, also right after one was moved, stored back, removed
+/// or added in the middle of a pass.
+#[test]
+#[ignore = "daily"]
+fn a_vehicles_box_query_matches_a_walk_over_every_boat_and_minecart() {
+    use super::super::minecarts::{CartKind, Minecart};
+    let mut resources = None;
+    let mut game = super::super::game_tests::tests::server_game(&mut resources);
+    // A small LCG keeps the scene the same on every run.
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut next = |range: f64| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (seed >> 11) as f64 / (1u64 << 53) as f64 * range
+    };
+    let boat = |id, at| Boat::new(id, "oak".into(), at, 0.0);
+    let cart = |id, at| Minecart::new(id, CartKind::Rideable, at);
+    for id in 1..=200 {
+        let at = Vec3::new(next(32.0) - 16.0, 64.0 + next(3.0), next(32.0) - 16.0);
+        game.boats.push(boat(id, at));
+        let at = Vec3::new(next(32.0) - 16.0, 64.0 + next(3.0), next(32.0) - 16.0);
+        game.carts.push(cart(id + 1000, at));
+    }
+    let mut met = [0, 0];
+    for round in 0..400 {
+        let corner = Vec3::new(next(30.0) - 16.0, 63.0 + next(3.0), next(30.0) - 16.0);
+        let size = Vec3::new(0.5 + next(2.5), 0.5 + next(1.5), 0.5 + next(2.5));
+        let area = Aabb::new(corner, corner.add_vector(size));
+        // Something enters the box this query asks for, each way the lists are written.
+        let (b, c) = (round % game.boats.len(), round % game.carts.len());
+        match round % 5 {
+            0 => {
+                game.boats.update(b, |b| b.position = area.center());
+                game.carts.update(c, |c| c.position = area.center());
+            }
+            1 => {
+                let mut moved = game.boats[b].clone();
+                moved.position = area.center();
+                assert!(game.boats.store_back(b, moved));
+                let mut moved = game.carts[c].clone();
+                moved.position = area.center();
+                assert!(game.carts.store_back(c, moved));
+            }
+            2 => {
+                game.boats.remove(b);
+                game.carts.remove(c);
+            }
+            3 => {
+                let id = 2000 + round as u32;
+                game.boats.push(boat(id, area.center()));
+                game.carts.push(cart(id + 1000, area.center()));
+            }
+            _ => {}
+        }
+        let boats = game.boats.iter().map(Boat::bounds);
+        let boats: Vec<Aabb> = boats.filter(|bb| bb.intersects(area)).collect();
+        let carts = game.carts.iter().map(Minecart::bounds);
+        let carts: Vec<Aabb> = carts.filter(|bb| bb.intersects(area)).collect();
+        met[0] += boats.len();
+        met[1] += carts.len();
+        assert_eq!(
+            game.boat_obstacles(u32::MAX, area),
+            [boats, carts].concat(),
+            "round {round}"
+        );
+        // It did not look at every vehicle to find them.
+        for slots in [
+            vehicle_slots(&game.boats, area, [boats::WIDTH, boats::HEIGHT]),
+            vehicle_slots(&game.carts, area, [minecarts::WIDTH, minecarts::HEIGHT]),
+        ] {
+            assert!(slots.len() < 100, "round {round}: {} slots", slots.len());
+        }
+    }
+    assert!(met[0] > 200 && met[1] > 200, "the boxes met {met:?}");
+}
+
 /// Who rides a vehicle follows the mob list through a stretch of vehicle ticks: a mob that
 /// boards counts from then on, one removed no longer does, and a dead one still makes
 /// its cart a vehicle but is no passenger of a boat.
@@ -251,4 +368,34 @@ fn a_vehicle_knows_its_mob_riders_as_soon_as_they_board() {
     assert_eq!(riders(&game), after);
     game.vehicles_ticking(false);
     assert_eq!(riders(&game), after);
+}
+
+/// #28900: `AbstractBoat.tick` leaves out an entity with `hasPassenger(this)`. A boat that
+/// took its carrier aboard made a ring of riders, and the entity tracker never left it.
+#[test]
+#[ignore = "daily"]
+fn a_vehicle_does_not_pick_up_the_mob_that_carries_it() {
+    use super::super::persist::PassengerSlot;
+    super::super::native_entity_refs::tests::with_game(|game| {
+        let kind = game.res.mob_types().get("minecraft:pig").unwrap().clone();
+        let at = Vec3::new(0.0, 0.86875, 0.0);
+        game.boats
+            .push(super::super::boats::Boat::new(71, "oak".into(), at, 0.0));
+        // Beside the boat's centre, where a push would move the two apart.
+        let beside = Vec3::new(0.5, 0.86875, 0.0);
+        game.mobs.push(Mob::new(72, kind.clone(), beside, 0.0));
+        game.persist
+            .passenger_slots
+            .insert(72, vec![PassengerSlot::Live(71)]);
+        assert_eq!(game.vehicle_carriers(71), [72]);
+        game.boat_contacts(0);
+        assert_eq!(game.mobs[0].extra.mount, None);
+        assert_eq!(game.mobs[0].velocity, Vec3::ZERO);
+        assert_eq!(game.boats[0].velocity, Vec3::ZERO);
+        // A pig that does not carry it still boards.
+        game.mobs.push(Mob::new(73, kind, at, 0.0));
+        game.boat_contacts(0);
+        assert_eq!(game.mobs[0].extra.mount, None);
+        assert_eq!(game.mobs[1].extra.mount, Some(71));
+    });
 }

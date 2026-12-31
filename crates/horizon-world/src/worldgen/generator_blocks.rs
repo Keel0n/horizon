@@ -8,7 +8,7 @@ use crate::{
     block_support::BlockSupportRegistry,
     block_survival::{BlockSurvivalRegistry, SurvivalDefinitions, SurvivalRule},
     collision::CachedCollisionRegistry,
-    registry::{BlockRegistry, BlockStateId, BlockTableFile},
+    registry::{BlockRegistry, BlockTableFile, StateSet},
 };
 use serde_json::Value;
 use std::{
@@ -21,10 +21,10 @@ use std::{
 mod snapshot;
 
 pub(super) struct BlockBehavior {
-    pub(super) properties: BlockPropertiesRegistry<'static>,
-    pub(super) support: Arc<BlockSupportRegistry<'static>>,
-    pub(super) collision: Arc<BlockCollisionRegistry<'static>>,
-    pub(super) survival: BlockSurvivalRegistry<'static>,
+    pub(super) properties: BlockPropertiesRegistry,
+    pub(super) support: Arc<BlockSupportRegistry>,
+    pub(super) collision: Arc<BlockCollisionRegistry>,
+    pub(super) survival: BlockSurvivalRegistry,
     pub(super) double_plants: BTreeSet<String>,
     pub(super) mossy_carpets: BTreeSet<String>,
 }
@@ -117,11 +117,8 @@ fn rule(value: &Value) -> Option<SurvivalRule> {
 /// The three block tables from their files: the support table on a thread of
 /// its own while the collision and property tables (which need the
 /// collisions) read on this one.
-fn read_tables(
-    dir: &Path,
-    registry: &'static BlockRegistry,
-) -> Result<snapshot::Tables, GeneratorError> {
-    let read = |name: &str| -> Result<BlockTableFile<'static>, GeneratorError> {
+fn read_tables(dir: &Path, registry: &BlockRegistry) -> Result<snapshot::Tables, GeneratorError> {
+    let read = |name: &str| -> Result<BlockTableFile<'_>, GeneratorError> {
         BlockTableFile::open(&dir.join(name), registry)
             .map_err(|e| resource(format!("{name}: {e}")))
     };
@@ -152,10 +149,10 @@ impl BlockBehavior {
     /// ground they stand on (`Behaviours::states_asking_their_ground`), empty without them.
     pub(super) fn load(
         dir: &Path,
-        registry: &'static BlockRegistry,
+        registry: &BlockRegistry,
         tags: &BTreeMap<String, Vec<String>>,
         fluid_tags: &BTreeMap<String, Vec<String>>,
-        asks_their_ground: BTreeSet<BlockStateId>,
+        asks_their_ground: StateSet,
     ) -> Result<Option<Self>, GeneratorError> {
         if !dir.join("block-properties.nbt").exists() {
             return Ok(None);
@@ -166,8 +163,11 @@ impl BlockBehavior {
         let (collisions, properties, support) = match snapshot::read(dir, registry) {
             Some(tables) => tables,
             None => {
+                let before = snapshot::stamps_before_load(dir);
                 let tables = read_tables(dir, registry)?;
-                snapshot::store(dir, registry, &tables);
+                if let Some(before) = before {
+                    snapshot::store(dir, registry, &tables, before);
+                }
                 tables
             }
         };

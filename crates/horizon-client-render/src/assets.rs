@@ -66,8 +66,8 @@ impl TerrainBlockStates for Properties {
 /// everything world generation and collisions need, with none of the block
 /// models or baked sprites.
 pub struct Assets {
-    /// Leaked once per process: shared by world generation threads.
-    pub registry: &'static BlockRegistry,
+    /// Shared by world generation threads for as long as this installation is in use.
+    pub registry: BlockRegistry,
     pub properties: Properties,
     pub material_states: [BlockStateId; 6],
     /// Block names in `#minecraft:blocks_fluid_flow` (fluid flow vectors).
@@ -402,7 +402,7 @@ impl RenderAssets {
         draws: bool,
         parsed: Option<crate::model_library::ParsedModels>,
     ) -> Result<Self> {
-        let registry = assets.registry;
+        let registry = &assets.registry;
         let mut sprites = crate::sprites::Sprites::with_disk_cache(root);
         let pickers = crate::mesher::face_sprite_picker_sprites().filter(|_| draws);
         insert_first_sprites(&mut sprites, pickers)?;
@@ -411,7 +411,7 @@ impl RenderAssets {
                 sprites.insert(id)?;
             }
         }
-        // A server draws no block and no item: its block models (about 24 MB
+        // A server draws no block and no item: its block models (about 16 MB
         // baked) and item model library (7 MB) stay empty.
         let parsed = match parsed {
             Some(parsed) => parsed,
@@ -468,6 +468,24 @@ impl RenderAssets {
         // layer it needs and leave a sprite-less fluid with the missing texture.
         if crate::fluid_models::has_flat_look() {
             sprites.insert_flat(crate::fluid_render::FLAT_SPRITE)?;
+        }
+        // A sprite no pack has leaves vanilla's in place, in the world and in items. After the
+        // flat layer, so a restyle never takes the last layer a sprite-less fluid needs.
+        for ids in [
+            crate::fluid_models::VANILLA_WATER,
+            crate::fluid_models::VANILLA_LAVA,
+        ] {
+            let Some(over) = crate::fluid_models::vanilla_override(ids) else {
+                continue;
+            };
+            for name in [over.still, over.flowing, over.overlay]
+                .into_iter()
+                .flatten()
+            {
+                if let Err(why) = sprites.try_insert(&name) {
+                    log::warn!("Horizon: fluid sprite {name:?}: {why}; vanilla's is drawn");
+                }
+            }
         }
         for name in crate::fluid_models::look_sprites() {
             let _ = sprites.try_insert(&name);
@@ -727,11 +745,11 @@ mod tests {
             return;
         }
         let assets = crate::assets::Assets::load(&root).unwrap();
-        let facts = crate::blocks::BlockFacts::load(&root, assets.registry).unwrap();
+        let facts = crate::blocks::BlockFacts::load(&root, &assets.registry).unwrap();
         let defaults = horizon_world::item_defaults::read(&root).unwrap();
         let items = crate::items::Items::load(
             &root,
-            assets.registry,
+            &assets.registry,
             &facts,
             &PackOverlay::NONE,
             &defaults,

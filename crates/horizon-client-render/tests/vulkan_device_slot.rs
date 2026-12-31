@@ -39,3 +39,48 @@ fn vulkan_device_request_dispatches_once_and_caches() {
     assert!(first.adapter_picker().is_some());
     assert_eq!(second.device_extensions(), first.device_extensions());
 }
+
+/// A mod's `VK_KHR_buffer_device_address` opens a device that has it, without ray queries, and
+/// whose memory works.
+#[cfg(not(target_vendor = "apple"))]
+#[test]
+fn a_requested_buffer_device_address_is_granted_without_ray_queries() {
+    const NAME: &str = "VK_KHR_buffer_device_address";
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = wgpu::Backends::VULKAN;
+    let instance = wgpu::Instance::new(desc);
+    let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+        eprintln!("skipped: no Vulkan adapter");
+        return;
+    };
+    let desc = wgpu::DeviceDescriptor::default();
+    let Some(Ok((device, queue))) = horizon_hdr::vulkan_interop::open_vulkan_device_with_extensions(
+        &adapter,
+        &desc,
+        &[NAME.to_owned()],
+    ) else {
+        eprintln!("skipped: {NAME} not offered");
+        return;
+    };
+    let granted = vulkan_device::device_handles(&device)
+        .unwrap()
+        .enabled_device_extensions;
+    assert_eq!(
+        granted.iter().filter(|e| *e == NAME).count(),
+        1,
+        "{granted:?}"
+    );
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 1 << 20,
+        usage: wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    queue.write_buffer(&buffer, 0, &[1; 64]);
+    let sent = queue.submit([]);
+    let wait = wgpu::PollType::Wait {
+        submission_index: sent,
+        timeout: None,
+    };
+    assert!(device.poll(wait).is_ok());
+}

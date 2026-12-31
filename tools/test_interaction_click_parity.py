@@ -13,7 +13,6 @@ prediction and the metadata defaults Horizon adds around the box are outside it.
 """
 import argparse
 import json
-import os
 from pathlib import Path
 import subprocess
 import tempfile

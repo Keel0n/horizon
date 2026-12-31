@@ -230,6 +230,8 @@ pub(super) struct ProjectileTargetCache {
     pub(super) guest_entities: Vec<(u32, u32)>,
     pub(super) host_dead: bool,
     pub(super) dead_guests: Vec<u32>,
+    /// Their UUIDs, for a pearl linked to a connection its thrower has left since.
+    pub(super) dead_guest_uuids: Vec<[i32; 4]>,
 }
 
 impl Game<'_> {
@@ -257,14 +259,12 @@ impl Game<'_> {
         let cells = horizon_client::projectile_reach::TargetCells::new(&targets);
         let guest_entities = self.lan_guest_entities();
         let host_dead = self.player_view().is_some_and(|p| !p.alive);
-        let dead_guests: Vec<u32> = self.lan.as_ref().map_or_else(Vec::new, |h| {
-            h.hub
-                .guests
-                .iter()
-                .filter(|g| g.dead)
-                .map(|g| g.conn)
-                .collect()
-        });
+        let (dead_guests, dead_guest_uuids) =
+            self.lan.as_ref().map_or_else(Default::default, |h| {
+                let dead = h.hub.guests.iter().filter(|g| g.dead);
+                dead.map(|g| (g.conn, horizon_client::lan::playerdata::uuid_ints(g.uuid)))
+                    .unzip()
+            });
         ProjectileTargetCache {
             targets,
             cells,
@@ -277,6 +277,7 @@ impl Game<'_> {
             guest_entities,
             host_dead,
             dead_guests,
+            dead_guest_uuids,
         }
     }
 
@@ -286,13 +287,17 @@ impl Game<'_> {
     pub(super) fn native_projectile_pre_batch(
         &mut self,
         ticking: &impl Fn(i32, i32) -> bool,
+        lo: horizon_client::join_seq::JoinSeq,
+        hi: horizon_client::join_seq::JoinSeq,
     ) -> (super::super::native_ticks::TickRound, bool) {
         let mut round = self.native_tick_round();
         if round.is_listening() {
             let mut i = 0;
             while let Some(p) = self.creatures.projectiles.get(i) {
                 let (id, join, at, kind) = (p.id, p.join, p.position, p.entity_type());
-                if !self.entity_joined_this_pass(id)
+                if join >= lo
+                    && join < hi
+                    && !self.entity_joined_this_pass(id)
                     && ticking(at.x.floor() as i32, at.z.floor() as i32)
                     && !round.each(kind)
                 {
@@ -316,11 +321,12 @@ impl Game<'_> {
             }
         }
         let has_each = round.has_each()
-            && self
-                .creatures
-                .projectiles
-                .iter()
-                .any(|p| !self.entity_joined_this_pass(p.id) && round.each(p.entity_type()));
+            && self.creatures.projectiles.iter().any(|p| {
+                p.join >= lo
+                    && p.join < hi
+                    && !self.entity_joined_this_pass(p.id)
+                    && round.each(p.entity_type())
+            });
         (round, has_each)
     }
 

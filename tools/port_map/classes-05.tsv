@@ -1,7 +1,7 @@
 RegionFileVersion.configure	port	crates/horizon-world/src/compression.rs::Compression::configure	read from server.properties by the dedicated server (game/interface/dedicated/mod.rs), every chunk region written with it (save.rs compress_records); an unknown name is logged and the default kept
 RegionFileVersion.register	skip:data		static version table; Horizon's codecs are the Compression enum (compression.rs)
 RegionFileVersion.wrap	port	crates/horizon-world/src/compression.rs::Compression::encode	whole-buffer codec; output side (input side is Compression::decode)
-RegionStorageInfo.withTypeSuffix	port	crates/horizon-client/src/save.rs::Folder::name	folder name per region kind; only the fixed region, entities and poi folders exist, none is suffixed
+RegionStorageInfo.withTypeSuffix	port	crates/horizon-client/src/save/backend.rs::Folder::name	folder name per region kind; only the fixed region, entities and poi folders exist, none is suffixed
 EntityLookup.add	skip:java		index insert; Horizon keeps entities in per-kind Vecs (game.rs) and a uuid map (game/world/persist.rs)
 EntityLookup.getEntities	port	crates/horizon-client/src/mobs/seen_grid.rs::SeenGrid::candidates	returns the candidates of the snapshot the grid indexed (mobs for the entity lookup, minecart carts and boats for their collisions); callers test the boxes exactly
 EntityLookup.getEntity	skip:java		lookup by id or uuid over Horizon's per-kind lists and the uuid map
@@ -18,32 +18,32 @@ PersistentEntitySectionManager.canPositionTick	port	crates/horizon-client/src/ti
 PersistentEntitySectionManager.dumpSections	skip:debug		section dump for debugging
 PersistentEntitySectionManager.ensureChunkQueuedForLoad	skip:other		async load queue; Horizon's streaming hands the saved entity tags over with the chunk
 PersistentEntitySectionManager.gatherStats	skip:debug		statistics string
-PersistentEntitySectionManager.getAllChunksToSave	inline	crates/horizon-client/src/game/world/persist.rs::Game::save_entities	the resident chunk keys that save_entities writes
-PersistentEntitySectionManager.processChunkUnload	port	crates/horizon-client/src/game/world/persist.rs::Game::unload_entities	saves and removes the entities of an unloaded chunk
-PersistentEntitySectionManager.processUnloads	inline	crates/horizon-client/src/game/world/persist.rs::Game::unload_entities	the batch of unloaded chunks handed over by the tick
-PersistentEntitySectionManager.requestChunkLoad	port	crates/horizon-client/src/save.rs::SaveDir::load_entities	reads the saved entity record of the chunk; the chunk load itself is streaming
-PersistentEntitySectionManager.saveAll	port	crates/horizon-client/src/game/world/persist.rs::Game::save_entities	the waiting form (quit path) writes every resident chunk and flushes
-PersistentEntitySectionManager.storeChunkSections	port	crates/horizon-client/src/game/world/persist.rs::Game::entity_chunks	the saved entity tags of a chunk; with remove the entities leave the world
+PersistentEntitySectionManager.getAllChunksToSave	inline	crates/horizon-client/src/game/world/persist/entity_save.rs::Game::save_entities	the resident chunk keys that save_entities writes
+PersistentEntitySectionManager.processChunkUnload	port	crates/horizon-client/src/game/world/persist/entity_save.rs::Game::unload_entities	saves and removes the entities of an unloaded chunk
+PersistentEntitySectionManager.processUnloads	inline	crates/horizon-client/src/game/world/persist/entity_save.rs::Game::unload_entities	the batch of unloaded chunks handed over by the tick
+PersistentEntitySectionManager.requestChunkLoad	port	crates/horizon-client/src/save/save_dir_read.rs::SaveDir::load_entities	reads the saved entity record of the chunk; the chunk load itself is streaming
+PersistentEntitySectionManager.saveAll	port	crates/horizon-client/src/game/world/persist/entity_save.rs::Game::save_entities	the waiting form (quit path) writes every resident chunk and flushes
+PersistentEntitySectionManager.storeChunkSections	port	crates/horizon-client/src/game/world/persist/entity_save.rs::Game::entity_chunks	the saved entity tags of a chunk; with remove the entities leave the world
 PersistentEntitySectionManager.updateChunkStatus	skip:other		visibility per chunk status; Horizon derives entity ticking from ticket levels (ticket_levels.rs) instead of storing it
 PersistentEntitySectionManager.Callback.onMove	skip:java		section membership change; Horizon has no sections
-PersistentEntitySectionManager.Callback.onRemove	port	crates/horizon-client/src/game/world/persist.rs::Game::prune_entity_memory	gap: minor: removal is batched; dead ids are dropped from persist memory on save, not per removal
+PersistentEntitySectionManager.Callback.onRemove	port	crates/horizon-client/src/game/world/persist/entity_save.rs::Game::prune_entity_memory	gap: minor: removal is batched; dead ids are dropped from persist memory on save, not per removal
 PersistentEntitySectionManager.Callback.updateStatus	skip:other		visibility changes are chunk ticket levels in Horizon (ticket_levels.rs)
 TransientEntitySectionManager	skip:java		sections for entities that are not saved; Horizon keeps them in its per-kind lists (game.rs)
 TransientEntitySectionManager.Callback	skip:java		section callbacks of the transient manager; no sections in Horizon
-DynamicGameEventListener.ifChunkExists	port	crates/horizon-client/src/game/blocks/sculk.rs::Game::sculk_listen	a sensor in an unloaded chunk has no entity, so the listener is dropped
+DynamicGameEventListener.ifChunkExists	port	crates/horizon-client/src/game/blocks/sculk/dispatch.rs::Game::sculk_listen	a sensor in an unloaded chunk has no entity, so the listener is dropped
 DynamicGameEventListener.move	skip:other		listeners are fixed block positions in Horizon; sculk blocks do not move
 DynamicGameEventListener.remove	port	crates/horizon-client/src/game/blocks/sculk.rs::Game::sculk_sync_index	drops the listener's index entry when its block is gone
 EntityPositionSource.getId	skip:java		accessor; Horizon's listeners hold the source as a Who (sculk.rs Info)
 EntityPositionSource.getPosition	port	crates/horizon-client/src/mobs/warden.rs::listen	gap: minor: covers the warden's eye-height listener only; no other position source is used
 EntityPositionSource.getUuid	skip:java		accessor; Horizon holds the source as a Who
 EntityPositionSource.resolveEntity	skip:other		the source is a Who held by the listener, so there is no entity lookup to port
-EuclideanGameEventListenerRegistry.getPostableListenerPosition	inline	crates/horizon-client/src/game/blocks/sculk.rs::Game::post_game_event	the in-range distance test that picks the listeners
+EuclideanGameEventListenerRegistry.getPostableListenerPosition	inline	crates/horizon-client/src/game/blocks/sculk/dispatch.rs::Game::post_game_event	the in-range distance test that picks the listeners
 EuclideanGameEventListenerRegistry.register	port	crates/horizon-client/src/game/blocks/sculk.rs::Game::sculk_scan_chunk	a sculk block found in a loaded chunk enters the index
 EuclideanGameEventListenerRegistry.sendDebugInfo	skip:debug		debug rendering of listeners
 EuclideanGameEventListenerRegistry.unregister	port	crates/horizon-client/src/game/blocks/sculk.rs::Game::sculk_sync_index	index entries of removed sculk blocks are dropped
-EuclideanGameEventListenerRegistry.visitInRangeListeners	port	crates/horizon-client/src/game/blocks/sculk.rs::Game::post_game_event	walks the index for listeners in range, then the wardens
-VibrationInfo.getEntity	port	crates/horizon-client/src/game/blocks/sculk.rs::Game::sculk_receive	the source is held as a Who and read there
-VibrationInfo.getProjectileOwner	port	crates/horizon-client/src/game/blocks/sculk.rs::Game::sculk_receive	the projectile owner is captured when posted (info.owner) and read there
+EuclideanGameEventListenerRegistry.visitInRangeListeners	port	crates/horizon-client/src/game/blocks/sculk/dispatch.rs::Game::post_game_event	walks the index for listeners in range, then the wardens
+VibrationInfo.getEntity	port	crates/horizon-client/src/game/blocks/sculk/blocks.rs::Game::sculk_receive	the source is held as a Who and read there
+VibrationInfo.getProjectileOwner	port	crates/horizon-client/src/game/blocks/sculk/blocks.rs::Game::sculk_receive	the projectile owner is captured when posted (info.owner) and read there
 VibrationSelector.addCandidate	port	crates/horizon-client-render/src/sculk.rs::Selector::add_candidate
 VibrationSelector.chosenCandidate	port	crates/horizon-client-render/src/sculk.rs::Selector::chosen_candidate
 VibrationSelector.shouldReplaceVibration	port	crates/horizon-client-render/src/sculk.rs::Selector::should_replace
@@ -70,7 +70,7 @@ CaveWorldCarver.carve	port	crates/horizon-world/src/worldgen/carver.rs::CaveCarv
 CaveWorldCarver.createRoom	inline	crates/horizon-world/src/worldgen/carver.rs::CaveCarver::carve	the room branch of carve, which calls CaveRun::ellipsoid
 CaveWorldCarver.createTunnel	port	crates/horizon-world/src/worldgen/carver.rs::CaveRun::tunnel
 CaveWorldCarver.getThickness	inline	crates/horizon-world/src/worldgen/carver.rs::CaveCarver::carve	thickness sample and the weird thickness bias
-CaveWorldCarver.shouldSkip	inline	crates/horizon-world/src/worldgen/carver.rs::CaveRun::ellipsoid	the floor and unit sphere test in the skip closure
+CaveWorldCarver.shouldSkip	inline	crates/horizon-world/src/worldgen/carver/path.rs::Direct::ellipsoid	the floor and unit sphere test in the skip closure
 WorldCarverTypes.bootstrap	skip:data		registry bootstrap; carvers are read from JSON (carver.rs, canyon.rs)
 DensityBuffer.copyFrom	skip:java		buffers are plain slices; the samplers copy slices directly
 DensityBufferPool	skip:java		buffer pool; Horizon's scratch Vecs in SamplerContext (density/mod.rs) play that role
@@ -96,6 +96,21 @@ ScopedDensityBuffer.restore	skip:java		reuse of a pooled buffer's size and flags
 DistanceToPointFunction.compileSampler	port	crates/horizon-core/src/density/graph/compiler.rs::DensityCompiler::compile_raw	DistanceToPoint arm
 DistanceToPointFunction.Sampler.sampleValue	port	crates/horizon-core/src/density/terrain_noise.rs::DistanceToPointSampler::sample_value
 DistanceToPointFunction.Sampler.sampleVolume	port	crates/horizon-core/src/density/mod.rs::visit	the trait default sample_volume, which visits each position
+DomainWarpFunction.<clinit>	port	crates/horizon-world/src/worldgen/density.rs::Loader::domain_warp	input and the three optional offset density fields
+DomainWarpFunction.compileSampler	port	crates/horizon-core/src/density/graph/compiler.rs::DensityCompiler::compile_raw	literal offsets, flat XZ or XYZ
+DomainWarpFunction.domainAxes	port	crates/horizon-core/src/density/graph/mod.rs::node_axes	union of the input and all three offsets
+DomainWarpFunction.range	port	crates/horizon-core/src/density/graph/mod.rs::DensityGraph::node_range	input range
+DomainWarpFunction.rewriteChildren	port	crates/horizon-core/src/density/graph/compiler.rs::DensityCompiler::rewrite_children	input then X, Y and Z
+DomainWarpFunction.shouldSampleNaively	port	crates/horizon-core/src/density/domain_warp.rs::input_volume
+DomainWarpFunction.validate	port	crates/horizon-world/src/worldgen/density.rs::Loader::domain_warp	rejects three literal zero offsets
+DomainWarpFunction.ConstOffsetSampler.sampleValue	port	crates/horizon-core/src/density/domain_warp.rs::ConstantWarpSampler::sample_value
+DomainWarpFunction.ConstOffsetSampler.sampleVolume	port	crates/horizon-core/src/density/domain_warp.rs::ConstantWarpSampler::sample_volume
+DomainWarpFunction.FlatXzSampler.sampleValue	port	crates/horizon-core/src/density/domain_warp.rs::DomainWarpSampler::sample_value	absent Y sampler
+DomainWarpFunction.FlatXzSampler.sampleVolume	port	crates/horizon-core/src/density/domain_warp.rs::DomainWarpSampler::sample_volume	absent Y sampler
+DomainWarpFunction.FlatXzSampler.sampleShiftedNaive	port	crates/horizon-core/src/density/domain_warp.rs::DomainWarpSampler::sample_volume	sparse XZ reads
+DomainWarpFunction.Sampler.sampleValue	port	crates/horizon-core/src/density/domain_warp.rs::DomainWarpSampler::sample_value
+DomainWarpFunction.Sampler.sampleVolume	port	crates/horizon-core/src/density/domain_warp.rs::DomainWarpSampler::sample_volume
+DomainWarpFunction.Sampler.sampleShiftedNaive	port	crates/horizon-core/src/density/domain_warp.rs::DomainWarpSampler::sample_volume	sparse XYZ reads
 EndIslandFunction.compileSampler	port	crates/horizon-core/src/density/graph/compiler.rs::DensityCompiler::compile_raw	EndIslands arm, islands from the seeded context
 EndIslandFunction.getHeightValue	port	crates/horizon-core/src/density/end_islands.rs::EndIslandSampler::height
 EndIslandFunction.Sampler.sampleValue	port	crates/horizon-core/src/density/end_islands.rs::EndIslandSampler::sample_value

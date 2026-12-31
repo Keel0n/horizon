@@ -70,7 +70,7 @@ GuiRenderer.render	inline	crates/horizon-client-render/src/screen_draw.rs::paint
 GuiRenderer.clearUnusedOversizedItemRenderers	skip:other		GPU renderer cache cleanup; Horizon's gui_drawn cache is bounded (DRAWN_LIMIT)
 GuiRenderer.prepare	inline	crates/horizon-client-render/src/screen_draw.rs::paint	gap: minor: the prepare step is folded into paint's single pass; no separate mesh build
 GuiRenderer.addElementsToMeshes	skip:other		vertex batching by pipeline and scissor; HudBatch appends quads in order
-GuiRenderer.executeDrawRange	port	crates/horizon-client-render/src/hud.rs::HudRenderer::draw_range	draws a range of the batch with its blend, depth and scissor state
+GuiRenderer.executeDrawRange	port	crates/horizon-client-render/src/hud/renderer.rs::HudRenderer::draw_range	draws a range of the batch with its blend, depth and scissor state
 GuiRenderer.addElementToMesh	skip:other		vertex batching by pipeline and scissor; HudBatch appends quads in order
 GuiRenderer.prepareText	inline	crates/horizon-client-render/src/screen_draw.rs::paint	text is drawn at its own pose through Draw::Text (batch.text_styled)
 GuiRenderer.prepareItemElements	port	crates/horizon-client/src/item_render/gui.rs::draw	gap: minor: oversized items are drawn unclipped into the HUD batch, not into a picture-in-picture texture
@@ -79,9 +79,9 @@ GuiRenderer.preparePictureInPictureState	skip:other		picture-in-picture pool dis
 GuiRenderer.submitBlitFromItemAtlas	inline	crates/horizon-client/src/item_render/gui.rs::draw	the atlas slot blit is the item drawn at its GUI position
 GuiRenderer.prepareItemAtlas	skip:other		item atlas creation and resize; Horizon has no item atlas
 GuiRenderer.getGuiScaleInvalidatingItemAtlasIfChanged	skip:other		item atlas invalidation on GUI scale change; Horizon has no item atlas
-GuiRenderer.executeDraw	port	crates/horizon-client-render/src/hud.rs::HudRenderer::draw_range	one pipeline, vertex buffer, scissor and index range draw
+GuiRenderer.executeDraw	port	crates/horizon-client-render/src/hud/renderer.rs::HudRenderer::draw_range	one pipeline, vertex buffer, scissor and index range draw
 GuiRenderer.scissorChanged	skip:other		batching compare of scissor rectangles
-GuiRenderer.enableScissor	port	crates/horizon-client-render/src/hud.rs::HudBatch::clip_since	gap: minor: the rectangle arrives already intersected with the outer scissor (GuiGraphicsExtractor); a nested clip replaces the outer one in paint
+GuiRenderer.enableScissor	port	crates/horizon-client-render/src/hud/batch.rs::HudBatch::clip_since	gap: minor: the rectangle arrives already intersected with the outer scissor (GuiGraphicsExtractor); a nested clip replaces the outer one in paint
 GuiRenderer.close	skip:other		GPU resource release
 TextureSetup.singleTextureWithLightmap	skip:other		GPU texture binding with the lightmap; Horizon's lighting is in the mesh
 TextureSetup.getSortKey	skip:other		draw sort key for batching; Horizon appends in order
@@ -96,13 +96,13 @@ PictureInPictureRenderer.prepareTexturesAndProjection	skip:other		GPU texture al
 PictureInPictureRenderer.close	skip:other		GPU texture release
 AccessibilityOnboardingScreen.init	port	crates/horizon-client/src/title/onboarding.rs::Title::onboarding_buttons	gap: minor: the Narrator button is drawn disabled and labelled Narrator: Not Available where vanilla builds it from Options.narrator's own button and enables it while the narrator can speak, so the narrator cannot be turned on here; handleInitialNarrationDelay's accessibility.onboarding.screen.narrator line is not said
 AccessibilityOnboardingScreen.setInitialFocus	missing		minor: the onboarding screen itself is ported (title/onboarding.rs); the focus starting on the Narrator button is not
-AccessibilityOnboardingScreen.closeAndSetScreen	port	crates/horizon-client/src/title.rs::Title::click_action
+AccessibilityOnboardingScreen.closeAndSetScreen	port	crates/horizon-client/src/title/click.rs::Title::click_action
 AccessibilityOnboardingScreen.extractRenderState	port	crates/horizon-client/src/title/onboarding.rs::Title::draw_onboarding
 AccessibilityOnboardingScreen.handleInitialNarrationDelay	skip:other		screen-reader narration; Horizon has no narration output
 AlertScreen	home	crates/horizon-client/src/title.rs	Alert::Incompatible and Alert::Recreate are the two alerts (title at 70, text at 90): their OK and Cancel buttons in Title::buttons, their drawing in Title::draw_with_items, their narration in Title::narration
 BackupConfirmScreen	home	crates/horizon-client/src/title.rs	the backup question before opening a world whose file fixes are due, and Edit World's Optimize World with the Erase Cached Data box; drawn in Title::draw_with_items, Escape runs its cancel in Title::escape
 BanNoticeScreens	home	crates/horizon-client-render/src/ban_notice.rs,crates/horizon-client/src/title.rs	the multiplayer, name and skin bans queued as Notice, each with its title, message (reason, status, duration) and help link; Title::next_ban_notice opens them as ConfirmLinkScreen, Title::click_action handles Open in Browser and Copy
-ChatScreen.handleComponentClicked	port	crates/horizon-client/src/game/interface/chat.rs::Game::chat_click	shift-click insertions; otherwise the click event, the queue row's internal id showing the next held message and the rest the standard events
+ChatScreen.handleComponentClicked	port	crates/horizon-client/src/game/interface/chat/screen.rs::Game::chat_click	shift-click insertions; otherwise the click event, the queue row's internal id showing the next held message and the rest the standard events
 ChatScreen.removed	port	crates/horizon-client/src/game/interface/chat.rs::Game::keep_chat_draft	the text left in the box becomes the draft unless shouldDiscardDraft; blank text discards it, and a draft still shown unchanged stays as it is
 ChatScreen.shouldDiscardDraft	port	crates/horizon-client/src/game/interface/chat.rs::should_discard_draft	kept on interruption, and on Escape only with Save Chat Drafts; sent text discards it
 ChatScreen.insertText	port	crates/horizon-client-render/src/chat.rs::ChatScreen::type_text	insert at the cursor; replace=true (setValue) is ChatScreen::suggest_command in Horizon

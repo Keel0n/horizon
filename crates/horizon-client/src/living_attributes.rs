@@ -141,12 +141,12 @@ pub fn set_modifier(
 pub fn pack(attributes: &Live, modifiers: bool) -> Vec<Tag> {
     attributes
         .instances()
-        .map(|(_, key, instance)| packed_entry(key.name(), instance, modifiers))
+        .map(|(_, key, instance)| packed_entry(key.name(), instance, modifiers).tag)
         .collect()
 }
 
 /// One instance's entry of `pack`.
-fn packed_entry(name: &str, instance: &Instance, modifiers: bool) -> Tag {
+fn packed_entry(name: &str, instance: &Instance, modifiers: bool) -> Entry {
     let packed = instance.pack();
     let mut entry = vec![
         ("id", string(name)),
@@ -172,7 +172,29 @@ fn packed_entry(name: &str, instance: &Instance, modifiers: bool) -> Tag {
             .collect();
         entry.push(("modifiers", Tag::List(modifiers)));
     }
-    Tag::compound(entry)
+    Entry {
+        tag: Tag::compound(entry),
+        source: BaseSource::Live,
+    }
+}
+
+/// The permanent modifiers decoded by `AttributeModifier.CODEC`.
+pub(crate) fn saved_modifiers(entry: &Tag) -> Vec<Modifier> {
+    match entry.get("modifiers") {
+        Some(Tag::List(l)) => l
+            .iter()
+            .filter_map(|m| {
+                let operation = match text(m.get("operation"))?.as_str() {
+                    "add_value" => Operation::AddValue,
+                    "add_multiplied_base" => Operation::AddMultipliedBase,
+                    "add_multiplied_total" => Operation::AddMultipliedTotal,
+                    _ => return None,
+                };
+                Modifier::new(&text(m.get("id"))?, float(m.get("amount"))?, operation).ok()
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// `AttributeMap.apply` of a saved `attributes` list: each known attribute
@@ -181,34 +203,57 @@ pub fn apply_saved(attributes: &mut Live, saved: Option<&Tag>) -> Result<()> {
     let Some(Tag::List(list)) = saved else {
         return Ok(());
     };
-    for entry in list {
+    apply_entries(attributes, list, BaseSource::Saved)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum BaseSource {
+    Saved,
+    Live,
+}
+
+/// A map rebuild may read both entries loaded from a world and entries
+/// changed by a command since then. Only the former need the missing-mod
+/// check for widened bounds.
+#[derive(Clone)]
+struct Entry {
+    tag: Tag,
+    source: BaseSource,
+}
+impl Entry {
+    fn get(&self, key: &str) -> Option<&Tag> {
+        self.tag.get(key)
+    }
+
+    fn named(&self, name: &str) -> bool {
+        text(self.get("id")).as_deref() == Some(name)
+    }
+}
+
+fn apply_entries(attributes: &mut Live, list: &[Tag], source: BaseSource) -> Result<()> {
+    apply_list(attributes, list.iter().map(|tag| (tag, source)))
+}
+
+fn apply_list<'a>(
+    attributes: &mut Live,
+    entries: impl Iterator<Item = (&'a Tag, BaseSource)>,
+) -> Result<()> {
+    for (entry, source) in entries {
         let Some(key) = text(entry.get("id")).and_then(|id| attributes.key(&id)) else {
             continue;
         };
-        let modifiers = match entry.get("modifiers") {
-            Some(Tag::List(l)) => l
-                .iter()
-                .filter_map(|m| {
-                    let operation = match text(m.get("operation"))?.as_str() {
-                        "add_value" => Operation::AddValue,
-                        "add_multiplied_base" => Operation::AddMultipliedBase,
-                        "add_multiplied_total" => Operation::AddMultipliedTotal,
-                        _ => return None,
-                    };
-                    Modifier::new(&text(m.get("id"))?, float(m.get("amount"))?, operation).ok()
-                })
-                .collect(),
-            _ => Vec::new(),
+        let modifiers = saved_modifiers(entry);
+        let base = float(entry.get("base")).unwrap_or(0.0);
+        let base = match source {
+            BaseSource::Saved => {
+                let definition = attributes.catalog().attribute(key.attribute()).definition;
+                loaded_base(key.name(), definition, base)
+            }
+            // AttributeInstance.setBaseValue keeps the live base, even outside the
+            // effective bounds. A lazy map rebuild is not another world load.
+            BaseSource::Live => base,
         };
-        let definition = attributes.catalog().attribute(key.attribute()).definition;
-        let packed = Packed {
-            base: loaded_base(
-                key.name(),
-                definition,
-                float(entry.get("base")).unwrap_or(0.0),
-            ),
-            modifiers,
-        };
+        let packed = Packed { base, modifiers };
         let Some(handle) = attributes
             .get_instance(Some(key))
             .map_err(attribute_error)?
@@ -279,6 +324,14 @@ impl Default for ClampLog {
     }
 }
 
+/// Modifiers that cannot be recovered from a save when a live map is
+/// rebuilt. Most entities never need either list.
+#[derive(Clone, Default)]
+struct RuntimeModifiers {
+    transient: Vec<(Arc<str>, Modifier)>,
+    previous: Vec<(Arc<str>, Modifier)>,
+}
+
 /// The attribute map of a mob, an armor stand or the dragon.
 ///
 /// Nothing is allocated for an entity that wears nothing with modifiers and is
@@ -292,34 +345,97 @@ pub struct LivingAttributes {
     /// (`LivingEntity.lastEquipmentItems`).
     worn: Option<Box<[Option<ItemStack>; 8]>>,
     /// The loaded `attributes` entries, applied when the map is built.
-    saved: Option<Box<[Tag]>>,
-    /// The transient modifiers mods added, by attribute: not saved, and put
-    /// back when the map is built again.
-    transient: Option<Box<Vec<(Arc<str>, Modifier)>>>,
+    saved: Option<Box<[Entry]>>,
+    runtime: Option<Box<RuntimeModifiers>>,
 }
 impl fmt::Debug for LivingAttributes {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LivingAttributes")
             .field("live", &self.map.get().is_some())
             .field("saved", &self.saved.as_ref().map_or(0, |s| s.len()))
-            .field("transient", &self.transient.as_ref().map_or(0, |t| t.len()))
+            .field("transient", &self.transient().len())
             .finish()
     }
 }
 impl LivingAttributes {
+    fn transient(&self) -> &[(Arc<str>, Modifier)] {
+        self.runtime.as_ref().map_or(&[], |r| &r.transient)
+    }
+
     /// Keeps the entries of a loaded `attributes` list that `keep` accepts
     /// (`LivingEntity.readAdditionalSaveData`), for the map to take.
     pub fn load(&mut self, saved: Option<&Tag>, keep: impl Fn(&str) -> bool) {
+        self.load_from(saved, BaseSource::Saved, keep);
+    }
+
+    pub(crate) fn load_from(
+        &mut self,
+        saved: Option<&Tag>,
+        source: BaseSource,
+        keep: impl Fn(&str) -> bool,
+    ) {
         let Some(Tag::List(list)) = saved else {
             return;
         };
-        let kept: Vec<Tag> = list
+        let kept: Vec<_> = list
             .iter()
             .filter(|e| text(e.get("id")).is_some_and(|id| keep(&id)))
             .cloned()
+            .map(|tag| Entry { tag, source })
             .collect();
         self.saved = (!kept.is_empty()).then(|| kept.into_boxed_slice());
         self.invalidate();
+    }
+
+    /// `AttributeMap.apply` when `EntityDataAccessor.setData` loads the existing
+    /// living entity. Omitted entries survive. `AttributeInstance.apply` can
+    /// also keep a modifier in its old operation after its id changes operation,
+    /// so packing and rebuilding would lose part of the next computed value.
+    pub fn reloaded(
+        &self,
+        incoming: &Self,
+        catalog: &Arc<Catalog>,
+        entity: &str,
+        seed: impl FnOnce() -> Vec<Tag>,
+    ) -> Result<Option<Self>> {
+        if self.saved.is_none() && self.runtime.is_none() {
+            return Ok(None);
+        }
+        let mut map = if let Some(live) = self.built() {
+            let mut map = live.clone();
+            apply_entries(&mut map, &seed(), BaseSource::Live)?;
+            map
+        } else {
+            self.build(catalog, entity, seed())?
+        };
+        incoming.apply_kept(&mut map)?;
+        // Keep only entries this store owns. Copying the seed into saved
+        // would undo later changes in finalize when the map is rebuilt.
+        let saved: Vec<_> = map
+            .instances()
+            .filter(|(_, key, _)| {
+                self.saved_entry(key.name()).is_some() || incoming.saved_entry(key.name()).is_some()
+            })
+            .map(|(_, key, value)| packed_entry(key.name(), value, true))
+            .collect();
+        // A loaded permanent modifier can replace a mod's transient one.
+        // Don't bring the displaced modifier back on the next rebuild.
+        let mut runtime = self.runtime.clone();
+        if let Some(r) = &mut runtime {
+            r.previous.clear();
+            r.transient.retain(|(name, modifier)| {
+                map.lookup(map.key(name).as_ref())
+                    .and_then(|h| map.instance(&h).ok())
+                    .and_then(|v| v.modifier(modifier.id()))
+                    .is_some_and(|m| m.same_identity(modifier))
+            });
+        }
+        Ok(Some(Self {
+            map: OnceLock::from(Box::new(map)),
+            saved: (!saved.is_empty()).then(|| saved.into_boxed_slice()),
+            runtime: runtime.filter(|r| !r.transient.is_empty()),
+            worn: self.worn.clone(),
+        }))
     }
 
     /// Forgets the loaded attributes the entity type has no instance of, as
@@ -328,7 +444,7 @@ impl LivingAttributes {
         let Some(saved) = self.saved.as_deref() else {
             return;
         };
-        let kept: Vec<Tag> = saved
+        let kept: Vec<_> = saved
             .iter()
             .filter(|e| {
                 text(e.get("id"))
@@ -353,22 +469,53 @@ impl LivingAttributes {
     /// mod's transient modifier. A built map answers for itself, and item
     /// modifiers only live on a built one.
     pub fn holds(&self, name: &str) -> bool {
-        self.saved
-            .iter()
-            .flat_map(|s| s.iter())
-            .any(|e| text(e.get("id")).as_deref() == Some(name))
-            || self
-                .transient
-                .iter()
-                .flat_map(|t| t.iter())
-                .any(|(n, _)| &**n == name)
+        self.saved_entry(name).is_some() || self.transient().iter().any(|(n, _)| &**n == name)
     }
 
     /// Drops the map, because what it was built from changed: the next use
     /// builds it again and the next equipment pass puts the item modifiers back.
     pub fn invalidate(&mut self) {
-        self.map.take();
+        if let Some(map) = self.map.take() {
+            // A write to a different, modeled attribute can change the seed.
+            // Keep the operation-only entries of the attributes we own.
+            let mut previous = Vec::new();
+            if self.saved.is_some() {
+                for (_, key, value) in map.instances() {
+                    for m in value.previous_operations() {
+                        if self.saved_entry(key.name()).is_some() {
+                            previous.push((Arc::from(key.name()), m.clone()));
+                        }
+                    }
+                }
+            }
+            if !previous.is_empty() || self.runtime.is_some() {
+                let r = self.runtime.get_or_insert_with(Box::default);
+                r.previous = previous;
+                if r.transient.is_empty() && r.previous.is_empty() {
+                    self.runtime = None;
+                }
+            }
+        }
         self.worn = None;
+    }
+
+    /// One saved instance per id, including when a load applied several
+    /// entries for that attribute. The next lazy rebuild takes the merged one.
+    pub(crate) fn remember_instance(&mut self, name: &str, value: &Instance) {
+        let mut saved = self.saved.take().map(Vec::from).unwrap_or_default();
+        let mut replacement = Some(packed_entry(name, value, true));
+        saved.retain_mut(|entry| {
+            if text(entry.get("id")).as_deref() != Some(name) {
+                return true;
+            }
+            let Some(first) = replacement.take() else {
+                return false;
+            };
+            *entry = first;
+            true
+        });
+        saved.extend(replacement);
+        self.saved = Some(saved.into_boxed_slice());
     }
 
     /// The loaded `attributes` entry kept for `name`, if one was kept: its
@@ -378,22 +525,15 @@ impl LivingAttributes {
         self.saved
             .iter()
             .flat_map(|s| s.iter())
-            .find(|entry| text(entry.get("id")).as_deref() == Some(name))
+            .find(|entry| entry.named(name))
+            .map(|entry| &entry.tag)
     }
 
     /// Whether a map not built yet would hold something of `name` past the
     /// type's default: a loaded entry or a mod's transient modifier names it.
     /// A read that finds neither can take the default without building.
     pub fn unbuilt_names(&self, name: &str) -> bool {
-        self.saved
-            .iter()
-            .flat_map(|s| s.iter())
-            .any(|entry| text(entry.get("id")).as_deref() == Some(name))
-            || self
-                .transient
-                .iter()
-                .flat_map(|t| t.iter())
-                .any(|(n, _)| &**n == name)
+        self.holds(name)
     }
 
     /// The ids of `attribute`'s modifiers the map holds from the items it last
@@ -429,25 +569,28 @@ impl LivingAttributes {
     /// Whether an instance of `name` exists without building the map: a
     /// loaded saved entry for it, or one in the built map.
     pub fn has_instance(&self, name: &str) -> bool {
-        if self
-            .saved
-            .iter()
-            .flat_map(|s| s.iter())
-            .any(|e| text(e.get("id")).as_deref() == Some(name))
-        {
+        if self.saved_entry(name).is_some() {
             return true;
         }
         self.built()
             .is_some_and(|map| map.instances().any(|(_, key, _)| key.name() == name))
     }
 
+    fn apply_kept(&self, live: &mut Live) -> Result<()> {
+        if let Some(saved) = &self.saved {
+            apply_list(live, saved.iter().map(|e| (&e.tag, e.source)))?;
+        }
+        Ok(())
+    }
+
     fn build(&self, catalog: &Arc<Catalog>, entity: &str, seed: Vec<Tag>) -> Result<Live> {
         let mut live = new_live(catalog, entity)?;
-        apply_saved(&mut live, Some(&Tag::List(seed)))?;
-        if let Some(saved) = &self.saved {
-            apply_saved(&mut live, Some(&Tag::List(saved.to_vec())))?;
-        }
-        for (name, modifier) in self.transient.iter().flat_map(|t| t.iter()) {
+        apply_entries(&mut live, &seed, BaseSource::Live)?;
+        self.apply_kept(&mut live)?;
+        let Some(runtime) = &self.runtime else {
+            return Ok(live);
+        };
+        for (name, modifier) in &runtime.transient {
             let Some(key) = live.key(name) else {
                 continue;
             };
@@ -458,6 +601,14 @@ impl LivingAttributes {
                 value.add_or_update_transient(modifier.clone(), observer)
             })
             .map_err(attribute_error)?;
+        }
+        for (name, modifier) in &runtime.previous {
+            if let Some(handle) = live.lookup(live.key(name).as_ref()) {
+                live.edit(&handle, |value, observer| {
+                    value.restore_previous_operation(modifier.clone(), observer)
+                })
+                .map_err(attribute_error)?;
+            }
         }
         Ok(live)
     }
@@ -490,10 +641,7 @@ impl LivingAttributes {
         if persist {
             let entry = packed_entry(name, map.instance(&handle).ok()?, true);
             let mut saved = self.saved.take().map(Vec::from).unwrap_or_default();
-            match saved
-                .iter_mut()
-                .find(|t| text(t.get("id")).as_deref() == Some(name))
-            {
+            match saved.iter_mut().find(|e| e.named(name)) {
                 Some(t) => *t = entry,
                 None => saved.push(entry),
             }
@@ -560,12 +708,7 @@ impl LivingAttributes {
         };
         // Persist the new instance's entry now, because `invalidate` may drop
         // the map before the save and a rebuilt map must still have it.
-        let kept = self.saved.as_deref().is_some_and(|saved| {
-            saved
-                .iter()
-                .any(|t| text(t.get("id")).as_deref() == Some(name))
-        });
-        if !kept {
+        if self.saved_entry(name).is_none() {
             let mut saved = self.saved.take().map(Vec::from).unwrap_or_default();
             saved.push(entry);
             self.saved = Some(saved.into_boxed_slice());
@@ -573,27 +716,56 @@ impl LivingAttributes {
         true
     }
 
+    /// Puts a permanent modifier of another record (`finalize`'s) on a built map in place, or
+    /// with `None` takes the one with id `id` away: the item modifiers the map holds stay. A map
+    /// not built yet takes the modifier from its seed.
+    pub fn set_permanent(&mut self, name: &str, id: &str, modifier: Option<Modifier>) {
+        let Some(map) = self.map.get_mut() else {
+            return;
+        };
+        let Some(key) = map.key(name) else {
+            return;
+        };
+        let written = map.get_instance(Some(key)).and_then(|handle| {
+            let Some(handle) = handle else {
+                return Ok(());
+            };
+            map.edit(&handle, |value, observer| {
+                value.remove(id, observer)?;
+                if let Some(modifier) = modifier {
+                    value.add_permanent(modifier, observer)?;
+                }
+                Ok(())
+            })
+        });
+        // A map that refused the write is out of date: the next use builds it again.
+        if written.is_err() {
+            self.invalidate();
+        }
+    }
+
     /// Keeps a mod's transient modifier on `name` for the next build, or
     /// with `None` forgets the one with id `id`.
     pub fn keep_transient(&mut self, name: &str, id: &str, modifier: Option<Modifier>) {
-        if modifier.is_none() && self.transient.is_none() {
+        if modifier.is_none() && self.runtime.is_none() {
             return;
         }
-        let list = self.transient.get_or_insert_with(Box::default);
+        let runtime = self.runtime.get_or_insert_with(Box::default);
+        let list = &mut runtime.transient;
         list.retain(|(n, m)| !(&**n == name && m.id() == id));
         if let Some(modifier) = modifier {
             list.push((Arc::from(name), modifier));
         }
-        if list.is_empty() {
-            self.transient = None;
+        if list.is_empty() && runtime.previous.is_empty() {
+            self.runtime = None;
         }
     }
 
     /// Whether a mod's transient modifier with id `id` is on `name`.
     pub fn has_transient(&self, name: &str, id: &str) -> bool {
-        self.transient
-            .as_ref()
-            .is_some_and(|t| t.iter().any(|(n, m)| &**n == name && m.id() == id))
+        self.transient()
+            .iter()
+            .any(|(n, m)| &**n == name && m.id() == id)
     }
 
     /// `AttributeMap.getValue` or `getBaseValue` of `name`: None for an
@@ -667,7 +839,7 @@ impl LivingAttributes {
         items: &Items,
         enchantments: &Enchantments,
         seed: impl FnOnce() -> Vec<Tag>,
-    ) -> Result<()> {
+    ) -> Result<EquipmentChanges> {
         let item = |slot: usize| equipment.get(slot);
         let mut changed = 0u8;
         for slot in 0..8 {
@@ -682,8 +854,9 @@ impl LivingAttributes {
             }
         }
         if changed == 0 {
-            return Ok(());
+            return Ok(EquipmentChanges::default());
         }
+        let mut absorption = false;
         let mut seed = Some(seed);
         let mut worn = self.worn.take().unwrap_or_default();
         // `stopLocationBasedEffects`: the old items' modifiers go first.
@@ -695,7 +868,7 @@ impl LivingAttributes {
                 worn[slot] = None;
                 continue;
             };
-            apply_item(map, &old, slot, items, enchantments, false)?;
+            absorption |= apply_item(map, &old, slot, items, enchantments, false)?;
         }
         for slot in 0..8 {
             if changed & (1 << slot) == 0 {
@@ -722,11 +895,14 @@ impl LivingAttributes {
                 self.map.get_or_init(|| Box::new(built));
             }
             if let Some(map) = self.map.get_mut() {
-                apply_item(map, new, slot, items, enchantments, true)?;
+                absorption |= apply_item(map, new, slot, items, enchantments, true)?;
             }
         }
         self.worn = Some(worn);
-        Ok(())
+        Ok(EquipmentChanges {
+            changed: true,
+            absorption,
+        })
     }
 
     /// Writes what the map and the loaded entries say into a saved
@@ -741,7 +917,7 @@ impl LivingAttributes {
             }
         };
         for entry in self.saved.iter().flat_map(|s| s.iter()) {
-            put(entry.clone());
+            put(entry.tag.clone());
         }
         if let Some(map) = self.map.get() {
             for entry in pack(map, true) {
@@ -749,6 +925,14 @@ impl LivingAttributes {
             }
         }
     }
+}
+
+/// Whether the equipment pass swapped any stacks and whether it
+/// changed a modifier of the maximum absorption attribute.
+#[derive(Default)]
+pub struct EquipmentChanges {
+    pub changed: bool,
+    pub absorption: bool,
 }
 
 /// `ItemStack.forEachModifier(EquipmentSlot, ...)` of `stack` worn in `slot`,
@@ -760,7 +944,8 @@ fn apply_item(
     items: &Items,
     enchantments: &Enchantments,
     present: bool,
-) -> Result<()> {
+) -> Result<bool> {
+    let mut absorption = false;
     let slot_name = horizon_items::equipment::SLOT_NAMES[slot];
     for horizon_items::item_data::ModifierRow {
         attribute,
@@ -772,6 +957,7 @@ fn apply_item(
     } in crate::item_attributes::attribute_modifiers(stack, items).iter()
     {
         if modifier_applies_covered(group, coverage.as_ref(), slot_name) {
+            absorption |= attribute == "minecraft:max_absorption";
             set_modifier(map, attribute, id, *amount, operation, present)?;
         }
     }
@@ -783,6 +969,7 @@ fn apply_item(
     // mob this way (horizon-rust/horizon#20780).
     for row in enchantments.modifier_rows(stack) {
         if modifier_applies(&row.slot, slot_name) {
+            absorption |= row.attribute == "minecraft:max_absorption";
             let id = format!("{}/{slot_name}", row.id);
             set_modifier(
                 map,
@@ -794,7 +981,7 @@ fn apply_item(
             )?;
         }
     }
-    Ok(())
+    Ok(absorption)
 }
 
 #[cfg(test)]
@@ -813,6 +1000,36 @@ mod tests {
             .unwrap(),
         );
         new_live(&catalog, "minecraft:player").unwrap()
+    }
+
+    #[test]
+    fn reloading_an_entity_replaces_only_the_named_transient_modifier() {
+        let name = "test:capacity";
+        let entity = "minecraft:player";
+        let catalog = player(name, 100.0).catalog().clone();
+        let mut resident = LivingAttributes::default();
+        for (id, amount) in [("test:changed", 3.0), ("test:kept", 5.0)] {
+            let modifier = Modifier::new(id, amount, Operation::AddValue).unwrap();
+            resident.keep_transient(name, id, Some(modifier));
+        }
+        let read = |live: &LivingAttributes| {
+            live.read(&catalog, entity, name, ValueKind::Computed, Vec::new)
+        };
+        assert_eq!(read(&resident), Some(28.0));
+        let mut incoming = LivingAttributes::default();
+        let value = Modifier::new("test:changed", 7.0, Operation::AddValue).unwrap();
+        incoming
+            .edit(&catalog, entity, name, true, Vec::new, |v, o| {
+                v.add_permanent(value, o)
+            })
+            .unwrap();
+        let mut live = resident
+            .reloaded(&incoming, &catalog, entity, Vec::new)
+            .unwrap()
+            .unwrap();
+        assert_eq!(read(&live), Some(32.0));
+        live.invalidate();
+        assert_eq!(read(&live), Some(32.0));
     }
 
     /// arismoko/horizon#3728: with a mod's widened bounds, a base past vanilla's survives a
@@ -838,6 +1055,38 @@ mod tests {
         assert_eq!(removed.value(Some(key), ValueKind::Base).unwrap(), 1024.0);
         let definition = removed.catalog().definition(id).unwrap();
         assert!(loaded_base(id, definition, f64::NAN).is_nan());
+    }
+
+    #[test]
+    fn rebuilding_the_map_keeps_a_live_base_until_the_world_is_reopened() {
+        let id = "test:widened_health";
+        let entity = "minecraft:player";
+        let catalog = player(id, 1024.0).catalog().clone();
+        let read =
+            |store: &LivingAttributes, kind| store.read(&catalog, entity, id, kind, Vec::new);
+        let mut store = LivingAttributes::default();
+        store
+            .edit(&catalog, entity, id, true, Vec::new, |value, observer| {
+                value.set_base_value(5000.0, observer)
+            })
+            .unwrap();
+        store.invalidate();
+        assert_eq!(read(&store, ValueKind::Base), Some(5000.0));
+        assert_eq!(read(&store, ValueKind::Computed), Some(1024.0));
+
+        let mut saved = Vec::new();
+        store.save_into(&mut saved);
+        let saved = Tag::List(saved);
+        let mut reopened = LivingAttributes::default();
+        reopened.load(Some(&saved), |_| true);
+        assert_eq!(read(&reopened, ValueKind::Base), Some(1024.0));
+        let widened = player(id, 1e6).catalog().clone();
+        let mut with_mod = LivingAttributes::default();
+        with_mod.load(Some(&saved), |_| true);
+        assert_eq!(
+            with_mod.read(&widened, entity, id, ValueKind::Base, Vec::new),
+            Some(5000.0)
+        );
     }
 
     /// arismoko/horizon#3728: a clamped saved base warns once per attribute in each load,

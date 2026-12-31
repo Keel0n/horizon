@@ -19,11 +19,27 @@ impl HolderSetBinding {
     ) -> crate::Result<Self> {
         enchantments.sort();
         enchantments.dedup();
+        let enchantment_tags =
+            crate::items::load_tag_lists_matching(root, "enchantment", overlay, |id| {
+                enchantments
+                    .binary_search_by(|name| name.as_str().cmp(id))
+                    .is_ok()
+            });
+        Self::with_tags(root, overlay, defaults, enchantments, enchantment_tags)
+    }
+    /// Reuse the ordered enchantment IDs and tags already bound by gameplay.
+    pub(super) fn with_tags(
+        root: &Path,
+        overlay: &horizon_world::loot::PackOverlay,
+        defaults: &horizon_world::item_defaults::ItemDefaults,
+        enchantments: Vec<String>,
+        enchantment_tags: HashMap<String, Vec<String>>,
+    ) -> crate::Result<Self> {
         Ok(Self {
             items: defaults.entries().keys().cloned().collect(),
             enchantments,
             item_tags: crate::items::load_tag_lists(root, "item", overlay)?,
-            enchantment_tags: crate::items::load_tag_lists(root, "enchantment", overlay)?,
+            enchantment_tags,
         })
     }
     /// Whether a definition needs binding; plain vanilla forms remain untouched.
@@ -130,9 +146,13 @@ mod tests {
             json!(["test:tool", "minecraft:stick"])
         );
         assert_eq!(definition["exclusive_set"], json!(["test:b", "test:c"]));
-        let entry =
-            super::super::parse_entry("test:a", &definition, &HashMap::new(), &HashMap::new())
-                .unwrap();
+        let entry = crate::enchant::loader::parse_entry(
+            "test:a",
+            &definition,
+            &HashMap::new(),
+            &HashMap::new(),
+        )
+        .unwrap();
         let items = crate::items::Items::for_tests(HashMap::new());
         assert!(super::super::Enchantments::item_in(
             &items,

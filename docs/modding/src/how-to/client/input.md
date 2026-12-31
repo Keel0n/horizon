@@ -74,6 +74,24 @@ physical key names (`key.keyboard.left.shift`) and mouse button names (`key.mous
 The game has no bare swing to add: in 26.3 a swing sends nothing of its own, and the attack mapping
 produces the swing and its packet.
 
+## Reading or changing movement keys without taking over sprint
+
+A `movement_input` listener takes over sprint: a final `sprint == false` holds it off, so even a
+listener that only reads the keys stops double-tap sprint. Listen to `movement_input_v2` instead
+when you don't mean to decide sprinting. Its `sprint` is the sprint key, which the game reads as
+vanilla does, and `hold_sprint_off` (false to start with) stops sprinting for the tick.
+
+```rust,ignore
+// Jump whenever the player walks forward on the ground; sprint is left alone.
+fn movement_input_v2(&self, host: &dyn ClientHost, event: &mut MovementInputV2Event) {
+    if event.forward_key && self.auto_jump(host) {
+        event.jump = true;
+    }
+}
+```
+
+`auto_jump` stands for the mod's own test.
+
 ## Shaping gameplay controller sticks (native)
 
 Use `Hooks::controller_move` and `Hooks::controller_look` to replace a native mod's raw stick
@@ -103,3 +121,11 @@ mod can return `None` on external servers to keep stock movement, or remap which
 flags the stick selects there. External movement still uses full-speed digital directions and the
 ordinary input packets; a stick override cannot enable analog movement or skip square shaping on
 an external server.
+
+## Scrolling and peeking the chat
+
+`ClientSession::client_chat_scroll()` reads how far the chat is scrolled and whether a message came
+since while the chat was focused (its screen open, or peeked); `ClientHost::set_chat_scroll(lines)`
+sets it. `ClientHost::set_chat_peek(true)` lays the chat
+out as the open chat screen does while the player keeps playing, for a hold-to-peek key: turn it
+off again when the key is released.

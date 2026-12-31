@@ -29,6 +29,20 @@ fn feet_exclude_a_leaf_only_touched_by_the_undeflated_box() {
     );
 }
 
+#[test]
+fn feet_queue_only_grounded_contacts_above_the_leaf() {
+    let mut standing = Vec::new();
+    let edge = -1.0_f64 + 0.6875;
+    for (ground, y) in [(false, edge.next_up()), (true, edge), (true, -0.000005)] {
+        standing_feet(&mut standing, [0.0, y, 0.0], ground, 0.49, 1);
+    }
+    assert!(standing.is_empty());
+
+    standing_feet(&mut standing, [0.0, edge.next_up(), 0.0], true, 0.49, 2);
+    let cells: Vec<_> = standing.iter().map(|(p, ..)| (p.x, p.y, p.z)).collect();
+    assert_eq!(cells, [(-1, -1, -1), (-1, -1, 0), (0, -1, -1), (0, -1, 0)]);
+}
+
 /// The `tilt` of the block at `pos`.
 fn tilt(game: &Game<'_>, pos: [i32; 3]) -> String {
     let state = game.world.block(pos[0], pos[1], pos[2]);
@@ -74,7 +88,7 @@ fn tick_blocks(game: &mut Game<'_>, n: u32) {
 fn a_leaf_tilts_under_a_mob_an_item_a_boat_a_minecart_and_a_trident() {
     let mut resources = None;
     let mut game = test_game(&mut resources);
-    let registry = game.pack.assets.registry;
+    let registry = &game.pack.assets.registry;
     let clay = registry.default_state("minecraft:clay").unwrap();
     let leaf = registry.default_state("minecraft:big_dripleaf").unwrap();
     // Six leaves on a clay floor at y 63; the fifth has nothing on it.
@@ -178,7 +192,7 @@ fn a_leaf_tilts_under_a_mob_an_item_a_boat_a_minecart_and_a_trident() {
 fn a_leaf_stays_flat_under_an_entity_that_cannot_tilt_it() {
     let mut resources = None;
     let mut game = test_game(&mut resources);
-    let registry = game.pack.assets.registry;
+    let registry = &game.pack.assets.registry;
     let clay = registry.default_state("minecraft:clay").unwrap();
     let leaf = registry.default_state("minecraft:big_dripleaf").unwrap();
     let xs = [0, 2, 4];
@@ -276,7 +290,7 @@ fn a_mod_keeps_a_leaf_flat_under_one_entity_and_one_projectile() {
     mod_platform::testing::with_mods(mods, || {
         let mut resources = None;
         let mut game = test_game(&mut resources);
-        let registry = game.pack.assets.registry;
+        let registry = &game.pack.assets.registry;
         let clay = registry.default_state("minecraft:clay").unwrap();
         let leaf = registry.default_state("minecraft:big_dripleaf").unwrap();
         let xs = [0, 2, 4, 6];

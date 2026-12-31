@@ -11,12 +11,16 @@ use super::{
     tree::{TreeResult, kind, read, write},
     tree_blocks::{self as tb, TreeBlocks},
 };
-use crate::registry::BlockStateId;
+use crate::registry::{BlockStateId, StateSet};
 use horizon_core::{geometry::Direction, random::RandomSource};
-use std::{collections::BTreeSet, sync::Arc};
+use std::sync::Arc;
 
 fn query<E>(error: PlacementQueryError) -> FeatureExecutionError<E> {
     FeatureExecutionError::Query(error)
+}
+
+fn property_face(blocks: &TreeBlocks, state: BlockStateId, face: Direction) -> bool {
+    blocks.properties.value(state, tb::direction_name(face)) == Some("true")
 }
 
 // Worldgen spreader constants (SculkSpreader.createWorldGenSpreader).
@@ -40,6 +44,29 @@ enum Spread {
 }
 const ALL_SPREADS: [Spread; 3] = [Spread::SamePosition, Spread::SamePlane, Spread::WrapAround];
 
+/// The states within one block of a position that `spread_all` asks for, up to three times for
+/// each of 24 pairs of faces, read from the world once.
+struct Near {
+    center: [i32; 3],
+    states: [BlockStateId; 27],
+    /// The cells whose own state takes a vein ([`SculkPatchFeature::takes_vein`]), one bit each.
+    open: u32,
+}
+impl Near {
+    /// The cell of `pos`, which is `center` or beside it.
+    fn cell(&self, pos: [i32; 3]) -> usize {
+        let [x, y, z] = std::array::from_fn(|i| pos[i].wrapping_sub(self.center[i]) + 1);
+        debug_assert!([x, y, z].iter().all(|v| (0..3).contains(v)));
+        (y * 9 + z * 3 + x) as usize
+    }
+    fn state(&self, pos: [i32; 3]) -> BlockStateId {
+        self.states[self.cell(pos)]
+    }
+    fn open(&self, pos: [i32; 3]) -> bool {
+        self.open >> self.cell(pos) & 1 != 0
+    }
+}
+
 struct Cursor {
     pos: [i32; 3],
     charge: i32,
@@ -61,16 +88,15 @@ pub struct SculkPatchFeature {
     sensor: BlockStateId,
     water: BlockStateId,
     air: BlockStateId,
-    replaceable_world_gen: Arc<BTreeSet<BlockStateId>>,
-    replaceable: Arc<BTreeSet<BlockStateId>>,
-    inhibitors: Arc<BTreeSet<BlockStateId>>,
+    replaceable_world_gen: Arc<StateSet>,
+    replaceable: Arc<StateSet>,
+    inhibitors: Arc<StateSet>,
     blocks: Arc<TreeBlocks>,
+    /// The faces of each `sculk_vein` state from the first one's ID on, one bit a [`Direction`].
+    vein_faces: (u32, Arc<[u8]>),
 }
 impl SculkPatchFeature {
-    pub(crate) fn decode(
-        json: &str,
-        bindings: &FeatureBlockBindings<'_>,
-    ) -> Result<Self, DecodeError> {
+    pub(crate) fn decode(json: &str, bindings: &FeatureBlockBindings) -> Result<Self, DecodeError> {
         let object: Object = serde_json::from_str(json)?;
         if kind(&object)? != "minecraft:sculk_patch" {
             return Err(DecodeError::Field("sculk patch type"));
@@ -84,13 +110,28 @@ impl SculkPatchFeature {
                 .default_state(name)
                 .ok_or_else(|| DecodeError::Registry(format!("missing sculk block {name}")))
         };
-        let tag = |name: &str| -> Arc<BTreeSet<BlockStateId>> {
-            bindings.tags.get(name).cloned().unwrap_or_default()
-        };
+        let tag =
+            |name: &str| -> Arc<StateSet> { bindings.tags.get(name).cloned().unwrap_or_default() };
         let blocks = bindings.tree_blocks()?;
         let shrieker = blocks
             .with(default("minecraft:sculk_shrieker")?, "can_summon", "true")
             .ok_or(DecodeError::Field("sculk shrieker summon state"))?;
+        let vein = default("minecraft:sculk_vein")?;
+        // A block's states have consecutive IDs.
+        let vein_state = |id: u32| blocks.same_block(BlockStateId(id), vein);
+        let mut first = vein.0;
+        while first > 0 && vein_state(first - 1) {
+            first -= 1;
+        }
+        let vein_faces = (first..registry.len() as u32)
+            .take_while(|&id| vein_state(id))
+            .map(|id| {
+                Direction::ALL
+                    .into_iter()
+                    .filter(|&d| property_face(&blocks, BlockStateId(id), d))
+                    .fold(0, |faces, d| faces | 1 << d as u8)
+            })
+            .collect();
         Ok(Self {
             charge_count: int("charge_count", 1, 32)?,
             amount_per_charge: int("amount_per_charge", 1, 500)?,
@@ -98,7 +139,7 @@ impl SculkPatchFeature {
             growth_rounds: int("growth_rounds", 0, 8)?,
             spread_rounds: int("spread_rounds", 0, 8)?,
             sculk: default("minecraft:sculk")?,
-            vein: default("minecraft:sculk_vein")?,
+            vein,
             shrieker,
             sensor: default("minecraft:sculk_sensor")?,
             water: default("minecraft:water")?,
@@ -107,6 +148,7 @@ impl SculkPatchFeature {
             replaceable: tag("minecraft:sculk_replaceable"),
             inhibitors: tag("minecraft:sculk_growth_inhibitors"),
             blocks,
+            vein_faces: (first, vein_faces),
         })
     }
     fn behaviour(&self, state: BlockStateId) -> Behaviour {
@@ -119,10 +161,11 @@ impl SculkPatchFeature {
         }
     }
     fn has_face(&self, state: BlockStateId, face: Direction) -> bool {
-        self.blocks
-            .properties
-            .value(state, tb::direction_name(face))
-            == Some("true")
+        let (first, faces) = &self.vein_faces;
+        match faces.get(state.0.wrapping_sub(*first) as usize) {
+            Some(faces) => faces & (1 << face as u8) != 0,
+            None => property_face(&self.blocks, state, face),
+        }
     }
     fn is_vein(&self, state: BlockStateId) -> bool {
         self.blocks.same_block(state, self.vein)
@@ -361,8 +404,18 @@ impl SculkPatchFeature {
         types: &[Spread],
     ) -> TreeResult<i64, W::Error> {
         let other_source = !self.is_vein(state);
+        // Spreads into the block itself look no further than the blocks beside it, the others at
+        // those along two axes too.
+        let reach = match types {
+            [Spread::SamePosition] => 1,
+            _ => 2,
+        };
+        let mut near = self.near(world, pos, reach)?;
         let mut count = 0;
         for face in Direction::ALL {
+            if near.open == 0 {
+                break;
+            }
             if !(other_source || self.has_face(state, face)) {
                 continue;
             }
@@ -385,7 +438,9 @@ impl SculkPatchFeature {
                             direction.opposite(),
                         ),
                     };
-                    if self.can_spread_into(world, pos, candidate.0, candidate.1)? {
+                    if near.open(candidate.0)
+                        && self.can_spread_into(world, &near, candidate.0, candidate.1)?
+                    {
                         target = Some(candidate);
                         break;
                     }
@@ -393,7 +448,7 @@ impl SculkPatchFeature {
                 let Some((target, face_to)) = target else {
                     continue;
                 };
-                let old = read(world, target)?;
+                let old = near.state(target);
                 let Some(new) = self.state_for_placement(world, old, target, face_to)? else {
                     continue;
                 };
@@ -401,6 +456,7 @@ impl SculkPatchFeature {
                 if write(world, target, new, 2)? {
                     count += 1;
                 }
+                near = self.near(world, pos, reach)?;
             }
         }
         Ok(count)
@@ -436,41 +492,73 @@ impl SculkPatchFeature {
         };
         self.with_face(base, face, true).map(Some)
     }
+    /// The blocks up to `reach` steps from `center`, within one along each axis.
+    fn near<W: FeatureWorld + PlacementContext>(
+        &self,
+        world: &mut W,
+        center: [i32; 3],
+        reach: i32,
+    ) -> TreeResult<Near, W::Error> {
+        let mut near = Near {
+            center,
+            states: [self.air; 27],
+            open: 0,
+        };
+        for y in -1..=1_i32 {
+            for z in -1..=1_i32 {
+                for x in -1..=1_i32 {
+                    if x.abs() + y.abs() + z.abs() > reach {
+                        continue;
+                    }
+                    let pos = tb::offset(center, x, y, z);
+                    let state = read(world, pos)?;
+                    let cell = near.cell(pos);
+                    near.states[cell] = state;
+                    near.open |= u32::from(self.takes_vein(state)) << cell;
+                }
+            }
+        }
+        Ok(near)
+    }
+    /// What `SculkVeinSpreaderConfig.stateCanBeReplaced` asks of the replaced state alone.
+    fn takes_vein(&self, existing: BlockStateId) -> bool {
+        if self.blocks.has(existing, tb::ANY_FLUID) && !self.blocks.has(existing, tb::WATER_SOURCE)
+        {
+            return false;
+        }
+        if self.blocks.has(existing, tb::FIRE) {
+            return false;
+        }
+        self.blocks.has(existing, tb::REPLACEABLE)
+            || self.blocks.is_air(existing)
+            || self.is_vein(existing)
+            || (self.blocks.has(existing, tb::WATER_BLOCK)
+                && self.blocks.has(existing, tb::WATER_SOURCE))
+    }
+    /// Whether a vein can spread from the centre of `near` to `face` in `target`, whose own state
+    /// takes one ([`Near::open`]).
     fn can_spread_into<W: FeatureWorld + PlacementContext>(
         &self,
         world: &mut W,
-        source: [i32; 3],
+        near: &Near,
         target: [i32; 3],
         face: Direction,
     ) -> TreeResult<bool, W::Error> {
-        let existing = read(world, target)?;
-        let against = read(world, tb::relative(target, face, 1))?;
+        let source = near.center;
+        let against = near.state(tb::relative(target, face, 1));
         if self.blocks.has(against, tb::SCULK_BLOCKER) {
             return Ok(false);
         }
         if tb::dist_manhattan(source, target) == 2 {
             let neighbor = tb::relative(source, face.opposite(), 1);
-            let state = read(world, neighbor)?;
             if world
-                .state_face_sturdy(state, neighbor, face)
+                .state_face_sturdy(near.state(neighbor), neighbor, face)
                 .map_err(query)?
             {
                 return Ok(false);
             }
         }
-        if self.blocks.has(existing, tb::ANY_FLUID) && !self.blocks.has(existing, tb::WATER_SOURCE)
-        {
-            return Ok(false);
-        }
-        if self.blocks.has(existing, tb::FIRE) {
-            return Ok(false);
-        }
-        let replaceable = self.blocks.has(existing, tb::REPLACEABLE)
-            || self.blocks.is_air(existing)
-            || self.is_vein(existing)
-            || (self.blocks.has(existing, tb::WATER_BLOCK)
-                && self.blocks.has(existing, tb::WATER_SOURCE));
-        Ok(replaceable && self.valid_for_placement(world, existing, target, face)?)
+        self.valid_for_placement(world, near.state(target), target, face)
     }
     fn attempt_use_charge<W: FeatureWorld + PlacementContext, R: RandomSource>(
         &self,

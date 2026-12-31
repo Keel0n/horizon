@@ -58,6 +58,60 @@ jobs:
           COMMIT: ${{ inputs.commit }}
         run: |
           python3 tools/ci/nightly.py sdk-optional-legs "$COMMIT" >> "$GITHUB_OUTPUT"
+  # No platform archives are needed to generate the API or compile the two wire layouts.
+  inputs:
+    needs: fresh
+    if: needs.fresh.outputs.needed == 'true'
+    runs-on: blacksmith-8vcpu-ubuntu-2404
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ inputs.commit }}
+      - id: rust
+        run: echo "version=$(cat tools/ci/rust-version)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+          targets: wasm32-unknown-unknown
+      - name: Package the complete generated API source
+        run: |
+          mkdir -p "$RUNNER_TEMP/inputs"
+          echo "phase api-source-build start $(date -u +%T)"
+          python3 tools/sdk_api_source.py build "$RUNNER_TEMP/api-source"
+          echo "phase api-source-build end, api-source-archive start $(date -u +%T)"
+          python3 tools/sdk_api_source.py archive "$RUNNER_TEMP/api-source" "$RUNNER_TEMP/inputs/api-source.tar.xz"
+          echo "phase api-source-archive end $(date -u +%T)"
+      - name: Build the surface comparison tool
+        run: |
+          cargo build --locked --release -q -p horizon-stage --bin horizon-stage
+          cp target/release/horizon-stage "$RUNNER_TEMP/inputs/"
+      - name: Compile wire layouts for the current SDK pair
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          previous=$(python3 tools/ci/nightly.py sdk-previous "$COMMIT" previous-surface.json previous-calls.json)
+          unset GH_TOKEN
+          if [[ -n "$previous" ]]; then
+            work="$RUNNER_TEMP/inputs/$previous"
+            mkdir -p "$work"
+            python3 tools/ci/surface_report.py --sdk-layouts "$previous" "$work"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sdk-inputs-${{ inputs.commit }}
+          path: ${{ runner.temp }}/inputs
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
   build:
     needs: fresh
     if: needs.fresh.outputs.needed == 'true'
@@ -74,10 +128,10 @@ jobs:
             target: x86_64-unknown-linux-gnu
             server: true
           - name: windows
-            os: windows-latest
+            os: blacksmith-16vcpu-windows-2025
             target: x86_64-pc-windows-gnu
           - name: macos
-            os: macos-15
+            os: blacksmith-12vcpu-macos-15
             target: aarch64-apple-darwin
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
@@ -89,8 +143,19 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ inputs.commit }}
+      - name: Check Rosetta for the Intel toolchain
+        if: matrix.name == 'macos-x64'
+        run: arch -x86_64 /usr/bin/true
       - id: rust
         run: echo "version=$(cat tools/ci/rust-version)" >> "$GITHUB_OUTPUT"
+      - name: Install native Rust for the Intel SDK's source generator
+        id: stage
+        if: matrix.name == 'macos-x64'
+        env:
+          NATIVE: ${{ steps.rust.outputs.version }}-aarch64-apple-darwin
+        run: |
+          rustup toolchain install "$NATIVE" --profile minimal
+          echo "toolchain=$NATIVE" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
         with:
           toolchain: ${{ steps.rust.outputs.version }}-${{ matrix.target }}
@@ -102,9 +167,12 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           rustc -vV | grep -Fx "host: $TARGET"
-      - name: ALSA and udev headers
+      - name: Linux audio, input and SDL3 build dependencies
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev cmake \
+            libxcursor-dev libxi-dev libxrandr-dev libxss-dev libxtst-dev
       - name: The runner's cores and memory
         run: |
           case "$RUNNER_OS" in
@@ -114,9 +182,19 @@ jobs:
           esac
       - name: Build and collect
         env:
+          # Only horizon-stage runs natively. The SDK and its proc macros need Intel rustc.
+          HORIZON_SDK_STAGE_TOOLCHAIN: ${{ steps.stage.outputs.toolchain }}
           # The `cargo rustc --timings` report on dry runs only: cargo fails a build that can't write it.
           HORIZON_SDK_TIMINGS: ${{ inputs.dry_run && '1' || '' }}
-        run: python tools/prebuilt_game.py build prebuilt ${{ matrix.server && '--server' || '' }}
+        # Apple's clang runs under Rosetta on the Intel Mac leg and can segfault while linking, so that leg gets one
+        # more try. Cargo keeps what the first one compiled.
+        run: |
+          build() { python tools/prebuilt_game.py build prebuilt ${{ matrix.server && '--server' || '' }}; }
+          if ! build; then
+            [[ '${{ matrix.name }}' == macos-x64 ]] || exit 1
+            echo "::warning::the Intel Mac SDK build failed, trying once more"
+            build
+          fi
       - name: The newest glibc symbol each Linux program needs
         # Print only, never fails the leg: a dry run shows the glibc baseline the 22.04 image gives (2.35).
         if: runner.os == 'Linux'
@@ -153,7 +231,8 @@ jobs:
           if-no-files-found: warn
           retention-days: 3
           overwrite: true
-  # The compiler host must match the target. Older commits' publishers reject this extra leg.
+  # Use the Intel compiler under Rosetta, including the host tools and proc macros consumed by mods.
+  # A cross-build with arm64 rustc would fail the host check. Older commits' publishers reject this extra leg.
   intel:
     needs: fresh
     if: needs.fresh.outputs.needed == 'true' && needs.fresh.outputs.intel == 'true'
@@ -162,8 +241,9 @@ jobs:
       matrix:
         include:
           - name: macos-x64
-            os: macos-15-intel
+            os: blacksmith-12vcpu-macos-15
             target: x86_64-apple-darwin
+            server: false
     runs-on: ${{ matrix.os }}
     # A cold hosted Intel build and pack has taken 170 minutes.
     timeout-minutes: 240
@@ -180,7 +260,7 @@ jobs:
       matrix:
         include:
           - name: windows-server
-            os: windows-latest
+            os: blacksmith-16vcpu-windows-2025
             target: x86_64-pc-windows-gnu
             server: true
     runs-on: ${{ matrix.os }}

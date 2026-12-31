@@ -49,6 +49,7 @@ except ImportError:
 NAME = 'tick-order-parity'
 TOLERANCE = float(os.environ.get('TICK_ORDER_TOLERANCE', '1e-6'))  # 0 for exact
 PROPERTIES = {
+    'server-ip': '127.0.0.1',
     'online-mode': 'false',
     'white-list': 'false',
     'level-seed': '12345',
@@ -115,7 +116,6 @@ KNOWN = {
     'push:pig+pig:b-first': R_order_other,
 }
 
-CELL = 10  # blocks between cell origins, 20 for the blasts' reach (see cell_origin)
 PER_ROW = 10
 STILL = 'NoGravity:1b'
 EXTRA = {

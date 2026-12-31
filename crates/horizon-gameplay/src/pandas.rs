@@ -41,7 +41,7 @@ pub fn tick_pandas<L: PandaLevel + ?Sized>(l: &mut L) {
                 // advancement of whoever threw it.
                 l.on_item_pickup(i, &before);
                 let e = l.discard_item(j);
-                l.take(id, e.clone());
+                l.take(id, e.stack.count, e.clone());
                 panda::hold(&mut l.parts().mobs[i], &e.stack.item, e.stack.count, true);
             }
         }
@@ -114,7 +114,7 @@ pub fn interact_panda<L: PandaLevel + ?Sized>(l: &mut L, index: usize, item: &st
         }
         panda::hold(m, item, 1, false);
     }
-    l.consume_held();
+    l.use_player_item();
     if let Some(stack) = dropped {
         l.spawn_item(stack, at, [0.0, 0.2, 0.0], 10, None);
     }

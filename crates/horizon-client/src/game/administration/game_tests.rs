@@ -578,6 +578,24 @@ pub(super) struct GameTests {
 }
 
 impl GameTests {
+    /// Whether tests are still running or waiting to run (a stopped runner and pending
+    /// output are not active work).
+    fn has_active_work(&self) -> bool {
+        self.runner.as_ref().is_some_and(|r| !r.stopped) || !self.ticker.is_empty()
+    }
+
+    /// Whether the shell holds any test state at all.
+    fn has_state(&self) -> bool {
+        self.runner.is_some()
+            || self.environment.is_some()
+            || !self.ticker.is_empty()
+            || !self.outbox.is_empty()
+            || !self.failed.is_empty()
+            || self.command_start
+            || self.ticking
+            || self.halting
+    }
+
     /// A test of the runner (placed or still to place) is in `dim`.
     pub(super) fn has_tests_in(&self, dim: Dim) -> bool {
         self.ticker.iter().any(|i| i.dim == dim)
@@ -636,6 +654,46 @@ impl Game<'_> {
         self.track_and_start_batches(batches, options);
     }
     // ---- GameTestRunner / GameTestTicker ----
+
+    /// Whether this game has a test runner in flight or tests waiting to run.
+    pub(in crate::game) fn has_active_game_tests(&self) -> bool {
+        self.game_tests.has_active_work()
+    }
+
+    /// Moves a retreating region's game tests and runner state into this game with its chunks.
+    /// Region merges with two active runners wait; a landing with a busy destination keeps the
+    /// destination's runner and moves the completed output and failures across.
+    pub(in crate::game) fn take_game_tests_back(&mut self, source: &mut Game<'_>) {
+        if !source.game_tests.has_state() {
+            return;
+        }
+        let mut incoming = std::mem::take(&mut source.game_tests);
+        self.game_tests.next_id = self.game_tests.next_id.max(incoming.next_id);
+        self.game_tests.outbox.append(&mut incoming.outbox);
+        self.game_tests.failed.append(&mut incoming.failed);
+        if self.game_tests.has_active_work() {
+            if incoming.has_active_work() {
+                log::warn!(
+                    "region with an active game-test runner merged into a game with one already active"
+                );
+            }
+            return;
+        }
+        if incoming.has_active_work() {
+            self.game_tests.ticker.append(&mut incoming.ticker);
+            self.game_tests.runner = incoming.runner.take();
+            self.game_tests.ticking = incoming.ticking;
+            self.game_tests.halting = incoming.halting;
+            self.game_tests.command_start = incoming.command_start;
+            self.game_tests.environment = incoming.environment.take();
+        }
+    }
+
+    /// Clears every test field and active environment before a shell goes back to the spares pool.
+    pub(in crate::game) fn reset_game_tests_on_recycle(&mut self) {
+        self.end_test_environment();
+        self.game_tests = GameTests::default();
+    }
 
     /// `GameTestTicker.clear`: a pass in progress halts at its end.
     pub(super) fn clear_game_tests(&mut self) {
@@ -1278,7 +1336,7 @@ impl Game<'_> {
 
     /// `BlockBasedTestInstance.findTestBlocks`.
     fn find_test_blocks(&self, info: &Info, mode: TestBlockMode) -> Vec<Pos> {
-        let registry = self.pack.assets.registry;
+        let registry = &self.pack.assets.registry;
         self.test_relative_positions(info)
             .into_iter()
             .filter(|&relative| {
@@ -1766,6 +1824,86 @@ impl Game<'_> {
     }
 }
 
+#[cfg(test)]
+impl Game<'_> {
+    /// Installs one in-place `minecraft:always_pass` game test for a worker-region tick test.
+    pub(in crate::game) fn install_region_game_test(&mut self) {
+        let pos = (0, 64, 0);
+        self.world.block_entities.insert(
+            pos,
+            BlockEntity::TestInstanceBlock(Box::<TestInstanceBlock>::default()),
+        );
+        let mut def = TestDef::sample(false, 10, 0);
+        def.function = Some("minecraft:always_pass".into());
+        let mut info = Info::new(
+            self.game_tests.next_id(),
+            "test:always_pass".into(),
+            def,
+            Some(pos),
+            self.dim,
+            Rotation::None,
+        );
+        info.placed = true;
+        let id = info.id;
+        self.game_tests.runner = Some(Runner {
+            batches: Vec::new(),
+            current: 0,
+            batch_pending: 1,
+            tracked: vec![Tracked {
+                id,
+                required: true,
+                done: false,
+                failed: false,
+            }],
+            halt_on_error: false,
+            batch_size: 50,
+            clear_between_batches: false,
+            grid_for_existing: false,
+            last_batch: Vec::new(),
+            grid: None,
+            reports: Vec::new(),
+            scheduled: Vec::new(),
+            stopped: false,
+            summary_source: None,
+            summary_dimensions: Vec::new(),
+        });
+        self.game_tests.ticker.push(info);
+    }
+
+    /// Whether the installed region game test ran to a pass and left the ticker.
+    pub(in crate::game) fn region_game_test_passed(&self) -> bool {
+        self.game_tests.ticker.is_empty()
+            && self.game_tests.failed.is_empty()
+            && self
+                .game_tests
+                .runner
+                .as_ref()
+                .is_some_and(|r| r.tracked.len() == 1 && r.tracked[0].done && !r.tracked[0].failed)
+    }
+
+    /// Whether tests are still running or waiting to run.
+    pub(in crate::game) fn region_has_active_game_tests_for_test(&self) -> bool {
+        self.has_active_game_tests()
+    }
+
+    /// Whether a shell kept no test runner, ticker, output or failed-test list.
+    pub(in crate::game) fn region_game_tests_empty_for_test(&self) -> bool {
+        !self.game_tests.has_state()
+    }
+
+    /// The player-visible lines queued for the next test-output flush.
+    pub(in crate::game) fn region_game_test_result_lines_for_test(&self) -> Vec<String> {
+        self.game_tests
+            .outbox
+            .iter()
+            .filter_map(|out| match out {
+                Out::Players(text) => Some(text.plain()),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
 /// `ReportGameListener.handleRetry`'s line: the counters, then the test's
 /// result.
 fn retry_line(info: &Info, retry: Retry, attempts: i32, successes: i32, passed: bool) -> String {
@@ -1798,36 +1936,11 @@ pub(in crate::game) mod tests {
             std::env::var_os("HORIZON_TEST_RESOURCES")
                 .expect("set HORIZON_TEST_RESOURCES to prepared resources"),
         );
-        let settings = Settings::default();
-        let loaded = load_resources(
-            horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-            Vec::new(),
-            None,
-            &root,
-            &settings,
-            std::time::Instant::now(),
-            false,
+        let mut game = loaded_game(
+            resources,
+            root,
             execution_role::ExecutionRole::IntegratedServer,
-            &Progress::new(),
-            &mut |_, _| unreachable!(),
-        )
-        .unwrap();
-        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-        options.resources = root.clone();
-        options.execution_role = execution_role::ExecutionRole::IntegratedServer;
-        let res = resources.insert(loaded.resources);
-        let mut game = Game::new(
-            res,
-            loaded.pack,
-            loaded.gui.unwrap(),
-            options,
-            settings,
-            Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-                root.clone(),
-            )),
-            None,
-        )
-        .unwrap();
+        );
         game.reset_entity_residency();
         game.native_lifecycle
             .begin_open(mod_api::Authority::IntegratedServer);
@@ -1879,7 +1992,7 @@ pub(in crate::game) mod tests {
             options,
             settings,
             Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-                root.to_path_buf(),
+                root,
             )),
             None,
         )

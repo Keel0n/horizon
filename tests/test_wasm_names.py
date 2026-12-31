@@ -41,6 +41,44 @@ class WasmNameTests(unittest.TestCase):
                               result.stderr)
                 self.assertEqual(result.stdout, "")
 
+    def test_rejects_trailing_bytes_in_symbol_sections(self):
+        valid = module()
+        # A section length includes its vector and every byte of its entries:
+        # adding a byte after the vector makes either symbol section invalid.
+        for section, malformed in (
+            (2, valid.replace(b"\x02\x09", b"\x02\x0a", 1).replace(b"\x07\x05", b"\0\x07\x05", 1)),
+            (7, valid.replace(b"\x07\x05", b"\x07\x06", 1) + b"\0"),
+        ):
+            with self.subTest(section=section):
+                result = self.compare(valid, malformed)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(f"right.wasm: section {section}", result.stderr)
+                self.assertEqual(result.stdout, "")
+
+    def test_symbol_sections_cannot_borrow_bytes_from_the_next_section(self):
+        valid = module()
+        # A valid empty-name custom section is 00 01 00. The missing final
+        # type/function index would otherwise be read from its leading zero.
+        custom = b"\0\x01\0"
+        import_start = valid.index(b"\x02\x09")
+        export_start = valid.index(b"\x07\x05")
+        short_import = (valid[:import_start] + b"\x02\x08"
+                        + valid[import_start + 2:export_start - 1] + custom + valid[export_start:])
+        short_export = valid[:export_start] + b"\x07\x04" + valid[export_start + 2:-1] + custom
+        for section, malformed in ((2, short_import), (7, short_export)):
+            with self.subTest(section=section):
+                result = self.compare(valid, malformed)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(f"right.wasm: section {section}", result.stderr)
+                self.assertEqual(result.stdout, "")
+
+    def test_rejects_section_length_past_end_of_file(self):
+        malformed = module().replace(b"\x07\x05", b"\x07\x06", 1)
+        result = self.compare(module(), malformed)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("right.wasm: section 7 ends at byte", result.stderr)
+        self.assertEqual(result.stdout, "")
+
     def test_compares_symbols_in_valid_modules(self):
         result = self.compare(module(), module())
         self.assertEqual(result.returncode, 0, result.stderr)

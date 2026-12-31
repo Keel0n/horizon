@@ -1,0 +1,1 @@
+horizon-client game::scoreboard::selector_option_tests::a_command_predicate_reads_the_entitys_nbt lib daily resources

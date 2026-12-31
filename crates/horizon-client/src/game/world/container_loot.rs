@@ -145,8 +145,9 @@ impl Game<'_> {
         let id = self.native_acting_id();
         self.player(id)
     }
-    /// Consumes metadata before callbacks, so reentrant access cannot roll twice.
-    /// A player context is captured from the admitted actor, also during as_guest.
+    /// `ContainerEntity.unpackChestVehicleLootTable` for carts and boats, shared
+    /// with block containers. Only player access supplies luck, the opener and
+    /// the loot criterion. Consume metadata before callbacks to prevent a second roll.
     pub(super) fn unpack_loot(&mut self, target: LootTarget, player: Option<mod_api::PlayerRef>) {
         if let LootTarget::Block(key) = target {
             let stored = self.world.block_entities.stored(key);
@@ -178,12 +179,12 @@ impl Game<'_> {
         if pending.is_some_and(|pending| !loot.has_table(&pending.table_id())) {
             return;
         }
-        let (pending, pos) = match target {
+        let (pending, pos, vehicle_join) = match target {
             LootTarget::Block(key) => {
                 let Some(pending) = take_block_pending(&mut self.world, key) else {
                     return;
                 };
-                (pending, key)
+                (pending, key, None)
             }
             LootTarget::Cart(id) => {
                 let Some(i) = self.carts.iter().position(|c| c.id == id) else {
@@ -201,6 +202,7 @@ impl Game<'_> {
                         c.position.y.floor() as i32,
                         c.position.z.floor() as i32,
                     ),
+                    Some(c.join),
                 )
             }
             LootTarget::Boat(id) => {
@@ -227,6 +229,7 @@ impl Game<'_> {
                         b.position.y.floor() as i32,
                         b.position.z.floor() as i32,
                     ),
+                    Some(b.join),
                 )
             }
         };
@@ -249,11 +252,32 @@ impl Game<'_> {
         let origin = match target {
             LootTarget::Block(_) => [pos.0 as f64 + 0.5, pos.1 as f64 + 0.5, pos.2 as f64 + 0.5],
             LootTarget::Cart(id) => {
-                let p = self.carts.iter().find(|c| c.id == id).unwrap().position;
+                // Advancement rewards can remove a vehicle before the fill.
+                let Some(cart) = self
+                    .carts
+                    .iter()
+                    .find(|c| c.id == id && Some(c.join) == vehicle_join)
+                else {
+                    return;
+                };
+                if player.is_some() && self.target_removed(&super::commands::Target::Cart(id)) {
+                    return;
+                }
+                let p = cart.position;
                 [p.x, p.y, p.z]
             }
             LootTarget::Boat(id) => {
-                let p = self.boats.iter().find(|b| b.id == id).unwrap().position;
+                let Some(boat) = self
+                    .boats
+                    .iter()
+                    .find(|b| b.id == id && Some(b.join) == vehicle_join)
+                else {
+                    return;
+                };
+                if player.is_some() && self.target_removed(&super::commands::Target::Boat(id)) {
+                    return;
+                }
+                let p = boat.position;
                 [p.x, p.y, p.z]
             }
         };
@@ -485,15 +509,22 @@ impl super::GameLevel<'_> {
     /// facts at `ORIGIN` for its `location_check`s, so capture them here as
     /// `Game::loot_place_at` does for a player's open. Structures and the
     /// smokey fact stay uncaptured: this level carries neither.
-    fn unpack_place(
+    /// `at_state` is the state of a block whose own loot rolls, as it may be
+    /// gone from the level by then.
+    pub(super) fn unpack_place(
         &self,
         origin: [f64; 3],
         at: (i32, i32, i32),
-        biome: Option<String>,
+        at_state: Option<horizon_world::registry::BlockStateId>,
         block_entity: Option<Tag>,
     ) -> horizon_world::loot::LootPlace {
         let loaded = self.world.is_loaded_at(at.0, at.1, at.2);
-        let state = loaded.then(|| self.world.block(at.0, at.1, at.2));
+        let biome = self
+            .world
+            .chunks
+            .get(&(at.0 >> 4, at.2 >> 4))
+            .map(|chunk| self.biomes.get(chunk.biome(at.0 & 15, at.1, at.2 & 15)));
+        let state = at_state.or_else(|| loaded.then(|| self.world.block(at.0, at.1, at.2)));
         let fluid = state.map(|state| match self.facts.get(state).fluid {
             crate::blocks::Fluid::Water => "minecraft:water".to_owned(),
             crate::blocks::Fluid::Lava => "minecraft:lava".to_owned(),
@@ -512,8 +543,19 @@ impl super::GameLevel<'_> {
                 day_time: self.world.day_time,
                 raining: self.raining,
                 thundering: self.thundering,
+                clocks: self
+                    .clock_times
+                    .iter()
+                    .map(|&(clock, total)| (clock.to_owned(), total))
+                    .collect(),
+                int_providers: self.int_providers.clone(),
+                float_providers: self.float_providers.clone(),
+                environment: Some(
+                    self.environment
+                        .loot_environment(self.weather_levels, biome),
+                ),
             }),
-            biome,
+            biome: biome.map(|b| b.name.clone()),
             block: state.map(|state| horizon_world::loot::LootBlockState {
                 name: self.facts.get(state).name.to_string(),
                 properties: self
@@ -539,9 +581,11 @@ impl super::GameLevel<'_> {
             };
             // As for a block below: without the table nothing can roll, and the metadata stays.
             let table = (self.carts[i].loot.as_ref()).map(|pending| pending.table_id());
-            let Some(loot) = self.loot.as_ref().filter(|loot| {
-                table.is_some_and(|table| loot.has_table(&table))
-            }) else {
+            let Some(loot) = self
+                .loot
+                .as_ref()
+                .filter(|loot| table.is_some_and(|table| loot.has_table(&table)))
+            else {
                 return;
             };
             let Some(pending) = self.carts.update(i, |c| c.loot.take()) else {
@@ -549,12 +593,6 @@ impl super::GameLevel<'_> {
             };
             let p = self.carts[i].position;
             let pos = (p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32);
-            let biome = self.world.chunks.get(&(pos.0 >> 4, pos.2 >> 4)).map(|c| {
-                self.biomes
-                    .get(c.biome(pos.0 & 15, pos.1, pos.2 & 15))
-                    .name
-                    .clone()
-            });
             let key = (i32::MAX - 15, super::minecarts::CART_KEY_Y, id as i32);
             let mut slots = self.carts[i].items.clone();
             if let Some(BlockEntity::Chest(open)) = self.world.block_entities.get(&key) {
@@ -565,7 +603,7 @@ impl super::GameLevel<'_> {
             let mut sequences = std::mem::take(self.rand_sequences);
             // The null-player access still rolls with vanilla's ORIGIN (the
             // vehicle's position); only the entity and luck are absent.
-            let place = self.unpack_place([p.x, p.y, p.z], pos, biome.clone(), None);
+            let place = self.unpack_place([p.x, p.y, p.z], pos, None, None);
             fill_with_random(
                 &pending,
                 &mut slots,
@@ -574,7 +612,7 @@ impl super::GameLevel<'_> {
                 &mut sequences,
                 self.seed,
                 horizon_world::loot::ContainerLootContext {
-                    biome: biome.as_deref(),
+                    biome: place.biome.as_deref(),
                     place: Some(&place),
                     ..Default::default()
                 },
@@ -614,12 +652,6 @@ impl super::GameLevel<'_> {
         let Some(pending) = take_block_pending(self.world, key) else {
             return;
         };
-        let biome = self.world.chunks.get(&(key.0 >> 4, key.2 >> 4)).map(|c| {
-            self.biomes
-                .get(c.biome(key.0 & 15, key.1, key.2 & 15))
-                .name
-                .clone()
-        });
         let Some(entity) = self.world.block_entities.get(&key) else {
             return;
         };
@@ -657,7 +689,7 @@ impl super::GameLevel<'_> {
         let place = self.unpack_place(
             [key.0 as f64 + 0.5, key.1 as f64 + 0.5, key.2 as f64 + 0.5],
             key,
-            biome.clone(),
+            None,
             Some(block_entity),
         );
         fill_with_random(
@@ -668,7 +700,7 @@ impl super::GameLevel<'_> {
             &mut sequences,
             self.seed,
             horizon_world::loot::ContainerLootContext {
-                biome: biome.as_deref(),
+                biome: place.biome.as_deref(),
                 place: Some(&place),
                 ..Default::default()
             },

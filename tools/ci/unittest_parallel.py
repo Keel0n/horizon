@@ -4,7 +4,7 @@
 Top-level test modules run separately. Each importable package runs as one discovery so its initializer's tests
 and its `load_tests` hook are honored. If discovery sees a package hook, its immediate test modules and child
 packages also run separately so their tests cannot be left out. A failing workload's whole output is printed,
-and any failure exits with status 1.
+and any failure exits with status 1. When no workload has a test, the run exits with status 5, as discovery does.
 
 Linux and macOS fork from this process with the common standard-library imports already loaded.
 Windows uses fresh `python -c` interpreters.
@@ -24,8 +24,8 @@ import traceback
 import types
 
 ROOT = Path(__file__).resolve().parents[2]
-RAN = re.compile(r"^Ran (\d+) tests? in ", re.M)
-# unittest's status when a module has no test to run (Python 3.12+): not a failure.
+COMPLETED = re.compile(r"^@@unittest_parallel:completed:(\d+)@@$", re.M)
+# unittest's status when a module has no test to run (Python 3.12+): not a failure beside one that has.
 NO_TESTS = 5
 
 
@@ -37,7 +37,12 @@ if sys.argv[1] == "discover":
     from tools.ci.unittest_parallel import package_loader
     loader = package_loader()
 sys.path.insert(0, "tests")
-unittest.main(module=None, testLoader=loader)
+class CompletedRunner(unittest.TextTestRunner):
+    def run(self, test):
+        result = super().run(test)
+        print(f"\\n@@unittest_parallel:completed:{result.testsRun}@@", flush=True)
+        return result
+unittest.main(module=None, testLoader=loader, testRunner=CompletedRunner)
 """
 PACKAGE_HOOK = "\n@@unittest_parallel:package-hook@@\n"
 
@@ -93,9 +98,11 @@ def test_arguments(workload):
     return [name]
 
 
-def report(name, status, output, ran, seconds, failed, times):
+def report(name, status, output, ran, seconds, failed, times, empty):
     """Print one workload's result, keeping the totals the summary needs."""
     times.append((seconds, name))
+    if status == NO_TESTS:
+        empty.append(name)
     ok = status in (0, NO_TESTS)
     print(f"{'ok' if ok else 'FAILED':6} {name} ({ran} tests, {seconds:.1f} s)", flush=True)
     if not ok:
@@ -103,13 +110,27 @@ def report(name, status, output, ran, seconds, failed, times):
         print(output, flush=True)
 
 
-def summarize(found, jobs, start, tests, times, failed):
+def summarize(found, jobs, start, tests, times, failed, empty):
     print(f"\nRan {tests} tests in {len(found)} groups, {jobs} at a time, in {time.monotonic() - start:.1f} s")
     print("Slowest: " + ", ".join(f"{name} {seconds:.1f} s" for seconds, name in sorted(times, reverse=True)[:5]))
     if failed:
         print(f"FAILED: {', '.join(sorted(failed))}")
         return 1
+    if len(empty) == len(found):
+        print("NO TESTS RAN")
+        return NO_TESTS
     return 0
+
+
+def completed_result(status, output):
+    """Require the actual unittest runner to have returned, even for an empty workload."""
+    completed = COMPLETED.findall(output)
+    if len(completed) == 1:
+        return status, COMPLETED.sub("", output), int(completed[0])
+    if status in (0, NO_TESTS):
+        status = 1
+        output += "\nparallel unittest worker exited without a completed test run\n"
+    return status, output, 0
 
 
 def run(workload):
@@ -120,13 +141,13 @@ def run(workload):
         [sys.executable, "-c", LOAD, *test_arguments(workload)],
         cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
     )
-    ran = RAN.search(result.stdout)
-    return name, result.returncode, result.stdout, int(ran.group(1)) if ran else 0, time.monotonic() - start
+    status, output, ran = completed_result(result.returncode, result.stdout)
+    return name, status, output, ran, time.monotonic() - start
 
 
 def run_all(found, jobs):
     start = time.monotonic()
-    failed, tests, times = [], 0, []
+    failed, empty, tests, times = [], [], 0, []
     with ThreadPoolExecutor(max_workers=jobs) as pool:
         running = {pool.submit(run, workload): workload for workload in found}
         while running:
@@ -138,8 +159,8 @@ def run_all(found, jobs):
                 found.extend(extra)
                 running.update((pool.submit(run, work), work) for work in extra)
                 tests += ran
-                report(name, status, output, ran, seconds, failed, times)
-    return summarize(found, jobs, start, tests, times, failed)
+                report(name, status, output, ran, seconds, failed, times, empty)
+    return summarize(found, jobs, start, tests, times, failed, empty)
 
 
 def child(arguments, output):
@@ -193,14 +214,14 @@ def finish(handle, status):
     output.seek(0)
     text = output.read()
     output.close()
-    ran = RAN.search(text)
-    return name, os.waitstatus_to_exitcode(status), text, int(ran.group(1)) if ran else 0, time.monotonic() - start
+    status, text, ran = completed_result(os.waitstatus_to_exitcode(status), text)
+    return name, status, text, ran, time.monotonic() - start
 
 
 def fork_all(found, jobs):
     """`run_all` with one forked child per workload: same scheduling, no interpreter or common-import startup."""
     start = time.monotonic()
-    failed, tests, times = [], 0, []
+    failed, empty, tests, times = [], [], 0, []
     pending, running = list(found), {}
     try:
         while pending or running:
@@ -215,7 +236,7 @@ def fork_all(found, jobs):
             found.extend(extra)
             pending.extend(extra)
             tests += ran
-            report(name, code, output, ran, seconds, failed, times)
+            report(name, code, output, ran, seconds, failed, times, empty)
     except BaseException:
         for (pid, _name, _start, output), _workload in running.values():
             output.close()
@@ -225,7 +246,7 @@ def fork_all(found, jobs):
                 pass
             os.waitpid(pid, 0)
         raise
-    return summarize(found, jobs, start, tests, times, failed)
+    return summarize(found, jobs, start, tests, times, failed, empty)
 
 
 def main():

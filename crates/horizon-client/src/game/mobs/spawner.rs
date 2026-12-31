@@ -12,18 +12,22 @@ pub(super) use entity_registry::entity_type_saves;
 use horizon_client::{
     Result,
     containers::BlockEntity,
+    fast_hash::FxHashMap,
     mobs::{
         Mob, Who,
         spawner::{SpawnDataExt, Spawner, SpawnerAdded, SpawnerEvent, SpawnerExt, SpawnerSpawn},
         trial_spawner::{TrialSpawnerExt, TrialState},
     },
     particles::{ParticleOptions, ParticleType},
+    world::World,
 };
 use horizon_core::nbt::{Compound, Tag};
 use horizon_core::{
     geometry::Vec3,
     random::{LegacyRandom, LevelRandom, RandomSource},
 };
+use horizon_items::saved_items::drop_undecodable;
+use horizon_world::registry::BlockStateId;
 use std::collections::{HashMap, HashSet};
 
 type Pos = (i32, i32, i32);
@@ -52,16 +56,67 @@ pub(super) struct SpawnerState {
     /// The mob shown in each spawner and the spawn data's entity compound it
     /// was loaded from (`getOrCreateDisplayEntity`).
     displays: HashMap<Pos, (Compound, Mob)>,
+    trial_blocks: TrialBlocks,
+}
+
+/// A distant trial spawner or vault needs one block from a packed section
+/// every tick. Remember that block without keeping the section unpacked.
+#[derive(Default)]
+struct TrialBlocks(FxHashMap<Pos, ((u64, u32), BlockStateId)>);
+
+impl TrialBlocks {
+    fn prepare(&mut self, world: &World, trials: &[Pos], vaults: &[Pos]) {
+        self.0.retain(|key, _| {
+            matches!(
+                world.block_entities.get(key),
+                Some(BlockEntity::TrialSpawner(_) | BlockEntity::Vault(_))
+            )
+        });
+        for &key in trials.iter().chain(vaults) {
+            let (x, y, z) = key;
+            let Some(chunk) = world.chunks.get_chunk(x >> 4, z >> 4) else {
+                continue;
+            };
+            let Some((_, blocks)) = chunk.section_blocks(y) else {
+                continue;
+            };
+            if !blocks.is_compressed() {
+                continue;
+            }
+            let stamp = blocks.stamp();
+            if self.0.get(&key).is_none_or(|(old, _)| *old != stamp) {
+                self.0.insert(key, (stamp, chunk.block(x & 15, y, z & 15)));
+            }
+        }
+    }
+
+    // Display updates also read the block outside the tick. A write, section
+    // replacement or unload must take effect before the next preparation.
+    fn block(&self, world: &World, key @ (x, y, z): Pos) -> BlockStateId {
+        if let Some(&(stamp, state)) = self.0.get(&key)
+            && let Some(chunk) = world.chunks.get_chunk(x >> 4, z >> 4)
+            && let Some((_, blocks)) = chunk.section_blocks(y)
+            && blocks.stamp() == stamp
+        {
+            return state;
+        }
+        world.block(x, y, z)
+    }
 }
 
 impl SpawnerState {
     /// Gives back the room the shown mobs' table kept from a larger view.
     pub(in crate::game) fn shrink_to_fit(&mut self) {
         self.displays.shrink_to_fit();
+        self.trial_blocks.0.shrink_to_fit();
     }
 }
 
 impl Game<'_> {
+    pub(super) fn trial_block(&self, key: Pos) -> BlockStateId {
+        self.spawners.trial_blocks.block(&self.world, key)
+    }
+
     /// The server tick of the spawner at `key`. Its client tick comes after
     /// every block entity's (`client_tick_spawners`).
     ///
@@ -98,6 +153,12 @@ impl Game<'_> {
             )
         });
     }
+    /// `BaseSpawner.isNearPlayer` for the spawner block at `key`.
+    pub(in crate::game) fn spawner_near(&self, key: Pos, spawner: &Spawner) -> bool {
+        let at = [key.0, key.1, key.2].map(|c| f64::from(c) + 0.5);
+        let range = f64::from(spawner.required_player_range);
+        self.alive_player_near(at[0], at[1], at[2], range)
+    }
     fn server_tick_spawner(&mut self, key: Pos, spawner: &mut Spawner) -> Result<()> {
         self.server_tick_spawner_of(key, spawner, None)
     }
@@ -111,9 +172,7 @@ impl Game<'_> {
     ) -> Result<()> {
         // `BaseSpawner.serverTick` does nothing without an alive player in
         // range (`isNearPlayer`) or with the rule off: no level to build for it.
-        let at = [key.0, key.1, key.2].map(|c| f64::from(c) + 0.5);
-        let range = f64::from(spawner.required_player_range);
-        let near = self.alive_player_near(at[0], at[1], at[2], range);
+        let near = self.spawner_near(key, spawner);
         let active = self.spawner_active(key, cart, near);
         if !active
             || !self
@@ -208,7 +267,8 @@ impl Game<'_> {
             self.mobs.push(mob);
             self.native_mobs_joined(i, false);
         }
-        for (tag, equipment, key) in loads {
+        for (mut tag, equipment, key) in loads {
+            drop_undecodable(&mut tag, &self.items().component_registry);
             if let Some(id) = self.load_mob(tag, None) {
                 // `nextSpawnData.getEquipment().ifPresent(mob::equip)`.
                 if let Some(table) = equipment {
@@ -361,7 +421,7 @@ impl Game<'_> {
                 &tag,
                 self.res.mob_types(),
                 0,
-                Some(self.pack.assets.registry),
+                Some(&self.pack.assets.registry),
             )?;
             let bounds = mob.bounds();
             let key = l.provisional_id();
@@ -370,7 +430,7 @@ impl Game<'_> {
         } else {
             // `BaseSpawner.serverTick` and `TrialSpawner.spawnMob` both
             // load any registered entity, but only finalize and equip mobs.
-            if r.id == "minecraft:player" || !self.entity_type_exists(r.id) {
+            if r.id == "minecraft:player" || !self.exported_entity_type_exists(r.id) {
                 return None;
             }
             let [width, height] = self
@@ -420,10 +480,7 @@ impl Game<'_> {
             if !game.saved_vehicle_accepts(tag) {
                 return false;
             }
-            let Some(Tag::List(list)) = tag.get("Passengers") else {
-                return false;
-            };
-            list.iter()
+            horizon_client::entity_nbt::riders(tag)
                 .filter(|p| game.passenger_creatable(p))
                 .any(|p| walk(game, p, repeated))
         }
@@ -630,7 +687,7 @@ impl Game<'_> {
             horizon_client::mobs::spawner::display_mob(
                 data,
                 self.res.mob_types(),
-                Some(self.pack.assets.registry),
+                Some(&self.pack.assets.registry),
             )
             .map(|mob| (data.entity.clone(), mob))
         } else {
@@ -639,7 +696,7 @@ impl Game<'_> {
         let Some(display) = mob else {
             self.spawners.displays.remove(&key);
             self.load_entity_types();
-            return kind != "minecraft:player" && self.entity_type_exists(&kind);
+            return kind != "minecraft:player" && self.exported_entity_type_exists(&kind);
         };
         self.spawners.displays.insert(key, display);
         true
@@ -773,6 +830,9 @@ impl Game<'_> {
             )
         };
         self.client_tick_spawners(&keys);
+        self.spawners
+            .trial_blocks
+            .prepare(&self.world, &trial_keys, &vault_keys);
         for key in trial_keys {
             self.client_tick_trial_spawner(key);
         }
@@ -825,39 +885,43 @@ impl Game<'_> {
                 ),
                 _ => continue,
             };
-            let origin = glam::Mat4::from_translation(
-                (at - camera).as_vec3() + glam::Vec3::new(0.5, 0.4, 0.5),
-            ) * glam::Mat4::from_rotation_y(spin.to_radians())
-                * glam::Mat4::from_translation(glam::Vec3::new(0.0, -0.2, 0.0))
-                * glam::Mat4::from_rotation_x((-30.0_f32).to_radians())
-                * glam::Mat4::from_scale(glam::Vec3::splat(scale));
-            let light = self.world.light(key.0, key.1, key.2);
-            let packed = (u32::from(light >> 4) * 16) | ((u32::from(light & 15) * 16) << 8);
-            let start = out.len();
-            let layer_plan = self.entity_layer_plan(mob);
-            let _stock_layers = (!layer_plan.hidden.is_empty()).then(|| {
-                horizon_client::mobs::stock_layer_mask::StockLayerScope::enter(layer_plan.hidden)
-            });
-            if mob.species() == horizon_client::mobs::Species::SulfurCube {
-                self.sulfur_cube_body_geometry(
+            self.draw_block_entity_at([key.0, key.1, key.2], camera, alpha as f32, out, |out| {
+                let origin = glam::Mat4::from_translation(
+                    (at - camera).as_vec3() + glam::Vec3::new(0.5, 0.4, 0.5),
+                ) * glam::Mat4::from_rotation_y(spin.to_radians())
+                    * glam::Mat4::from_translation(glam::Vec3::new(0.0, -0.2, 0.0))
+                    * glam::Mat4::from_rotation_x((-30.0_f32).to_radians())
+                    * glam::Mat4::from_scale(glam::Vec3::splat(scale));
+                let light = self.world.light(key.0, key.1, key.2);
+                let packed = (u32::from(light >> 4) * 16) | ((u32::from(light & 15) * 16) << 8);
+                let start = out.len();
+                let layer_plan = self.entity_layer_plan(mob);
+                let _stock_layers = (!layer_plan.hidden.is_empty()).then(|| {
+                    horizon_client::mobs::stock_layer_mask::StockLayerScope::enter(
+                        layer_plan.hidden,
+                    )
+                });
+                if mob.species() == horizon_client::mobs::Species::SulfurCube {
+                    self.sulfur_cube_body_geometry(
+                        mob,
+                        alpha as f32,
+                        horizon_client::mobs::render::base_transform_at(mob, alpha as f32, origin),
+                        packed,
+                        out,
+                    );
+                }
+                horizon_client::mobs::render::render_posed(
                     mob,
                     alpha as f32,
-                    horizon_client::mobs::render::base_transform_at(mob, alpha as f32, origin),
+                    origin,
+                    &lookup,
                     packed,
+                    self.res.mob_data(),
+                    &self.mob_armor_layers(mob),
                     out,
                 );
-            }
-            horizon_client::mobs::render::render_posed(
-                mob,
-                alpha as f32,
-                origin,
-                &lookup,
-                packed,
-                self.res.mob_data(),
-                &self.mob_armor_layers(mob),
-                out,
-            );
-            self.lit_entity(start..out.len());
+                self.lit_entity(start..out.len());
+            });
         }
     }
 }
@@ -875,6 +939,46 @@ fn has_nearby_alive_player(players: &[[f64; 3]], at: [f64; 3], range: f64) -> bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_trial_blocks_follow_writes_replacements_and_unloads() {
+        use horizon_client::chunk::Chunk;
+        use std::sync::Arc;
+
+        let key = (-3, -23, 34);
+        let column = (-1, 2);
+        let packed = |value| {
+            let mut chunk = Chunk::empty(column.0, column.1);
+            chunk.set(13, key.1, 2, value);
+            let section = chunk.section_index(key.1).unwrap();
+            assert!(
+                Arc::make_mut(&mut chunk.sections[section])
+                    .blocks
+                    .compress_words()
+            );
+            Arc::new(chunk)
+        };
+        let mut world = World::new(BlockStateId(0), 0);
+        let mut states = TrialBlocks::default();
+        world.chunks.insert(column, packed(4));
+        world
+            .block_entities
+            .insert(key, BlockEntity::Vault(Box::default()));
+        states.prepare(&world, &[], &[key]);
+        // A fallback read would also return 4. Distinguish a hit from that
+        // read, then check that the next edit invalidates the cached value.
+        let (_, cached) = states.0.get_mut(&key).unwrap();
+        assert_eq!(*cached, BlockStateId(4));
+        *cached = BlockStateId(7);
+        assert_eq!(states.block(&world, key), BlockStateId(7));
+        Arc::make_mut(world.chunks.get_mut(&column).unwrap()).set(13, key.1, 2, 5);
+        assert_eq!(states.block(&world, key), BlockStateId(5));
+        world.chunks.insert(column, packed(6));
+        assert_eq!(states.block(&world, key), BlockStateId(6));
+        states.prepare(&world, &[], &[key]);
+        world.chunks.remove(&column);
+        assert_eq!(states.block(&world, key), BlockStateId(0));
+    }
 
     fn spawner_world(game: &mut Game<'_>) {
         let mut chunk = horizon_client::chunk::Chunk::empty(0, 0);
@@ -902,6 +1006,27 @@ mod tests {
             panic!("missing spawner");
         };
         assert_eq!(s.spawn_delay, 37, "{entity}");
+    }
+
+    /// The mobs on a mod's entity count as well.
+    #[test]
+    #[ignore = "daily"]
+    fn a_spawner_does_not_spawn_a_tree_with_a_live_uuid() {
+        crate::game::general::save_load_tests::with_types(|game| {
+            spawner_world(game);
+            game.summon_with_nbt("minecraft:pig", [6.5, 64.0, 12.5], "{UUID:[I;4,4,4,9]}")
+                .unwrap();
+            for (rider, carts) in [(9, 0), (8, 1)] {
+                let robot = format!(
+                    "{{id:\"mymod:robot\",UUID:[I;5,5,5,5],Motion:[0d,0d,0d],PayloadVersion:3s,\
+                     Payload:[B;],HorizonMobPassengers:[{{id:\"minecraft:pig\",UUID:[I;4,4,4,{rider}]}}]}}"
+                );
+                let cart = format!("{{id:\"minecraft:minecart\",Passengers:[{robot}]}}");
+                spawn_block(game, &cart, 1, 1);
+                assert_eq!(game.carts.len(), carts, "a pig with the UUID {rider}");
+                assert_eq!(game.mobs.len(), 1 + carts);
+            }
+        });
     }
 
     #[test]

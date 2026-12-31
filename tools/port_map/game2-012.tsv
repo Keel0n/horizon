@@ -30,7 +30,7 @@ Block.dropFromLootTable	inline	crates/horizon-client/src/game/blocks/spill.rs::G
 Block.popExperience	inline	crates/horizon-client/src/game/items/item_entities.rs::Game::spawn_orbs	ExperienceOrb.award split/merge spawning; the block_drops rule gate is upstream in block_drops_ready (game/blocks/spill.rs), which zeroes the experience before spawn_block_drops, so the old ore-XP gap is closed
 Block.fallOn	port	crates/horizon-world/src/block_landing.rs::BlockLandingRegistry::fall_on	Default and hay rules apply fall damage with the block's reduction.
 Block.getShapeForEachState	skip:java		Shape lookup cache over the state table; Horizon precomputes shapes per state.
-Block.tryDropExperience	inline	crates/horizon-client/src/game.rs::Game::break_block_as_player	Sampled block XP and pop folded into the break path; silk touch zeroes it as in vanilla (hard-coded check).
+Block.tryDropExperience	inline	crates/horizon-client/src/game/loop_split/game_world_tick.rs::Game::break_block_as_player	Sampled block XP and pop folded into the break path; silk touch zeroes it as in vanilla (hard-coded check).
 Block.ShapePairKey.equals	skip:java		Hash key for the shape cache.
 Blocks.ocelotOrParrot	port	crates/horizon-client/src/mobs/spawn_rules.rs::is_valid_spawn	Leaves spawn rule for ocelots and parrots (VALID_SPAWN_LEAVES).
 Blocks.logProperties	skip:data		Block.Properties builder; the values come from extracted block data.
@@ -57,8 +57,8 @@ ButtonBlock.updateNeighbours	port	crates/horizon-world/src/level/redstone.rs::Si
 ButtonBlock.createBlockStateDefinition	skip:data		Block state properties come from extracted data.
 CactusBlock.randomTick	port	crates/horizon-world/src/level/tick.rs::Sim::cactus_random_tick	Growth, cactus flower chance and reset at age 15.
 CactusBlock.updateShape	port	crates/horizon-world/src/level/shapes.rs::Sim::update_shape_class	Class::Cactus arm schedules a 1-tick survival check.
-CactusBlock.canSurvive	port	crates/horizon-world/src/level/survive.rs::Signals::can_survive_class	Solid or lava side neighbours block it; needs cactus or support tag below and no liquid above.
-CampfireBlock.entityInside	inline	crates/horizon-client/src/motion.rs::PlayerInside::entity_inside	lit campfire 1.0, soul campfire 2.0 through environment_hurt's campfire source; the mob walk's MobInside::entity_inside (mobs/ai.rs) does the same for mobs
+CactusBlock.canSurvive	port	crates/horizon-world/src/level/survive.rs::Signals::can_survive_class	Reject solid or lava side neighbours and liquid above. Cactus below supports the column. Otherwise use the soil answer or support tag.
+CampfireBlock.entityInside	inline	crates/horizon-client/src/motion/inside_walk.rs::PlayerInside::entity_inside	lit campfire 1.0, soul campfire 2.0 through environment_hurt's campfire source; the mob walk's MobInside::entity_inside (mobs/ai.rs) does the same for mobs
 CampfireBlock.getStateForPlacement	port	crates/horizon-world/src/level/place.rs::Sim::placement_class	Waterlogged, lit, signal fire from hay below, facing from the player.
 CampfireBlock.updateShape	port	crates/horizon-world/src/level/shapes.rs::Sim::update_shape_class	Waterlogged tick and signal fire from the block below.
 CampfireBlock.placeLiquid	port	crates/horizon-world/src/level/fluids.rs::Sim::place_liquid	Water puts it out with the extinguish sound and sets waterlogged.
@@ -74,9 +74,9 @@ CandleBlock.updateShape	port	crates/horizon-world/src/level/shapes.rs::Sim::upda
 CandleBlock.getFluidState	port	crates/horizon-world/src/level/mod.rs::Behaviours::fluid	Waterlogged fluid is read from per-state facts.
 CandleBlock.createBlockStateDefinition	skip:data		Block state properties come from extracted data.
 CandleBlock.placeLiquid	port	crates/horizon-world/src/level/fluids.rs::Sim::place_liquid	Water waterlogs the candle and puts out a lit one.
-CandleCakeBlock.useItemOn	port	crates/horizon-world/src/level/interact.rs::Behaviours::use_item_on	empty hand above half a block (candleHit) on a lit candle cake: unlit, wick smoke (the clicking client draws it at the cake's own offset, a block up), block.candle.extinguish and block_change
-CandleCakeBlock.useWithoutItem	port	crates/horizon-world/src/level/interact.rs::Sim::use_without_item	CandleCake arm eats the cake and drops the candle.
-CandleCakeBlock.candleHit	inline	crates/horizon-world/src/level/interact.rs::Behaviours::use_item_on	the hit.y - pos.y > 0.5 test inside the CandleCakeBlock.useItemOn arm, which now snuffs the candle
+CandleCakeBlock.useItemOn	port	crates/horizon-world/src/level/interact.rs::Behaviours::block_use_item_on	Flint and steel and fire charges pass. An empty hand hitting a lit candle above half height extinguishes it, with wick smoke, block.candle.extinguish and block_change.
+CandleCakeBlock.useWithoutItem	port	crates/horizon-world/src/level/interact.rs::Sim::use_without_item	Only a successful bite replaces the candle cake with plain cake at one bite and drops the candle.
+CandleCakeBlock.candleHit	inline	crates/horizon-world/src/level/interact.rs::Behaviours::block_use_item_on	The candle hit requires hit.y - pos.y > 0.5.
 CandleCakeBlock.updateShape	port	crates/horizon-world/src/level/shapes.rs::Sim::update_shape_class	Candle cake drops to air when unsupported below.
 CarvedPumpkinBlock.getWeatherStateFromPattern	inline	crates/horizon-client/src/game/mobs/golems.rs::Game::try_spawn_copper_golem	Weathering comes from the copper block below; waxed blocks count as unwaxed.
 CarvedPumpkinBlock.getOrCreateSnowGolemBase	inline	crates/horizon-client/src/game/mobs/golems.rs::Game::find_golem	the pattern is block_pattern::SNOW_GOLEM_BASE (a space where the head goes), matched by BlockPattern::find; the lazy pattern cache is not needed.
@@ -110,7 +110,7 @@ ChorusFlowerBlock.updateShape	port	crates/horizon-world/src/level/shapes.rs::Sim
 ChorusFlowerBlock.canSurvive	port	crates/horizon-world/src/level/survive.rs::Signals::can_survive_class	Needs a chorus plant or support tag below, or a single plant neighbour in the air.
 ChorusFlowerBlock.generatePlant	port	crates/horizon-world/src/worldgen/chorus_plant.rs::ChorusPlantFeature::place	Connects the base plant and grows the tree.
 ChorusFlowerBlock.growTreeRecursive	port	crates/horizon-world/src/worldgen/chorus_plant.rs::ChorusPlantFeature::grow	Random height, stems and flowers at the tips.
-ChorusFlowerBlock.onProjectileHit	port	crates/horizon-client/src/game/mobs/creatures/mod.rs::Game::projectile_breaks_block	an impact projectile breaks and drops the flower under the mayBreak rules
+ChorusFlowerBlock.onProjectileHit	port	crates/horizon-client/src/game/mobs/creatures/projectile_hits.rs::Game::projectile_breaks_block	an impact projectile breaks and drops the flower under the mayBreak rules
 ChorusPlantBlock.updateShape	port	crates/horizon-world/src/level/shapes.rs::Sim::update_shape_class	Class::ChorusPlant arm updates the side connection and schedules the survival check.
 ChorusPlantBlock.tick	port	crates/horizon-world/src/level/tick.rs::Sim::tick_block	Destroys the plant when it cannot survive.
 ChorusPlantBlock.canSurvive	port	crates/horizon-world/src/level/survive.rs::Signals::can_survive_class	Plant or support tag below, or a plant neighbour with support under it.
@@ -129,11 +129,11 @@ ComparatorBlock.triggerEvent	skip:other		No effect: vanilla BlockEntity.triggerE
 ComparatorBlock.createBlockStateDefinition	skip:data		Block state properties come from extracted data.
 ComposterBlock.onPlace	port	crates/horizon-world/src/level/hooks.rs::Sim::on_place	A full composter schedules its ready tick in 20 ticks.
 ComposterBlock.tick	port	crates/horizon-world/src/level/tick.rs::Sim::tick_block	Full composter becomes ready (level 8) with the ready sound.
-ComposterBlock.getContainer	port	crates/horizon-client/src/game/blocks/machines/mod.rs::Containers::view	Composter level picks the input, output or empty view.
-ComposterBlock.InputContainer.getSlotsForFace	port	crates/horizon-client/src/game/blocks/machines/mod.rs::View::slots_for_face_iter	Up face, slot 0 while the level is under 7.
+ComposterBlock.getContainer	port	crates/horizon-client/src/game/blocks/machines/containers.rs::Containers::view	Composter level picks the input, output or empty view.
+ComposterBlock.InputContainer.getSlotsForFace	port	crates/horizon-client/src/game/blocks/machines/containers.rs::View::slots_for_face_iter	Up face, slot 0 while the level is under 7.
 ComposterBlock.InputContainer.canPlaceItemThroughFace	port	crates/horizon-client/src/game/blocks/composter.rs::Game::composter_container_insert	Only from above, below level 7, and compostable.
 ComposterBlock.InputContainer.setChanged	port	crates/horizon-client/src/game/blocks/composter.rs::Game::composter_container_insert	Composts the item at once through addLayer.
-ComposterBlock.OutputContainer.getSlotsForFace	port	crates/horizon-client/src/game/blocks/machines/mod.rs::View::slots_for_face_iter	Down face, slot 0 at level 8.
+ComposterBlock.OutputContainer.getSlotsForFace	port	crates/horizon-client/src/game/blocks/machines/containers.rs::View::slots_for_face_iter	Down face, slot 0 at level 8.
 ComposterBlock.OutputContainer.setChanged	port	crates/horizon-world/src/level/interact.rs::Behaviours::composter_empty	Empties the composter to level 0.
 ChestBlock.getBlockType	port	crates/horizon-client/src/game/world/storage.rs::Game::chest_partner	Partner half and right-half flag give the single, first or second combine type.
 ChestBlock.updateShape	port	crates/horizon-world/src/level/shapes.rs::Sim::update_shape_class	Class::Chest arm joins or splits a double chest with the neighbour.
@@ -147,5 +147,5 @@ ChestBlock.getTicker	port	crates/horizon-client-render/src/block_entity_anim.rs:
 ChestBlock.isCatSittingOnChest	port	crates/horizon-client/src/game/world/storage.rs::Game::chest_blocked_at	A sitting cat above blocks the chest.
 ChestBlock.rotate	skip:data		Rotation is a precomputed table from extracted data.
 ChestBlock.createBlockStateDefinition	skip:data		Block state properties come from extracted data.
-ComparatorBlockEntity.saveAdditional	port	crates/horizon-client/src/game/administration/commands/data.rs::Game::comparator_data	Command NBT reads the live LevelTicks comparator output; gap: major: chunk save/reopen and components are not bridged here.
+ComparatorBlockEntity.saveAdditional	port	crates/horizon-client/src/game/administration/commands/data/block_entity.rs::Game::comparator_data	Command NBT reads the live LevelTicks comparator output; gap: major: chunk save/reopen and components are not bridged here.
 ComparatorBlockEntity.loadAdditional	port	crates/horizon-client/src/game/administration/commands/data.rs::Game::set_data_of	Command NBT uses the existing canonical getIntOr codec and updates the live LevelTicks output; gap: major: chunk loading and components are not bridged here.

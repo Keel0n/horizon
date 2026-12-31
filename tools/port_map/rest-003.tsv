@@ -1,36 +1,36 @@
 PlayerHurtEntityTrigger.TriggerInstance.playerHurtEntityWithDamage	skip:data		criterion factory; Horizon reads the criterion from the advancement JSON
-PlayerHurtEntityTrigger.TriggerInstance.matches	port	crates/horizon-client/src/game/interface/advancements/mod.rs::Game::trigger_player_hurt_entity	player, damage and victim predicates through advancements.rs damage and conditions
-PlayerInteractTrigger.trigger	port	crates/horizon-client/src/game/interface/advancements/mod.rs::Game::trigger_item_entity	gap: player: fires player_interacted_with_entity only; player_sheared_equipment (remove_wolf_armor) is never fired
+PlayerHurtEntityTrigger.TriggerInstance.matches	port	crates/horizon-client/src/game/interface/advancements/triggers.rs::Game::trigger_player_hurt_entity	player, damage and victim predicates through advancements.rs damage and conditions
+PlayerInteractTrigger.trigger	port	crates/horizon-client/src/game/interface/advancements/triggers.rs::Game::trigger_item_entity	gap: player: fires player_interacted_with_entity only; player_sheared_equipment (remove_wolf_armor) is never fired
 PlayerInteractTrigger.TriggerInstance.itemUsedOnEntity	skip:data		criterion factory
 PlayerInteractTrigger.TriggerInstance.equipmentSheared	skip:data		criterion factory; the sheared trigger it feeds is never fired, see PlayerInteractTrigger.trigger
-PlayerInteractTrigger.TriggerInstance.matches	port	crates/horizon-client/src/game/interface/advancements/mod.rs::Game::trigger_item_entity	item and entity predicates
+PlayerInteractTrigger.TriggerInstance.matches	port	crates/horizon-client/src/game/interface/advancements/triggers.rs::Game::trigger_item_entity	item and entity predicates
 PlayerTrigger.TriggerInstance.located	skip:data		criterion factory
 PlayerTrigger.TriggerInstance.walkOnBlockWithEquipment	skip:data		criterion factory
-RecipeCraftedTrigger.trigger	port	crates/horizon-client/src/game/blocks/machines/crafter.rs::Game::crafter_eject	gap: player: only the crafter block fires; player crafting never fires recipe_crafted, so the trim and decorated pot advancements are not granted
+RecipeCraftedTrigger.trigger	port	crates/horizon-client/src/game/interface/advancements/triggers.rs::Game::trigger_recipe_crafted	player crafts, furnace output and the crafter
 RecipeCraftedTrigger.TriggerInstance.craftedItem	skip:data		criterion factory
-RecipeCraftedTrigger.TriggerInstance.matches	port	crates/horizon-client/src/game/blocks/machines/crafter.rs::recipe_matches	gap: minor: recipe id only; ingredient predicates are not checked
+RecipeCraftedTrigger.TriggerInstance.matches	port	crates/horizon-client/src/advancements.rs::recipe_crafted	the recipe and one used stack per ingredient predicate
 RecipeUnlockedTrigger.unlocked	skip:data		criterion factory
-RecipeUnlockedTrigger.TriggerInstance.matches	port	crates/horizon-client/src/game/interface/advancements/mod.rs::Game::recipe_unlocked	matched by recipe id
+RecipeUnlockedTrigger.TriggerInstance.matches	port	crates/horizon-client/src/advancements/player_triggers.rs::recipe_unlocked	the player and the recipe id
 ShotCrossbowTrigger.TriggerInstance.shotCrossbow	skip:data		criterion factory
-ShotCrossbowTrigger.TriggerInstance.matches	port	crates/horizon-client/src/game/interface/advancements/mod.rs::Game::trigger_item	fired from crossbow.rs with the shot item
+ShotCrossbowTrigger.TriggerInstance.matches	port	crates/horizon-client/src/game/interface/advancements/triggers.rs::Game::trigger_item	fired from crossbow.rs with the shot item
 SlideDownBlockTrigger.TriggerInstance.slidesDownBlock	skip:data		criterion factory
-SlideDownBlockTrigger.TriggerInstance.matches	port	crates/horizon-client/src/game/interface/advancements/mod.rs::Game::trigger_honey_slide	block and state match
-SpearMobsTrigger.TriggerInstance.matches	port	crates/horizon-client/src/game/interface/advancements/mod.rs::Game::trigger_spear_mobs	the criterion fires from there; its test is the closure given to `trigger`
-SummonedEntityTrigger.trigger	port	crates/horizon-client/src/game/interface/advancements/mod.rs::Game::trigger_entity	summoned_entity fired from wither.rs
-SummonedEntityTrigger.TriggerInstance.matches	port	crates/horizon-client/src/game/interface/advancements/mod.rs::Game::trigger_entity	entity predicate
-TameAnimalTrigger.trigger	port	crates/horizon-client/src/game/interface/advancements/mod.rs::Game::trigger_entity	tame_animal fired from creatures.rs, nautili.rs and mounts.rs
+SlideDownBlockTrigger.TriggerInstance.matches	port	crates/horizon-client/src/game/interface/advancements/triggers.rs::Game::trigger_honey_slide	block and state match
+SpearMobsTrigger.TriggerInstance.matches	port	crates/horizon-client/src/game/interface/advancements/triggers.rs::Game::trigger_spear_mobs	the criterion fires from there; its test is the closure given to `trigger`
+SummonedEntityTrigger.trigger	port	crates/horizon-client/src/game/interface/advancements/triggers.rs::Game::trigger_entity	summoned_entity fired from wither.rs
+SummonedEntityTrigger.TriggerInstance.matches	port	crates/horizon-client/src/game/interface/advancements/triggers.rs::Game::trigger_entity	entity predicate
+TameAnimalTrigger.trigger	port	crates/horizon-client/src/game/interface/advancements/triggers.rs::Game::trigger_entity	tame_animal fired from creatures.rs, nautili.rs and mounts.rs
 TameAnimalTrigger.TriggerInstance.tamedAnimal	skip:data		criterion factory
-TameAnimalTrigger.TriggerInstance.matches	port	crates/horizon-client/src/game/interface/advancements/mod.rs::Game::trigger_entity	entity predicate
-TargetBlockTrigger.trigger	port	crates/horizon-client/src/game/interface/advancements/mod.rs::Game::trigger_target_hit	fired from creatures.rs on projectile hit
-TargetBlockTrigger.TriggerInstance.matches	port	crates/horizon-client/src/game/interface/advancements/mod.rs::Game::trigger_target_hit	signal strength and projectile predicates
-TradeTrigger.trigger	port	crates/horizon-client/src/game/interface/advancements/mod.rs::Game::trigger_trade	fired from trading.rs
+TameAnimalTrigger.TriggerInstance.matches	port	crates/horizon-client/src/game/interface/advancements/triggers.rs::Game::trigger_entity	entity predicate
+TargetBlockTrigger.trigger	port	crates/horizon-client/src/game/interface/advancements/triggers.rs::Game::trigger_target_hit	fired from creatures.rs on projectile hit
+TargetBlockTrigger.TriggerInstance.matches	port	crates/horizon-client/src/game/interface/advancements/triggers.rs::Game::trigger_target_hit	signal strength and projectile predicates
+TradeTrigger.trigger	port	crates/horizon-client/src/game/interface/advancements/triggers.rs::Game::trigger_trade	fired from trading.rs
 TradeTrigger.TriggerInstance.tradedWithVillager	skip:data		criterion factory
-TradeTrigger.TriggerInstance.matches	port	crates/horizon-client/src/game/interface/advancements/mod.rs::Game::trigger_trade	villager and item predicates
+TradeTrigger.TriggerInstance.matches	port	crates/horizon-client/src/game/interface/advancements/triggers.rs::Game::trigger_trade	villager and item predicates
 UsedEnderEyeTrigger.trigger	missing		minor: no 26.3 advancement uses used_ender_eye; ender eye use (end.rs) fires no trigger
 UsedTotemTrigger.TriggerInstance.usedTotem	skip:data		criterion factory
-UsedTotemTrigger.TriggerInstance.matches	port	crates/horizon-client/src/game/interface/advancements/mod.rs::Game::trigger_item	fired from totem.rs
+UsedTotemTrigger.TriggerInstance.matches	port	crates/horizon-client/src/game/interface/advancements/triggers.rs::Game::trigger_item	fired from totem.rs
 UsingItemTrigger.TriggerInstance.lookingAt	skip:data		criterion factory
-UsingItemTrigger.TriggerInstance.matches	port	crates/horizon-client/src/game/interface/advancements/mod.rs::Game::trigger_using_item	item and looking-at predicates
+UsingItemTrigger.TriggerInstance.matches	port	crates/horizon-client/src/game/interface/advancements/triggers.rs::Game::trigger_using_item	item and looking-at predicates
 Camera.createProjectionMatrixForCulling	port	crates/horizon-client-render/src/gfx.rs::Renderer::camera_frustum	gap: minor: the max(FOV, option FOV) rule is not in this fn
 Camera.prepareCullFrustum	port	crates/horizon-client-render/src/gfx.rs::Renderer::camera_frustum	gap: minor: no captured frustum (F3+U kill and capture)
 Camera.setPosition	inline	crates/horizon-client-render/src/camera.rs::Camera::align_with_entity	the position is stored there
@@ -42,8 +42,8 @@ ClientRecipeBook.categorizeAndGroupRecipes	port	crates/horizon-client/src/recipe
 CommandHistory.addCommand	port	crates/horizon-client-render/src/chat.rs::Chat::add_recent	no repeats; keeps the last 50 saved commands
 CommandHistory.save	inline	crates/horizon-client-render/src/chat.rs::Chat::add_recent	writes command_history.txt there
 ComponentCollector.getResult	skip:java		collector helper
-DebugQueryHandler.handleResponse	port	crates/horizon-client/src/game/interface/debug_keys.rs::DebugQuery::answer
-DebugQueryHandler.startTransaction	port	crates/horizon-client/src/game/interface/debug_keys.rs::DebugQuery::start
+DebugQueryHandler.handleResponse	port	crates/horizon-client-gameplay/src/debug_helpers.rs::DebugQuery::answer
+DebugQueryHandler.startTransaction	port	crates/horizon-client-gameplay/src/debug_helpers.rs::DebugQuery::start
 DebugQueryHandler.queryEntityTag	inline	crates/horizon-client/src/game/interface/debug_keys.rs::Game::copy_recreate_command	the query waits in Remote.debug_query
 DebugQueryHandler.queryBlockEntityTag	inline	crates/horizon-client/src/game/interface/debug_keys.rs::Game::copy_recreate_command	the query waits in Remote.debug_query
 DeltaTracker.Timer.pause	port	crates/horizon-client/src/clock.rs::Timer::update_pause_state	residual kept while paused
@@ -51,7 +51,7 @@ DeltaTracker.Timer.unPause	port	crates/horizon-client/src/clock.rs::Timer::updat
 GameNarrator	home	crates/horizon-narrator/src/lib.rs,crates/horizon-client/src/game/interface/narrator.rs	the struct with its say_* methods in lib.rs; the game-side glue (start, option sync, Ctrl+B, the toast) in game/interface/narrator.rs
 HotbarManager.get	port	crates/horizon-client/src/hotbar.rs::load	file loaded when the creative hotbar opens (creative_hotbar.rs)
 KeyMapping.forAllKeyMappings	port	crates/horizon-client-input/src/keybinds.rs::KeyBinds::mappings_for	one key drives every mapping bound to it
-KeyMapping.setAll	port	crates/horizon-client/src/game.rs::handle_window_event_inner	WindowEvent::Focused(false) drops every held key and mouse button, so nothing sticks across alt-tab; ModifiersChanged reconciles the rest
+KeyMapping.setAll	port	crates/horizon-client/src/game/loop_split/game_window_events.rs::handle_window_event_inner	WindowEvent::Focused(false) drops every held key and mouse button, so nothing sticks across alt-tab; ModifiersChanged reconciles the rest
 KeyMapping.resetMapping	skip:other		no lookup table to rebuild; mappings_for reads the current keys
 KeyMapping.compareTo	skip:ui		controls list order is the MAPPINGS table order in keybinds.rs
 KeyMapping.createNameSupplier	skip:ui		key label supplier
@@ -66,7 +66,7 @@ KeyboardHandler.charTyped	port	crates/horizon-client/src/game/runtime/window_han
 KeyboardHandler.textInput	port	crates/horizon-client/src/game/runtime/window_handler.rs::Game::window_event	typed text routed to the open screen
 KeyboardHandler.textEditing	port	crates/horizon-client/src/game/interface/ime.rs::Game::ime_preedit	WindowEvent::Ime(Preedit) draws the composition in the focused field
 KeyboardHandler.submitPreeditEvent	inline	crates/horizon-client-render/src/preedit.rs::set_preedit	the preedit reaches the screen's field directly, and Commit types the text
-Minecraft.<init>	inline	crates/horizon-client/src/game.rs::run_with	the startedCleanly slice: unclean_start_recovery reads the last start's flag (fullscreen and MSAA dropped when false), this start is marked unfinished, and true is written after start_game as onGameLoadFinished does; the window, backend and tutorial setup spread over run_loading and start_game
+Minecraft.<init>	inline	crates/horizon-client/src/game/loop_split/game_init.rs::run_with	the startedCleanly slice: unclean_start_recovery reads the last start's flag (fullscreen and MSAA dropped when false), this start is marked unfinished, and true is written after start_game as onGameLoadFinished does; the window, backend and tutorial setup spread over run_loading and start_game
 Minecraft.onGameLoadFinished	inline	crates/horizon-client/src/game/runtime/loading_screen.rs::Loading::finish	the handoff's last two steps: startedCleanly set true and the options saved; the initial screens come from the menu handoff and there is no load-time telemetry
 Minecraft.createTitle	missing		minor: the window title is always Horizon (with_title in game.rs), no version or world type
 Minecraft.createUserApiService	skip:service
@@ -78,8 +78,8 @@ Minecraft.saveReport	port	crates/horizon-client-render/src/crash.rs::Report::sav
 Minecraft.saveReportAndShutdownSoundManager	port	crates/horizon-client-render/src/crash.rs::Report::save	gap: minor: sound shutdown is not part of Report::save
 Minecraft.selfTest	skip:debug		dev self-test, disabled in vanilla (the IS_RUNNING_IN_IDE && false check)
 Minecraft.exitWorldAndClose	port	crates/horizon-client/src/game/world/world_session.rs::Game::close_world
-Minecraft.close	port	crates/horizon-client/src/game.rs::Game::finish_close_world	shutdown of the session
-Minecraft.renderFrame	port	crates/horizon-client/src/game.rs::Game::render
+Minecraft.close	port	crates/horizon-client/src/game/loop_split/game_world_lifecycle.rs::Game::finish_close_world	shutdown of the session
+Minecraft.renderFrame	port	crates/horizon-client/src/game/loop_split/game_render_frame.rs::Game::render
 Minecraft.pauseIfInactive	port	crates/horizon-client/src/game/runtime/window_handler.rs::Game::window_event	gap: minor: pauses at the focus-lost event, not after 500 ms without focus
 Minecraft.constructProfiler	skip:debug		profiler plumbing
 Minecraft.finishProfilers	skip:debug		profiler plumbing
@@ -131,13 +131,13 @@ OptionInstance.createButton	skip:ui		widget creation
 OptionInstance.AltEnum.validateValue	port	crates/horizon-client-render/src/options_file.rs::Spec::validate
 OptionInstance.ClampingLazyMaxIntRange.codec	skip:java		codec
 OptionInstance.ClampingLazyMaxIntRange.valueListSupplier	skip:ui		widget value list
-OptionInstance.CycleableValueSet.createButton	port	crates/horizon-client-render/src/options_ui.rs::Opt::cycle	gap: minor: cycle() does not save; the caller decides
+OptionInstance.CycleableValueSet.createButton	port	crates/horizon-client-ui/src/options_ui/opt.rs::Opt::cycle	gap: minor: cycle() does not save; the caller decides
 OptionInstance.IntRange.validateValue	port	crates/horizon-client-render/src/options_file.rs::Spec::validate
-OptionInstance.IntRangeBase.toSliderValue	port	crates/horizon-client-render/src/options_ui.rs::Opt::slider_position	the step over min..max; Options.chatDelay's tenths in options_ui_values.rs::kind
-OptionInstance.IntRangeBase.fromSliderValue	port	crates/horizon-client-render/src/options_ui.rs::Opt::set_slider
+OptionInstance.IntRangeBase.toSliderValue	port	crates/horizon-client-ui/src/options_ui/opt.rs::Opt::slider_position	the step over min..max; Options.chatDelay's tenths in options_ui_values.rs::kind
+OptionInstance.IntRangeBase.fromSliderValue	port	crates/horizon-client-ui/src/options_ui/opt.rs::Opt::set_slider
 OptionInstance.OptionInstanceSliderButton.updateMessage	skip:ui		label and tooltip text
-OptionInstance.OptionInstanceSliderButton.applyValue	port	crates/horizon-client-render/src/options_ui_wheel.rs::delays_apply	gap: minor: values apply at once; the 600 ms delay only holds the handle
-OptionInstance.OptionInstanceSliderButton.applyUnsavedValue	port	crates/horizon-client-render/src/options_ui.rs::set_slider
-OptionInstance.OptionInstanceSliderButton.resetValue	port	crates/horizon-client-render/src/options_ui.rs::OptionsUi::slider_shown
-OptionInstance.OptionInstanceSliderButton.extractWidgetRenderState	port	crates/horizon-client-render/src/options_ui_wheel.rs::slider_unsnapped	gap: minor: no deferred apply after 600 ms; only the handle display
+OptionInstance.OptionInstanceSliderButton.applyValue	port	crates/horizon-client-ui/src/options_ui_wheel.rs::delays_apply	gap: minor: values apply at once; the 600 ms delay only holds the handle
+OptionInstance.OptionInstanceSliderButton.applyUnsavedValue	port	crates/horizon-client-ui/src/options_ui/opt.rs::set_slider
+OptionInstance.OptionInstanceSliderButton.resetValue	port	crates/horizon-client-ui/src/options_ui/input.rs::OptionsUi::slider_shown
+OptionInstance.OptionInstanceSliderButton.extractWidgetRenderState	port	crates/horizon-client-ui/src/options_ui_wheel.rs::slider_unsnapped	gap: minor: no deferred apply after 600 ms; only the handle display
 OptionInstance.OptionInstanceSliderButton.keyPressed	port	crates/horizon-client/src/game/interface/key_focus.rs::slider_edit_on_focus	Tab focus on a slider starts its arrow-key editing

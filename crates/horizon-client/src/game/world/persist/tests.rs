@@ -1,5 +1,6 @@
 // Test module extracted without changing its logical path.
 use super::*;
+use crate::game::Audio;
 
 include!("position_load_tests.rs");
 
@@ -256,7 +257,6 @@ fn resident_other_and_fangs_load_tick_and_reset() {
 #[test]
 #[ignore = "daily"]
 fn comparator_and_hopper_live_state_survives_chunk_reload() {
-    use super::super::{Audio, Options, Progress, Settings, load_resources};
     use horizon_client::{containers::BlockEntity, items::ItemStack, save};
     fn cooldown(game: &Game<'_>) -> i32 {
         match game
@@ -269,22 +269,7 @@ fn comparator_and_hopper_live_state_survives_chunk_reload() {
         }
     }
     let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
-    let settings = Settings::default();
-    let loaded = load_resources(
-        horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-        Vec::new(),
-        None,
-        &root,
-        &settings,
-        std::time::Instant::now(),
-        false,
-        crate::game::execution_role::ExecutionRole::IntegratedServer,
-        &Progress::new(),
-        &mut |_, _| unreachable!("no menu handoff"),
-    )
-    .unwrap();
-    let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-    options.resources = root.clone();
+    let (loaded, settings, mut options) = crate::game::resource_load::test_server_setup(&root);
     options.headless = true;
     options.execution_role = crate::game::execution_role::ExecutionRole::IntegratedServer;
     let mut game = Game::new(
@@ -422,12 +407,17 @@ fn comparator_and_hopper_live_state_survives_chunk_reload() {
         .block_entities
         .insert(barrel, BlockEntity::Chest(vec![None; 27]));
     let batch = game.with_entities(game.world.chunks.values());
-    let encoded = save::encode(&batch[0], game.pack.assets.registry, world_biomes!(game));
+    let encoded = save::encode(&batch[0], &game.pack.assets.registry, world_biomes!(game));
     // Streaming removes the resident chunk before preparing its save.
     let resident = game.world.chunks.remove(&(0, 0)).unwrap();
     let unloaded = game.with_entities([&resident]);
     assert_eq!(
-        save::encode(&unloaded[0], game.pack.assets.registry, world_biomes!(game)).tag,
+        save::encode(
+            &unloaded[0],
+            &game.pack.assets.registry,
+            world_biomes!(game)
+        )
+        .tag,
         encoded.tag
     );
     game.world.chunks.insert((0, 0), resident);
@@ -466,7 +456,7 @@ fn comparator_and_hopper_live_state_survives_chunk_reload() {
             .get("TransferCooldown"),
         Some(&Tag::Int(22))
     );
-    let restored = save::decode(&encoded, game.pack.assets.registry, world_biomes!(game)).unwrap();
+    let restored = save::decode(&encoded, &game.pack.assets.registry, world_biomes!(game)).unwrap();
     game.world.block_entities.clear();
     for (p, entity) in &restored.block_entities {
         game.world.block_entities.insert(*p, entity.clone());
@@ -553,14 +543,14 @@ fn deferred_zombie_finalization_keeps_unknown_profession_through_save_and_cure()
             zombie,
             [0; 4],
             None,
-            Some(game.pack.assets.registry),
+            Some(&game.pack.assets.registry),
             |_| None,
         );
         let restored = entity_nbt::mob_from_nbt(
             &saved,
             game.res.mob_types(),
             id,
-            Some(game.pack.assets.registry),
+            Some(&game.pack.assets.registry),
         )
         .unwrap();
         let mut cured = horizon_client::mobs::Mob::new(
@@ -646,6 +636,132 @@ fn only_mobs_and_boats_keep_a_leash_tag() {
 fn entity(kind: &str) -> Tag {
     Tag::compound([("id", Tag::String(kind.into()))])
 }
+
+#[test]
+#[ignore = "daily"]
+fn saved_villagers_keep_explicit_pickup_flags_with_cure_gossip() {
+    for ledger in [false, true] {
+        crate::game::native_guest_turn_tests::with_guests(|game| {
+            let dir = tempfile::tempdir().unwrap();
+            if ledger {
+                let horizon_core::provenance::Loaded::Active(sink) =
+                    horizon_antidupe::load_from_server_toml(
+                        "[antidupe]\nenabled=true\ntrack='all'\nlog=''",
+                        dir.path(),
+                    )
+                else {
+                    panic!("ledger did not open")
+                };
+                game.lan.as_mut().unwrap().hub.set_provenance(Some(sink));
+                game.save.set_provenance(true);
+            }
+            assert_eq!(game.provenance_on(), ledger);
+            game.build_registries();
+            game.world.chunks.insert(
+                (0, 0),
+                std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+            );
+            for (cured, pickup, marked, expected) in [
+                (true, false, false, true),
+                (true, false, true, false),
+                (true, true, false, true),
+                (false, false, false, false),
+            ] {
+                let gossips = if cured {
+                    Tag::List(vec![Tag::compound([
+                        ("Type", Tag::String("major_positive".into())),
+                        ("Value", Tag::Int(20)),
+                        ("Target", Tag::IntArray(vec![1, 2, 3, 4])),
+                    ])])
+                } else {
+                    Tag::List(Vec::new())
+                };
+                let flag = Tag::Byte(i8::from(pickup));
+                let mut tag = Tag::compound([
+                    ("id", Tag::String("minecraft:villager".into())),
+                    ("UUID", Tag::IntArray(vec![1, 2, 3, 5])),
+                    ("CanPickUpLoot", flag.clone()),
+                    (
+                        "Pos",
+                        Tag::List(vec![
+                            Tag::Double(5.5f64.to_bits()),
+                            Tag::Double(100.0f64.to_bits()),
+                            Tag::Double(5.5f64.to_bits()),
+                        ]),
+                    ),
+                    ("Gossips", gossips.clone()),
+                ]);
+                if marked && let Tag::Compound(fields) = &mut tag {
+                    fields.insert("horizon:pickup_off".into(), Tag::Byte(1));
+                }
+                if cured && !pickup && !marked {
+                    let mut boat = Tag::compound([
+                        ("id", Tag::String("minecraft:oak_boat".into())),
+                        ("Pos", tag.get("Pos").unwrap().clone()),
+                    ]);
+                    add_passengers(&mut boat, vec![tag.clone()]);
+                    game.world.queue_entity_nbt((0, 0), vec![boat]);
+                    game.spawn_loaded_entities();
+                    let mount = game.mobs[0].extra.mount.expect("villager boarded");
+                    assert!(
+                        game.mobs[0].extra.pick_up_loot,
+                        "passenger, ledger={ledger}"
+                    );
+                    game.remove_vehicle_tree(mount);
+                }
+                game.world.queue_entity_nbt((0, 0), vec![tag]);
+                game.spawn_loaded_entities();
+                assert_eq!(game.mobs.len(), 1);
+                let index = 0;
+                let id = game.mobs[index].id;
+                if cured && !pickup && !marked {
+                    game.creatures.ticked.insert(id);
+                    game.spawn_item(
+                        horizon_client::items::ItemStack::new("minecraft:bread", 1),
+                        [6.5, 100.0, 5.5],
+                        [0.0; 3],
+                        0,
+                    );
+                    game.villager_pickups();
+                    assert!(game.dropped.is_empty(), "the repaired villager takes bread");
+                    let villager = horizon_client::mobs::villager::ext(&game.mobs[index]).unwrap();
+                    assert_eq!(villager.count_item("minecraft:bread"), 1);
+                }
+                assert_eq!(game.mobs[index].extra.pick_up_loot, expected);
+                let saved = game.mob_object_nbt(MobObject::Resident(index));
+                assert_eq!(
+                    saved.get("CanPickUpLoot"),
+                    Some(&Tag::Byte(i8::from(expected)))
+                );
+                assert_eq!(
+                    saved.get("horizon:pickup_off"),
+                    (cured && !expected).then_some(&Tag::Byte(1))
+                );
+                assert_eq!(saved.get("Gossips"), Some(&gossips));
+                game.remove_vehicle_tree(id);
+
+                game.world.queue_entity_nbt((0, 0), vec![saved]);
+                game.spawn_loaded_entities();
+                assert_eq!(game.mobs.len(), 1);
+                let index = 0;
+                let id = game.mobs[index].id;
+                assert_eq!(game.mobs[index].extra.pick_up_loot, expected);
+                let restored = game.mob_object_nbt(MobObject::Resident(index));
+                assert_eq!(
+                    restored.get("CanPickUpLoot"),
+                    Some(&Tag::Byte(i8::from(expected)))
+                );
+                assert_eq!(
+                    restored.get("horizon:pickup_off"),
+                    (cured && !expected).then_some(&Tag::Byte(1))
+                );
+                assert_eq!(restored.get("Gossips"), Some(&gossips));
+                game.remove_vehicle_tree(id);
+            }
+        });
+    }
+}
+
 fn passengers(tag: &Tag) -> Vec<String> {
     match tag.get("Passengers") {
         Some(Tag::List(l)) => l.iter().filter_map(entity_nbt::kind).collect(),
@@ -759,24 +875,8 @@ fn saved_attachments_read_over_a_constructed_map_but_not_a_live_one() {
 #[test]
 #[ignore = "daily"]
 fn an_older_save_loads_its_entities_attachments_back_onto_them() {
-    use super::super::{Audio, Game, Options, Progress, Settings, load_resources};
     let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
-    let settings = Settings::default();
-    let loaded = load_resources(
-        horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-        Vec::new(),
-        None,
-        &root,
-        &settings,
-        std::time::Instant::now(),
-        false,
-        crate::game::execution_role::ExecutionRole::IntegratedServer,
-        &Progress::new(),
-        &mut |_, _| unreachable!("no menu handoff"),
-    )
-    .unwrap();
-    let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-    options.resources = root.clone();
+    let (loaded, settings, mut options) = crate::game::resource_load::test_server_setup(&root);
     options.execution_role = crate::game::execution_role::ExecutionRole::IntegratedServer;
     let mut game = Game::new(
         &loaded.resources,
@@ -906,24 +1006,8 @@ fn an_older_save_loads_its_entities_attachments_back_onto_them() {
 #[test]
 #[ignore = "daily"]
 fn a_lingering_cloud_leaves_with_its_chunk() {
-    use super::super::{Audio, Game, Options, Progress, Settings, load_resources};
     let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
-    let settings = Settings::default();
-    let loaded = load_resources(
-        horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-        Vec::new(),
-        None,
-        &root,
-        &settings,
-        std::time::Instant::now(),
-        false,
-        crate::game::execution_role::ExecutionRole::IntegratedServer,
-        &Progress::new(),
-        &mut |_, _| unreachable!("no menu handoff"),
-    )
-    .unwrap();
-    let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-    options.resources = root.clone();
+    let (loaded, settings, mut options) = crate::game::resource_load::test_server_setup(&root);
     options.execution_role = crate::game::execution_role::ExecutionRole::IntegratedServer;
     let mut game = Game::new(
         &loaded.resources,
@@ -1040,24 +1124,8 @@ fn a_fresh_add_is_told_apart_from_a_load_and_unmarked() {
 #[test]
 #[ignore = "daily"]
 fn anger_at_a_mob_not_saved_yet_names_it() {
-    use crate::game::{Audio, Options, Progress, Settings, load_resources};
     let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
-    let settings = Settings::default();
-    let loaded = load_resources(
-        horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-        Vec::new(),
-        None,
-        &root,
-        &settings,
-        std::time::Instant::now(),
-        false,
-        crate::game::execution_role::ExecutionRole::IntegratedServer,
-        &Progress::new(),
-        &mut |_, _| unreachable!(),
-    )
-    .unwrap();
-    let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-    options.resources = root.clone();
+    let (loaded, settings, mut options) = crate::game::resource_load::test_server_setup(&root);
     options.execution_role = crate::game::execution_role::ExecutionRole::IntegratedServer;
     let mut game = Game::new(
         &loaded.resources,
@@ -1190,4 +1258,232 @@ fn entity_chunks_keep_stack_ids_while_the_network_tick_has_the_hub_out() {
             "{item:?}"
         );
     });
+}
+
+fn unload_snapshot(
+    save: &horizon_client::save::SaveDir,
+    chunk: Arc<Chunk>,
+    trees: Vec<Tag>,
+) -> bool {
+    let key = (chunk.x, chunk.z);
+    let mut keys = HashSet::from([key]);
+    let mut chunks = vec![(key, trees)];
+    let place = horizon_core::provenance::Place::EntityChunk {
+        dim: 0,
+        cx: key.0,
+        cz: key.1,
+    };
+    let mut census = Some(vec![(place, Vec::new())]);
+    Game::select_unload(&[chunk], &mut keys, &mut chunks, &mut census);
+    save.save_entities_for_census(chunks, &keys, None).unwrap();
+    !census.unwrap().is_empty()
+}
+
+#[test]
+fn an_unreadable_column_stays_protected_across_a_region_handover() {
+    use horizon_client::save::{LevelShape, SaveDir};
+    let dir = tempfile::tempdir().unwrap();
+    let save = SaveDir::new(dir.path().into(), LevelShape::OVERWORLD);
+    let folder = save.root.join("entities");
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("r.0.0.mca");
+    std::fs::create_dir(&path).unwrap();
+    let mut chunk = Chunk::empty(0, 0);
+    save.read_chunk_entities(&mut chunk);
+    let mut map = horizon_client::chunk_map::ChunkMap::default();
+    map.insert((0, 0), Arc::new(chunk));
+    let part = map.lend(1, |_| Some(0), None).pop().unwrap();
+    map.take_back(part);
+    std::fs::remove_dir(&path).unwrap();
+    let stored = Tag::compound([("id", Tag::String("minecraft:pig".into()))]);
+    save.save_entities(vec![((0, 0), vec![stored.clone()])])
+        .unwrap();
+    assert_eq!(
+        save.try_load_entities(0, 0).unwrap(),
+        std::slice::from_ref(&stored)
+    );
+    assert!(!unload_snapshot(
+        &save,
+        map.remove(&(0, 0)).unwrap(),
+        vec![]
+    ));
+    assert_eq!(
+        SaveDir::new(dir.path().into(), LevelShape::OVERWORLD).load_entities(0, 0),
+        [stored]
+    );
+}
+
+#[test]
+fn discarded_reads_do_not_replay_an_earlier_unload_or_append_uuid_less_tags() {
+    use horizon_client::save::{LevelShape, SaveDir};
+    let dir = tempfile::tempdir().unwrap();
+    let open = || SaveDir::new(dir.path().into(), LevelShape::OVERWORLD);
+    let save = open();
+    let folder = save.root.join("entities");
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("r.0.0.mca");
+    let raw = Tag::compound([("id", Tag::String("minecraft:pig".into()))]);
+    let spawned = Tag::compound([
+        ("id", Tag::String("minecraft:cow".into())),
+        ("UUID", Tag::IntArray(vec![1, 2, 3, 4])),
+    ]);
+    save.save_entities(vec![((0, 0), vec![raw.clone()])])
+        .unwrap();
+    for trees in [vec![raw.clone(), spawned], vec![raw], vec![]] {
+        let mut held = Chunk::empty(0, 0);
+        save.read_chunk_entities(&mut held);
+        discard_failed_read(&save, &path);
+        assert!(unload_snapshot(&save, Arc::new(held), trees.clone()));
+        save.write_refused(true).unwrap();
+        save.flush_durable().unwrap();
+        assert_eq!(open().try_load_entities(0, 0).unwrap(), trees);
+    }
+}
+
+/// Make the codec unknown just for a speculative read on the same SaveDir.
+fn discard_failed_read(save: &horizon_client::save::SaveDir, path: &std::path::Path) {
+    use std::io::{Seek, SeekFrom, Write};
+    let bytes = std::fs::read(path).unwrap();
+    let sector = u32::from_be_bytes(bytes[..4].try_into().unwrap()) >> 8;
+    let codec = sector as usize * 4096 + 4;
+    let mut file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+    let mut set = |byte| {
+        file.seek(SeekFrom::Start(codec as u64)).unwrap();
+        file.write_all(&[byte]).unwrap();
+    };
+    set(127);
+    let mut discarded = Chunk::empty(0, 0);
+    save.read_chunk_entities(&mut discarded);
+    set(bytes[codec]);
+    assert!(discarded.entity_read == horizon_client::chunk::EntityRead::Unreadable);
+}
+
+#[test]
+fn a_discarded_failure_after_a_limbo_merge_does_not_skip_the_save() {
+    use horizon_client::save::{LevelShape, SaveDir};
+    let dir = tempfile::tempdir().unwrap();
+    let open = || SaveDir::new(dir.path().into(), LevelShape::OVERWORLD);
+    let save = open();
+    let raw = Tag::compound([("id", Tag::String("minecraft:pig".into()))]);
+    let cow = Tag::compound([
+        ("id", Tag::String("minecraft:cow".into())),
+        ("UUID", Tag::IntArray(vec![1, 2, 3, 4])),
+    ]);
+    save.save_entities(vec![((0, 0), vec![raw.clone()])])
+        .unwrap();
+    let mut batch = vec![((0, 0), vec![cow.clone()])];
+    let failed = stored_tree::merge(
+        &mut batch,
+        &HashSet::from([(0, 0)]),
+        &HashSet::new(),
+        |(x, z)| save.try_load_entities(x, z),
+        |_| false,
+        &mut HashMap::new(),
+    );
+    assert!(failed.is_empty());
+    discard_failed_read(&save, &save.root.join("entities/r.0.0.mca"));
+    save.save_entities_fenced(batch, true, None).unwrap();
+    assert_eq!(open().try_load_entities(0, 0).unwrap(), [raw, cow]);
+}
+
+include!("tests/save_bytes.rs");
+
+#[test]
+fn paintings_cushions_and_crystals_keep_their_first_saved_uuid() {
+    use crate::game::dragon::Crystal;
+    use horizon_client::{
+        entities::Painting,
+        save::{LevelShape, SaveDir},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let open = || SaveDir::new(dir.path().into(), LevelShape::OVERWORLD);
+    let painting = Painting {
+        id: 1,
+        pos: [2, 64, 1],
+        variant: "minecraft:kebab".into(),
+        facing: 0,
+        width: 1,
+        height: 1,
+        join: Default::default(),
+        attachment_lifetime: Default::default(),
+        check_interval: 0,
+        size_answer: None,
+    };
+    let cushion = entity_nbt::cushion_from_nbt(
+        &Tag::compound([(
+            "Pos",
+            Tag::List(
+                [4.5_f64, 64., 6.5]
+                    .map(|v| Tag::Double(v.to_bits()))
+                    .to_vec(),
+            ),
+        )]),
+        2,
+    )
+    .unwrap();
+    let crystal = Crystal::new(3, Vec3::new(3.5, 64., 4.5), true, 0);
+    let save = |memory: &mut EntityMemory| {
+        let tags = vec![
+            memory.painting_tag(&painting),
+            memory.cushion_tag(&cushion),
+            memory.crystal_tag(&crystal),
+        ];
+        open().save_entities(vec![((0, 0), tags)]).unwrap();
+        let stored = open().try_load_entities(0, 0).unwrap();
+        assert_eq!(stored.len(), 3);
+        [
+            "minecraft:painting",
+            "minecraft:cushion",
+            "minecraft:end_crystal",
+        ]
+        .map(|kind| {
+            let tag = stored
+                .iter()
+                .find(|t| entity_nbt::kind(t).as_deref() == Some(kind))
+                .unwrap();
+            entity_nbt::uuid(tag).unwrap()
+        })
+    };
+
+    let mut memory = EntityMemory::default();
+    let first = save(&mut memory);
+    assert_eq!(HashSet::from(first).len(), 3);
+    assert_eq!(save(&mut memory), first);
+
+    // A world saved before this change already has UUIDs on disk.
+    let mut loaded = EntityMemory::default();
+    for (id, uuid) in (1..).zip(first) {
+        loaded.uuids.insert(id, uuid);
+    }
+    assert_eq!(save(&mut loaded), first);
+}
+
+#[test]
+fn crystal_rider_keeps_the_uuid_written_inside_its_vehicle() {
+    let mut memory = EntityMemory::default();
+    let crystal = crate::game::dragon::Crystal::new(4, Vec3::new(2.5, 65., 3.5), false, 0);
+    // A vehicle can write its riders before the chunk writer considers roots.
+    let mut boat = Tag::compound([("id", Tag::String("minecraft:oak_boat".into()))]);
+    add_passengers(&mut boat, vec![memory.crystal_tag(&crystal)]);
+    let first = entity_nbt::uuid(entity_nbt::riders(&boat).next().unwrap()).unwrap();
+    assert_eq!(entity_nbt::uuid(&memory.crystal_tag(&crystal)), Some(first));
+}
+
+#[test]
+fn crystal_saves_each_rider_once_even_with_a_cached_passenger_list() {
+    let mut memory = EntityMemory::default();
+    let crystal = crate::game::dragon::Crystal::new(5, Vec3::new(2.5, 65., 3.5), false, 0);
+    let rider = Tag::compound([
+        ("id", Tag::String("minecraft:pig".into())),
+        ("UUID", Tag::IntArray(vec![1, 2, 3, 4])),
+    ]);
+    let raw = Tag::compound([("Passengers", Tag::List(vec![rider.clone()]))]);
+    memory.anon.insert(
+        anon_key("minecraft:end_crystal", crystal.position),
+        (crystal.position, raw),
+    );
+    let mut tag = memory.crystal_tag(&crystal);
+    add_passengers(&mut tag, vec![rider.clone()]);
+    assert_eq!(entity_nbt::riders(&tag).collect::<Vec<_>>(), vec![&rider]);
 }

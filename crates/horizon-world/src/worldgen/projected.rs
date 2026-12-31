@@ -14,9 +14,9 @@ use super::{
     tree_blocks::{self as tb, TreeBlocks},
     value_provider::IntProvider,
 };
-use crate::registry::BlockStateId;
+use crate::registry::StateSet;
 use horizon_core::random::RandomSource;
-use std::{collections::BTreeSet, sync::Arc};
+use std::sync::Arc;
 
 fn query<E>(error: PlacementQueryError) -> FeatureExecutionError<E> {
     FeatureExecutionError::Query(error)
@@ -24,7 +24,7 @@ fn query<E>(error: PlacementQueryError) -> FeatureExecutionError<E> {
 fn predicate(
     object: &Object,
     name: &'static str,
-    bindings: &FeatureBlockBindings<'_>,
+    bindings: &FeatureBlockBindings,
     depth: usize,
     remaining: &mut usize,
 ) -> Result<BlockPredicate, DecodeError> {
@@ -46,7 +46,7 @@ pub struct ProjectedPatchySquareFeature {
 impl ProjectedPatchySquareFeature {
     pub(crate) fn decode(
         json: &str,
-        bindings: &FeatureBlockBindings<'_>,
+        bindings: &FeatureBlockBindings,
         depth: usize,
         remaining: &mut usize,
     ) -> Result<Self, DecodeError> {
@@ -113,7 +113,7 @@ pub struct SteppedColumnClusterFeature {
     block: BlockStateProvider,
     continue_through: BlockPredicate,
     can_replace: BlockPredicate,
-    cannot_place_on: Arc<BTreeSet<BlockStateId>>,
+    cannot_place_on: Arc<StateSet>,
     cluster_reach: IntProvider,
     column_count: IntProvider,
     column_reach: IntProvider,
@@ -123,7 +123,7 @@ pub struct SteppedColumnClusterFeature {
 impl SteppedColumnClusterFeature {
     pub(crate) fn decode(
         json: &str,
-        bindings: &FeatureBlockBindings<'_>,
+        bindings: &FeatureBlockBindings,
         depth: usize,
         remaining: &mut usize,
     ) -> Result<Self, DecodeError> {

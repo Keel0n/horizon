@@ -23,7 +23,7 @@ use super::Game;
 use super::region_map::RegionId;
 use super::region_tasks::let_go;
 use horizon_client::bossbar::{BarOp, BossBars};
-use horizon_client::command_storage::{CommandStorage, StorageOp};
+use horizon_client::command_storage::{CommandStorage, StorageOp, StorageOrders};
 use horizon_client::scoreboard::Scoreboard;
 use horizon_client::scoreboard::sync::{self as board_sync, BoardOp};
 use horizon_core::fast_hash::FxHashMap;
@@ -35,25 +35,32 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// What one region changed in one tick.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub(super) struct ScoreOps {
     pub board: Vec<BoardOp>,
     pub storage: Vec<StorageOp>,
+    storage_orders: StorageOrders,
     pub bars: Vec<BarOp>,
 }
 
 impl ScoreOps {
     fn is_empty(&self) -> bool {
-        self.board.is_empty() && self.storage.is_empty() && self.bars.is_empty()
+        self.board.is_empty()
+            && self.storage.is_empty()
+            && self.storage_orders.is_empty()
+            && self.bars.is_empty()
+    }
+
+    fn apply_storage(&self, storage: &mut CommandStorage) {
+        self.storage_orders
+            .apply_with_values(storage, &self.storage);
     }
 
     fn apply(&self, board: &mut Scoreboard, storage: &mut CommandStorage, bars: &mut BossBars) {
         for op in &self.board {
             board_sync::apply(board, op);
         }
-        for op in &self.storage {
-            storage.apply(op);
-        }
+        self.apply_storage(storage);
         for op in &self.bars {
             bars.apply(op);
         }
@@ -72,11 +79,13 @@ pub(super) struct Shared {
     pub acked: Arc<FxHashMap<RegionId, u64>>,
 }
 
+type ScoreMessage = (RegionId, u64, Arc<ScoreOps>);
+
 /// What every game of a server shares: the snapshot and the inbox of changes.
 #[derive(Default)]
 pub(super) struct GlobalScores {
     shared: RwLock<Option<Arc<Shared>>>,
-    inbox: Mutex<Vec<(RegionId, u64, ScoreOps)>>,
+    inbox: Mutex<Vec<ScoreMessage>>,
 }
 
 impl GlobalScores {
@@ -96,14 +105,14 @@ impl GlobalScores {
 
     /// A region's changes of one tick. Never blocks on the global tick: the inbox is a list the sender appends to.
     /// A region the watchdog let go (`abandoned`) sends nothing.
-    fn send(&self, region: RegionId, seq: u64, ops: ScoreOps, abandoned: Option<&AtomicBool>) {
+    fn send(&self, region: RegionId, seq: u64, ops: Arc<ScoreOps>, abandoned: Option<&AtomicBool>) {
         let mut inbox = lock(&self.inbox);
         if !let_go(abandoned) {
             inbox.push((region, seq, ops));
         }
     }
 
-    fn drain(&self) -> Vec<(RegionId, u64, ScoreOps)> {
+    fn drain(&self) -> Vec<ScoreMessage> {
         std::mem::take(&mut *lock(&self.inbox))
     }
 }
@@ -186,7 +195,6 @@ impl Game<'_> {
         if !(board || storage || bars) {
             return;
         }
-        let unacked: Vec<Arc<ScoreOps>> = rs.unacked.iter().map(|(_, o)| Arc::clone(o)).collect();
         // The parts that changed: the snapshot's, with this region's own changes on top. A part that did not change
         // is as the region left it at the end of its last tick, which its base already holds.
         let (mut b, mut st, mut bb) = rs.base.take().unwrap_or_default();
@@ -200,14 +208,14 @@ impl Game<'_> {
             bb = (*s.bars).clone();
         }
         // Only the parts read again take the region's changes again: the others hold them already.
-        for ops in &unacked {
+        for (_, ops) in &rs.unacked {
             if board {
                 ops.board
                     .iter()
                     .for_each(|op| board_sync::apply(&mut b, op));
             }
             if storage {
-                ops.storage.iter().for_each(|op| st.apply(op));
+                ops.apply_storage(&mut st);
             }
             if bars {
                 ops.bars.iter().for_each(|op| bb.apply(op));
@@ -235,6 +243,7 @@ impl Game<'_> {
         let ops = ScoreOps {
             board: board_sync::diff(base_board, &self.score.board),
             storage: base_storage.diff(&self.score.storage),
+            storage_orders: base_storage.order_changes(&self.score.storage),
             bars: base_bars.diff(&self.bosses.bars),
         };
         if ops.is_empty() {
@@ -251,7 +260,7 @@ impl Game<'_> {
         let ops = Arc::new(ops);
         rs.unacked.push((seq, Arc::clone(&ops)));
         let abandoned = self.regions.abandoned.as_deref();
-        (self.regions.global.scores).send(id, seq, (*ops).clone(), abandoned);
+        self.regions.global.scores.send(id, seq, ops, abandoned);
     }
 
     /// The global tick takes in what the regions changed, oldest first. Runs on the server thread's game.
@@ -290,11 +299,11 @@ impl Game<'_> {
         let global = Arc::clone(&self.regions.global);
         let prev = global.scores.snapshot();
         let board = match &prev {
-            Some(p) if *p.board == self.score.board => Arc::clone(&p.board),
+            Some(p) if p.board.same_snapshot(&self.score.board) => Arc::clone(&p.board),
             _ => Arc::new(self.score.board.clone()),
         };
         let storage = match &prev {
-            Some(p) if p.storage.same_contents(&self.score.storage) => Arc::clone(&p.storage),
+            Some(p) if p.storage.same_snapshot(&self.score.storage) => Arc::clone(&p.storage),
             _ => Arc::new(self.score.storage.clone()),
         };
         let bars = match &prev {
@@ -322,4 +331,44 @@ impl Game<'_> {
             acked,
         });
     }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "daily"]
+fn a_regions_score_delta_survives_new_snapshots_only_until_acknowledged() {
+    use horizon_client::scoreboard::{RenderType, literal};
+    crate::game::region_teleport_tests::on_server_stack(|| {
+        super::regions::tests::region_of_two_far_players(|region, mut home, _, _| {
+            home.regions.worker = false;
+            home.regions.global = Arc::clone(&region.regions.global);
+            home.load_scoreboard();
+            home.score.board.add_objective(
+                "points",
+                "dummy",
+                literal("Points"),
+                RenderType::Integer,
+                false,
+                None,
+            );
+            home.score.board.set("Shared", "points", 10);
+            home.publish_shared_scores();
+            region.read_shared_scores();
+            region.score.board.set("Shared", "points", 13);
+            region.send_score_changes();
+
+            // The server publishes a competing write before draining the region's +3.
+            home.score.board.set("Shared", "points", 20);
+            home.publish_shared_scores();
+            region.read_shared_scores();
+            let points =
+                |game: &Game<'_>| game.score.board.score("Shared", "points").unwrap().value;
+            assert_eq!(points(region), 23);
+            home.take_in_score_changes();
+            home.publish_shared_scores();
+            region.read_shared_scores();
+            assert_eq!(points(&home), 23);
+            assert_eq!(points(region), 23);
+        });
+    });
 }

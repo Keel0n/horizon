@@ -25,7 +25,7 @@ PLATFORMS = [
 ]
 
 # The row a pull request builds: nobody downloads a pull request's archives, so it builds the one Linux archive
-# whose binary is started, on one runner of GitHub's shared pool instead of five. wasm-std-hosts.yml builds the tool
+# whose binary is started, on a fixed Ubuntu 22.04 runner. wasm-std-hosts.yml builds the tool
 # on Windows for the same paths, and the tool has no macOS-only code; a tag or a manual run builds every row.
 PULL_REQUEST_TARGET = "x86_64-unknown-linux-gnu"
 

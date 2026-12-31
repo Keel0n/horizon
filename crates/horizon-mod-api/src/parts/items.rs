@@ -147,6 +147,30 @@ pub mod tests {
         );
     }
 
+    macro_rules! empty_slots {
+        ($capacity:expr) => {
+            fn resource(&self, _: &mut dyn ServerHost, _: usize) -> Option<ItemResource> {
+                None
+            }
+            fn amount(&self, _: &mut dyn ServerHost, _: usize) -> u32 {
+                0
+            }
+            fn capacity(&self, _: &mut dyn ServerHost, _: usize, _: &ItemResource) -> u32 {
+                $capacity
+            }
+            fn extract(
+                &self,
+                _: &mut dyn ServerHost,
+                _: &Transaction,
+                _: usize,
+                _: &ItemResource,
+                _: u32,
+            ) -> u32 {
+                0
+            }
+        };
+    }
+
     /// A pipe's item capability, reached through `.0`: one slot from every side but its top,
     /// and what goes in is handed to the container east of it, through that container's west
     /// side.
@@ -155,15 +179,7 @@ pub mod tests {
         fn size(&self, _: &mut dyn ServerHost) -> usize {
             usize::from(self.0.side != Some(Direction::Up))
         }
-        fn resource(&self, _: &mut dyn ServerHost, _: usize) -> Option<ItemResource> {
-            None
-        }
-        fn amount(&self, _: &mut dyn ServerHost, _: usize) -> u32 {
-            0
-        }
-        fn capacity(&self, _: &mut dyn ServerHost, _: usize, _: &ItemResource) -> u32 {
-            0
-        }
+        empty_slots!(0);
         fn insert(
             &self,
             host: &mut dyn ServerHost,
@@ -183,16 +199,6 @@ pub mod tests {
             };
             next.insert(host, tx, 0, resource, amount)
         }
-        fn extract(
-            &self,
-            _: &mut dyn ServerHost,
-            _: &Transaction,
-            _: usize,
-            _: &ItemResource,
-            _: u32,
-        ) -> u32 {
-            0
-        }
     }
 
     /// A pipe that hands what it's offered on as [`Pipe`] does, and answers one more than went.
@@ -201,15 +207,7 @@ pub mod tests {
         fn size(&self, _: &mut dyn ServerHost) -> usize {
             1
         }
-        fn resource(&self, _: &mut dyn ServerHost, _: usize) -> Option<ItemResource> {
-            None
-        }
-        fn amount(&self, _: &mut dyn ServerHost, _: usize) -> u32 {
-            0
-        }
-        fn capacity(&self, _: &mut dyn ServerHost, _: usize, _: &ItemResource) -> u32 {
-            0
-        }
+        empty_slots!(0);
         fn insert(
             &self,
             host: &mut dyn ServerHost,
@@ -219,16 +217,6 @@ pub mod tests {
             amount: u32,
         ) -> u32 {
             Pipe(self.0).insert(host, tx, index, resource, amount) + 1
-        }
-        fn extract(
-            &self,
-            _: &mut dyn ServerHost,
-            _: &Transaction,
-            _: usize,
-            _: &ItemResource,
-            _: u32,
-        ) -> u32 {
-            0
         }
     }
 
@@ -514,26 +502,8 @@ pub mod tests {
         fn size(&self, _: &mut dyn ServerHost) -> usize {
             3
         }
-        fn resource(&self, _: &mut dyn ServerHost, _: usize) -> Option<ItemResource> {
-            None
-        }
-        fn amount(&self, _: &mut dyn ServerHost, _: usize) -> u32 {
-            0
-        }
-        fn capacity(&self, _: &mut dyn ServerHost, _: usize, _: &ItemResource) -> u32 {
-            0
-        }
+        empty_slots!(0);
         fn insert(
-            &self,
-            _: &mut dyn ServerHost,
-            _: &Transaction,
-            _: usize,
-            _: &ItemResource,
-            _: u32,
-        ) -> u32 {
-            0
-        }
-        fn extract(
             &self,
             _: &mut dyn ServerHost,
             _: &Transaction,
@@ -545,10 +515,15 @@ pub mod tests {
         }
     }
 
-    #[test]
-    pub(crate) fn a_players_items_are_their_inventory_and_each_index_takes_only_what_fits_there() {
+    #[cfg(test)]
+    fn start_item_test() {
         install_parts(&[], &crate::parts::tests::rule_schema(), |_| false).unwrap();
         game_thread();
+    }
+
+    #[test]
+    pub(crate) fn a_players_items_are_their_inventory_and_each_index_takes_only_what_fits_there() {
+        start_item_test();
         let entity = |id| EntityRef::new(WorldEpoch::new(1), id);
         let helmet = || stack("minecraft:iron_helmet", 1, 0);
         let mut player = player_world(Some(stack("minecraft:stick", 60, 0)));
@@ -609,8 +584,7 @@ pub mod tests {
     #[test]
     pub(crate) fn an_entitys_items_come_from_its_types_provider_and_none_outside_the_level_in_place()
      {
-        install_parts(&[], &crate::parts::tests::rule_schema(), |_| false).unwrap();
-        game_thread();
+        start_item_test();
         let entity = |id| EntityRef::new(WorldEpoch::new(1), id);
         let mut player = player_world(None);
         let host: &mut dyn ServerHost = &mut player;
@@ -878,8 +852,7 @@ pub mod tests {
 
     #[test]
     pub(crate) fn an_item_handler_writes_its_stack_back_where_it_lives_splitting_one_off() {
-        install_parts(&[], &crate::parts::tests::rule_schema(), |_| false).unwrap();
-        game_thread();
+        start_item_test();
         let mut player = player_world(Some(stack("test:pouch", 2, 0)));
         // Aborted, nothing changes.
         let host: &mut dyn ServerHost = &mut player;
@@ -900,6 +873,180 @@ pub mod tests {
         set_hand(&mut player, stack("minecraft:stone", 1, 0));
         let host: &mut dyn ServerHost = &mut player;
         assert!(HAND.capability(host, &ITEM_ITEMS).is_none());
+        assert!(HAND.capability(host, &ITEM_STORAGE).is_none());
+    }
+
+    /// A marker store: 999 sticks, so a lookup can tell it from wrapped slots.
+    #[cfg(test)]
+    struct Disk;
+    #[cfg(test)]
+    impl ItemStorage for Disk {
+        fn amount(
+            &self,
+            _: &mut dyn ServerHost,
+            resource: &ItemResource,
+        ) -> Result<u64, StorageError> {
+            Ok(if resource.matches(&stick()) { 999 } else { 0 })
+        }
+        fn space_for(&self, _: &mut dyn ServerHost, _: &ItemResource) -> Result<u64, StorageError> {
+            Ok(0)
+        }
+        fn insert(&self, _: &mut dyn ServerHost, _: &Transaction, _: &ItemResource, _: u64) -> u64 {
+            0
+        }
+        fn extract(
+            &self,
+            _: &mut dyn ServerHost,
+            _: &Transaction,
+            _: &ItemResource,
+            _: u64,
+        ) -> u64 {
+            0
+        }
+        fn page(
+            &self,
+            _: &mut dyn ServerHost,
+            _: u64,
+            page: &mut StoragePage,
+        ) -> Result<Option<u64>, StorageError> {
+            page.clear();
+            page.push(ItemResource::of(&stick()), 999);
+            Ok(None)
+        }
+    }
+
+    #[cfg(test)]
+    struct SlotlessStore;
+    #[mod_api::__subscriptions]
+    #[cfg(test)]
+    impl Hooks for SlotlessStore {
+        fn register(&self, r: &mut dyn Registrar, _: &RegistrationContext) {
+            r.item_capability(&ITEM_STORAGE, "test:cell", |_, _| {
+                Some(Box::new(Disk) as Box<dyn ItemStorage>)
+            });
+        }
+    }
+
+    #[cfg(test)]
+    struct AfterGamePouchStore;
+    #[mod_api::__subscriptions]
+    #[cfg(test)]
+    impl Hooks for AfterGamePouchStore {
+        fn register(&self, r: &mut dyn Registrar, _: &RegistrationContext) {
+            r.item_capability(&ITEM_STORAGE, "test:pouch", |_, _| {
+                Some(Box::new(Disk) as Box<dyn ItemStorage>)
+            });
+        }
+    }
+
+    #[cfg(test)]
+    struct BeforeGamePouchStore;
+    #[mod_api::__subscriptions]
+    #[cfg(test)]
+    impl Hooks for BeforeGamePouchStore {
+        fn register(&self, r: &mut dyn Registrar, _: &RegistrationContext) {
+            r.item_capability_before_game(&ITEM_STORAGE, "test:pouch", |_, _| {
+                Some(Box::new(Disk) as Box<dyn ItemStorage>)
+            });
+        }
+    }
+
+    #[cfg(test)]
+    fn install_store_mods(extra: ModEntry) {
+        let mods: crate::Mods = vec![ModEntry::new("doubler", Box::new(Doubler)), extra].into();
+        crate::__private::install(mods.clone());
+        install_parts(&mods, &crate::parts::tests::rule_schema(), |_| false).unwrap();
+        fixture_item_key("minecraft:stick");
+        mark_game_thread();
+    }
+
+    #[test]
+    fn item_storage_wraps_item_items_slots_and_moves_by_kind() {
+        start_item_test();
+        let mut player = player_world(Some(stack("test:case", 1, 103)));
+        player.level.block_entity([0, 64, 0]).with_items(3);
+        let host: &mut dyn ServerHost = &mut player;
+        let storage = HAND.capability(host, &ITEM_STORAGE).unwrap();
+        let diamond = ItemResource::of(&stack("minecraft:diamond", 1, 0));
+        let sticks = ItemResource::of(&stick());
+        assert_eq!(storage.amount(host, &diamond), Ok(1));
+        assert_eq!(storage.amount(host, &sticks), Ok(3));
+        let mut page = StoragePage::new(8).unwrap();
+        assert_eq!(storage.page(host, 0, &mut page), Ok(None));
+        assert_eq!(
+            page.entries()
+                .iter()
+                .map(|(resource, amount)| (resource.clone(), *amount))
+                .collect::<Vec<_>>(),
+            vec![(diamond.clone(), 1), (sticks.clone(), 3)]
+        );
+        let aborted: Result<(), ()> = host.transaction(|host, tx| {
+            assert_eq!(storage.extract(host, tx, &sticks, 2), 2);
+            Err(())
+        });
+        assert!(aborted.is_err());
+        assert_eq!(main_hand(&player), Some(stack("test:case", 1, 103)));
+        let into = {
+            let level = player.level.level();
+            let host: &mut dyn ServerHost = &mut player;
+            level.capability(host, &STORAGE, [0, 64, 0], None).unwrap()
+        };
+        let host: &mut dyn ServerHost = &mut player;
+        let from = HAND.capability(host, &ITEM_STORAGE).unwrap();
+        let moved = host.transaction(|host, tx| transfer(host, &from, &into, &sticks, 3, tx));
+        assert_eq!(moved, Ok(3));
+        assert_eq!(from.amount(host, &sticks), Ok(0));
+        assert_eq!(into.amount(host, &sticks), Ok(3));
+    }
+
+    #[test]
+    fn a_committed_item_storage_write_splits_one_from_a_stack() {
+        start_item_test();
+        let mut player = player_world(Some(stack("test:case", 2, 105)));
+        let host: &mut dyn ServerHost = &mut player;
+        let storage = HAND.capability(host, &ITEM_STORAGE).unwrap();
+        let sticks = ItemResource::of(&stick());
+        let aborted: Result<(), ()> = host.transaction(|host, tx| {
+            assert_eq!(storage.extract(host, tx, &sticks, 2), 2);
+            Err(())
+        });
+        assert!(aborted.is_err());
+        assert_eq!(main_hand(&player), Some(stack("test:case", 2, 105)));
+        let host: &mut dyn ServerHost = &mut player;
+        let storage = HAND.capability(host, &ITEM_STORAGE).unwrap();
+        assert_eq!(
+            host.transaction(|host, tx| Ok::<_, ()>(storage.extract(host, tx, &sticks, 2))),
+            Ok(2)
+        );
+        assert_eq!(main_hand(&player), Some(stack("test:case", 1, 105)));
+        assert_eq!(player_of(&player).given, [stack("test:case", 1, 103)]);
+    }
+
+    #[test]
+    fn a_direct_item_storage_provider_is_reached_and_before_game_wins_over_slots() {
+        install_store_mods(ModEntry::new("slotless", Box::new(SlotlessStore)));
+        let mut player = player_world(Some(stack("test:cell", 1, 7)));
+        let host: &mut dyn ServerHost = &mut player;
+        let storage = HAND.capability(host, &ITEM_STORAGE).unwrap();
+        let sticks = ItemResource::of(&stick());
+        assert_eq!(storage.amount(host, &sticks), Ok(999));
+        assert!(HAND.capability(host, &ITEM_ITEMS).is_none());
+
+        install_store_mods(ModEntry::new("after", Box::new(AfterGamePouchStore)));
+        let mut player = player_world(Some(stack("test:pouch", 1, 4)));
+        let host: &mut dyn ServerHost = &mut player;
+        let storage = HAND.capability(host, &ITEM_STORAGE).unwrap();
+        assert_eq!(
+            storage.amount(host, &sticks),
+            Ok(4),
+            "the wrapped slots answer ahead of a later provider"
+        );
+
+        install_store_mods(ModEntry::new("before", Box::new(BeforeGamePouchStore)));
+        let mut player = player_world(Some(stack("test:pouch", 1, 4)));
+        let host: &mut dyn ServerHost = &mut player;
+        let storage = HAND.capability(host, &ITEM_STORAGE).unwrap();
+        assert_eq!(storage.amount(host, &sticks), Ok(999));
     }
 
     /// A mod's energy cell at `.0`: up to 1000, kept in the cell's own stack (its damage, for the
@@ -946,8 +1093,7 @@ pub mod tests {
 
     #[test]
     pub(crate) fn an_items_energy_moves_through_its_place_and_a_charged_one_splits_off_its_stack() {
-        install_parts(&[], &crate::parts::tests::rule_schema(), |_| false).unwrap();
-        game_thread();
+        start_item_test();
         let slot = ItemPlace::PlayerSlot { player: 1, slot: 9 };
         let mut player = player_world(Some(stack("test:cell", 2, 600)));
         player_mut(&mut player)
@@ -1080,8 +1226,7 @@ pub mod tests {
 
     #[test]
     pub(crate) fn a_stack_inside_an_item_and_a_mods_place_are_reached_through_their_handlers() {
-        install_parts(&[], &crate::parts::tests::rule_schema(), |_| false).unwrap();
-        game_thread();
+        start_item_test();
         let mut player = player_world(Some(stack("test:bag", 1, 1)));
         player_mut(&mut player)
             .slots
@@ -1143,15 +1288,7 @@ pub mod tests {
         fn size(&self, _: &mut dyn ServerHost) -> usize {
             1
         }
-        fn resource(&self, _: &mut dyn ServerHost, _: usize) -> Option<ItemResource> {
-            None
-        }
-        fn amount(&self, _: &mut dyn ServerHost, _: usize) -> u32 {
-            0
-        }
-        fn capacity(&self, _: &mut dyn ServerHost, _: usize, _: &ItemResource) -> u32 {
-            64
-        }
+        empty_slots!(64);
         fn insert(
             &self,
             _: &mut dyn ServerHost,
@@ -1162,23 +1299,12 @@ pub mod tests {
         ) -> u32 {
             n + 1
         }
-        fn extract(
-            &self,
-            _: &mut dyn ServerHost,
-            _: &Transaction,
-            _: usize,
-            _: &ItemResource,
-            _: u32,
-        ) -> u32 {
-            0
-        }
     }
 
     #[test]
     pub(crate) fn a_move_takes_what_the_filter_accepts_up_to_max_and_leaves_what_the_target_refuses()
      {
-        install_parts(&[], &crate::parts::tests::rule_schema(), |_| false).unwrap();
-        game_thread();
+        start_item_test();
         let sticks = |n| Some(stack("minecraft:stick", n, 0));
         let apples = Some(stack("minecraft:apple", 3, 0));
         let mut world = two_chests([sticks(5), apples, sticks(4)]);
@@ -1209,8 +1335,7 @@ pub mod tests {
 
     #[test]
     pub(crate) fn move_resources_with_host_lets_the_filter_consult_host_state() {
-        install_parts(&[], &crate::parts::tests::rule_schema(), |_| false).unwrap();
-        game_thread();
+        start_item_test();
         let sticks = |n| Some(stack("minecraft:stick", n, 0));
         let apples = Some(stack("minecraft:apple", 3, 0));
         let mut world = two_chests([sticks(5), apples, sticks(4)]);
@@ -1241,8 +1366,7 @@ pub mod tests {
 
     #[test]
     pub(crate) fn a_move_into_a_handler_answering_more_than_it_was_given_is_undone() {
-        install_parts(&[], &crate::parts::tests::rule_schema(), |_| false).unwrap();
-        game_thread();
+        start_item_test();
         let mut world = two_chests([Some(stack("minecraft:stick", 5, 0)), None, None]);
         let host: &mut dyn ServerHost = &mut world;
         let from = here().capability(host, &ITEMS, FROM, None).unwrap();
@@ -1270,8 +1394,7 @@ pub mod tests {
     #[test]
     pub(crate) fn a_changed_component_is_an_exchange_of_one_that_splits_it_off_and_an_abort_puts_it_back()
      {
-        install_parts(&[], &crate::parts::tests::rule_schema(), |_| false).unwrap();
-        game_thread();
+        start_item_test();
         let sword = |count, damage| stack("minecraft:iron_sword", count, damage);
         let mut shelf_ = shelf([Some(sword(2, 0)), None, None]);
         let host: &mut dyn ServerHost = &mut shelf_;
@@ -1296,8 +1419,7 @@ pub mod tests {
     #[test]
     pub(crate) fn a_removed_default_component_is_recorded_in_the_patch_and_a_default_set_one_is_dropped()
      {
-        install_parts(&[], &crate::parts::tests::rule_schema(), |_| false).unwrap();
-        game_thread();
+        start_item_test();
         let shelf_ = shelf([None, None, None]);
         let host: &dyn Host = &shelf_;
         let sword = ItemResource::of(&stack("minecraft:iron_sword", 1, 0));
@@ -1430,8 +1552,7 @@ pub mod tests {
 
     #[test]
     pub(crate) fn a_write_that_cant_go_through_changes_nothing_and_no_item_is_made_or_lost() {
-        install_parts(&[], &crate::parts::tests::rule_schema(), |_| false).unwrap();
-        game_thread();
+        start_item_test();
         let bread = |count| stack("minecraft:bread", count, 0);
         let stone = || Some(stack("minecraft:stone", 64, 0));
         // An output slot, as a furnace's, beside full ones: its iron comes out, but the bread
@@ -1503,8 +1624,7 @@ pub mod tests {
 
     #[test]
     pub(crate) fn a_truthful_handler_moving_one_per_call_is_moved_in_passes_and_never_named() {
-        install_parts(&[], &crate::parts::tests::rule_schema(), |_| false).unwrap();
-        game_thread();
+        start_item_test();
         // A slot that gives one item per extract and takes one per insert: the 3 apples come
         // out, and the 3 bread go in, one pass each.
         let mut shelf_ = shelf([Some(stack("minecraft:apple", 3, 0)), None, None]);
@@ -1539,8 +1659,7 @@ pub mod tests {
     #[test]
     pub(crate) fn an_item_handler_answering_more_than_it_was_asked_or_offered_moves_nothing_and_is_named()
      {
-        install_parts(&[], &crate::parts::tests::rule_schema(), |_| false).unwrap();
-        game_thread();
+        start_item_test();
         let apples = |count| stack("minecraft:apple", count, 0);
         let bread = stack("minecraft:bread", 1, 0);
         let mut shelf_ = shelf([Some(apples(10)), None, None]);
@@ -1558,8 +1677,7 @@ pub mod tests {
 
     #[test]
     pub(crate) fn a_change_inside_one_of_two_bags_splits_that_bag_off_whole() {
-        install_parts(&[], &crate::parts::tests::rule_schema(), |_| false).unwrap();
-        game_thread();
+        start_item_test();
         // Two bags in the hand, each holding an empty pouch.
         let mut player = player_world(Some(stack("test:bag", 2, 1)));
         let before = held_items(&player);
@@ -1577,8 +1695,7 @@ pub mod tests {
 
     #[test]
     pub(crate) fn an_aborted_write_inside_a_nested_item_puts_every_level_back() {
-        install_parts(&[], &crate::parts::tests::rule_schema(), |_| false).unwrap();
-        game_thread();
+        start_item_test();
         // The pouch in the bag in the hand is filled in a transaction that then aborts: the
         // bag and its pouch are as they were, and nothing was given.
         let mut player = player_world(Some(stack("test:bag", 2, 1)));
@@ -1598,8 +1715,7 @@ pub mod tests {
 
     #[test]
     pub(crate) fn an_aborted_inner_write_of_a_handler_inside_an_item_changes_nothing() {
-        install_parts(&[], &crate::parts::tests::rule_schema(), |_| false).unwrap();
-        game_thread();
+        start_item_test();
         // A case of one diamond and one stick in the hand: its stick is taken and two put in;
         // on the way it tries emptying its diamond slot in a transaction it aborts. The
         // diamond stays, and no item is made or lost.
@@ -1838,8 +1954,7 @@ pub mod tests {
 
     #[test]
     pub(crate) fn disabled_place_providers_refuse_reads_and_writes_and_resume() {
-        install_parts(&[], &crate::parts::tests::rule_schema(), |_| false).unwrap();
-        game_thread();
+        start_item_test();
         let mut player = player_world(None);
         let charm = ItemPlace::Mod {
             provider: "test:charms",

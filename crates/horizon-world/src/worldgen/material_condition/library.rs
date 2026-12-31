@@ -48,7 +48,7 @@ impl MaterialRuleLibrary {
     pub fn from_json(
         definitions: &BTreeMap<String, String>,
         conditions: &MaterialConditionRegistry,
-        blocks: &BlockStateJsonCodec<'_>,
+        blocks: &BlockStateJsonCodec,
         densities: DensityRegistry,
         seed: i64,
         legacy: bool,
@@ -67,7 +67,7 @@ impl MaterialRuleLibrary {
     pub fn from_json_mapped(
         definitions: &BTreeMap<String, String>,
         conditions: &MaterialConditionRegistry,
-        blocks: &BlockStateJsonCodec<'_>,
+        blocks: &BlockStateJsonCodec,
         mut densities: DensityRegistry,
         seed: i64,
         legacy: bool,
@@ -104,6 +104,9 @@ impl MaterialRuleLibrary {
                 .with_coordinate_map(coordinate_map),
             compiled: BTreeMap::new(),
         })
+    }
+    pub(crate) fn has_external_inputs(&self) -> bool {
+        self.compiler.has_external_inputs()
     }
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.definitions.keys().map(String::as_str)
@@ -201,16 +204,16 @@ impl MaterialRuleLibrary {
         Ok(value)
     }
 }
-struct Loader<'a, 'b> {
+struct Loader<'a> {
     raw: BTreeMap<String, Box<RawValue>>,
     values: BTreeMap<String, Arc<Definition>>,
     active: BTreeSet<String>,
     conditions: &'a MaterialConditionRegistry,
-    blocks: &'a BlockStateJsonCodec<'b>,
+    blocks: &'a BlockStateJsonCodec,
     roots: Vec<String>,
     nodes: usize,
 }
-impl Loader<'_, '_> {
+impl Loader<'_> {
     fn resolve(&mut self, name: &str, depth: usize) -> Result<Arc<Definition>, DecodeError> {
         if depth >= 256 {
             return Err(DecodeError::Field("material rule depth"));

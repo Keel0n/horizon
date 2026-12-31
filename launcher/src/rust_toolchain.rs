@@ -14,6 +14,10 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+mod android;
+
 /// The Rust release native mods build with: the one pin CI builds the game with and wasm mods
 /// build with (`tools/ci/rust-version`; horizon-mixins needs 1.95 or newer). Bumping it also
 /// updates [`DIST_DATE`] and each platform's component checksums below.
@@ -87,6 +91,12 @@ pub const LLVM_MINGW: CToolchain = CToolchain {
 /// Where MinGW-w64 goes in the toolchain, as the zip names it.
 const MINGW_DIR: &str = "mingw64";
 const LLVM_MINGW_DIR: &str = "llvm-mingw";
+
+/// The import libraries the game links on Windows x64 (SDL3 names them) that `rust-mingw` doesn't
+/// ship, by the name `-l` takes. WinLibs has them, but rustc ignores a gcc inside its own sysroot
+/// and links with `rust-mingw`'s gcc and libraries only (#30175). `tools/prebuilt_game.py smoke`
+/// links the game with this same list, so a library missing here fails the SDK's build.
+const IMPORT_LIBRARIES: &str = include_str!("rust_toolchain/import-libraries.txt");
 
 pub const WINDOWS_X64_TARGET: &str = "x86_64-pc-windows-gnu";
 pub const WINDOWS_ARM64_TARGET: &str = "aarch64-pc-windows-gnullvm";
@@ -231,6 +241,10 @@ fn host_for(os: &str, arch: &str) -> Option<&'static Host> {
         ("linux", "x86_64") => "x86_64-unknown-linux-gnu",
         ("windows", "x86_64") => WINDOWS_X64_TARGET,
         ("windows", "aarch64") => WINDOWS_ARM64_TARGET,
+        #[cfg(unix)]
+        ("android", "aarch64") => return Some(&android::AARCH64),
+        #[cfg(unix)]
+        ("android", "x86_64") => return Some(&android::X86_64),
         _ => return None,
     };
     HOSTS.iter().find(|h| h.target == target)
@@ -324,7 +338,11 @@ impl Toolchain {
 
     /// Links `libLLVM.dylib` into the target's library folder on macOS so that tools like
     /// `rust-objcopy` (which have an `@rpath` of `@loader_path/../lib`) can resolve it (#16038).
+    /// On Windows x64 it links WinLibs' [`IMPORT_LIBRARIES`] beside `rust-mingw`'s.
     pub(crate) fn ensure_tool_links(&self) -> Result<(), String> {
+        if self.host.target == WINDOWS_X64_TARGET {
+            return self.link_import_libraries();
+        }
         if !self.host.target.ends_with("-apple-darwin") {
             return Ok(());
         }
@@ -354,6 +372,35 @@ impl Toolchain {
             fs::hard_link(&dylib, &link)
                 .or_else(|_| fs::copy(&dylib, &link).map(|_| ()))
                 .map_err(|e| format!("{} → {}: {e}", link.display(), dylib.display()))?;
+        }
+        Ok(())
+    }
+
+    /// Puts the [`IMPORT_LIBRARIES`] into the folder rustc searches for `rust-mingw`'s own, so
+    /// every link finds them, whichever route or crate asks. Only these files: WinLibs' folder
+    /// also holds another C runtime's start files and libgcc.
+    fn link_import_libraries(&self) -> Result<(), String> {
+        let from = self.dir.join(MINGW_DIR).join("x86_64-w64-mingw32/lib");
+        let to = self
+            .dir
+            .join("lib/rustlib")
+            .join(self.host.target)
+            .join("lib/self-contained");
+        for name in IMPORT_LIBRARIES.lines() {
+            let file = format!("lib{name}.a");
+            let (library, link) = (from.join(&file), to.join(&file));
+            if link.is_file() {
+                continue;
+            }
+            let failed = |e| format!("{} → {}: {e}", library.display(), link.display());
+            fs::create_dir_all(&to).map_err(failed)?;
+            if fs::hard_link(&library, &link).is_err() {
+                // Copied aside, then renamed: a build never sees half a library.
+                let partial = to.join(format!(".{file}.{}.partial", std::process::id()));
+                fs::copy(&library, &partial)
+                    .and_then(|_| fs::rename(&partial, &link))
+                    .map_err(failed)?;
+            }
         }
         Ok(())
     }
@@ -408,6 +455,8 @@ impl Toolchain {
                 cmd.env_remove(name);
             }
         }
+        #[cfg(target_os = "android")]
+        let proxy = proxy.or_else(android::relay);
         if let Some(proxy) = proxy {
             cmd.env("CARGO_HTTP_PROXY", proxy);
             if let Some(cert) = crate::proxy::cert_for_programs() {
@@ -516,7 +565,9 @@ const LOW_IO: libc::c_long = (2 << 13) | 7;
 /// Windows: below-normal priority, keeping [`crate::process::hide_console`]'s no-console flag
 /// (`creation_flags` sets the whole value, so this sets both).
 pub fn low_priority(cmd: &mut Command) -> &mut Command {
-    #[cfg(unix)]
+    // On Android the player waits for the build with nothing else open, and a low priority would
+    // keep it to the slowest cores.
+    #[cfg(all(unix, not(target_os = "android")))]
     {
         use std::os::unix::process::CommandExt;
         // SAFETY: between fork and exec the closure only makes two system calls, which are
@@ -911,6 +962,8 @@ pub fn install_until(
         host,
     };
     toolchain.ensure_tool_links()?;
+    #[cfg(target_os = "android")]
+    android::finish(&partial, host)?;
     fs::write(partial.join(COMPLETE), VERSION).map_err(|e| e.to_string())?;
     let _ = fs::remove_dir_all(&dir);
     fs::rename(&partial, &dir).map_err(|e| e.to_string())?;
@@ -932,6 +985,9 @@ fn unpack_all(
     };
     let count = (host.components.len() + usize::from(host.c_toolchain.is_some())) as f32;
     for (i, &(name, sha256, bytes)) in host.components.iter().enumerate() {
+        #[cfg(unix)]
+        let file = android::archive(name, host);
+        #[cfg(not(unix))]
         let file = format!("{name}-{VERSION}-{}.tar.gz", host.target);
         let archive = root().join(format!(".{file}"));
         let step = |f: f32| progress((i as f32 + f) / count);

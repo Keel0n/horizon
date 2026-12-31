@@ -10,7 +10,7 @@ pub mod wayland;
 /// Opens a Vulkan device with `VK_EXT_hdr_metadata` too, when the GPU offers
 /// it, so [`set_metadata`] can tell the compositor the real peak brightness.
 /// `None` leaves opening to wgpu.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 pub fn open_vulkan_device(
     adapter: &wgpu::Adapter,
     desc: &wgpu::DeviceDescriptor<'_>,
@@ -48,11 +48,19 @@ pub fn open_vulkan_device(
     Some(unsafe { adapter.create_device_from_hal(open, desc) })
 }
 
+/// Whether a desktop GL 4.3+ adapter can submit an indexed indirect list in one call.
+#[cfg(not(target_vendor = "apple"))]
+pub fn gl_multi_draw(adapter: &wgpu::Adapter) -> bool {
+    // Safety: only read a cached capability while holding the adapter guard.
+    unsafe { adapter.as_hal::<wgpu::hal::api::Gles>() }
+        .is_some_and(|gl| gl.supports_core_multi_draw())
+}
+
 /// The most draws one indirect multi-draw may hold on this Vulkan adapter and still be one
 /// command: `maxDrawIndirectCount` with the `multiDrawIndirect` feature, 0 without it. Past that,
 /// or without it, wgpu-hal issues one `vkCmdDrawIndexedIndirect` per draw
 /// (`third_party/wgpu-hal/src/vulkan/command.rs`), and wgpu reports neither. `None` off Vulkan.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 pub fn vulkan_multi_draw_limit(adapter: &wgpu::Adapter) -> Option<u32> {
     use wgpu::hal::api::Vulkan;
     // Safety: only read from here; dropped before wgpu takes the adapter back.
@@ -77,11 +85,50 @@ pub fn experimental_features() -> wgpu::ExperimentalFeatures {
     unsafe { wgpu::ExperimentalFeatures::enabled() }
 }
 
+/// While this is held, Metal compiles shaders on every core. On its own it keeps to a few compilers
+/// at a time (two on a 20-thread iMac Pro) and leaves the rest to the app. That suits a game in
+/// play, but a first start waits for a few hundred shaders before the window shows anything. Hold it
+/// only while there is nothing to draw, and one at a time: a GPU has a single switch for this, and the
+/// first guard to go turns it off. Does nothing before macOS 13.3 or on another system.
+#[must_use = "Metal goes back to a few compilers when this is dropped"]
+pub struct CompileOnAllCores(Option<wgpu::Device>);
+impl CompileOnAllCores {
+    pub fn new(device: &wgpu::Device) -> Self {
+        Self(maximize_compilation(device, true).then(|| device.clone()))
+    }
+}
+impl Drop for CompileOnAllCores {
+    fn drop(&mut self) {
+        if let Some(device) = &self.0 {
+            maximize_compilation(device, false);
+        }
+    }
+}
+
+/// Sets `MTLDevice.shouldMaximizeConcurrentCompilation`, and says whether there is one to set.
+#[cfg(target_os = "macos")]
+fn maximize_compilation(device: &wgpu::Device, on: bool) -> bool {
+    use objc2_metal::MTLDevice as _;
+    if !objc2::available!(macos = 13.3) {
+        return false;
+    }
+    // Safety: wgpu keeps the device alive while this guard lives, and only the switch is set.
+    let Some(hal) = (unsafe { device.as_hal::<wgpu::hal::api::Metal>() }) else {
+        return false;
+    };
+    hal.raw_device().setShouldMaximizeConcurrentCompilation(on);
+    true
+}
+#[cfg(not(target_os = "macos"))]
+fn maximize_compilation(_: &wgpu::Device, _: bool) -> bool {
+    false
+}
+
 /// Tells the compositor, through `VK_EXT_hdr_metadata`, that the swapchain's
 /// content is BT.709, peaks at `peak` nits and is no darker than `black`. Needs a
 /// device from `open_vulkan_device` and a configured surface; does nothing otherwise.
 pub fn set_metadata(device: &wgpu::Device, surface: &wgpu::Surface<'_>, peak: f32, black: f32) {
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     {
         use wgpu::hal::api::Vulkan;
         // Safety: read-only access to handles wgpu keeps alive while these guards live.
@@ -108,11 +155,11 @@ pub fn set_metadata(device: &wgpu::Device, surface: &wgpu::Surface<'_>, peak: f3
         // Safety: a live swapchain of this device, one metadata entry for it.
         unsafe { loader.set_hdr_metadata(&[swapchain], &[metadata(peak, black)]) };
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     let _ = (device, surface, peak, black);
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 fn metadata(peak: f32, black: f32) -> ash::vk::HdrMetadataEXT<'static> {
     let xy = |x, y| ash::vk::XYColorEXT { x, y };
     ash::vk::HdrMetadataEXT::default()
@@ -148,7 +195,7 @@ pub fn empty_pipeline_cache(
     })
 }
 
-#[cfg(all(test, not(target_os = "macos")))]
+#[cfg(all(test, not(target_vendor = "apple")))]
 mod tests {
     #[test]
     fn the_frame_average_is_sent_as_unknown() {

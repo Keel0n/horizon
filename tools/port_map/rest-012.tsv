@@ -8,7 +8,7 @@ PacketUtils.makeReportedException	skip:debug		crash report wrapper
 PacketUtils.fillCrashReport	skip:debug		crash report details
 ProtocolCodecBuilder.add	skip:java		codec registration builder
 ProtocolInfoBuilder.addPacket	skip:java		protocol registration; packet ids are static in ids.rs
-ProtocolInfoBuilder.withBundlePacket	inline	crates/horizon-client/src/net.rs::receive_play	the play protocol has no separate bundler object; receive_play gathers the delimited packets itself
+ProtocolInfoBuilder.withBundlePacket	inline	crates/horizon-client/src/net/play_loop.rs::receive_play	the play protocol has no separate bundler object; receive_play gathers the delimited packets itself
 ProtocolInfoBuilder.buildPacketCodec	skip:java		codec construction
 ProtocolInfoBuilder.buildUnbound	skip:java		protocol construction; enum variants in packet_enum!
 ProtocolInfoBuilder.protocol	skip:java		protocol builder entry point
@@ -18,9 +18,9 @@ ClientboundStoreCookiePacket.write	port	crates/horizon-protocol/src/buf.rs::writ
 ClientboundTransferPacket.write	port	crates/horizon-protocol/src/buf.rs::write	packet! Transfer {host Str, port VarInt}
 ServerboundResourcePackPacket.write	port	crates/horizon-protocol/src/buf.rs::write	packet! ResourcePackResponse {id Uuid, action VarInt}
 CustomPacketPayload.codec	skip:java		StreamCodec factory; packet! macro and Codec trait cover it
-DiscardedPayload.codec	port	crates/horizon-client/src/lan/conn.rs::checked_play	a play or configuration payload over 32767 bytes is refused; an accepted unknown payload stays raw
+DiscardedPayload.codec	port	crates/horizon-client/src/lan/conn/play_loop.rs::checked_play	a play or configuration payload over 32767 bytes is refused; an accepted unknown payload stays raw
 ServerboundCookieResponsePacket.write	port	crates/horizon-protocol/src/buf.rs::write	packet! CookieResponse {key Ident, payload Option<Bytes>}
-ClientboundAddEntityPacket.<init>	port	crates/horizon-client/src/lan/entity.rs::ServerEntity::pairing	builds the spawn packet from the entity state
+ClientboundAddEntityPacket.<init>	port	crates/horizon-client/src/lan/entity/server_entity.rs::ServerEntity::pairing	builds the spawn packet from the entity state
 ClientboundAddEntityPacket.write	port	crates/horizon-protocol/src/buf.rs::write	packet! AddEntity (play.rs) in the vanilla field order
 ClientboundAddTransientBlockPacket.write	inline	crates/horizon-client/src/game/blocks/transient_blocks.rs::Game::add_transient_block	written once when the block is placed and again on the tick it goes back to air; the client applies each with no state send, and the LAN host does not send the packet
 ClientboundAnimatePacket.write	port	crates/horizon-protocol/src/buf.rs::write	packet! Animate {id VarInt, action UByte}
@@ -50,10 +50,10 @@ ClientboundCommandsPacket.ArgumentNodeStub.write	inline	crates/horizon-protocol/
 ClientboundCommandsPacket.readNode	inline	crates/horizon-protocol/src/packets/play/commands.rs::Commands::read	flags, children and redirect, then the literal or argument stub
 ClientboundContainerSetDataPacket.write	port	crates/horizon-protocol/src/buf.rs::write	packet! ContainerSetData {container VarInt, id Short, value Short}
 ClientboundContainerSetSlotPacket.write	port	crates/horizon-protocol/src/buf.rs::write	packet! ContainerSetSlot {container, state, slot, item Slot}
-ClientboundDamageEventPacket.getSource	inline	crates/horizon-client/src/game/network/remote/apply_packet.rs::Game::apply_packet_body	gap: minor: DamageSource is not rebuilt; the hurt sound comes from the host's sound packet
+ClientboundDamageEventPacket.getSource	inline	crates/horizon-client/src/game/network/remote/apply_packet/combat.rs::Game::apply_damage_event_packet	gap: minor: DamageSource is not rebuilt; the hurt sound comes from the host's sound packet
 ClientboundDebugSamplePacket.write	skip:debug		F3 debug chart sample; Horizon has no debug subscription
 ClientboundEntityEventPacket.write	port	crates/horizon-protocol/src/buf.rs::write	packet! EntityEvent {id Int, event Byte}
-ClientboundEntityPositionSyncPacket.of	port	crates/horizon-client/src/lan/entity.rs::ServerEntity::send_changes	builds the position sync for the LAN host
+ClientboundEntityPositionSyncPacket.of	port	crates/horizon-client/src/lan/entity/server_entity.rs::ServerEntity::send_changes	builds the position sync for the LAN host
 ClientboundGameEventPacket.write	port	crates/horizon-protocol/src/buf.rs::write	packet! GameEvent {event UByte, param Float}
 ClientboundHurtAnimationPacket.write	port	crates/horizon-protocol/src/buf.rs::write	packet! HurtAnimation {id VarInt, yaw Float}
 ClientboundLevelChunkPacketData.calculateChunkSize	skip:java		buffer sizing; Vec grows as sections are written
@@ -62,18 +62,18 @@ ClientboundLevelChunkPacketData.forEachBlockEntityTag	port	crates/horizon-client
 ClientboundLevelEventPacket.write	port	crates/horizon-protocol/src/buf.rs::write	packet! LevelEvent {kind Int, pos, data Int, global Bool}
 ClientboundLightUpdatePacketData.prepareSectionData	port	crates/horizon-client/src/lan/chunks.rs::light_data	builds the light layers the section mask marks
 ClientboundMapItemDataPacket.applyToMap	port	crates/horizon-client/src/game/blocks/maps/mod.rs::Game::remote_map_item_data	decorations and colour patch applied to the map
-ClientboundMoveEntityPacket.Pos.read	port	crates/horizon-protocol/src/packets/play.rs::read_inner	MoveEntityPos read
-ClientboundMoveEntityPacket.Pos.write	port	crates/horizon-protocol/src/packets/play.rs::write_inner	MoveEntityPos write
-ClientboundMoveEntityPacket.PosRot.read	port	crates/horizon-protocol/src/packets/play.rs::read_inner	MoveEntityPosRot read
-ClientboundMoveEntityPacket.PosRot.write	port	crates/horizon-protocol/src/packets/play.rs::write_inner	MoveEntityPosRot write
-ClientboundMoveEntityPacket.Rot.read	port	crates/horizon-protocol/src/packets/play.rs::read_inner	MoveEntityRot read
-ClientboundMoveEntityPacket.Rot.write	port	crates/horizon-protocol/src/packets/play.rs::write_inner	MoveEntityRot write
+ClientboundMoveEntityPacket.Pos.read	inline	crates/horizon-client/src/net/play_loop.rs::receive_play	MoveEntityPos read via the play packet decoder generated by move_entity!
+ClientboundMoveEntityPacket.Pos.write	inline	crates/horizon-client/src/lan/entity/runs.rs::Chunks::encode	MoveEntityPos write via the play packet encoder generated by move_entity!
+ClientboundMoveEntityPacket.PosRot.read	inline	crates/horizon-client/src/net/play_loop.rs::receive_play	MoveEntityPosRot read via the play packet decoder generated by move_entity!
+ClientboundMoveEntityPacket.PosRot.write	inline	crates/horizon-client/src/lan/entity/runs.rs::Chunks::encode	MoveEntityPosRot write via the play packet encoder generated by move_entity!
+ClientboundMoveEntityPacket.Rot.read	inline	crates/horizon-client/src/net/play_loop.rs::receive_play	MoveEntityRot read via the play packet decoder generated by move_entity!
+ClientboundMoveEntityPacket.Rot.write	inline	crates/horizon-client/src/lan/entity/runs.rs::Chunks::encode	MoveEntityRot write via the play packet encoder generated by move_entity!
 ClientboundPlayerAbilitiesPacket.write	port	crates/horizon-protocol/src/buf.rs::write	packet! PlayerAbilities {flags Byte, flying speed, walking speed}; flag bits packed by the sender
-ClientboundPlayerInfoUpdatePacket.createPlayerInitializing	port	crates/horizon-client/src/lan/hub.rs::Hub::place_new_player	sends every action (INFO_ACTIONS) to a newcomer
+ClientboundPlayerInfoUpdatePacket.createPlayerInitializing	port	crates/horizon-client/src/lan/hub/join.rs::Hub::place_new_player	sends every action (INFO_ACTIONS) to a newcomer
 ClientboundPlayerInfoUpdatePacket.entryCodec	port	crates/horizon-protocol/src/packets/play/player_info.rs::PlayerInfoUpdate::write	per-entry write in action order
 ClientboundPlayerInfoUpdatePacket.toString	skip:debug		debug string
 ClientboundPlayerInfoUpdatePacket.EntryBuilder.build	inline	crates/horizon-protocol/src/packets/play/player_info.rs::PlayerInfoUpdate::read	entry fields read in action order
-ClientboundPlayerLookAtPacket.<init>	port	crates/horizon-client/src/game/administration/commands/mod.rs::Game::send_player_look_at	every target of /tp ... facing and /rotate ... facing gets the packet, a guest over its connection
+ClientboundPlayerLookAtPacket.<init>	port	crates/horizon-client/src/game/administration/commands/teleport.rs::Game::send_player_look_at	every target of /tp ... facing and /rotate ... facing gets the packet, a guest over its connection
 ClientboundPlayerLookAtPacket.write	port	crates/horizon-protocol/src/buf.rs::write	packet! PlayerLookAt {from, target, entity LookAtEntity {id, anchor}}
 ClientboundPlayerLookAtPacket.getPosition	inline	crates/horizon-client/src/game/network/remote/entity_updates.rs::Game::remote_look_at_body	the point is read off the packet, unless the named entity is tracked, then its feet or eyes
 ClientboundRotateHeadPacket.write	port	crates/horizon-protocol/src/buf.rs::write	packet! RotateHead {id VarInt, head_yaw Byte}
@@ -108,11 +108,11 @@ ServerboundSetStructureBlockPacket.<init>	port	crates/horizon-client/src/game/ad
 ServerboundSetStructureBlockPacket.write	port	crates/horizon-protocol/src/packets/play.rs::SetStructureBlock::write	pos, update type and mode, the name, each offset and size as a byte, mirror and rotation, data, integrity, seed, then the four flags in one byte
 VecDelta.Stepped.hasDeltaX	skip:other		no callers in vanilla
 VecDelta.Stepped.hasDeltaZ	skip:other		no callers in vanilla
-VecDelta.Stepped.tryEncode	inline	crates/horizon-client/src/lan/entity.rs::try_encode	the Stepped arm walks the steps and encodes each from the step before, each a short delta
+VecDelta.Stepped.tryEncode	inline	crates/horizon-client/src/lan/entity/server_entity.rs::try_encode	the Stepped arm walks the steps and encodes each from the step before, each a short delta
 VecDelta.Linear.decode	port	crates/horizon-protocol/src/packets/play.rs::VecDelta::end	the Linear arm applies the delta to the codec base (1/4096 quantization, zero deltas keep the base coordinate), giving PositionPath.of(decoded) its end in the MoveEntity arm
-VecDelta.Stepped.decode	inline	crates/horizon-client/src/game/network/remote/apply_packet.rs::Game::apply_packet_body	the Stepped arm folds VecDelta::apply from each step's position to the next, keeping each step's tick offset, then sets the codec base to the path end — vanilla restores the base mid-decode and the handler sets the end to the same value
-VecDeltaCodec.isDeltaTooBig	inline	crates/horizon-client/src/lan/entity.rs::ServerEntity::send_changes	the i16 range check on each delta
-VecDeltaCodec.tryEncode	port	crates/horizon-client/src/lan/entity.rs::try_encode	send_changes encodes the position path: a linear target or the tracked steps, each a short delta from the base
+VecDelta.Stepped.decode	inline	crates/horizon-client/src/game/network/remote/apply_packet/entities.rs::Game::apply_move_entity_packet	the Stepped arm folds VecDelta::apply from each step's position to the next, keeping each step's tick offset, then sets the codec base to the path end — vanilla restores the base mid-decode and the handler sets the end to the same value
+VecDeltaCodec.isDeltaTooBig	inline	crates/horizon-client/src/lan/entity/server_entity.rs::ServerEntity::send_changes	the i16 range check on each delta
+VecDeltaCodec.tryEncode	port	crates/horizon-client/src/lan/entity/server_entity.rs::try_encode	send_changes encodes the position path: a linear target or the tracked steps, each a short delta from the base
 ClientIntent.byId	missing		minor: an unknown handshake intent is not rejected; the intent stays a raw number in handshake.rs
 ClientIntent.id	skip:other		constants STATUS, LOGIN and TRANSFER in handshake.rs
 ClientIntentionPacket.write	port	crates/horizon-protocol/src/buf.rs::write	packet! Intention {protocol, host, port, intent}
@@ -126,11 +126,11 @@ ServerboundHelloPacket.write	port	crates/horizon-protocol/src/buf.rs::write	logi
 ServerboundKeyPacket.write	port	crates/horizon-protocol/src/buf.rs::write	login key packet! encrypted secret and challenge
 net/minecraft/network/syncher/EntityDataAccessor#equals	skip:java		typed accessor equality; Rust derives it
 SynchedEntityData.defineId	skip:other		entity data ids are fixed in code per entity type, not defined at class load
-SynchedEntityData.set	inline	crates/horizon-client/src/lan/entity.rs::ServerEntity::send_changes	gap: minor: no per-value dirty flag; the metadata list is compared each tick
-SynchedEntityData.packDirty	port	crates/horizon-client/src/lan/entity.rs::ServerEntity::send_changes	sends the changed metadata values
-SynchedEntityData.getNonDefaultValues	port	crates/horizon-client/src/lan/entity.rs::ServerEntity::pairing	non-empty metadata goes out with the spawn
-SynchedEntityData.assignValues	inline	crates/horizon-client/src/game/network/remote/apply_packet.rs::Game::apply_packet_body	applies the values to the entity by index
-SynchedEntityData.assignValue	inline	crates/horizon-client/src/game/network/remote/apply_packet.rs::Game::apply_packet_body	gap: minor: no serializer type check
+SynchedEntityData.set	inline	crates/horizon-client/src/lan/entity/server_entity.rs::ServerEntity::send_changes	gap: minor: no per-value dirty flag; the metadata list is compared each tick
+SynchedEntityData.packDirty	port	crates/horizon-client/src/lan/entity/server_entity.rs::ServerEntity::send_changes	sends the changed metadata values
+SynchedEntityData.getNonDefaultValues	port	crates/horizon-client/src/lan/entity/server_entity.rs::ServerEntity::pairing	non-empty metadata goes out with the spawn
+SynchedEntityData.assignValues	inline	crates/horizon-client/src/game/network/remote/apply_packet/metadata.rs::Game::apply_set_entity_data_packet	applies the values to the entity by index
+SynchedEntityData.assignValue	inline	crates/horizon-client/src/game/network/remote/apply_packet/metadata.rs::Game::apply_set_entity_data_packet	gap: minor: no serializer type check
 SynchedEntityData.Builder.define	skip:other		entity data ids and defaults are fixed per entity type in Horizon
 SynchedEntityData.Builder.build	skip:other		entity data ids and defaults are fixed per entity type in Horizon
 SynchedEntityData.DataValue.create	skip:java		copies a value; Rust owns the value

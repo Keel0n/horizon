@@ -25,7 +25,15 @@ finish_apt() {
   echo "::endgroup::"
   return "$status"
 }
-if [ "${HOSTED:-false}" = true ] && [ $# -gt 0 ]; then
+# A pre-provisioned runner needs no package index update. Require every
+# requested package to be configured. Missing dpkg or a partial install
+# takes the existing bounded update and install path.
+provisioned() {
+  local states
+  states=$(dpkg-query -W -f='${db:Status-Status}\n' -- "$@" 2>/dev/null) || return 1
+  [ "$(grep -cx installed <<< "$states")" -eq "$#" ]
+}
+if [ "${HOSTED:-false}" = true ] && [ $# -gt 0 ] && ! provisioned "$@"; then
   log=$(mktemp)
   apt_get() {
     local status=0
@@ -63,6 +71,14 @@ finish_apt
 if [ "${HOSTED:-false}" = true ] && [ -z "${HORIZON_NO_SCCACHE:-}" ] \
    && [ -n "${GITHUB_ENV:-}" ] && [ "${GITHUB_WORKFLOW:-}" != testbox ] \
    && [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ]; then
+  shared=false
+  if { [ -n "${SCCACHE_GHA_CACHE_URL:-}" ] || [ -n "${ACTIONS_RESULTS_URL:-}" ] || [ -n "${ACTIONS_CACHE_URL:-}" ]; } \
+     && { [ -n "${SCCACHE_GHA_RUNTIME_TOKEN:-}" ] || [ -n "${ACTIONS_RUNTIME_TOKEN:-}" ]; }; then
+    shared=true
+  elif [ "${SCCACHE_SHARED_ONLY:-}" = 1 ]; then
+    echo "sccache: no shared backend, using Cargo's build folder alone." >&2
+    exit 0
+  fi
   sccache_version=0.21.0
   sccache_bin="${CARGO_HOME:-$HOME/.cargo}/bin/sccache"
   if ! { [ -x "$sccache_bin" ] && "$sccache_bin" --version 2>/dev/null | grep -q "$sccache_version"; }; then
@@ -83,8 +99,7 @@ if [ "${HOSTED:-false}" = true ] && [ -z "${HORIZON_NO_SCCACHE:-}" ] \
     {
       echo "RUSTC_WRAPPER=$(pwd)/tools/ci/compiler-cache.sh"
       echo "SCCACHE_CLIENT_SIDE=1"
-      if { [ -n "${SCCACHE_GHA_CACHE_URL:-}" ] || [ -n "${ACTIONS_RESULTS_URL:-}" ] || [ -n "${ACTIONS_CACHE_URL:-}" ]; } \
-         && { [ -n "${SCCACHE_GHA_RUNTIME_TOKEN:-}" ] || [ -n "${ACTIONS_RUNTIME_TOKEN:-}" ]; }; then
+      if [ "$shared" = true ]; then
         echo "CARGO_INCREMENTAL=0"
         echo "SCCACHE_GHA_ENABLED=on"
         echo "SCCACHE_GHA_VERSION=horizon-sccache-v1"

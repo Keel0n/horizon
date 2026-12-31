@@ -4,7 +4,7 @@
 //! - A `.mrpack` that needs no mod loader (only `minecraft` in its dependencies), such as
 //!   [`crate::export`] writes, or a `.zip` laid out as a game folder: a new instance. Its
 //!   `overrides/` (and `client-overrides/`) go into the instance's folder; each of its `files`
-//!   is downloaded from Modrinth and checked against its SHA-512 (`browser::download`).
+//!   is downloaded from a listed source and checked against its checksum (`browser::download`).
 //! - A `.mrpack` for a mod loader, or a CurseForge modpack zip (`manifest.json`): a Java
 //!   modpack, for the Modpacks import (`modpacks::import`).
 //! - A zip with `pack.mcmeta`: a data pack (`data/`) or a resource pack; with `shaders/`, or a
@@ -17,6 +17,7 @@ use crate::export::{FILES, FOLDERS};
 use crate::instances::{self, Instance};
 use crate::packs;
 use horizon_port_pack::zip_intake::{self, Archive};
+use std::collections::HashSet;
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -24,6 +25,9 @@ use std::path::{Component, Path, PathBuf};
 const INDEX: &str = "modrinth.index.json";
 /// The `.mrpack` folders copied into the game folder; `server-overrides/` is a server's.
 const OVERRIDES: [&str; 2] = ["overrides/", "client-overrides/"];
+/// Bound repeated per-file work, including downloads rejected during verification.
+const MAX_DOWNLOAD_SOURCES: usize = 5;
+type Fetch = fn(&FileRef, &Path, &dyn Fn(f32)) -> Result<PathBuf, String>;
 
 /// What a dropped file is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -154,7 +158,10 @@ pub fn what(file: &Path) -> Result<Dropped, String> {
 /// `kubejs/`...), as long as it stays inside.
 fn target(home: &Path, relative: &str, java: bool) -> Option<PathBuf> {
     let path = Path::new(relative);
-    if relative.ends_with('/') || !path.components().all(|c| matches!(c, Component::Normal(_))) {
+    if relative.is_empty()
+        || relative.ends_with('/')
+        || !path.components().all(|c| matches!(c, Component::Normal(_)))
+    {
         return None;
     }
     // The browser's list of what it installed is the launcher's, never a pack's: it names the
@@ -199,7 +206,7 @@ pub fn import_into(
     if what(file)? != Dropped::Instance {
         return Err(format!("{} is not a shared instance.", name_of(file)));
     }
-    import_any(file, progress, create, false, MAX_IMPORT)
+    import_any(file, progress, create, false, MAX_IMPORT, download::fetch)
 }
 
 /// A `.mrpack`'s index.
@@ -215,7 +222,7 @@ pub fn import_mrpack_into(
     create: &dyn Fn(&str) -> Result<Instance, String>,
 ) -> Result<Instance, String> {
     mrpack_index(file)?;
-    import_any(file, progress, create, true, MAX_IMPORT)
+    import_any(file, progress, create, true, MAX_IMPORT, download::fetch)
 }
 
 /// [`import_into`] without asking what the file is, into a Java instance when `java`, with at most
@@ -226,6 +233,7 @@ fn import_any(
     create: &dyn Fn(&str) -> Result<Instance, String>,
     java: bool,
     limit: u64,
+    fetch: Fetch,
 ) -> Result<Instance, String> {
     let mut zip = open(file)?;
     let mrpack = zip.index_for_name(INDEX).is_some();
@@ -262,7 +270,15 @@ fn import_any(
         .find_map(|name| create(&name).ok())
         .ok_or_else(|| format!("Could not make an instance called {base}."))?;
     let home = instance.home.clone();
-    let filled = fill(&mut zip, index.as_ref(), &home, java, progress, limit);
+    let filled = fill(
+        &mut zip,
+        index.as_ref(),
+        &home,
+        java,
+        progress,
+        limit,
+        fetch,
+    );
     if let Err(e) = filled {
         let _ = fs::remove_dir_all(&home);
         return Err(e);
@@ -301,6 +317,47 @@ fn size_text(limit: u64) -> String {
     }
 }
 
+/// Try the listed sources in order, using the same file requirements on every attempt.
+fn fetch_listed(
+    entry: &serde_json::Value,
+    to: &Path,
+    progress: &dyn Fn(&str, f32),
+    fetch: Fetch,
+) -> Result<PathBuf, String> {
+    let mut seen = HashSet::new();
+    let mut urls = entry["downloads"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .filter(|url| !url.is_empty() && seen.insert(*url))
+        .take(MAX_DOWNLOAD_SOURCES);
+    let mut file = FileRef {
+        url: urls.next().unwrap_or_default().into(),
+        name: to.file_name().unwrap().to_string_lossy().into_owned(),
+        size: entry["fileSize"].as_u64().unwrap_or(0),
+        sha512: entry["hashes"]["sha512"]
+            .as_str()
+            .map(str::to_ascii_lowercase),
+        sha256: None,
+        sha1: entry["hashes"]["sha1"]
+            .as_str()
+            .map(str::to_ascii_lowercase),
+        primary: true,
+    };
+    let folder = to.parent().expect("inside home");
+    loop {
+        let result = fetch(&file, folder, &|p| progress(&file.name, p));
+        if result.is_ok() {
+            return result;
+        }
+        let Some(url) = urls.next() else {
+            return result;
+        };
+        file.url = url.into();
+    }
+}
+
 fn fill(
     zip: &mut Archive<fs::File>,
     index: Option<&serde_json::Value>,
@@ -308,6 +365,7 @@ fn fill(
     java: bool,
     progress: &dyn Fn(&str, f32),
     limit: u64,
+    fetch: Fetch,
 ) -> Result<(), String> {
     let count = zip.len();
     // Modrinth's layers: `client-overrides/` is copied over `overrides/`, whatever order the
@@ -333,6 +391,11 @@ fn fill(
     let mut unpacked = 0u64;
     for (done, i) in order.into_iter().enumerate() {
         let mut entry = zip.by_index(i).map_err(|e| e.to_string())?;
+        // An explicit overrides/ directory would leave an empty file name after stripping
+        // the prefix. The parent folders for actual files are made below.
+        if entry.is_dir() {
+            continue;
+        }
         let name = entry.name().map_err(|e| e.to_string())?.into_owned();
         let relative = match index {
             Some(_) => match OVERRIDES.iter().find_map(|o| name.strip_prefix(o)) {
@@ -375,18 +438,8 @@ fn fill(
         let relative = f["path"].as_str().unwrap_or_default();
         let to = target(home, relative, java)
             .ok_or_else(|| format!("{relative} isn't a place an instance keeps files."))?;
-        let file = FileRef {
-            url: f["downloads"][0].as_str().unwrap_or_default().to_string(),
-            name: to.file_name().unwrap().to_string_lossy().into_owned(),
-            size: f["fileSize"].as_u64().unwrap_or(0),
-            sha512: f["hashes"]["sha512"].as_str().map(str::to_ascii_lowercase),
-            sha256: None,
-            sha1: f["hashes"]["sha1"].as_str().map(str::to_ascii_lowercase),
-            primary: true,
-        };
-        let folder = to.parent().expect("inside home");
-        let landed = download::fetch(&file, folder, &|p| progress(&file.name, p))
-            .map_err(|e| format!("{relative}: {e}"))?;
+        let landed =
+            fetch_listed(&f, &to, progress, fetch).map_err(|e| format!("{relative}: {e}"))?;
         // What actually landed counts against the same limit too, at the path the download
         // returned (its file name is normalized on the way in, so it can differ from `to`).
         // Each download is held to its declared size, so this stays within what `listed`

@@ -4,6 +4,7 @@ use super::*;
 pub(super) struct DecodedNoiseSettings {
     pub(super) settings: Settings,
     pub(super) router: RouterSamplers,
+    pub(super) external_density: bool,
     pub(super) debug_density: Vec<(String, Arc<dyn DensitySampler>)>,
     pub(super) aquifer: Option<[Arc<dyn DensitySampler>; 6]>,
     pub(super) rule: MaterialRule,
@@ -70,7 +71,7 @@ impl GeneratorData {
         coordinate_map: Option<std::sync::Arc<dyn horizon_core::density::CoordinateMap>>,
     ) -> Result<DecodedNoiseSettings, GeneratorError> {
         let data = self;
-        let registry = data.registry;
+        let registry = data.registry();
         let heights = heights(settings_json, level)?;
         let codec = crate::registry::BlockStateJsonCodec::new(registry, data.integers.clone())
             .map_err(|e| resource(e.to_string()))?;
@@ -106,7 +107,17 @@ impl GeneratorData {
                 .as_bool()
                 .unwrap_or(false),
         };
-        let mut densities = DensityRegistry::from_json(&data.noises, &data.densities)?;
+        let mut densities = DensityRegistry::from_json_in(
+            &data.noises,
+            &data.densities,
+            super::super::anchor::WorldGenerationContext::with_generator(
+                heights.level_min_y,
+                heights.level_height,
+                heights.min_y,
+                heights.height,
+                heights.sea_level,
+            ),
+        )?;
         let router =
             NoiseRouter::from_json(&settings_json["noise_router"].to_string(), &mut densities)?;
         // NoiseGeneratorSettings.debugFunctions: a registered density or an
@@ -177,7 +188,10 @@ impl GeneratorData {
                 .collect::<Result<_, GeneratorError>>()?,
             _ => Vec::new(),
         };
+        // All roots, including the selected material rule, debug functions
+        // and spawn targets, have now gone through the same compiler.
         Ok(DecodedNoiseSettings {
+            external_density: library.has_external_inputs(),
             settings,
             router,
             debug_density,

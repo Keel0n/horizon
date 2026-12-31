@@ -1,0 +1,2 @@
+ids = ["method:prelude::ScreensClientHost::set_sign_editor_lines"]
+why = "Additive: ScreensClientHost::set_sign_editor_lines(lines) replaces the four lines of the open sign editor under the limits of typing them (line width and allowed characters). It returns false when no sign editor is open or something covers it."

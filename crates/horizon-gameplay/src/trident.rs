@@ -7,6 +7,7 @@ use horizon_core::{
     random::{EntityRandom, RandomSource},
 };
 
+#[derive(Clone)]
 pub struct ThrownTrident {
     /// Entity-owned registration metadata; content clones are detached.
     pub attachment_lifetime: horizon_mod_runtime::attachments::AttachmentLifetime,
@@ -191,6 +192,23 @@ impl ThrownTrident {
     }
     /// A trident a server sent (`handleAddEntity`): placed and moved by it.
     pub fn remote(id: u32, position: Vec3, yaw: f32, pitch: f32) -> Self {
+        Self::with_random(
+            id,
+            position,
+            yaw,
+            pitch,
+            horizon_client::projectiles::unique_random(position),
+        )
+    }
+
+    /// Keep a thrown projectile's stream after `Projectile.shoot` has sampled its spread.
+    pub fn with_random(
+        id: u32,
+        position: Vec3,
+        yaw: f32,
+        pitch: f32,
+        random: EntityRandom,
+    ) -> Self {
         Self {
             attachment_lifetime: Default::default(),
             join: Default::default(),
@@ -229,7 +247,7 @@ impl ThrownTrident {
             age: 0,
             owner: 0,
             guest: None,
-            random: horizon_client::projectiles::unique_random(position),
+            random,
             deflected_by: None,
             first_tick: true,
             canceled_impact_inside: false,
@@ -331,7 +349,7 @@ impl ThrownTrident {
         self.yaw = horizon_client::arrows::lerp_rotation(self.yaw, y_rot);
     }
     /// `AbstractArrow.shouldFall`: stuck, and nothing solid within 0.06 of it.
-    pub fn should_fall(&self, scene: &horizon_client::arrows::ArrowScene<'_, '_>) -> bool {
+    pub fn should_fall(&self, scene: &horizon_client::arrows::ArrowScene<'_>) -> bool {
         let at = self.position;
         self.in_ground
             && scene.no_block_collision(Aabb::new(at, at).inflate(Vec3::new(0.06, 0.06, 0.06)))
@@ -513,11 +531,22 @@ pub fn trident_return_acceleration(
     origin: Option<[f64; 3]>,
     random: &mut horizon_core::random::LegacyRandom,
 ) -> i32 {
+    return_acceleration(enchantments, stack, origin, None, random)
+}
+
+fn return_acceleration(
+    enchantments: &horizon_client::enchant::Enchantments,
+    stack: &ItemStack,
+    origin: Option<[f64; 3]>,
+    place: Option<&horizon_world::loot::LootPlace>,
+    random: &mut horizon_core::random::LegacyRandom,
+) -> i32 {
     // `Enchantment.entityContext(trident, trident.position())`: the trident
     // is `this`, and ORIGIN is its position.
     let ctx = horizon_client::enchant::EffectContext {
         this: Some("minecraft:trident"),
         origin,
+        place,
         ..Default::default()
     };
     let acceleration = enchantments.modify_value(
@@ -539,6 +568,16 @@ pub fn loyalty_from_item(
     random: &mut horizon_core::random::LegacyRandom,
 ) -> u32 {
     trident_return_acceleration(enchantments, stack, origin, random).clamp(0, 127) as u32
+}
+
+/// The server's `ThrownTrident.getLoyaltyFromItem`, including its level.
+pub fn loyalty_from_item_at(
+    enchantments: &horizon_client::enchant::Enchantments,
+    stack: &ItemStack,
+    place: &horizon_world::loot::LootPlace,
+    random: &mut horizon_core::random::LegacyRandom,
+) -> u32 {
+    return_acceleration(enchantments, stack, place.origin, Some(place), random).clamp(0, 127) as u32
 }
 pub const HALF: f64 = 0.25;
 /// `Breeze.PROJECTILE_DEFLECTION`: `ProjectileDeflection.REVERSE` at power

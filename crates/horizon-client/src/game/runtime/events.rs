@@ -6,7 +6,11 @@ use horizon_client::Result;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, VecDeque},
-    sync::mpsc::Sender,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::Sender,
+    },
     time::{Duration, Instant},
 };
 
@@ -60,6 +64,7 @@ enum Condition {
 }
 
 struct Wait {
+    cancelled: Arc<AtomicBool>,
     condition: Condition,
     /// The event sequence number when the wait started.
     since: u64,
@@ -104,6 +109,18 @@ impl Events {
     pub(super) fn has_waits(&self) -> bool {
         !self.waits.is_empty()
     }
+    /// History evicted before a consumer caught up is distinct from an explicit limit.
+    pub(super) fn recent(&self, since: u64, limit: Option<usize>) -> Value {
+        let events: Vec<_> = self.since(since).collect();
+        let skipped = events.len().saturating_sub(limit.unwrap_or(usize::MAX));
+        let evicted = self.seq.saturating_sub(self.log.len() as u64);
+        json!({
+            "events": events[skipped..], "last": self.seq, "skipped": skipped,
+            "oldest": self.log.front().map(|event| &event["seq"]),
+            "lost": evicted.saturating_sub(since),
+        })
+    }
+
     fn since(&self, seq: u64) -> impl Iterator<Item = &Value> {
         self.log
             .iter()
@@ -193,7 +210,8 @@ fn parse_wait(words: &[&str]) -> Result<(Condition, Duration, Option<u64>)> {
             timeout = words
                 .get(i + 1)
                 .and_then(|t| t.parse::<f64>().ok())
-                .ok_or("--timeout takes seconds")?;
+                .filter(|n| n.is_finite())
+                .ok_or("--timeout takes finite seconds")?;
             i += 2;
         } else if words[i] == "--since" {
             since = Some(
@@ -279,6 +297,9 @@ impl Game<'_> {
     pub(super) fn loaded(&self) -> bool {
         self.title.is_none()
             && self.player.is_some()
+            // After a respawn the view can be quiet while the player's section
+            // is still fading in. Like `wait-ready`, wait for PlayerLoaded too.
+            && self.remote.as_ref().is_none_or(|remote| remote.loaded_sent)
             && world_loaded(
                 self.streaming.pending(),
                 self.pending_uploads.len(),
@@ -328,6 +349,9 @@ impl Game<'_> {
         }
         let waits = std::mem::take(&mut self.events.waits);
         for wait in waits {
+            if wait.cancelled.load(Ordering::Relaxed) {
+                continue;
+            }
             let done = match &wait.condition {
                 Condition::Screen(name) => self.screen_label() == name,
                 Condition::Widget(id) => self.ui_nodes().iter().any(|n| &n.id == id),
@@ -364,21 +388,17 @@ impl Game<'_> {
         &mut self,
         words: &[&str],
         reply: &Sender<String>,
+        cancelled: &Arc<AtomicBool>,
     ) -> Result<Option<Option<Value>>> {
         match words[0] {
             "events" => {
                 let (since, limit) = parse_events(&words[1..])?;
-                let events: Vec<&Value> = self.events.since(since).collect();
-                let skipped = events.len().saturating_sub(limit.unwrap_or(usize::MAX));
-                Ok(Some(Some(json!({
-                    "events": events[skipped..],
-                    "last": self.events.seq,
-                    "skipped": skipped,
-                }))))
+                Ok(Some(Some(self.events.recent(since, limit))))
             }
             "wait-for" => {
                 let (condition, timeout, since) = parse_wait(&words[1..])?;
                 self.events.waits.push(Wait {
+                    cancelled: cancelled.clone(),
                     condition,
                     since: since.unwrap_or(self.events.seq),
                     started: Instant::now(),
@@ -413,6 +433,42 @@ fn world_loaded(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "daily"]
+    fn wait_for_loaded_waits_for_the_level_acknowledgement_on_a_quiet_view() {
+        use crate::game::native_entity_refs::tests::with_client_game;
+        use horizon_client::{chunk::Chunk, level_loading::Reason, motion::PlayerMotion};
+        use horizon_core::geometry::Vec3;
+        use horizon_protocol::connection::Pipe;
+
+        with_client_game(|game| {
+            game.settings.render_distance = 2;
+            let (client, _server) = Pipe::pair();
+            game.connect_local(client, "wait-for-loaded").unwrap();
+            game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)).unwrap());
+            for x in -2..=2 {
+                for z in -2..=2 {
+                    game.streaming
+                        .insert_remote(&mut game.world, Chunk::empty(x, z));
+                }
+            }
+            let level = &mut game.remote.as_mut().unwrap().level_load;
+            level.start_client_load(0, Reason::Other);
+            level.loading_packets_received();
+
+            let (reply, result) = std::sync::mpsc::channel();
+            game.events_command(&["wait-for", "loaded"], &reply, &Arc::default())
+                .unwrap();
+            game.watch_events();
+            assert!(result.try_recv().is_err());
+
+            game.tick_client_load();
+            game.watch_events();
+            let response: Value = serde_json::from_str(&result.try_recv().unwrap()).unwrap();
+            assert_eq!(response["ok"], true);
+        });
+    }
 
     #[test]
     fn a_world_loads_once_its_view_s_chunks_are_in_and_terrain_is_quiet() {
@@ -551,6 +607,7 @@ mod tests {
 
     #[test]
     fn parses_conditions_and_timeouts() {
+        assert!(parse_wait(&["screen", "mod", "--timeout", "NaN"]).is_err());
         let (c, t, since) =
             parse_wait(&["chat", "hello", "--since", "7", "there", "--timeout", "5"]).unwrap();
         assert!(matches!(c, Condition::Chat(ref s) if s == "hello there"));
@@ -562,4 +619,18 @@ mod tests {
         assert!(parse_wait(&["screen"]).is_err());
         assert!(parse_wait(&["soon"]).is_err());
     }
+}
+
+#[test]
+fn event_history_distinguishes_loss_from_limiting_a_page() {
+    let mut events = Events::default();
+    for i in 0..KEPT + 5 {
+        events.note(i as u64, json!({"event":"input"}));
+    }
+    let page = events.recent(3, Some(2));
+    assert_eq!(page["oldest"], 6);
+    assert_eq!(page["lost"], 2);
+    assert_eq!(page["skipped"], KEPT - 2);
+    assert_eq!(page["events"][1]["seq"], KEPT + 5);
+    assert_eq!(events.recent(5, None)["lost"], 0);
 }

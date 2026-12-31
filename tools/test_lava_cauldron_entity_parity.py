@@ -45,8 +45,12 @@ def main():
     rust = lab.ROOT / 'crates/horizon-client/src'
     sources = [Path(__file__), java / (ORACLE + '.java'), java / 'VanillaLavaCauldronItemOracle.java',
                java / 'ParityData.java', lab.ROOT / 'Cargo.lock', lab.ROOT / 'crates/horizon-gameplay/src/minecarts.rs',
-               *(rust / path for path in ('entities.rs', 'motion/fluids.rs', 'falling_block.rs', 'game/world/ordered_tick.rs',
+               lab.ROOT / 'crates/horizon-gameplay/src/ordered_tick/mod.rs',
+               *(rust / path for path in ('entities.rs', 'entities/armor_stand.rs', 'entities/experience_orb.rs',
+                 'entities/lava_cauldron.rs', 'motion/fluids.rs', 'falling_block.rs', 'game/world/ordered_tick.rs',
                  'game/blocks/falling_blocks.rs', 'game/entities/boats/mod.rs', 'game/entities/minecarts.rs',
+                 'game/entities/minecarts/physics.rs', 'game/entities/minecarts/riding.rs',
+                 'game/entities/minecarts/tick.rs',
                  'game/entities/minecart_moves.rs', 'game/entities/minecarts/block_effects.rs',
                  'game/entities/minecarts/fire.rs'))]
     hashes = base.source_hashes(sources)

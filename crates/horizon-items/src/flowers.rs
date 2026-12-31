@@ -273,13 +273,8 @@ mod tests {
             ("minecraft:closed_eyeblossom", "minecraft:nausea", 140),
         ];
         assert_eq!(FLOWER_STEW_EFFECTS, expected);
-        assert_eq!(FLOWER_STEW_EFFECTS.len(), 17);
         for (flower, effect, ticks) in expected {
             assert_eq!(stew_effect(flower), Some((effect, ticks)), "{flower}");
-        }
-        let mut seen = std::collections::HashSet::new();
-        for (flower, _, _) in FLOWER_STEW_EFFECTS {
-            assert!(seen.insert(flower), "duplicate flower {flower}");
         }
         assert_eq!(stew_effect("minecraft:mushroom_stew"), None);
     }

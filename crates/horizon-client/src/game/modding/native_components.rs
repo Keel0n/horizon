@@ -426,7 +426,9 @@ impl Game<'_> {
         let source = self.item_resource_damage_source(stack, attacker)?;
         let source = source.damage_type.to_string();
         let effective = self.item_combat_stack(stack);
+        let place = self.hit_place(origin);
         let ctx = horizon_items::enchant::EffectContext {
+            place: Some(&place),
             this: Some(&target),
             attacker: Some(&actor),
             direct_attacker: Some(&actor),
@@ -447,7 +449,10 @@ impl Game<'_> {
     }
 
     /// Motion `(fall_distance, is_flying)` of a target entity for enchantment requirements.
-    fn enchantment_target_motion(&self, target: super::commands::Target) -> Option<(f64, bool)> {
+    pub(super) fn enchantment_target_motion(
+        &self,
+        target: super::commands::Target,
+    ) -> Option<(f64, bool)> {
         use super::commands::Target;
         match target {
             Target::Player => self
@@ -711,9 +716,10 @@ impl Game<'_> {
     ) -> u32 {
         super::enchant_effects::repair_from_xp(
             &world_stations!(self).enchantments,
-            Some(world_items!(self)),
+            world_items!(self),
             stack,
             points,
+            &self.hit_place(None),
             &mut self.world.random,
         )
     }

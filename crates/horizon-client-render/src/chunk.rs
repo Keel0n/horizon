@@ -4,7 +4,9 @@
 use horizon_client_core::block_entity_nbt::WAITING_LOOT;
 use horizon_core::nbt::{Compound, Tag};
 use horizon_core::paletted::{Kind, PalettedContainer, Strategy};
+use horizon_simd::prefetch::prefetch_read;
 use horizon_world::registry::BlockStateId;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicI16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
@@ -105,15 +107,14 @@ impl LevelShape {
     }
 }
 
-/// The shapes of a world's levels, from its dimension types.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A snapshot of a world's level shapes. Clones share the extra levels, so a reader can
+/// keep its snapshot when the server opens or closes another level.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LevelShapes {
     pub overworld: LevelShape,
     pub nether: LevelShape,
     pub end: LevelShape,
-    /// The levels past vanilla's three that the world's data packs give, by id.
-    /// Leaked once per world opened, so the shapes stay `Copy`.
-    pub extra: &'static [ExtraLevel],
+    extra: Option<Arc<[ExtraLevel]>>,
 }
 /// A level past vanilla's three.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,13 +124,68 @@ pub struct ExtraLevel {
     pub dimension_type: &'static str,
     pub shape: LevelShape,
 }
+
+/// Reopening a runtime level often restores the preceding layout. Keep the 64 most
+/// recently published layouts, in order from oldest to newest. Only writers consult
+/// this cache; eviction drops its reference without disturbing any readers.
+#[derive(Default)]
+struct RecentLayouts(VecDeque<Arc<[ExtraLevel]>>);
+
+impl RecentLayouts {
+    /// Compare the two parts in place so adding or removing a level needs no scratch
+    /// table. Order matters: clients can refer to levels by their index at login.
+    fn intern(&mut self, before: &[ExtraLevel], after: &[ExtraLevel]) -> Arc<[ExtraLevel]> {
+        let len = before.len() + after.len();
+        let table = if let Some(index) = self.0.iter().rposition(|table| {
+            table.len() == len && table.starts_with(before) && table.ends_with(after)
+        }) {
+            self.0.remove(index).unwrap()
+        } else {
+            if self.0.len() == 64 {
+                self.0.pop_front();
+            }
+            before.iter().chain(after).copied().collect()
+        };
+        self.0.push_back(Arc::clone(&table));
+        table
+    }
+}
+
+fn shared_extras(before: &[ExtraLevel], after: &[ExtraLevel]) -> Option<Arc<[ExtraLevel]>> {
+    if before.is_empty() && after.is_empty() {
+        return None;
+    }
+    static RECENT: Mutex<RecentLayouts> = Mutex::new(RecentLayouts(VecDeque::new()));
+    let mut recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
+    Some(recent.intern(before, after))
+}
+
 impl LevelShapes {
     pub const VANILLA: Self = Self {
         overworld: LevelShape::OVERWORLD,
         nether: LevelShape::NETHER,
         end: LevelShape::END,
-        extra: &[],
+        extra: None,
     };
+    /// Levels past vanilla's three, in the order sent at login.
+    pub fn extra(&self) -> &[ExtraLevel] {
+        self.extra.as_deref().unwrap_or_default()
+    }
+    /// Install a world's data pack and mod levels.
+    pub fn set_extra(&mut self, levels: &[ExtraLevel]) {
+        self.extra = shared_extras(levels, &[]);
+    }
+    /// Append a newly opened runtime level.
+    pub fn push_extra(&mut self, level: ExtraLevel) {
+        self.extra = shared_extras(self.extra(), &[level]);
+    }
+    /// Forget a runtime level, preserving the order of the remaining levels.
+    pub fn remove_extra(&mut self, id: &str) {
+        let levels = self.extra();
+        if let Some(index) = levels.iter().position(|level| level.id == id) {
+            self.extra = shared_extras(&levels[..index], &levels[index + 1..]);
+        }
+    }
     /// The shape of the level `id` (`minecraft:overworld`,
     /// `minecraft:the_nether`, `minecraft:the_end`); others get the
     /// Overworld's.
@@ -138,7 +194,7 @@ impl LevelShapes {
             "minecraft:the_nether" => self.nether,
             "minecraft:the_end" => self.end,
             _ => self
-                .extra
+                .extra()
                 .iter()
                 .find(|level| level.id == id)
                 .map_or(self.overworld, |level| level.shape),
@@ -149,7 +205,7 @@ impl LevelShapes {
         matches!(
             id,
             "minecraft:overworld" | "minecraft:the_nether" | "minecraft:the_end"
-        ) || self.extra.iter().any(|level| level.id == id)
+        ) || self.extra().iter().any(|level| level.id == id)
     }
     /// The dimension type of the level `id`: a vanilla level's is its own name, unless its stem
     /// names another.
@@ -173,7 +229,7 @@ impl LevelShapes {
                 }
             }
             _ => self
-                .extra
+                .extra()
                 .iter()
                 .find(|level| level.id == id)
                 .map_or(id, |level| level.dimension_type),
@@ -642,6 +698,48 @@ impl Light {
             Self::Full(full) => NibbleRows::copy_both_runs(&full.sky, &full.block, at, out),
         }
     }
+    /// [`Self::copy_run`] of `W` blocks at the start of `rows` rows of 16 (16 at most): the run
+    /// at `at + 16 * k` goes to `out[stride * k..][..W]`. What the light is kept as is matched
+    /// once for all of them.
+    #[inline]
+    pub(crate) fn copy_rows<const W: usize>(
+        &self,
+        at: usize,
+        rows: usize,
+        out: &mut [u8],
+        stride: usize,
+    ) {
+        let start = at >> 4;
+        let every = |v: u8| [u64::from(v & 15) * 0x1111_1111_1111_1111; 16];
+        let (sky, block) = match self {
+            Self::Uniform(v) => {
+                for row in out.chunks_mut(stride).take(rows) {
+                    row[..W].fill(*v);
+                }
+                return;
+            }
+            Self::Sky(sky, block) => (sky.sixteen_rows(start, rows), every(*block)),
+            Self::Block(block, sky) => (every(*sky), block.sixteen_rows(start, rows)),
+            Self::Full(full) => (
+                full.sky.sixteen_rows(start, rows),
+                full.block.sixteen_rows(start, rows),
+            ),
+        };
+        let shift = (at & 15) * 4;
+        let rows = out.chunks_mut(stride).take(rows);
+        for (row, (sky, block)) in rows.zip(sky.into_iter().zip(block)) {
+            let row = &mut row[..W];
+            if let Ok(row) = <&mut [u8; 16]>::try_from(&mut *row) {
+                use horizon_simd::swar::Swar4x16;
+                Swar4x16::merge_into_16(Swar4x16::from_raw(sky), Swar4x16::from_raw(block), row);
+            } else {
+                let (sky, block) = (sky >> shift, block >> shift);
+                for (k, cell) in row.iter_mut().enumerate() {
+                    *cell = ((sky >> (4 * k)) as u8 & 15) << 4 | (block >> (4 * k)) as u8 & 15;
+                }
+            }
+        }
+    }
     /// The packed light of every block, in index order.
     pub fn to_array(&self) -> Box<[u8; 4096]> {
         match self {
@@ -1029,6 +1127,26 @@ impl ColumnCensus {
             + self.column_bytes
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum EntityRead {
+    Ready,
+    Unreadable,
+    Damaged,
+}
+
+/// The steps of [`Chunk::prefetch_blocks`], in order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockPrefetch {
+    /// The chunk's own fields.
+    Record,
+    /// The section list and the surface heights.
+    Lists,
+    /// The block storage of the sections up to the surface.
+    Sections,
+    /// Those sections' palettes.
+    Palettes,
+}
+
 #[derive(Clone)]
 pub struct Chunk {
     pub x: i32,
@@ -1049,12 +1167,17 @@ pub struct Chunk {
     pub light_loaded: bool,
     /// Newly generated (not loaded from a save): eligible for generation-time spawns.
     pub fresh: bool,
+    /// A generated chunk that gets no original mobs: one still upgrading
+    /// (`ChunkStatusTasks.generateSpawn`). It is new, and saved, all the same.
+    pub no_original_mobs: bool,
     /// Finished from a proto chunk just now, in any kind of world, not read
     /// from a save (`ChunkEvent.Load`'s `isNewChunk`).
     pub generated: bool,
     /// Of a generated chunk, how many of `entities` its generation placed: they come first, then
     /// the ones the save held for it.
     pub generated_entities: usize,
+    /// Generated because the saved chunk did not read, though it may be whole: not saved over it.
+    pub stand_in: bool,
     /// Block entities read from a save, moved into the world on arrival.
     pub block_entities: Vec<((i32, i32, i32), block_entity::BlockEntity)>,
     /// On a save snapshot, the store revision each of `block_entities` had
@@ -1069,6 +1192,10 @@ pub struct Chunk {
     pub saved: Option<Arc<ChunkExtras>>,
     /// Validated container limits, rebuilt on chunk admission and extras writes.
     pub container_stack_limits: std::collections::HashMap<(i32, i32, i32), u32>,
+    /// The entity record read with this column. A speculative read belongs
+    /// only to its result until the streamer accepts it.
+    pub entity_read: EntityRead,
+    entity_data: horizon_client_core::entity_data::EntityData,
     /// Entities read from a save (vanilla entity NBT), spawned on arrival.
     pub entities: Vec<horizon_core::nbt::Tag>,
     /// Structure starts reaching into this chunk (`structures.References`):
@@ -1087,6 +1214,12 @@ pub struct Chunk {
     pub dynamic_pending: bool,
 }
 impl Chunk {
+    pub fn set_entity_data(&mut self, data: horizon_client_core::entity_data::EntityData) {
+        self.entity_data = data;
+    }
+    pub fn take_entity_data(&mut self) -> horizon_client_core::entity_data::EntityData {
+        std::mem::take(&mut self.entity_data)
+    }
     /// Sets the block entities of a save snapshot with the store revision of
     /// each (`BlockEntities::revision`), in the same order. A revision says
     /// the copy is the one the store had then; `None` says nothing. Take
@@ -1197,8 +1330,12 @@ impl Chunk {
             lit: false,
             light_loaded: false,
             fresh: false,
+            no_original_mobs: false,
             generated: false,
             generated_entities: 0,
+            stand_in: false,
+            entity_read: EntityRead::Ready,
+            entity_data: Default::default(),
             block_entities: Vec::new(),
             block_entity_revisions: Vec::new(),
             block_names: Vec::new(),
@@ -1256,6 +1393,50 @@ impl Chunk {
             Some(section) => section.get(index(x, y, z)),
             None => 0,
         }
+    }
+    /// Starts loading what a block read at a random height below the surface goes through. Each
+    /// stage reads what the one before it loads, so call them in order, some work apart.
+    #[inline]
+    pub fn prefetch_blocks(&self, stage: BlockPrefetch) {
+        match stage {
+            BlockPrefetch::Record => {
+                prefetch_read(&self.min_y);
+                prefetch_read(&self.sections);
+                prefetch_read(&self.surface);
+            }
+            BlockPrefetch::Lists => {
+                prefetch_read(self.sections.as_slice());
+                if self.surface.uniform.load(Ordering::Relaxed) == 0
+                    && let Some(heights) = self.surface.heights.get()
+                {
+                    prefetch_read(&**heights);
+                }
+            }
+            BlockPrefetch::Sections => {
+                for section in self.sections_below_surface() {
+                    prefetch_read(&section.blocks);
+                }
+            }
+            BlockPrefetch::Palettes => {
+                for section in self.sections_below_surface() {
+                    section.blocks.prefetch_palette();
+                }
+            }
+        }
+    }
+    /// The sections up to about the surface: one column's height stands for the chunk's, and
+    /// a map not built yet for none. Only a guess at what to prefetch.
+    fn sections_below_surface(&self) -> &[Arc<Section>] {
+        let uniform = self.surface.uniform.load(Ordering::Relaxed);
+        let top = if uniform != 0 {
+            i32::from(uniform as u16 as i16)
+        } else if let Some(heights) = self.surface.heights.get() {
+            i32::from(heights[0].load(Ordering::Relaxed))
+        } else {
+            return &[];
+        };
+        let count = (top.saturating_sub(self.min_y).max(0) >> 4) as usize + 1;
+        &self.sections[..count.min(self.sections.len())]
     }
     /// The block storage of the section holding `y`, with its section number.
     #[inline]
@@ -1592,11 +1773,7 @@ impl Chunk {
     /// Adds this column's heap bytes to `census` by what holds them. A
     /// section shared with another column (`share_uniform`, or a copy not yet
     /// written to) counts once: `seen` holds the sections counted so far.
-    pub fn census(
-        &self,
-        census: &mut ColumnCensus,
-        seen: &mut crate::fast_hash::FxHashSet<*const Section>,
-    ) {
+    pub fn census(&self, census: &mut ColumnCensus, seen: &mut crate::fast_hash::FxHashSet<usize>) {
         census.columns += 1;
         census.sections += self.sections.len();
         census.column_bytes += std::mem::size_of::<Self>()
@@ -1607,7 +1784,7 @@ impl Chunk {
             .count()
             * std::mem::size_of::<[i16; 256]>();
         for section in &self.sections {
-            if !seen.insert(Arc::as_ptr(section)) {
+            if !seen.insert(Arc::as_ptr(section) as usize) {
                 continue;
             }
             census.unique_sections += 1;
@@ -1699,11 +1876,8 @@ impl Chunk {
     pub fn set_biome_cell(&mut self, qx: i32, qy: i32, qz: i32, biome: u16) {
         let section = Arc::make_mut(&mut self.sections[(qy >> 2) as usize]);
         if section.biomes.strategy().kind == horizon_core::paletted::Kind::BlockBiomes {
-            let [x, y, z] = [qx & 3, qy & 3, qz & 3].map(|q| q * 4);
-            for i in 0..64 {
-                let (dx, dy, dz) = (i & 3, i >> 4, i >> 2 & 3);
-                let at = (y + dy) << 8 | (z + dz) << 4 | (x + dx);
-                section.biomes.set(at as usize, u32::from(biome));
+            for at in biome_cell_blocks(qx, qy, qz) {
+                section.biomes.set(at, u32::from(biome));
             }
             return;
         }
@@ -1712,6 +1886,49 @@ impl Chunk {
             u32::from(biome),
         );
     }
+    /// What [`Self::set_biome_cell`] would overwrite, for [`Self::restore_biome_cell`].
+    pub fn biome_cell(&self, qx: i32, qy: i32, qz: i32) -> BiomeCell {
+        let biomes = &self.sections[(qy >> 2) as usize].biomes;
+        if biomes.strategy().kind == horizon_core::paletted::Kind::BlockBiomes {
+            let blocks = biome_cell_blocks(qx, qy, qz).map(|at| biomes.get(at) as u16);
+            if blocks.iter().any(|biome| *biome != blocks[0]) {
+                return BiomeCell::Mixed(Box::new(blocks));
+            }
+            return BiomeCell::Uniform(blocks[0]);
+        }
+        let at = (qy & 3) << 4 | (qz & 3) << 2 | (qx & 3);
+        BiomeCell::Uniform(biomes.get(at as usize) as u16)
+    }
+    /// Puts back what [`Self::biome_cell`] read. The section keeps its resolution.
+    pub fn restore_biome_cell(&mut self, qx: i32, qy: i32, qz: i32, cell: &BiomeCell) {
+        match cell {
+            BiomeCell::Uniform(biome) => self.set_biome_cell(qx, qy, qz, *biome),
+            BiomeCell::Mixed(blocks) => {
+                let section = Arc::make_mut(&mut self.sections[(qy >> 2) as usize]);
+                debug_assert!(
+                    section.biomes.strategy().kind == horizon_core::paletted::Kind::BlockBiomes
+                );
+                for (at, biome) in biome_cell_blocks(qx, qy, qz).into_iter().zip(blocks.iter()) {
+                    section.biomes.set(at, u32::from(*biome));
+                }
+            }
+        }
+    }
+}
+
+/// The biomes one quart cell held ([`Chunk::biome_cell`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BiomeCell {
+    /// One biome in the whole cell.
+    Uniform(u16),
+    /// A biome per block, in the order of `biome_cell_blocks`.
+    Mixed(Box<[u16; 64]>),
+}
+
+/// Where a quart cell's 64 blocks are in a section that holds a biome per block.
+fn biome_cell_blocks(qx: i32, qy: i32, qz: i32) -> [usize; 64] {
+    let [x, y, z] = [qx & 3, qy & 3, qz & 3].map(|q| q as usize * 4);
+    std::array::from_fn(|i| (y + (i >> 4)) << 8 | (z + (i >> 2 & 3)) << 4 | (x + (i & 3)))
 }
 
 /// [`Chunk::biome`] over a detached column snapshot.
@@ -1751,6 +1968,11 @@ pub struct SavedProto {
     pub noise_biomes: Option<Vec<PalettedContainer>>,
     /// Below-zero retrogen metadata retained while the saved chunk resumes.
     pub retrogen: Option<horizon_world::retrogen::BelowZeroRetrogen>,
+    /// Saved before the retrogen ran its terrain step, so nothing below y 0 is generated yet.
+    pub terrain_pending: bool,
+    /// The registry the saved block entities' items are decoded against once the chunk
+    /// finishes. Until then they stay as saved, as in vanilla's proto chunk.
+    pub item_registry: Option<std::sync::Arc<horizon_client_core::registries::Registries>>,
 }
 
 /// Original metadata for a container whose loot has not been accessed.
@@ -1871,15 +2093,12 @@ mod tests {
     #[test]
     fn a_worlds_extra_levels_keep_their_shape_and_type() {
         let shape = super::LevelShape::new(-128, 448, 448, true, false).unwrap();
-        let levels = super::LevelShapes {
-            extra: vec![super::ExtraLevel {
-                id: "test:pocket",
-                dimension_type: "test:small",
-                shape,
-            }]
-            .leak(),
-            ..super::LevelShapes::VANILLA
-        };
+        let mut levels = super::LevelShapes::VANILLA;
+        levels.set_extra(&[super::ExtraLevel {
+            id: "test:pocket",
+            dimension_type: "test:small",
+            shape,
+        }]);
         assert_eq!(levels.get("test:pocket"), shape);
         assert_eq!(levels.dimension_type("test:pocket"), "test:small");
         assert_eq!(
@@ -1893,6 +2112,102 @@ mod tests {
     }
 
     use super::*;
+
+    fn pocket(logical_height: i32) -> ExtraLevel {
+        ExtraLevel {
+            id: "test:pocket",
+            dimension_type: "test:small",
+            shape: LevelShape {
+                logical_height,
+                ..LevelShape::END
+            },
+        }
+    }
+
+    #[test]
+    fn closing_a_middle_level_keeps_login_order_and_the_previous_snapshot() {
+        let start = pocket(100);
+        let b = ExtraLevel {
+            id: "test:b",
+            ..start
+        };
+        let a = ExtraLevel {
+            id: "test:a",
+            ..start
+        };
+        let mut world = LevelShapes::VANILLA;
+        world.set_extra(&[start, b]);
+        world.push_extra(a);
+        let login = world.clone();
+        world.remove_extra("test:b");
+        assert_eq!(world.extra(), &[start, a]);
+        assert_eq!(login.extra(), &[start, b, a]);
+    }
+
+    #[test]
+    fn recent_layouts_reuse_the_same_ordered_contents() {
+        let mut cache = RecentLayouts::default();
+        let a = pocket(100);
+        let b = ExtraLevel { id: "test:b", ..a };
+        let original = cache.intern(&[a, b], &[]);
+        for changed in [
+            [b, a],
+            [pocket(101), b],
+            [
+                ExtraLevel {
+                    dimension_type: "test:other",
+                    ..a
+                },
+                b,
+            ],
+        ] {
+            let other = cache.intern(&changed, &[]);
+            assert_eq!(&*other, &changed);
+        }
+        let reopened = cache.intern(&[a], &[b]);
+        assert!(Arc::ptr_eq(&original, &reopened));
+    }
+
+    #[test]
+    fn recent_layouts_evict_the_least_recently_used_after_64() {
+        let mut cache = RecentLayouts::default();
+        let first = cache.intern(&[pocket(0)], &[]);
+        let second = Arc::downgrade(&cache.intern(&[pocket(1)], &[]));
+        for n in 2..64 {
+            cache.intern(&[pocket(n)], &[]);
+        }
+        assert!(second.upgrade().is_some());
+        assert!(Arc::ptr_eq(&first, &cache.intern(&[pocket(0)], &[])));
+        cache.intern(&[pocket(64)], &[]);
+        assert!(second.upgrade().is_none());
+        assert!(Arc::ptr_eq(&first, &cache.intern(&[pocket(0)], &[])));
+        for n in 65..200 {
+            cache.intern(&[pocket(n)], &[]);
+        }
+        assert_eq!(cache.0.len(), 64);
+    }
+
+    #[test]
+    fn an_evicted_layout_lives_until_its_last_reader_drops() {
+        let mut cache = RecentLayouts::default();
+        let mut world = LevelShapes {
+            extra: Some(cache.intern(&[pocket(42)], &[])),
+            ..LevelShapes::VANILLA
+        };
+        let weak = Arc::downgrade(world.extra.as_ref().unwrap());
+        let reader = world.clone();
+        world.remove_extra("test:pocket");
+        assert_eq!(world, LevelShapes::VANILLA);
+        for n in 100..164 {
+            cache.intern(&[pocket(n)], &[]);
+        }
+        assert!(weak.upgrade().is_some());
+        assert_eq!(reader.get("test:pocket").logical_height, 42);
+        assert_eq!(reader.dimension_type("test:pocket"), "test:small");
+        drop(reader);
+        assert!(weak.upgrade().is_none());
+    }
+
     #[test]
     fn the_global_unknown_scan_matches_reading_every_entry() {
         let mut state = 0x853c_49e6_748f_ea9bu64;
@@ -2011,6 +2326,29 @@ mod tests {
                 let expected: Vec<u8> = (at..at + 18).map(value).collect();
                 assert_eq!(run.as_slice(), expected, "{name} at {at}");
                 assert_eq!(light.get(at + 5), value(at + 5), "{name}");
+            }
+            // Runs at the start of rows, the cells between them left alone.
+            for (at, rows) in [
+                (0, 16),
+                (256, 16),
+                (3840, 16),
+                (14, 16),
+                (4078, 1),
+                (3102, 2),
+            ] {
+                let mut wide = [0xEE; 16 * 20];
+                let mut narrow = wide;
+                light.copy_rows::<16>(at & !15, rows, &mut wide, 20);
+                light.copy_rows::<2>(at, rows, &mut narrow, 20);
+                for (i, (&wide, &narrow)) in wide.iter().zip(&narrow).enumerate() {
+                    let (row, x) = (i / 20, i % 20);
+                    let expected = |start: usize, width: usize| match row < rows && x < width {
+                        true => value(start + row * 16 + x),
+                        false => 0xEE,
+                    };
+                    assert_eq!(wide, expected(at & !15, 16), "{name} row {row} of {at}");
+                    assert_eq!(narrow, expected(at, 2), "{name} row {row} of {at}");
+                }
             }
         }
     }
@@ -2425,6 +2763,19 @@ mod tests {
         assert_eq!(chunk.biome(-2, 1, 2), 7);
         assert_eq!(chunk.biome(-5, 1, 2), 0);
         assert_eq!(chunk.biome(-3, -1, 2), 0);
+    }
+
+    #[test]
+    fn restoring_a_quart_cell_keeps_the_section_at_quart_resolution() {
+        let mut chunk = Chunk::with_layout(0, 0, ColumnLayout::new(-16, 32).unwrap());
+        chunk.set_biome_cell(1, 5, 2, 7);
+        let kept = chunk.biome_cell(1, 5, 2);
+
+        chunk.set_biome_cell(1, 5, 2, 9);
+        chunk.restore_biome_cell(1, 5, 2, &kept);
+
+        assert_eq!(chunk.biome(4, 4, 8), 7);
+        assert!(!chunk.block_biomes_at_y(4));
     }
 
     #[cfg(test)]

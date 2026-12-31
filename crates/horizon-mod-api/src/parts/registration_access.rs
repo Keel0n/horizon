@@ -30,14 +30,19 @@ fn names(
         RegistrationKeyKind::EntityType => &keys.entity_types,
         RegistrationKeyKind::GameEvent => &keys.game_events,
         RegistrationKeyKind::Particle => &keys.particles,
-        RegistrationKeyKind::GameRule => &keys.game_rules,
+        RegistrationKeyKind::GameRule(_) => &keys.game_rules,
     }
 }
 
 pub(crate) const REGISTRATION_ACCESS: RegistrationAccess = RegistrationAccess {
     active: &ACTIVE,
     contains: |kind, slot| {
-        with_registering_keys(|keys| keys.map(|keys| names(keys, kind).id(slot).is_some()))
+        with_registering_keys(|keys| {
+            keys.map(|keys| match kind {
+                RegistrationKeyKind::GameRule(rule_kind) => keys.is_game_rule(slot, rule_kind),
+                _ => names(keys, kind).id(slot).is_some(),
+            })
+        })
     },
     name: |kind, slot| {
         with_registering_keys(|keys| {

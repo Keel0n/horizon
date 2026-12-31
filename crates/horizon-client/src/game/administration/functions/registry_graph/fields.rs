@@ -1,9 +1,11 @@
 //! Holder fields from the 26.3 loot/number/advancement codecs. Unknown JSON fields are not codecs.
-use super::{Reference, Registries, Registry, parse_identifier};
+use super::{Registries, Registry, parse_identifier};
 use serde_json::Value;
 
 pub(super) fn kind(name: &str) -> &str {
-    name.strip_prefix("minecraft:").unwrap_or(name)
+    name.strip_prefix("minecraft:")
+        .or_else(|| name.strip_prefix(':'))
+        .unwrap_or(name)
 }
 
 fn loot_extension(registry: &str, id: &str) -> bool {
@@ -32,15 +34,20 @@ fn value_kind(value: &Value) -> &str {
         .unwrap_or("")
 }
 
+/// A field can refer to a registry holder or require a parameter from the
+/// caller. Both are meaningful only after the entire entry decodes.
+pub(super) enum Reference {
+    Holder(super::Reference),
+    Origin(String),
+}
+
 pub(super) fn references<'a>(
     value: &Value,
     registry: Registry,
     visitor: &'a mut Fields,
-    warnings: &mut Vec<(String, String)>,
 ) -> Result<std::vec::Drain<'a, Reference>, Vec<String>> {
     visitor.follow = true;
     visitor.value(value, registry, "");
-    warnings.append(&mut visitor.warnings);
     if visitor.errors.is_empty() {
         Ok(visitor.references.drain(..))
     } else {
@@ -56,8 +63,6 @@ pub(super) struct Fields {
     registries: Option<Registries>,
     references: Vec<Reference>,
     errors: Vec<String>,
-    /// What vanilla refuses and Horizon only warns of, as `(path, problem)`.
-    warnings: Vec<(String, String)>,
     follow: bool,
 }
 
@@ -103,13 +108,13 @@ impl Fields {
 
     fn holder(&mut self, value: &Value, registry: Registry, path: &str) {
         match value {
-            Value::String(name) => self.references.push(Reference {
+            Value::String(name) => self.references.push(Reference::Holder(super::Reference {
                 registry,
                 name: name.clone(),
                 path: path.to_owned(),
                 tag: false,
                 follow: self.follow,
-            }),
+            })),
             Value::Array(_) if matches!(registry, Registry::Modifier | Registry::Slots) => {
                 let field = if registry == Registry::Modifier {
                     "functions"
@@ -123,8 +128,23 @@ impl Fields {
     }
 
     fn field(&mut self, value: &Value, field: &str, registry: Registry, path: &str) {
-        if let Some(child) = value.get(field) {
-            self.holder(child, registry, &format!("{path}.{field}"));
+        let Some(child) = value.get(field) else {
+            return;
+        };
+        let path = format!("{path}.{field}");
+        // `LootItemFunctions.DIRECT_CODEC` also reads `SequenceFunction.INLINE_CODEC`, and
+        // `SlotSources.DIRECT_CODEC` a group's: a tag where one modifier or source goes.
+        let inline = match registry {
+            Registry::Modifier => Some("functions"),
+            Registry::Slots => Some("terms"),
+            _ => None,
+        };
+        if let Some(list) = inline
+            && child.as_str().is_some_and(|s| s.starts_with('#'))
+        {
+            self.set(child, registry, &format!("{path}.{list}"));
+        } else {
+            self.holder(child, registry, &path);
         }
     }
 
@@ -139,13 +159,15 @@ impl Fields {
 
     fn set(&mut self, value: &Value, registry: Registry, path: &str) {
         match value {
-            Value::String(name) if name.starts_with('#') => self.references.push(Reference {
-                registry,
-                name: name[1..].to_owned(),
-                path: path.to_owned(),
-                tag: true,
-                follow: self.follow,
-            }),
+            Value::String(name) if name.starts_with('#') => {
+                self.references.push(Reference::Holder(super::Reference {
+                    registry,
+                    name: name[1..].to_owned(),
+                    path: path.to_owned(),
+                    tag: true,
+                    follow: self.follow,
+                }))
+            }
             Value::Array(values) => {
                 for (index, child) in values.iter().enumerate() {
                     self.holder(child, registry, &format!("{path}[{index}]"));
@@ -197,7 +219,8 @@ impl Fields {
     }
 
     fn condition(&mut self, value: &Value, path: &str) {
-        let required: &[&str] = match value_kind(value) {
+        let kind = value_kind(value);
+        let required: &[&str] = match kind {
             "all_of" | "any_of" => &["terms"],
             "inverted" => &["term"],
             "random_chance" => &["chance"],
@@ -209,11 +232,35 @@ impl Fields {
             "random_chance_with_enchanted_bonus" => {
                 &["enchantment", "enchanted_chance", "unenchanted_chance"]
             }
-            _ => &[],
+            "environment_attribute_check" => &["attribute", "value"],
+            "enchantment_active_check" => &["active"],
+            "killed_by_player"
+            | "match_block"
+            | "match_tool"
+            | "survives_explosion"
+            | "damage_source_properties"
+            | "location_check"
+            | "weather_check" => &[],
+            // A mod can supply its own type. Without registry data, still enforce
+            // `LootItemConditionTypes` for the default namespace.
+            _ if kind.contains(':') => return,
+            _ => {
+                self.errors.push(format!(
+                    "{path}.type: Unknown minecraft:loot_condition_type minecraft:{kind}"
+                ));
+                return;
+            }
         };
         self.require(value, path, required);
-        self.warn_condition(value, path);
-        match value_kind(value) {
+        match kind {
+            "environment_attribute_check" => self.environment_check(value, path),
+            "enchantment_active_check" => {
+                let active = &value["active"];
+                if !active.is_null() && !active.is_boolean() {
+                    self.errors
+                        .push(format!("{path}.active: Not a boolean: {active}"));
+                }
+            }
             "all_of" | "any_of" => self.set(
                 &value["terms"],
                 Registry::Predicate,
@@ -222,7 +269,7 @@ impl Fields {
             "inverted" => self.field(value, "term", Registry::Predicate, path),
             "random_chance" => self.bind_field(value, "chance", Registry::Float, path),
             "int_value_check" | "float_value_check" => {
-                let registry = if value_kind(value) == "int_value_check" {
+                let registry = if kind == "int_value_check" {
                     Registry::Int
                 } else {
                     Registry::Float
@@ -242,31 +289,26 @@ impl Fields {
         }
     }
 
-    /// The rest of `LootItemConditionTypes`' decoding. It only warns: singleplayer has no
-    /// safe mode to offer a world whose pack this would newly refuse.
-    fn warn_condition(&mut self, value: &Value, path: &str) {
-        let kind = value_kind(value);
-        let required: &[&str] = match kind {
-            "environment_attribute_check" => &["attribute", "value"],
-            "enchantment_active_check" => &["active"],
-            // A mod's own kind, or a missing type, which already refuses.
-            _ if kind.is_empty() || kind.contains(':') => &[],
-            "all_of" | "any_of" | "inverted" | "random_chance"
-            | "random_chance_with_enchanted_bonus" | "entity_properties" | "entity_scores"
-            | "killed_by_player" | "match_block" | "match_tool" | "table_bonus"
-            | "survives_explosion" | "damage_source_properties" | "location_check"
-            | "weather_check" | "time_check" | "int_value_check" | "float_value_check" => &[],
-            _ => {
-                let problem = format!("Unknown loot condition type {kind}");
-                self.warnings.push((path.to_owned(), problem));
-                return;
-            }
+    /// `EnvironmentAttributeCheck.createCodec` decodes the expected value with
+    /// the selected attribute's value codec, without map-entry modifiers.
+    fn environment_check(&mut self, value: &Value, path: &str) {
+        let name = &value["attribute"];
+        if name.is_null() || value["value"].is_null() {
+            return;
+        }
+        let Some(id) = name.as_str().and_then(parse_identifier) else {
+            self.errors
+                .push(format!("{path}.attribute: Invalid identifier {name}"));
+            return;
         };
-        for key in required {
-            if value.get(*key).is_none_or(Value::is_null) {
-                let problem = format!("No key {key} in loot condition {kind}");
-                self.warnings.push((path.to_owned(), problem));
-            }
+        let Some(attribute) = horizon_world::environment_attributes::attribute(&id) else {
+            self.errors.push(format!(
+                "{path}.attribute: Unknown minecraft:environment_attribute {id}"
+            ));
+            return;
+        };
+        if let Err(error) = attribute.value(&value["value"]) {
+            self.errors.push(format!("{path}.value: {error}"));
         }
     }
 
@@ -315,13 +357,13 @@ impl Fields {
             "set_contents" => self.entries(&value["entries"], &format!("{path}.entries")),
             "set_loot_table" => {
                 if let Some(name) = value["loot_table_id"].as_str() {
-                    self.references.push(Reference {
+                    self.references.push(Reference::Holder(super::Reference {
                         registry: Registry::Table,
                         name: name.to_owned(),
                         path: format!("{path}.loot_table_id"),
                         tag: false,
                         follow: false,
-                    });
+                    }));
                 }
             }
             "set_count" => self.field(value, "count", Registry::Int, path),
@@ -363,6 +405,14 @@ impl Fields {
                 for (field, registry) in [("floats", Registry::Float), ("colors", Registry::Int)] {
                     if let Some(entries) = value[field]["values"].as_array() {
                         for (index, entry) in entries.iter().enumerate() {
+                            // COLOR_PROVIDER_CODEC also accepts a literal RGB vector.
+                            if field == "colors"
+                                && let Some(rgb) = entry.as_array()
+                                && rgb.len() == 3
+                                && rgb.iter().all(Value::is_number)
+                            {
+                                continue;
+                            }
                             self.holder(
                                 entry,
                                 registry,
@@ -447,6 +497,19 @@ impl Fields {
             }
         }
         match value_kind(value) {
+            // `EnvironmentAttributeProvider.getRequiredParams`. A bind-only
+            // field such as random_chance.chance never calls validate.
+            "environment_attribute" if self.follow => {
+                if value["attribute"]
+                    .as_str()
+                    .and_then(|id| {
+                        horizon_world::loot::number_math::number_attribute(id, false).ok()
+                    })
+                    .is_some_and(|a| a.positional())
+                {
+                    self.references.push(Reference::Origin(path.to_owned()));
+                }
+            }
             "conditional" => {
                 self.field(value, "condition", Registry::Predicate, path);
                 self.field(value, "on_true", registry, path);

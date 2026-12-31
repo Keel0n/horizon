@@ -42,6 +42,13 @@ impl ClientSession for Game<'_> {
         );
         self.native_client_server_brand()
     }
+    fn should_hide_messages_from(&self, sender: u128) -> Option<bool> {
+        mod_api::__private::check_access(
+            "should_hide_messages_from",
+            mod_api::__private::LoadAccess::ClientSetup,
+        );
+        self.native_should_hide_messages_from(sender)
+    }
     fn client_tab_list(&self) -> Option<ClientTabList> {
         mod_api::__private::check_access(
             "client_tab_list",
@@ -84,12 +91,47 @@ impl ClientSession for Game<'_> {
         );
         self.native_client_fishing_hook()
     }
+    fn client_chat_scroll(&self) -> Option<ClientChatScroll> {
+        mod_api::__private::check_access(
+            "client_chat_scroll",
+            mod_api::__private::LoadAccess::ClientSetup,
+        );
+        self.native_client_chat_scroll()
+    }
+    fn client_sent_movement(&self) -> Option<ClientSentMovement> {
+        mod_api::__private::check_access(
+            "client_sent_movement",
+            mod_api::__private::LoadAccess::ClientSetup,
+        );
+        self.native_client_sent_movement()
+    }
     fn client_player_skins(&self) -> Option<ClientPlayerSkins> {
         mod_api::__private::check_access(
             "client_player_skins",
             mod_api::__private::LoadAccess::ClientSetup,
         );
         self.native_client_player_skins()
+    }
+    fn client_chat_messages(&self) -> Option<Vec<ClientChatMessage>> {
+        mod_api::__private::check_access(
+            "client_chat_messages",
+            mod_api::__private::LoadAccess::ClientSetup,
+        );
+        self.native_client_chat_messages()
+    }
+    fn client_player_infos(&self) -> Option<Vec<ClientPlayerInfo>> {
+        mod_api::__private::check_access(
+            "client_player_infos",
+            mod_api::__private::LoadAccess::ClientSetup,
+        );
+        self.native_client_player_infos()
+    }
+    fn client_player_info(&self, uuid: u128) -> Option<ClientPlayerInfo> {
+        mod_api::__private::check_access(
+            "client_player_info",
+            mod_api::__private::LoadAccess::ClientSetup,
+        );
+        self.native_client_player_info(uuid)
     }
     fn client_lectern(&self, pos: BlockPos) -> Option<ClientLectern> {
         mod_api::__private::check_access(
@@ -331,6 +373,19 @@ impl RenderAssets for Game<'_> {
             mod_api::__private::LoadAccess::PublishedResources,
         );
         self.native_block_state_model(horizon_world::registry::BlockStateId(state.0))
+    }
+    fn block_state_model_keys(
+        &self,
+        state: BlockState,
+    ) -> Result<Vec<BakedModelAlternative>, ModelError> {
+        mod_api::__private::check_access(
+            "block_state_model_keys",
+            mod_api::__private::LoadAccess::PublishedResources,
+        );
+        let state = state
+            .try_into_engine(&())
+            .map_err(|_| ModelError::UnknownModel)?;
+        self.pack.render.model_catalog.block_state_model_keys(state)
     }
     fn render_pipeline(&self, id: &Identifier) -> Result<RenderPipelineRef, RenderPipelineError> {
         mod_api::__private::check_access(

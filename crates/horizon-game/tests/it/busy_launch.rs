@@ -28,7 +28,11 @@ fn invalid_options_keep_usage_status_even_when_the_managed_install_is_busy() {
     for (args, status, error) in [
         (vec!["--width", "wide"], 2, "--width:"),
         (vec!["--bogus", "value"], 2, "--bogus: unknown option"),
-        (vec!["--frames", "1"], 78, "operation would block"),
+        (
+            vec!["--frames", "1"],
+            78,
+            "is being cleaned up by the launcher",
+        ),
     ] {
         let output = Command::new(&executable)
             .args(args)

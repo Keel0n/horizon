@@ -442,7 +442,7 @@ fn with_option_keeps_runtime_only_state() {
         startup_api: crate::graphics::GraphicsApi::Vulkan,
         fullbright_held: true,
         running_pack: Some("shiny".into()),
-        packs_override_leaves: Some(true),
+        leaf_culling_support: Some(crate::resource_source::LeafCullingSupport::Compatible),
         ..Settings::default()
     };
     let next = s.with_option("chatColors", "false").unwrap();
@@ -450,7 +450,7 @@ fn with_option_keeps_runtime_only_state() {
     assert_eq!(next.startup_api, crate::graphics::GraphicsApi::Vulkan);
     assert!(next.fullbright_held);
     assert_eq!(next.running_pack.as_deref(), Some("shiny"));
-    assert_eq!(next.packs_override_leaves, Some(true));
+    assert_eq!(next.leaf_culling_support, s.leaf_culling_support);
 }
 
 /// A scaled slider's step survives a save: the typed `f32` (`step / k`) must
@@ -620,9 +620,14 @@ fn options_txt_carries_the_graphics_api_and_the_launchers_graphics_file_wins_at_
         format!("version:{version}\npreferredGraphicsBackend:opengl\n"),
     )
     .unwrap();
-    fs::write(dir.join(crate::graphics::FILE), "graphicsApi:auto\n").unwrap();
+    fs::write(
+        dir.join(crate::graphics::FILE),
+        "graphicsApi:auto\nwatchdogApi:vulkan\n",
+    )
+    .unwrap();
     let loaded = Settings::load(&options);
     assert_eq!(loaded.horizon.api, GraphicsApi::OpenGl);
+    assert_eq!(loaded.horizon.effective_api(), GraphicsApi::OpenGl);
     assert_eq!(loaded.startup_api, GraphicsApi::OpenGl);
     fs::write(dir.join(crate::graphics::FILE), "graphicsApi:vulkan\n").unwrap();
     let loaded = Settings::load(&options);

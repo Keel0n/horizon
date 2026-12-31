@@ -66,6 +66,14 @@ impl<T> InputQueue<T> {
     pub fn clear(&mut self) {
         self.entries.clear();
     }
+    /// Keep only the entries `keep` accepts, as when their sender takes them back.
+    pub fn retain(&mut self, keep: impl FnMut(&T) -> bool) {
+        self.entries.retain(keep);
+    }
+    /// The next entry would be refused.
+    pub fn is_full(&self) -> bool {
+        self.entries.len() >= self.limits.max_len
+    }
     /// The queued entries, oldest first.
     pub fn entries(&self) -> &[T] {
         &self.entries

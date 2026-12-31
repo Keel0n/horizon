@@ -1,0 +1,1 @@
+horizon-client game::commands::items::registered_slot_source_preservation_tests::a_slot_limit_counts_anew_for_every_target_and_before_an_outer_filter lib daily resources

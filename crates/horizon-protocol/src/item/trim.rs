@@ -106,28 +106,27 @@ impl TrimPattern {
 }
 
 // Generated retained-allocation traversals; regenerate with protocol-retained-gen.
-impl crate::retained::OwnedHeap for TrimMaterial {
+use crate::retained::OwnedHeap;
+impl OwnedHeap for TrimMaterial {
     fn owned_heap_bytes(&self) -> usize {
         let Self {
             palette_id,
             description,
         } = self;
-        0usize
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(palette_id))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(description))
+        OwnedHeap::owned_heap_bytes(palette_id)
+            .saturating_add(OwnedHeap::owned_heap_bytes(description))
     }
 }
-impl crate::retained::OwnedHeap for TrimPattern {
+impl OwnedHeap for TrimPattern {
     fn owned_heap_bytes(&self) -> usize {
         let Self {
             asset_id,
             description,
             decal,
         } = self;
-        0usize
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(asset_id))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(description))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(decal))
+        OwnedHeap::owned_heap_bytes(asset_id)
+            .saturating_add(OwnedHeap::owned_heap_bytes(description))
+            .saturating_add(OwnedHeap::owned_heap_bytes(decal))
     }
 }
 // End generated retained traversals.

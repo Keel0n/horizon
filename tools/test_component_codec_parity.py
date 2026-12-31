@@ -51,7 +51,14 @@ def main():
                               for label, patch in cases()), encoding='utf-8')
     source = lab.ROOT / 'mods/horizon/src/test/java/dev/horizonlab/parity/VanillaComponentCodecOracle.java'
     sources = [Path(__file__), source, source.parent / 'ParityData.java', inputs, lab.ROOT / 'Cargo.lock',
-               lab.ROOT / 'crates/horizon-items/src/item_data.rs', lab.ROOT / 'crates/horizon-items/src/item_nbt.rs',
+               lab.ROOT / 'crates/horizon-items/src/item_data.rs',
+               lab.ROOT / 'crates/horizon-items/src/item_data/books_and_templates.rs',
+               lab.ROOT / 'crates/horizon-items/src/item_data/canonical.rs',
+               lab.ROOT / 'crates/horizon-items/src/item_data/decode.rs',
+               lab.ROOT / 'crates/horizon-items/src/item_data/encode.rs',
+               lab.ROOT / 'crates/horizon-items/src/item_data/prototypes.rs',
+               lab.ROOT / 'crates/horizon-items/src/item_data/stack.rs',
+               lab.ROOT / 'crates/horizon-items/src/item_nbt.rs',
                lab.ROOT / 'crates/horizon-items/examples/component_codec_probe.rs']
     hashes = base.source_hashes(sources)
     report = build / 'report.json'
@@ -81,8 +88,12 @@ def main():
         run(['java', '-Xmx512M', '-Djava.awt.headless=true', '-Duser.home=' + tmp, '-cp',
              str(classes) + os.pathsep + cp, 'dev.horizonlab.parity.VanillaComponentCodecOracle',
              inputs, expected], 'java', cwd=scratch, env=env)
+        # A cold build holds the shared dev lock. Let Cargo use the hosted runner's available CPUs.
+        cargo_env = env.copy()
+        if env.get('GITHUB_WORKFLOW') == 'parity-hosted':
+            cargo_env.pop('CARGO_BUILD_JOBS')
         compiled = run(['cargo', 'build', '--locked', '-p', 'horizon-items', '--example',
-                        'component_codec_probe', '--message-format=json'], 'compile', cwd=lab.ROOT, env=env)
+                        'component_codec_probe', '--message-format=json'], 'compile', cwd=lab.ROOT, env=cargo_env)
         binaries = []
         for line in compiled.read_text(encoding='utf-8').splitlines():
             if line.startswith('{'):

@@ -1,0 +1,5 @@
+horizon-client game::armor_stands::riding_tests::a_riding_stand_sits_at_the_carts_seat_and_keeps_one_tick_of_gravity lib daily resources
+horizon-client game::armor_stands::riding_tests::a_velocity_set_in_a_riding_stands_tick_counts lib daily resources
+horizon-client game::armor_stands::riding_tests::a_stand_on_a_vehicle_that_is_gone_falls lib daily resources
+horizon-client game::armor_stands::riding_tests::a_riding_boat_and_cart_keep_one_tick_of_gravity lib daily resources
+horizon-client game::armor_stands::riding_tests::a_boat_or_cart_on_a_pig_does_not_take_it_aboard lib daily resources

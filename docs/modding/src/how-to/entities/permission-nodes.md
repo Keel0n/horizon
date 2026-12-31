@@ -125,7 +125,7 @@ handler that needs the player's own level must not rely on it during sign or fun
 
 ## Hiding a player by a node
 
-`host.player_hide_node(player, Some(&node))` is `player_hide` by a Boolean node: the player is hidden from every
+`player.hide_node(host, Some(&node))` is `player_hide` by a Boolean node: the player is hidden from every
 player the node does not grant, in the Tab list, the world and their joining and leaving, and seen by those it
 grants. `None` shows them again. The answers are the kept ones above, so call `player_resend_command_tree` for a
 viewer whose answer changed; an operator change asks everyone again. A failed answer hides. A `player_hide`

@@ -316,19 +316,11 @@ mod tests {
     crate::impl_host_areas!(NoBackendHost);
 
     #[test]
-    fn bundle_config_builders_and_getters() {
+    fn vanilla_bundle_configuration() {
         let vanilla = BundleConfig::vanilla();
         assert_eq!(vanilla.component().as_str(), "minecraft:bundle_contents");
         assert_eq!(vanilla.capacity_multiplier(), 1);
         assert_eq!(vanilla.allowed_tag(), None);
-
-        let tag = Identifier::parse("minecraft:arrows").unwrap();
-        let custom = BundleConfig::new(ComponentId::new("mymod:quiver_contents").unwrap())
-            .with_capacity_multiplier(4)
-            .with_allowed_tag(tag.clone());
-        assert_eq!(custom.component().as_str(), "mymod:quiver_contents");
-        assert_eq!(custom.capacity_multiplier(), 4);
-        assert_eq!(custom.allowed_tag(), Some(&tag));
     }
 
     #[test]

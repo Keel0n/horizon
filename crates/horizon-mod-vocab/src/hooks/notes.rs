@@ -969,7 +969,7 @@ handle, an entity the client doesn't track and a level it doesn't show:
   when called: players in its level, not spectators or fake players, a double chest's menu on both halves. `None` for
   a stale handle or a client.
 - `level.block_shape(host, state, pos, kind)` reads a supplied state's block-local outline or collision boxes with an empty context, without changing the world's state; pass `level.block_state(host, pos)` for the stored state.
-  `None` for a client, unknown state, stale handle or closed level; parked levels can be read.
+  A client reads the level it shows or one it views. `None` for an unknown state, stale handle or closed level; parked levels can be read.
 - `level.entities_in(host, min, max)` lists resolvable entities whose boxes intersect the given box in the active server level or the client's displayed level (other client players are omitted; arismoko/horizon#3033); see its method documentation for the kinds and tick-time visibility not yet covered.
 - `level.pop_resource(host, pos, stack)` drops a stack as a broken block does (`Block.popResource`), `spawn_item(host, x, y, z,
   stack, pickup_delay)` and `spawn_item_with_motion` spawn a plain item entity and give its handle, with the pickup delay
@@ -1122,9 +1122,8 @@ whatever conditions the mod reads:
   The context is a scoped game resource, borrowed only for this test; neither it nor its private world can be retained.
   `criterion.conditions_json()` gives owned JSON (`"null"` when conditions are absent).
   `criterion.item(key, &stack)` tests the item predicate under `key` as the game's own triggers read one: `items`
-  (an id, a list or a `#tag`), `count`, the `potion_contents` and `damage` components, and the `enchantments` and
-  `damage` predicates. Other components and predicates aren't checked. A missing key passes. Tag membership is
-  evaluated in the target player's world, not from a detached conditions snapshot.
+  (an id, a list or a `#tag`), `count`, and every entry of `components` and `predicates`. A missing key passes.
+  Tag membership is evaluated in the target player's world, not from a detached conditions snapshot.
 - It reaches the acting player inside their hook, and another player on the server in their own level, including
   during a guest's turn. A displaced outer player is unavailable. `Ok(())` means the player was reached, not that
   anything was granted. `TriggerCriterionError` distinguishes an invalid trigger (`minecraft:` is reserved; empty
@@ -1586,9 +1585,8 @@ the hit, which doesn't tell every vanilla type apart yet:
 - Evoker fangs on a mob are `minecraft:magic`, not `minecraft:indirect_magic`
 - A fireball nobody shot is `minecraft:fireball`, not `minecraft:unattributed_fireball`
 - A shulker bullet's hit has no `minecraft:mob_projectile`
-- A bed or respawn anchor blast on a mob is `minecraft:explosion`, not `minecraft:bad_respawn_point`
+- A bed or respawn anchor blast on a mob or the dragon is `minecraft:explosion`, not `minecraft:bad_respawn_point`
 - A blast from TNT a player lit is `minecraft:explosion` on a mob, not `minecraft:player_explosion`
-- A bed or respawn anchor blast on the dragon is `minecraft:explosion`, not `minecraft:bad_respawn_point`
 - A blast a mob caused (an end crystal a skeleton shot, a creeper's) is `minecraft:explosion` on the dragon, not
   `minecraft:player_explosion`
 
@@ -2347,9 +2345,6 @@ registration path.
 - A player opening and closing any menu on a server, on the single player server thread and on a dedicated server: `player_container_open(player, name, dimension, menu, pos)` and `player_container_close(...)` (NeoForge's `PlayerContainerEvent.Open` and `.Close`), with the menu type's name and, for a block's menu, its position. They run with the player's state swapped in. Unlike the viewer count of a mod container (`mod_container_viewers`) they name the player and cover every menu: chests, furnaces, crafting tables, trades, a mod's own. The open is heard synchronously after construction, the open packet is queued and full contents sent, with the new menu already current; failed construction and the player's own inventory are excluded. Even inside one tick, open precedes close; replacement closes the old menu before the new open. Each open has one close, also when the player leaves. The timing change does not bump `hook_version`: the signature is unchanged.
 
 - A player starting or stopping flight: `player_toggle_flight(player, name, flying, cancel)` is heard once for each change a player's client makes to its flying (vanilla honours it only for a player who may fly), on a server, with the player's state swapped in. A mod sets `cancel` to refuse it: the player keeps the state they had and the server sends their abilities back, so the client lands or flies again. Only what a client asks for is heard, not the flight a game-mode change starts or ends, and not a LAN host's own player.
-
-- `native_physical_window_size()`, the window's width and height in physical pixels, independent of GUI scale. It returns no size on a server or when no window exists.
-
 
 - a player changing dimension: `player_changed_dimension(player, name, from, to)` is heard once per move of a server's player into another level, when the move has ended (a portal's exit found and the player standing there, a command's teleport landed, a respawn in another level placed for good), with `from` and `to` as dimension ids (`minecraft:overworld`, `minecraft:the_nether`, `minecraft:the_end`) and the player's state swapped in so that `PlayerRef::tell` and the other helpers reach them. A move within a level is not heard. Not heard by a remote client window; listeners run on the server that simulates the world.
 

@@ -24,11 +24,85 @@ use horizon_world::{
     worldgen::terrain::TerrainBlockStates,
 };
 
+/// A join keeps either the finder to retry or the place to wait for.
+/// Only a new player needs their position and facing set after that wait.
+pub(super) enum JoinSpawn {
+    Searching(Option<PlayerSpawnFinder>),
+    New([f64; 3]),
+    Returning([f64; 3]),
+}
+
+impl JoinSpawn {
+    /// Restore the search from the game's pending join storage.
+    pub(super) fn resume(
+        finder: Option<PlayerSpawnFinder>,
+        chosen: Option<[f64; 3]>,
+        returning: bool,
+    ) -> Self {
+        match chosen {
+            None => Self::Searching(finder),
+            Some(feet) if returning => Self::Returning(feet),
+            Some(feet) => Self::New(feet),
+        }
+    }
+
+    /// `PrepareSpawnTask` waits for a candidate's chunk, then keeps the whole
+    /// area loading around the chosen place, including a saved position.
+    pub(super) fn ready(&mut self, game: &mut Game<'_>, spawn: [f64; 3]) -> Option<[f64; 3]> {
+        // The pending search belongs to the Overworld across level swaps.
+        if game.dim != super::Dim::Overworld {
+            return None;
+        }
+        let feet = match self {
+            Self::Searching(finder) => match game.server_player_spawn(spawn, finder) {
+                Ok(feet) => {
+                    *self = Self::New(feet);
+                    feet
+                }
+                Err(chunk) => {
+                    game.spawn_wait.push((super::Dim::Overworld, chunk));
+                    return None;
+                }
+            },
+            Self::New(feet) | Self::Returning(feet) => *feet,
+        };
+        let area = game.spawn_area_to_load(feet);
+        if area.is_empty() {
+            return Some(feet);
+        }
+        game.spawn_wait
+            .extend(area.into_iter().map(|chunk| (super::Dim::Overworld, chunk)));
+        None
+    }
+
+    pub(super) fn defer(
+        self,
+        game: &mut Game<'_>,
+        conn: u32,
+        entities: Vec<horizon_client::lan::entity::EntityState>,
+        spawn: [f64; 3],
+        renamed: Option<String>,
+    ) {
+        let (finder, chosen, returning) = match self {
+            Self::Searching(finder) => (finder, None, false),
+            Self::New(feet) => (None, Some(feet), false),
+            Self::Returning(feet) => (None, Some(feet), true),
+        };
+        game.pending_spawns
+            .push((conn, finder, entities, spawn, renamed, chosen, returning));
+    }
+}
+
+pub(super) fn spawn_area(feet: [f64; 3]) -> impl Iterator<Item = (i32, i32)> + Clone {
+    let (cx, cz) = ((feet[0].floor() as i32) >> 4, (feet[2].floor() as i32) >> 4);
+    (-3..=3).flat_map(move |dz| (-3..=3).map(move |dx| (cx + dx, cz + dz)))
+}
+
 /// The loaded world as the spawn searches query it.
 struct Columns<'a, 'r> {
     world: &'a World,
     properties: &'a Properties,
-    binding: &'a BlockCollisionRegistry<'r>,
+    binding: &'r BlockCollisionRegistry,
     has_ceiling: bool,
     /// `ChunkGenerator.getSpawnHeight` (64 for the vanilla generators).
     spawn_height: i32,
@@ -166,7 +240,7 @@ impl Game<'_> {
         let flat = settings.as_ref().and_then(|s| {
             horizon_client::flatgen::FlatTerrain::from_settings(
                 s,
-                self.pack.assets.registry,
+                &self.pack.assets.registry,
                 world_biomes!(self),
                 self.level_shapes.overworld,
             )
@@ -497,26 +571,25 @@ impl Game<'_> {
         self.search_spawn(suggestion, state)
             .map(|feet| [feet.x, feet.y, feet.z])
     }
-    /// The chunks of the 7x7 around `feet`'s chunk that are not there yet
-    /// (neither resident nor lit): `PrepareSpawnTask.Preparing` loads that
-    /// area (`addTicketAndLoadWithRadius(PLAYER_SPAWN, spawnChunk, 3)`) and
-    /// `Ready.spawn` waits for its entities before placing the player, so
-    /// quarters of it still loading hold the placement back.
-    pub(super) fn spawn_area_missing(&self, feet: [f64; 3]) -> Vec<(i32, i32)> {
-        let (cx, cz) = ((feet[0].floor() as i32) >> 4, (feet[2].floor() as i32) >> 4);
-        let mut missing = Vec::new();
-        for dz in -3..=3 {
-            for dx in -3..=3 {
-                let key = (cx + dx, cz + dz);
-                if !self.streaming.is_lit(key.0, key.1)
-                    && !self.world.chunks.contains_key(&key)
-                    && !self.regions.join_ready.contains(&key)
-                {
-                    missing.push(key);
-                }
-            }
+    /// The 7x7 chunks around `feet`'s chunk while any of them is not there yet
+    /// (neither resident nor lit), else none: `PrepareSpawnTask.Preparing`
+    /// loads that area (`addTicketAndLoadWithRadius(PLAYER_SPAWN, spawnChunk,
+    /// 3)`) and `Ready.spawn` waits for its entities before placing the
+    /// player, so quarters of it still loading hold the placement back. The
+    /// whole area is asked for until its last chunk is in: one that is done
+    /// would unload again while the others generate.
+    pub(super) fn spawn_area_to_load(&self, feet: [f64; 3]) -> Vec<(i32, i32)> {
+        let area = spawn_area(feet);
+        let missing = |key: (i32, i32)| {
+            !self.streaming.is_lit(key.0, key.1)
+                && !self.world.chunks.contains_key(&key)
+                && !self.regions.join_ready.contains(&key)
+        };
+        if area.clone().any(missing) {
+            area.collect()
+        } else {
+            Vec::new()
         }
-        missing
     }
     /// PlayerSpawnFinder.noCollisionNoLiquid: a player's box standing at the
     /// block's bottom centre touches no block or liquid.
@@ -684,7 +757,7 @@ mod preset_spawn_tests {
             );
             let data = GeneratorData::load_with(
                 &game.options.resources.join("worldgen"),
-                game.pack.assets.registry,
+                &game.pack.assets.registry,
                 &overrides,
             )
             .unwrap();
@@ -777,8 +850,17 @@ mod server_spawn_tests {
                     }
                 }
             }
+            game.spawn_wait.clear();
             game.resume_pending_spawns();
             assert_eq!(game.pending_spawns.len(), 1, "the spawn area still loads");
+            // The 48 that are in stay asked for, or they would unload meanwhile.
+            let wait: std::collections::HashSet<_> = game.spawn_wait.iter().copied().collect();
+            for x in 59..=65 {
+                for z in 59..=65 {
+                    let chunk = (crate::game::Dim::Overworld, (x, z));
+                    assert!(wait.contains(&chunk), "({x}, {z}) may unload");
+                }
+            }
             let guest = game.lan.as_ref().unwrap().hub.guest(13).unwrap();
             assert!(!guest.placed, "the placement waits for the last corner");
             game.streaming
@@ -849,6 +931,7 @@ mod server_spawn_tests {
     #[ignore = "daily"]
     fn a_returning_guest_waits_for_its_spawn_area() {
         with_guests(|game| {
+            game.world_root = game.save.root.clone();
             let root = game.world_root.clone();
             game.lan
                 .as_mut()

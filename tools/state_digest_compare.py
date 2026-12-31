@@ -29,22 +29,26 @@ _FIELD_RE = re.compile(r'([A-Za-z_][A-Za-z0-9_]*)=((?:\[[^\]]*\]|\([^)]*\)|[^\s]
 
 
 def read(path):
-    """Read running tick records (with any indented detail lines) and count frozen random moves."""
-    running, frozen_moves, last_random = [], 0, None
+    """Read running tick records (with any indented detail lines) and count frozen random moves.
+
+    Every level has its own random, so a move is counted against the same level's last record.
+    """
+    running, frozen_moves, last_random = [], 0, {}
     current = None
     with open(path) as handle:
         for raw in handle:
             line = raw.rstrip('\n')
             if line.startswith('tick='):
                 fields = dict(part.split('=', 1) for part in line.split())
+                dim, level_random = fields.get('dim'), fields.get('level_random')
                 if fields.get('run') == '1':
                     current = {'fields': fields, 'details': {}}
                     running.append(current)
                 else:
                     current = None
-                    if last_random is not None and fields.get('level_random') != last_random:
+                    if dim in last_random and level_random != last_random[dim]:
                         frozen_moves += 1
-                last_random = fields.get('level_random')
+                last_random[dim] = level_random
             elif current is not None and line.startswith('  '):
                 stripped = line.strip()
                 if not stripped or stripped.startswith('cost_total_ns='):
@@ -74,6 +78,40 @@ def _parse_fields(line):
     return [(m.group(1), m.group(2)) for m in _FIELD_RE.finditer(line)]
 
 
+def _random_components(lines):
+    # The producer hashes only entities with a random, in traversal order,
+    # and only their ID and random words, not their entity rank or kind.
+    components = []
+    for line in lines:
+        fields = dict(_parse_fields(line))
+        random = fields.get('random')
+        if 'id' in fields and random is not None and random.startswith('Some('):
+            components.append((_detail_key(line), fields['id'], random))
+    return components
+
+
+def _first_differing_random(lines_a, lines_b, *, empty_a, empty_b):
+    components_a = _random_components(lines_a)
+    components_b = _random_components(lines_b)
+    if (not components_a and not empty_a) or (not components_b and not empty_b):
+        return None
+    for idx in range(max(len(components_a), len(components_b))):
+        if idx >= len(components_a):
+            return f'{components_b[idx][0]} (only in B)'
+        if idx >= len(components_b):
+            return f'{components_a[idx][0]} (only in A)'
+        ka, id_a, random_a = components_a[idx]
+        kb, id_b, random_b = components_b[idx]
+        key = ka if ka == kb else f'{ka} vs {kb}'
+        if id_a != id_b:
+            return f'{key} (id: {id_a} vs {id_b})'
+        if random_a != random_b:
+            # When the entity ranks differ, identify the shared ID explicitly.
+            identity = '' if ka == kb else f'id: {id_a}, '
+            return f'{key} ({identity}random: {random_a} vs {random_b})'
+    return None
+
+
 def first_differing_component(group, details_a, details_b, *, empty_a=False, empty_b=False):
     """Return a human-readable description of the first differing detail entry/field for `group`."""
     tag = DETAIL_PREFIX.get(group)
@@ -81,6 +119,8 @@ def first_differing_component(group, details_a, details_b, *, empty_a=False, emp
         return None
     lines_a = details_a.get(tag, [])
     lines_b = details_b.get(tag, [])
+    if group == 'randoms':
+        return _first_differing_random(lines_a, lines_b, empty_a=empty_a, empty_b=empty_b)
     if (not lines_a and not empty_a) or (not lines_b and not empty_b):
         return None
 
@@ -97,12 +137,6 @@ def first_differing_component(group, details_a, details_b, *, empty_a=False, emp
             return f'{ka} vs {kb}'
         fa = dict(_parse_fields(la))
         fb = dict(_parse_fields(lb))
-        if group == 'randoms':
-            if fa.get('id') != fb.get('id') and (fa.get('random') != 'None' or fb.get('random') != 'None'):
-                return f'{ka} (id: {fa.get("id")} vs {fb.get("id")})'
-            if fa.get('random') != fb.get('random'):
-                return f'{ka} (random: {fa.get("random")} vs {fb.get("random")})'
-            continue
         diffs = []
         seen = []
         for k, _ in _parse_fields(la):
@@ -126,9 +160,10 @@ def compare_digests(a, b, ignore_groups=()):
     ticks = range(min(len(a), len(b)))
     missing = not a or not b or len(a) != len(b)
     present_keys = set()
-    for row in a[:1] + b[:1]:
+    for row in a + b:
         present_keys.update(row['fields'].keys())
-    active_groups = [g for g in GROUPS if g not in ignored and g in present_keys]
+    # Game time and level first: rows are paired by position, so these say whether a pair is the same tick at all.
+    active_groups = [g for g in ['tick', 'dim'] + GROUPS if g not in ignored and g in present_keys]
 
     per_group = []
     earliest = None
@@ -140,12 +175,10 @@ def compare_digests(a, b, ignore_groups=()):
             t = diff[0]
             value_a = a[t]['fields'].get(group)
             value_b = b[t]['fields'].get(group)
-            # Randoms detail rows include entities that have no random state.
-            count_matches_details = group != 'randoms'
             comp = first_differing_component(
                 group, a[t]['details'], b[t]['details'],
-                empty_a=count_matches_details and (value_a or '').startswith('0:'),
-                empty_b=count_matches_details and (value_b or '').startswith('0:'),
+                empty_a=(value_a or '').startswith('0:'),
+                empty_b=(value_b or '').startswith('0:'),
             )
             info = {
                 'group': group,

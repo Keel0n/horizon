@@ -103,7 +103,7 @@ impl PackInfo {
 pub fn load_icon(png: &[u8]) -> Option<Arc<[u8]>> {
     scale_icon(crate::hud::decode_bytes(png).ok()?)
 }
-/// A project icon Modrinth served (PNG, WebP or JPEG,
+/// A project icon served by the pack browser provider (PNG, WebP or JPEG,
 /// [`crate::hud::decode_image_bytes`]), scaled as [`load_icon`] scales a pack's.
 pub fn load_fetched_icon(bytes: &[u8]) -> Option<Arc<[u8]>> {
     scale_icon(crate::hud::decode_image_bytes(bytes).ok()?)
@@ -373,7 +373,7 @@ pub enum Action {
     Done,
     /// Horizon's own: the options button on the card of this pack, which has Polytone options.
     Options(String),
-    /// Horizon's own: a Modrinth hit the player picked, to download into the
+    /// Horizon's own: a pack browser hit the player picked, to download into the
     /// packs folder. The screen does not know where that is.
     BrowsePick(usize),
 }
@@ -388,7 +388,7 @@ pub struct PackScreen {
     pub in_world: bool,
     pub packs: Vec<PackInfo>,
     pub model: SelectionModel,
-    search: TextField,
+    pub search: TextField,
     focus: Focus,
     /// 0: available, 1: selected.
     lists: [List; 2],
@@ -399,7 +399,7 @@ pub struct PackScreen {
     pub mouse_input: bool,
     /// The packs' icons by their [`icon_texture`], and the browser's.
     pub icons: HashMap<String, Arc<[u8]>>,
-    /// Horizon's own Add button and its Modrinth list, when the player has
+    /// Horizon's own Add button and its provider list, when the player has
     /// turned `packBrowser` on. Off, the screen stays vanilla's exactly
     /// (tools/test_pack_screen_parity.py).
     pub browser: Option<crate::pack_browser::Browser>,
@@ -1003,15 +1003,17 @@ impl PackScreen {
     }
     /// Typed text, when the search box has the focus.
     pub fn type_text(&mut self, m: &Measure, s: &str) {
-        if self.browser.is_some() {
-            self.browser_search.insert_text(m, s);
+        if !self.search_focused() {
             return;
         }
-        if self.confirm.is_none() && self.focus == Focus::Search && self.search.insert_text(m, s) {
+        if self.browser.is_some() {
+            self.browser_search.insert_text(m, s);
+        } else if self.search.insert_text(m, s) {
             self.filter(None);
         }
     }
-    /// Ctrl+A/C/V/X in the search box; false when it does not have the focus.
+    /// Ctrl+A/C/V/X in the search box, the browser's while it is open; false when neither has
+    /// the focus.
     pub fn shortcut(
         &mut self,
         m: &Measure,
@@ -1021,21 +1023,52 @@ impl PackScreen {
         if !self.search_focused() {
             return false;
         }
-        if self.search.shortcut(m, shortcut, clipboard) {
+        if self.browser.is_some() {
+            self.browser_search.shortcut(m, shortcut, clipboard);
+        } else if self.search.shortcut(m, shortcut, clipboard) {
             self.filter(None);
         }
         true
     }
+    /// A key press on the search box, the browser's while it is open, with the `text` it types
+    /// (`EditBox.keyPressed`, then `charTyped`); Enter runs the browser's search. Whether the box
+    /// used it: Escape, Tab, Up and Down are the screen's.
+    pub fn key(
+        &mut self,
+        m: &Measure,
+        key: winit::keyboard::KeyCode,
+        text: Option<&str>,
+        shift: bool,
+        ctrl: bool,
+    ) -> bool {
+        use winit::keyboard::KeyCode as K;
+        if !self.search_focused() {
+            return false;
+        }
+        if self.browser.is_some() {
+            if matches!(key, K::Enter | K::NumpadEnter) {
+                self.browser_submit();
+                return true;
+            }
+            return self
+                .browser_search
+                .key_or_text(m, key, text, shift, ctrl)
+                .is_some();
+        }
+        let used = self.search.key_or_text(m, key, text, shift, ctrl);
+        if used == Some(true) {
+            self.filter(None);
+        }
+        used.is_some()
+    }
     /// Backspace in the search box.
     pub fn erase(&mut self, m: &Measure, count: isize) {
-        if self.browser.is_some() {
-            self.browser_search.delete_chars(m, -count);
+        if !self.search_focused() {
             return;
         }
-        if self.confirm.is_none()
-            && self.focus == Focus::Search
-            && self.search.delete_chars(m, -count)
-        {
+        if self.browser.is_some() {
+            self.browser_search.delete_chars(m, -count);
+        } else if self.search.delete_chars(m, -count) {
             self.filter(None);
         }
     }
@@ -1055,21 +1088,22 @@ impl PackScreen {
         self.icons.shrink_to_fit();
     }
     /// Runs the browser's search on what is typed in its box. The screen
-    /// calls this for the Search button and for Enter.
+    /// calls this for the Search button and for Enter. While one runs, the
+    /// query stays the one its results are for.
     pub fn browser_submit(&mut self) {
-        let query = self.browser_search.value.clone();
-        if let Some(browser) = &mut self.browser {
-            browser.query = query;
+        if let Some(browser) = self.browser.as_mut().filter(|b| !b.busy) {
+            browser.query.clone_from(&self.browser_search.value);
             browser.search();
         }
     }
     /// Whether the browser's own search box has the keyboard, so the game
     /// sends it typing rather than treating it as a hotkey.
     pub fn browser_typing(&self) -> bool {
-        // The browser has one text field, so it always takes typing. Clearing
-        // it on a click elsewhere made typing after picking a filter or a card
-        // go nowhere, and Search then submitted stale text.
-        self.browser.is_some()
+        // The browser has one text field, so it takes typing unless a file drop
+        // asks its question over it. Clearing it on a click elsewhere made typing
+        // after picking a filter or a card go nowhere, and Search then submitted
+        // stale text.
+        self.browser.is_some() && self.confirm.is_none()
     }
     pub fn search_focused(&self) -> bool {
         // The browser's own box counts: the game routes typing by this.
@@ -1204,7 +1238,7 @@ impl PackScreen {
                 self.browser_submit();
                 return Some(Action::None);
             }
-            for i in 0..crate::pack_browser::FILTERS.len() as i32 {
+            for i in 0..self.browser.as_ref().map_or(0, |b| b.filters().len()) as i32 {
                 let (fx, fy, fw, fh) = self.filter_box(i);
                 if d::inside(point, fx, fy, fw, fh) {
                     let query = self.browser_search.value.clone();
@@ -1234,9 +1268,12 @@ impl PackScreen {
             // The screen is modal: nothing beneath it takes the click.
             return Some(Action::None);
         }
+        if !crate::pack_browser::available() {
+            return None;
+        }
         let (bx, by) = self.add_button(m);
         if d::inside(point, bx, by, ADD_SIZE, ADD_SIZE) {
-            let mut browser = crate::pack_browser::Browser::new();
+            let mut browser = crate::pack_browser::Browser::open()?;
             // Opens on the text already in the search box, so a player who
             // searched their own packs first keeps the term; it is then the
             // browser's box that carries it.
@@ -1312,6 +1349,9 @@ impl PackScreen {
             return;
         }
         let Some(browser) = &self.browser else {
+            if !crate::pack_browser::available() {
+                return;
+            }
             let (bx, by) = self.add_button(m);
             let hover = d::inside(mouse, bx, by, ADD_SIZE, ADD_SIZE);
             d::button(
@@ -1383,7 +1423,7 @@ impl PackScreen {
             ..Style::default()
         });
         d::string_widget(out, m, &heading, 6, TOPBAR_H + 5, 0);
-        for (i, (key, _, _)) in crate::pack_browser::FILTERS.iter().enumerate() {
+        for (i, filter) in browser.filters().iter().enumerate() {
             let i = i as i32;
             let (fx, fy, fw, fh) = self.filter_box(i);
             let on = browser.filters.contains(&(i as usize));
@@ -1396,7 +1436,7 @@ impl PackScreen {
             if on {
                 d::fill(out, fx + 1, fy + 1, fx + 6, fy + 6, 0xFF_6C_C6_4Bu32 as i32);
             }
-            let label = tr(key).with_color(if on { d::WHITE as u32 } else { d::GRAY });
+            let label = tr(filter.label_key).with_color(if on { d::WHITE as u32 } else { d::GRAY });
             d::string_widget(out, m, &label, fx + 11, fy - 1, 0);
         }
         let (px, py, pw, ph) = self.browser_area();
@@ -1859,12 +1899,7 @@ impl PackScreen {
 }
 
 #[cfg(test)]
-fn test_atlas() -> HudAtlas {
-    HudAtlas::build(&horizon_assets::resource_source::ResourceSource::directory(
-        "/nonexistent/horizon-test-assets".into(),
-    ))
-    .unwrap()
-}
+use crate::hud::test_atlas;
 
 #[cfg(test)]
 mod icon_tests {
@@ -1913,11 +1948,6 @@ mod icon_tests {
         screen.drop_file("Cancelled.zip".into());
         assert!(screen.cancel_confirm(&m));
         assert!(!screen.confirming());
-        let mut options = crate::options_ui::OptionsUi::default();
-        options.pack_screen = Some(screen);
-        options.update_pack_infos(vec![pack("file/Keep", None), pack("file/Imported", None)]);
-        assert_eq!(options.pack_selection, ["file/Keep"]);
-        assert!(options.pack_screen.is_none());
     }
 
     fn png(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
@@ -2142,6 +2172,34 @@ mod click_sound_tests {
     #[test]
     #[ignore = "daily"]
     fn the_browsers_search_button_submits_what_was_typed() {
+        use crate::clipboard::{EditShortcut, MemoryClipboard};
+        use winit::keyboard::KeyCode;
+        struct Stub;
+        impl crate::pack_browser::Provider for Stub {
+            fn filters(&self) -> &'static [crate::pack_browser::Filter] {
+                &[]
+            }
+            fn search(
+                &self,
+                _query: &str,
+                _chosen: &std::collections::BTreeSet<usize>,
+            ) -> Result<Vec<crate::pack_browser::Hit>, String> {
+                Ok(Vec::new())
+            }
+            fn fetch_icon(&self, _url: &str, _max_bytes: usize) -> Result<Vec<u8>, String> {
+                Err("unused".into())
+            }
+            fn download(
+                &self,
+                _id: &str,
+                _game_version: &str,
+                _max_bytes: usize,
+            ) -> Result<crate::pack_browser::DownloadedPack, String> {
+                Err("unused".into())
+            }
+        }
+        static STUB: Stub = Stub;
+        let _ = horizon_hooks::pack_browser::register(&STUB);
         let atlas = test_atlas();
         let m = Measure(&atlas.font);
         let mut screen = PackScreen::new(
@@ -2162,6 +2220,44 @@ mod click_sound_tests {
         screen.type_text(&m, "blue");
         assert_eq!(screen.browser_search.value, "blue");
         assert_eq!(screen.search.value, "", "the pack filter is left alone");
+        // Copy, select all and paste act on that box too.
+        let mut clipboard = MemoryClipboard("sky ".into());
+        screen.browser_search.move_cursor_to(&m, 0, false);
+        assert!(screen.shortcut(&m, EditShortcut::Paste, &mut clipboard));
+        assert_eq!(screen.browser_search.value, "sky blue");
+        assert_eq!(screen.search.value, "", "the paste is not in the filter");
+        screen.shortcut(&m, EditShortcut::SelectAll, &mut clipboard);
+        screen.shortcut(&m, EditShortcut::Copy, &mut clipboard);
+        assert_eq!(clipboard.0, "sky blue");
+        assert!(screen.key(&m, KeyCode::KeyR, Some("r"), false, false));
+        assert!(screen.key(&m, KeyCode::KeyE, Some("e"), false, false));
+        assert_eq!(screen.browser_search.value, "re");
+        // Enter sends it to the browser; Escape is the screen's.
+        screen.browser.as_mut().unwrap().busy = false;
+        assert!(screen.key(&m, KeyCode::Enter, Some("\r"), false, false));
+        assert_eq!(screen.browser.as_ref().unwrap().query, "re");
+        assert!(!screen.key(&m, KeyCode::Escape, Some("\u{1b}"), false, false));
+        assert!(screen.key(&m, KeyCode::Backspace, None, false, true));
+        assert_eq!(
+            screen.browser_search.value, "",
+            "a word at a time with Ctrl"
+        );
+        screen.type_text(&m, "blue");
+        assert_eq!(screen.browser_search.value, "blue");
+        // The search for "re" still runs.
+        assert!(screen.key(&m, KeyCode::Enter, Some("\r"), false, false));
+        assert_eq!(screen.browser.as_ref().unwrap().query, "re");
+        screen.browser.as_mut().unwrap().busy = false;
+        // A dropped file's question takes the keyboard from the box behind it.
+        screen.drop_file("dropped.zip".into());
+        assert!(!screen.key(&m, KeyCode::Enter, Some("\r"), false, false));
+        assert!(!screen.key(&m, KeyCode::KeyR, Some("r"), false, false));
+        assert!(!screen.shortcut(&m, EditShortcut::SelectAll, &mut clipboard));
+        screen.type_text(&m, "r");
+        screen.erase(&m, 1);
+        assert_eq!(screen.browser.as_ref().unwrap().query, "re");
+        assert!(screen.cancel_confirm(&m));
+        assert_eq!(screen.browser_search.value, "blue");
         // The Search button sends it to the browser.
         let (sx, sy) = screen.browser_search_button();
         screen.click(&m, f64::from(sx) + 2.0, f64::from(sy) + 2.0);
@@ -2568,5 +2664,76 @@ mod icon_slot_tests {
         let other = test_atlas();
         assert_ne!(other.revision, atlas.revision);
         assert_eq!(frame(&screen, &other).2.len(), 3);
+    }
+}
+
+#[cfg(test)]
+mod hash_tests {
+    use super::*;
+    use crate::screen_draw::test_hash::{hash_draws, test_language};
+
+    fn desc_text(len: usize) -> Text {
+        let words = [
+            "the", "quick", "brown", "fox", "jumps", "over", "lazy", "dog", "pack", "with", "many",
+            "features", "and", "options",
+        ];
+        let mut s = String::new();
+        let mut i = 0usize;
+        while s.len() < len {
+            if i > 0 {
+                s.push(' ');
+            }
+            s.push_str(words[i % words.len()]);
+            i += 1;
+        }
+        s.truncate(len);
+        Text::literal(s)
+    }
+
+    fn pack_info(i: usize, desc: Text, title: &str) -> PackInfo {
+        PackInfo {
+            id: format!("file/Pack{i}"),
+            title: Text::literal(title),
+            description: desc,
+            description_style: Style::default(),
+            source: Source::BuiltIn,
+            compat: Compat::Compatible,
+            icon: None,
+            required: false,
+            position: Position::Top,
+            fixed: false,
+            hidden: false,
+        }
+    }
+
+    #[test]
+    fn pack_screen_draw_hash_matches_the_old_implementation() {
+        let atlas = test_atlas();
+        let m = Measure(&atlas.font);
+        let _ = crate::lang::scoped(test_language(), || {
+            let expected = [
+                (40usize, 44usize, 0x62b4_44d6_b063_bc51u64),
+                (500, 44, 0x58e1_164c_363d_8627),
+                (2000, 44, 0x58e1_164c_363d_8627),
+                (8000, 44, 0x58e1_164c_363d_8627),
+            ];
+            for (len, draws_len, hash) in expected {
+                let packs: Vec<_> = (0..200)
+                    .map(|i| pack_info(i, desc_text(len), &format!("Pack {i}")))
+                    .collect();
+                let screen = PackScreen::new(
+                    &m,
+                    Text::literal("Select Packs"),
+                    480,
+                    270,
+                    false,
+                    packs,
+                    &[],
+                );
+                let draws = screen.draw(&m, (100, 100), 0, 0);
+                assert_eq!(draws.len(), draws_len, "desc_len {len}");
+                assert_eq!(hash_draws(&draws), hash, "desc_len {len}");
+            }
+        });
     }
 }

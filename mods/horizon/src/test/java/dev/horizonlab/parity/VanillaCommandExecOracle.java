@@ -771,6 +771,48 @@ public final class VanillaCommandExecOracle {
                         row.add("state", state);
                         out.append(gson.toJson(row)).append('\n');
                     }
+                    case "mob_hoglin_follow" -> {
+                        UUID babyUuid = UUID.fromString(op.get("baby").getAsString());
+                        UUID adultUuid = UUID.fromString(op.get("adult").getAsString());
+                        int ticks = op.has("ticks") ? op.get("ticks").getAsInt() : 0;
+                        boolean nearest = false, followed = false, arrived = false;
+                        for (int i = 0; i <= ticks; i++) {
+                            var babyEntity = player.level().getEntity(babyUuid);
+                            var adultEntity = player.level().getEntity(adultUuid);
+                            if (!(babyEntity instanceof net.minecraft.world.entity.monster.hoglin.Hoglin baby)
+                                    || !baby.isAlive())
+                                throw new IllegalStateException("hoglin follow: missing live baby");
+                            if (!(adultEntity instanceof net.minecraft.world.entity.monster.hoglin.Hoglin adult)
+                                    || !adult.isAlive())
+                                throw new IllegalStateException("hoglin follow: missing live adult");
+                            nearest = baby.getBrain().getMemory(
+                                    net.minecraft.world.entity.ai.memory.MemoryModuleType.NEAREST_VISIBLE_ADULT)
+                                    .filter(e -> e.getUUID().equals(adultUuid)).isPresent();
+                            var target = baby.getBrain().getMemory(
+                                    net.minecraft.world.entity.ai.memory.MemoryModuleType.WALK_TARGET).orElse(null);
+                            boolean following = target != null
+                                    && target.getTarget().currentBlockPosition().equals(adult.blockPosition())
+                                    && target.getSpeedModifier() == 0.6F
+                                    && target.getCloseEnoughDist() == 4;
+                            if (following) followed = true;
+                            BlockPos here = baby.blockPosition(), there = adult.blockPosition();
+                            int blockDist = Math.abs(here.getX() - there.getX())
+                                    + Math.abs(here.getY() - there.getY())
+                                    + Math.abs(here.getZ() - there.getZ());
+                            if (followed && !following && blockDist <= 4) arrived = true;
+                            if (i < ticks) tick();
+                        }
+                        var state = new JsonObject();
+                        state.addProperty("nearest", nearest);
+                        state.addProperty("followed", followed);
+                        state.addProperty("arrived", arrived);
+                        var row = new JsonObject();
+                        row.addProperty("cmd", "#mob_hoglin_follow " + op.get("label").getAsString());
+                        row.add("messages", new JsonArray());
+                        row.add("results", new JsonArray());
+                        row.add("state", state);
+                        out.append(gson.toJson(row)).append('\n');
+                    }
                     case "mob_anger" -> {
                         try {
                         var entity=player.level().getEntity(UUID.fromString(op.get("uuid").getAsString()));
@@ -1013,6 +1055,37 @@ public final class VanillaCommandExecOracle {
                         player.connection.handleInteract(new net.minecraft.network.protocol.game.ServerboundInteractPacket(
                             mob.getId(), net.minecraft.world.InteractionHand.MAIN_HAND,
                             net.minecraft.world.phys.Vec3.ZERO, false));
+                    }
+                    case "entity_interact" -> {
+                        // The player's real Interact packet on any live entity, by UUID; one that is gone takes no click.
+                        var entity = player.level().getEntity(UUID.fromString(op.get("uuid").getAsString()));
+                        if (entity == null) break;
+                        JsonArray at = op.getAsJsonArray("at");
+                        player.connection.handleInteract(new net.minecraft.network.protocol.game.ServerboundInteractPacket(
+                            entity.getId(), net.minecraft.world.InteractionHand.MAIN_HAND, new net.minecraft.world.phys.Vec3(
+                                at.get(0).getAsDouble(), at.get(1).getAsDouble(), at.get(2).getAsDouble()), false));
+                    }
+                    case "menu_click" -> {
+                        // The player's real click in whatever menu is open, its own inventory included.
+                        player.connection.handleContainerClick(new net.minecraft.network.protocol.game.ServerboundContainerClickPacket(
+                            player.containerMenu.containerId, player.containerMenu.getStateId(), (short) op.get("slot").getAsInt(),
+                            (byte) op.get("button").getAsInt(), net.minecraft.world.inventory.ContainerInput.values()[op.get("input").getAsInt()],
+                            new it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap<>(), net.minecraft.network.HashedStack.EMPTY));
+                    }
+                    case "block_states" -> {
+                        JsonArray from = op.getAsJsonArray("from"), to = op.getAsJsonArray("to");
+                        JsonObject blocks = new JsonObject();
+                        for (int y = from.get(1).getAsInt(); y <= to.get(1).getAsInt(); y++)
+                            for (int z = from.get(2).getAsInt(); z <= to.get(2).getAsInt(); z++)
+                                for (int x = from.get(0).getAsInt(); x <= to.get(0).getAsInt(); x++) {
+                                    String state = net.minecraft.commands.arguments.blocks.BlockStateParser.serialize(
+                                        player.level().getBlockState(new BlockPos(x, y, z)));
+                                    if (!state.equals("minecraft:air")) blocks.addProperty((x - from.get(0).getAsInt()) + " "
+                                        + (y - from.get(1).getAsInt()) + " " + (z - from.get(2).getAsInt()), state);
+                                }
+                        JsonObject record = new JsonObject(); record.addProperty("cmd", "#block_states");
+                        record.add("messages", new JsonArray()); record.add("results", new JsonArray()); record.add("state", blocks);
+                        out.append(gson.toJson(record)).append('\n');
                     }
                     case "player_command" -> {
                         // The player's real ServerboundPlayerCommandPacket, through its handler.
@@ -1324,8 +1397,12 @@ public final class VanillaCommandExecOracle {
                         JsonArray p = op.getAsJsonArray("pos");
                         BlockPos pos = new BlockPos(p.get(0).getAsInt(), p.get(1).getAsInt(), p.get(2).getAsInt());
                         int face = op.has("face") ? op.get("face").getAsInt() : 1;
+                        JsonArray c = op.getAsJsonArray("cursor");
+                        // The packet's cursor is three floats.
+                        double[] at = c == null ? new double[] {0.5, 1.0, 0.5}
+                            : new double[] {c.get(0).getAsFloat(), c.get(1).getAsFloat(), c.get(2).getAsFloat()};
                         var hit = new net.minecraft.world.phys.BlockHitResult(
-                            new net.minecraft.world.phys.Vec3(pos.getX() + 0.5, pos.getY() + 1.0, pos.getZ() + 0.5),
+                            new net.minecraft.world.phys.Vec3(pos.getX() + at[0], pos.getY() + at[1], pos.getZ() + at[2]),
                             net.minecraft.core.Direction.from3DDataValue(face), pos, false);
                         player.gameMode.useItemOn(player, player.level(), player.getMainHandItem(),
                             net.minecraft.world.InteractionHand.MAIN_HAND, hit);
@@ -1350,6 +1427,9 @@ public final class VanillaCommandExecOracle {
                             throw new IllegalStateException(e);
                         }
                         player.level().getRandom().setSeed(op.get("level_seed").getAsLong());
+                        if (op.has("player_seed")) {
+                            player.getRandom().setSeed(op.get("player_seed").getAsLong());
+                        }
                     }
                     case "break" -> {
                         JsonArray pos = op.getAsJsonArray("pos");
@@ -1409,10 +1489,122 @@ public final class VanillaCommandExecOracle {
                         record.add("results", results);
                         out.append(gson.toJson(record)).append('\n');
                     }
+                    case "second_join" -> secondJoin();
+                    case "second_leave" -> {
+                        second.connection.onDisconnect(new net.minecraft.network.DisconnectionDetails(Component.literal("left")));
+                        second = null;
+                        drain();
+                    }
+                    case "second_respawn" -> {
+                        if (second.isAlive()) throw new IllegalStateException("second player: respawn of a player who lives");
+                        second.connection.handleClientCommand(new net.minecraft.network.protocol.game.ServerboundClientCommandPacket(
+                            net.minecraft.network.protocol.game.ServerboundClientCommandPacket.Action.PERFORM_RESPAWN));
+                        second = second.connection.player;
+                        new net.minecraft.network.protocol.game.ServerboundPlayerLoadedPacket().handle(second.connection);
+                        drain();
+                    }
+                    case "players_tick" -> {
+                        int n = op.has("n") ? op.get("n").getAsInt() : 1;
+                        for (int i = 0; i < n; i++) playersTick();
+                    }
+                    case "player_click" -> {
+                        // The player's real Attack or Interact packet on a live entity, by UUID.
+                        ServerPlayer clicker = named(op);
+                        var entity = clicker.level().getEntity(UUID.fromString(op.get("uuid").getAsString()));
+                        if (entity == null) throw new IllegalStateException("player click: no such entity");
+                        if (op.get("click").getAsString().equals("attack")) {
+                            clicker.connection.handleAttack(new net.minecraft.network.protocol.game.ServerboundAttackPacket(entity.getId()));
+                        } else {
+                            clicker.connection.handleInteract(new net.minecraft.network.protocol.game.ServerboundInteractPacket(
+                                entity.getId(), net.minecraft.world.InteractionHand.MAIN_HAND, net.minecraft.world.phys.Vec3.ZERO, false));
+                        }
+                    }
+                    case "player_step" -> {
+                        ServerPlayer walker = named(op);
+                        walker.level().gameEvent(net.minecraft.world.level.gameevent.GameEvent.STEP, walker.position(),
+                            net.minecraft.world.level.gameevent.GameEvent.Context.of(walker));
+                    }
+                    case "second_sounds" -> {
+                        String filter = op.has("filter") ? op.get("filter").getAsString() : "";
+                        JsonArray names = new JsonArray();
+                        for (Object sent; (sent = secondChannel.readOutbound()) != null; ) {
+                            String name = switch (sent) {
+                                case net.minecraft.network.protocol.game.ClientboundSoundPacket p -> p.getSound().value().location().toString();
+                                case net.minecraft.network.protocol.game.ClientboundSoundEntityPacket p -> p.getSound().value().location().toString();
+                                default -> null;
+                            };
+                            if (name != null && name.contains(filter)) names.add(name);
+                        }
+                        out.append(gson.toJson(stateRecord("second_sounds", op, names))).append('\n');
+                    }
+                    case "mob_target" -> {
+                        String name = "no such mob";
+                        if (player.level().getEntity(UUID.fromString(op.get("uuid").getAsString())) instanceof net.minecraft.world.entity.Mob mob) {
+                            name = switch (mob.getTarget()) {
+                                case null -> "nobody";
+                                case ServerPlayer targeted -> targeted.getGameProfile().name();
+                                default -> "another mob";
+                            };
+                        }
+                        out.append(gson.toJson(stateRecord("mob_target", op, new com.google.gson.JsonPrimitive(name)))).append('\n');
+                    }
+                    case "warden_disturbance" -> {
+                        var warden = (net.minecraft.world.entity.monster.warden.Warden)
+                            player.level().getEntity(UUID.fromString(op.get("uuid").getAsString()));
+                        var at = warden.getBrain().getMemory(net.minecraft.world.entity.ai.memory.MemoryModuleType.DISTURBANCE_LOCATION);
+                        out.append(gson.toJson(stateRecord("warden_disturbance", op, at.isEmpty() ? new com.google.gson.JsonPrimitive("none")
+                            : gson.toJsonTree(new int[] {at.get().getX(), at.get().getY(), at.get().getZ()})))).append('\n');
+                    }
                     default -> throw new IllegalArgumentException(line);
                 }
             }
             Files.writeString(output, out.toString(), StandardCharsets.UTF_8);
+        }
+
+        /** The script's second survival player, whose client is the script too. */
+        ServerPlayer second;
+        EmbeddedChannel secondChannel;
+
+        void secondJoin() {
+            GameProfile profile = new GameProfile(UUIDUtil.createOfflinePlayerUUID("Second"), "Second");
+            second = new ServerPlayer(this, this.overworld(), profile, ClientInformation.createDefault());
+            // PrepareSpawnTask.Ready.spawn: a player who comes back has their saved data.
+            this.getPlayerList().loadPlayerData(new net.minecraft.server.players.NameAndId(profile)).ifPresent(saved -> second.load(
+                net.minecraft.world.level.storage.TagValueInput.create(
+                    net.minecraft.util.ProblemReporter.DISCARDING, this.registryAccess(), saved)));
+            Connection connection = new Connection(PacketFlow.SERVERBOUND);
+            secondChannel = new EmbeddedChannel(connection);
+            this.getPlayerList().placeNewPlayer(connection, second, CommonListenerCookie.createInitial(profile, false));
+            for (ServerPlayer joined : List.of(player, second)) {
+                new net.minecraft.network.protocol.game.ServerboundPlayerLoadedPacket().handle(joined.connection);
+            }
+            drain();
+        }
+
+        /** A server tick, with the tick each player's connection gives it. */
+        void playersTick() {
+            tick();
+            try {
+                var tickPlayer = net.minecraft.server.network.ServerGamePacketListenerImpl.class.getDeclaredMethod("tickPlayer");
+                tickPlayer.setAccessible(true);
+                for (ServerPlayer each : List.copyOf(this.getPlayerList().getPlayers())) tickPlayer.invoke(each.connection);
+            } catch (ReflectiveOperationException e) {
+                throw new IllegalStateException(e);
+            }
+            drain();
+        }
+
+        ServerPlayer named(JsonObject op) {
+            return op.get("player").getAsString().equals("Second") ? second : player;
+        }
+
+        static JsonObject stateRecord(String name, JsonObject op, com.google.gson.JsonElement state) {
+            JsonObject record = new JsonObject();
+            record.addProperty("cmd", "#" + name + " " + op.get("label").getAsString());
+            record.add("messages", new JsonArray());
+            record.add("results", new JsonArray());
+            record.add("state", state);
+            return record;
         }
 
         static JsonObject merchantOffer(net.minecraft.world.item.trading.MerchantOffer offer) {

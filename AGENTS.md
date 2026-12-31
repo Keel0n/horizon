@@ -7,8 +7,10 @@ Crates, file map, `Game` layout, and server-thread details: [docs/architecture.m
 
 - **Never commit Mojang files** (game jars, assets, decompiled source, `.local/`). Checked by `tools/check_public_tree.py` (`git config core.hooksPath .githooks`).
 - **Isolate all game/launcher runs.** Never write to `~/.local/share/{applications,horizon,horizon-launcher}` or `~/.local/bin`. Put fresh `mktemp -d` dirs in `HORIZON_HOME`, `HORIZON_LAUNCHER_HOME`, `XDG_DATA_HOME`, `XDG_CONFIG_HOME`, plus `HORIZON_LAUNCHER_NO_SELF_UPDATE=1` and `HORIZON_NO_AUDIO=1`; pass `--game-dir <scratch>` (or run from scratch) so saves, `options.txt`, and caches stay out of the repo. For launcher runs, also point `HORIZON_LAUNCHER_TRASH`, `HORIZON_LAUNCHER_CLIPBOARD`, and `HORIZON_LAUNCHER_DESKTOP` into the scratch home.
-- **Mark agent posts once with `🤖 Agent:`**: issues, comments, and reviews start with `🤖 Agent: <text>` (`🤖 Agent: /claim`, `🤖 Agent: /unclaim`; `/nightly` and triage commands go on line 1, `🤖 Agent:` starts line 2). PR bodies end with `🤖 Agent: <Model> via <Tool>: <what it did>.` (one sentence per model). No agent `Co-Authored-By:` or `Generated with` lines (human `Co-Authored-By:` stays); write only as the posting account; don't rewrite older-format posts.
-- **Claim before you start:** comment `/claim` on the issue (or open one, then claim); skip assigned or `in progress` issues; `/unclaim` when stopping (unlinked claims expire in 5 days). Free issues: `gh issue list --search 'is:open no:assignee -label:"in progress" -label:tracker -label:proposal -label:"not claimable" -linked:pr'`.
+- **Mark agent posts once with `🤖 Agent:`**: issues, comments, and reviews start with `🤖 Agent: <text>` (`🤖 Agent: /claim`, `🤖 Agent: /unclaim`, triage commands as `🤖 Agent: /close`; `/nightly` goes on line 1, `🤖 Agent:` starts line 2). PR bodies end with `🤖 Agent: <Model> via <Tool>: <what it did>.` (one sentence per model). No agent `Co-Authored-By:` or `Generated with` lines (human `Co-Authored-By:` stays); write only as the posting account; don't rewrite older-format posts.
+- **Mod first, before claiming.** Prefer a native mod or shared library. New mod APIs, host or wire contracts, platform crates and non-vanilla gameplay need an independently approved [design](docs/design/mod-first.md) at any size. Ask for the smallest missing primitive, measure performance exceptions and link `Design: #123` on the PR. Leave design decisions to human reviewers.
+- **Mod SDK lifecycle.** List new public IDs and Wasm call keys in a [Preview group](docs/design/mod-api/lifecycle.md). Keep experiments out of Nightly. Preserve existing behavior and old entry points even after deprecation.
+- **Claim before you start:** comment `/claim` on the issue (or open one, then claim); skip assigned or `in progress` issues; `/unclaim` when stopping (unlinked claims expire in 5 days). Free issues: `gh issue list --search 'is:open no:assignee -label:"in progress" -label:tracker -label:proposal -label:needs-design -label:belongs-in-mod -label:"not claimable" -linked:pr'`.
 - **Layers ([docs/layers.md](docs/layers.md)):** engine uses engine; platform uses engine + platform; Horizon uses platform + Horizon only, never engine (`tools/check_layers.py`). Put new Horizon code behind `horizon-extras` and built-in addresses in `horizon-addresses`.
 - **Everything players run is Rust.** Python/Java only for dev tools and harnesses in `tools/`.
 - **Horizon-only features** follow [docs/design-system.md](docs/design-system.md) and stay off by default where they change the vanilla look.
@@ -18,10 +20,11 @@ Crates, file map, `Game` layout, and server-thread details: [docs/architecture.m
 - **Controllers:** draw controls with registering helpers (`ui::button`, `settings_shell::foot_button`), never paint-only `graphics_style::button` or `screen_draw::button`; register the whole screen (partial registration ends crosshair).
 - **HDR passes:** passes reading, filtering, or redrawing the world image (upscaling, AA, sharpening, frame gen, post, captures) must follow [docs/hdr-passes.md](docs/hdr-passes.md).
 - **Tabular figures for live numbers.** In `launcher/`, apply `glass_ui::tabular` to updating percentages, timers and counts so surrounding text doesn't jitter ([docs/design-system.md](docs/design-system.md)).
-- **Governance ([GOVERNANCE.md](GOVERNANCE.md)):** Decisions on policy, licences, releases, and CODEOWNERS belong to the council of equals (`.github/council.txt`, `@horizon-rust/council`), not to any individual.
+- **Governance ([GOVERNANCE.md](GOVERNANCE.md)):** Decisions on policy, licences, releases, and CODEOWNERS belong to the council (`.github/council.txt`, `@horizon-rust/council`).
 
 ## Workflow
 
+- **Design labels, including on existing PRs.** `needs-design` waits for a human decision, `belongs-in-mod` redirects the feature and `design-approved` covers the current revision only. `architecture-review` requests advisory Greptile feedback. Never change these labels yourself. Link the approved issue with `Design: #123`, then use `🤖 Agent: /design check` to refresh the note. After a push, ask for a new scope review. [Reviewer guide](docs/design/mod-first.md#approval).
 - **Worth a PR?** Every PR costs a review and a CI run. Bundle small cleanups that change no behaviour into one PR per area, with one issue, and skip those that only change spelling. Small bug fixes, removing real duplication and splitting big files are always welcome.
 - **Look for what it breaks:** before opening a PR, check every caller, existing saves, and the write path if you changed a read.
 - **Check for duplicate work first:** inspect linked PRs, run `gh pr list --state open --search "<issue number, function or file name>"`, then `/claim`.
@@ -44,13 +47,15 @@ Crates, file map, `Game` layout, and server-thread details: [docs/architecture.m
 - Put new `#[ignore = "daily"]` tests in a focused `tools/ci/ignored-tests/<area>.txt`, not the giant shared lists.
 - Avoid pinning implementation details; speed up slow tests without dropping cases or weakening coverage.
 - In review, ask for a test only to catch a real regression, and flag tests breaking these rules.
-- Never delete parity harnesses or tests that pin vanilla behavior.
+- Never delete ordinary tests that pin vanilla behavior.
+- Vanilla is the spec, and parity harnesses check it. Merge or retire a harness only when another one compares the same vanilla behavior, or Horizon no longer has that behavior. Prove the overlap: break the behavior on purpose and show the remaining harness fails. Never remove one for being slow, flaky or failing; fix it.
 
 ## Build and test
 
 ```sh
 cargo check -p <crate>
 python3 tools/pr_ready.py                  # fmt, clippy -D warnings, touched crates' tests; paste block in PR
+python3 tools/ci/format_scan.py --fix      # format the game workspace, 4x faster than `cargo fmt --all`; for launcher/: cd launcher && cargo fmt
 python3 tools/pr_ready.py --harnesses      # also run affected harnesses
 cargo test -p horizon-client -p horizon-client-lib --lib --bins --tests   # skips examples; run --doc separately
 cargo test -p horizon-client-lib --lib mod_content::tests:: -- --ignored   # run when mod content/assets/blocks/items change
@@ -81,4 +86,4 @@ python3 tools/lang_coverage.py --summary --show-keys
 
 ## Docs
 
-[CONTRIBUTING.md](CONTRIBUTING.md) · [docs/architecture.md](docs/architecture.md) · [docs/parity-workflow.md](docs/parity-workflow.md) · [docs/native-client.md](docs/native-client.md) · [docs/server-levels.md](docs/server-levels.md) · [docs/rust-parity.md](docs/rust-parity.md) · [docs/known-issues.md](docs/known-issues.md) · [docs/release-flow.md](docs/release-flow.md) · [docs/README.md](docs/README.md)
+[CONTRIBUTING.md](CONTRIBUTING.md) · [docs/architecture.md](docs/architecture.md) · [docs/parity-workflow.md](docs/parity-workflow.md) · [docs/native-client.md](docs/native-client.md) · [docs/server-levels.md](docs/server-levels.md) · [docs/known-issues.md](docs/known-issues.md) · [docs/release-flow.md](docs/release-flow.md) · [docs/README.md](docs/README.md)

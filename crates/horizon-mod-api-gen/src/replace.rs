@@ -27,6 +27,22 @@ pub fn eligible(attrs: &[syn::Attribute], sig: &syn::Signature) -> bool {
     signature_exclusion(attrs, sig).is_none()
 }
 
+/// A conditional lint allowance leaves the function and its calling convention intact.
+/// Other conditional attributes can remove it or make it ineligible (e.g. inline(always)).
+pub(crate) fn conditional_function(attr: &syn::Attribute) -> bool {
+    if !attr.path().is_ident("cfg_attr") {
+        return attr.path().is_ident("cfg");
+    }
+    let parse = syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated;
+    !attr.parse_args_with(parse).is_ok_and(|args| {
+        args.len() > 1
+            && args
+                .iter()
+                .skip(1)
+                .all(|meta| meta.path().is_ident("allow"))
+    })
+}
+
 pub(crate) fn signature_exclusion(
     attrs: &[syn::Attribute],
     sig: &syn::Signature,
@@ -57,7 +73,7 @@ pub(crate) fn signature_exclusion(
         .or_else(|| {
             attrs.iter().find_map(|attr| {
                 let path = attr.path();
-                if path.is_ident("cfg") || path.is_ident("cfg_attr") {
+                if conditional_function(attr) {
                     Some("conditional function")
                 } else if path.is_ident("test") {
                     Some("test function")
@@ -689,10 +705,7 @@ fn functions<'a>(
                     );
                 }
             }
-            Item::Fn(function)
-                if !mod_source::modules::gated(&function.attrs)
-                    && eligible(&function.attrs, &function.sig) =>
-            {
+            Item::Fn(function) if eligible(&function.attrs, &function.sig) => {
                 out.push(Found {
                     module: module.to_owned(),
                     sig: &function.sig,
@@ -894,10 +907,10 @@ pub(crate) fn marked(root: &Path) -> Result<Vec<MarkedFunction>, String> {
         }
         Ok(())
     }
-    let mut out = Vec::new();
+    let mut files = Vec::new();
     let crates = root.join("crates");
     if !crates.exists() {
-        return Ok(out);
+        return Ok(Vec::new());
     }
     for entry in fs::read_dir(&crates).map_err(|e| e.to_string())? {
         let package = entry.map_err(|e| e.to_string())?.path();
@@ -926,22 +939,25 @@ pub(crate) fn marked(root: &Path) -> Result<Vec<MarkedFunction>, String> {
         if !lib.exists() {
             continue;
         }
-        for file in source::module_files(
+        files.extend(source::module_files(
             name.clone(),
             lib.clone(),
             lib.parent().unwrap().to_owned(),
             true,
-        )? {
-            let text = fs::read_to_string(&file.path).map_err(|e| e.to_string())?;
-            if !text.contains("replaceable") {
-                continue;
-            }
+        )?);
+    }
+    let marked = source::side_by_side(&files, |file| {
+        let mut found = Vec::new();
+        let text = fs::read_to_string(&file.path).map_err(|e| e.to_string())?;
+        if text.contains("replaceable") {
             // What a file marks follows from its text and module path alone.
             let parsed =
                 syn::parse_file(&text).map_err(|e| format!("{}: {e}", file.path.display()))?;
-            scan(&file.module, &parsed.items, &mut out)?;
+            scan(&file.module, &parsed.items, &mut found)?;
         }
-    }
+        Ok(found)
+    })?;
+    let mut out: Vec<_> = marked.into_iter().flatten().collect();
     out.sort();
     out.dedup();
     Ok(out)
@@ -1117,7 +1133,7 @@ pub fn stage(root: &Path) -> Result<Staged, String> {
 }
 
 /// `path` with its `..` and `.` resolved, as written: the staged copy has no links to follow.
-fn lexical(path: &Path) -> PathBuf {
+pub(crate) fn lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
         match component {
@@ -1371,7 +1387,7 @@ pub fn targets(
 mod tests {
     use super::*;
 
-    fn staged(source: &str) -> String {
+    fn rewrite_example(source: &str, count: &mut usize) -> Result<Option<String>, String> {
         let file = syn::parse_file(source).unwrap();
         let mut found = Vec::new();
         functions(
@@ -1381,8 +1397,11 @@ mod tests {
             &OwnerTypes::default(),
             &mut found,
         );
-        let mut count = 0;
-        rewrite(Path::new("k.rs"), source, &found, &mut count)
+        rewrite(Path::new("k.rs"), source, &found, count)
+    }
+
+    fn staged(source: &str) -> String {
+        rewrite_example(source, &mut 0)
             .unwrap()
             .unwrap_or_else(|| source.to_owned())
     }
@@ -1589,19 +1608,8 @@ mod tests {
     #[test]
     fn slots_are_numbered_per_crate_and_replaced_reads_the_slot() {
         let source = "macro_rules! replaced { ($name:ident) => { false }; }\npub fn world_drawn(view: &mut View) { let _ = view; }\npub fn hooked() -> bool { replaced!(world_drawn) }\n";
-        let file = syn::parse_file(source).unwrap();
-        let mut found = Vec::new();
-        functions(
-            "k",
-            &file.items,
-            &BTreeSet::new(),
-            &OwnerTypes::default(),
-            &mut found,
-        );
         let mut count = 7;
-        let out = rewrite(Path::new("k.rs"), source, &found, &mut count)
-            .unwrap()
-            .unwrap();
+        let out = rewrite_example(source, &mut count).unwrap().unwrap();
         assert_eq!(count, 9);
         assert!(!out.contains("macro_rules!"));
         assert_eq!(source.lines().count(), out.lines().count());
@@ -1617,16 +1625,7 @@ mod tests {
     #[test]
     fn replaced_of_a_function_the_file_does_not_stage_is_refused() {
         let source = "pub fn hooked() -> bool { replaced!(elsewhere) }\n";
-        let file = syn::parse_file(source).unwrap();
-        let mut found = Vec::new();
-        functions(
-            "k",
-            &file.items,
-            &BTreeSet::new(),
-            &OwnerTypes::default(),
-            &mut found,
-        );
-        let error = rewrite(Path::new("k.rs"), source, &found, &mut 0).unwrap_err();
+        let error = rewrite_example(source, &mut 0).unwrap_err();
         assert!(error.contains("replaced!(elsewhere)"), "{error}");
     }
 
@@ -1911,11 +1910,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_pass_gives_each_crate_one_array_and_refuses_an_ineligible_marked_function() {
-        let root = tempfile::tempdir().unwrap();
-        let write = |path: &str, text: &str| {
-            let path = root.path().join(path);
+    fn game_crate_writer(root: &Path) -> impl Fn(&str, &str) + '_ {
+        let write = move |path: &str, text: &str| {
+            let path = root.join(path);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, text).unwrap();
         };
@@ -1923,6 +1920,13 @@ mod tests {
             "crates/horizon-client/Cargo.toml",
             "[package]\nname = 'horizon-client'\n",
         );
+        write
+    }
+
+    #[test]
+    fn the_pass_gives_each_crate_one_array_and_refuses_an_ineligible_marked_function() {
+        let root = tempfile::tempdir().unwrap();
+        let write = game_crate_writer(root.path());
         write(
             "crates/horizon-client/src/lib.rs",
             "#![forbid(unsafe_code)]\nmod game;\n",
@@ -1983,15 +1987,7 @@ mod tests {
     #[test]
     fn a_marked_crate_built_on_the_game_crate_is_refused_by_name() {
         let root = tempfile::tempdir().unwrap();
-        let write = |path: &str, text: &str| {
-            let path = root.path().join(path);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, text).unwrap();
-        };
-        write(
-            "crates/horizon-client/Cargo.toml",
-            "[package]\nname = 'horizon-client'\n",
-        );
+        let write = game_crate_writer(root.path());
         write("crates/horizon-client/src/lib.rs", "mod game;\n");
         write("crates/horizon-client/src/game.rs", "");
         // Through a crate in between, as a cycle usually hides.

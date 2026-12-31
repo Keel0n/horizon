@@ -146,6 +146,8 @@ pub(super) struct MenuCursor {
     /// Where the pad put the pointer (GUI pixels); `None` while the mouse
     /// has it.
     pub(super) pos: Option<(f32, f32)>,
+    /// The mouse moved in this inventory. A cursor left by a previous screen is not a target.
+    mouse_aimed: Option<u64>,
     last_poll: Option<Instant>,
     /// The stick moved the cursor last poll (it settles when let go).
     moving: bool,
@@ -196,12 +198,14 @@ pub(super) struct MenuCursor {
     /// The on-screen keyboard, open over a text field.
     pub(super) osk: Option<Keyboard>,
     /// The screen it opened over (`Game::key_screen`): it closes once another one is up.
-    osk_screen: u64,
+    pub(super) osk_screen: u64,
     /// The recipe being crafted straight into the inventory (`pad_craft`).
     pub(super) craft: Option<super::pad_craft::DirectCraft>,
     /// LT held over the crafting book: it changes the category as it comes up, unless A was
     /// pressed meanwhile (LT + A crafts, `pad_craft`).
     pub(super) trigger: Option<HeldTrigger>,
+    /// RT pressed over the book, still waiting to see if the pull also clicks.
+    pub(super) next_category: bool,
     /// The keyboard was closed on this screen (it doesn't open by itself again).
     osk_dismissed: bool,
     /// Steam's keyboard asked for over this screen: the `xdg-open` still dispatching the link.
@@ -276,6 +280,7 @@ impl MenuCursor {
         self.source_lost = true;
         self.armed = None;
         self.trigger = None;
+        self.next_category = false;
         self.stop_craft();
     }
 
@@ -388,6 +393,7 @@ impl Game<'_> {
         (
             self.command_prompt.is_some(),
             self.link_prompt.is_some(),
+            self.session_joins.asking(),
             self.code_of_conduct.is_some(),
             self.server_packs.prompt.is_some(),
         )
@@ -399,7 +405,9 @@ impl Game<'_> {
     /// B or Start on a prompt: as Escape, the top one first. The code of conduct has no answer
     /// by Escape (`shouldCloseOnEsc`), and a dialog only when it allows it.
     pub(super) fn pad_prompt_back(&mut self) -> Result<()> {
-        if self.command_prompt.is_some() {
+        if self.session_joins.asking() {
+            self.answer_session_join_prompt(false);
+        } else if self.command_prompt.is_some() {
             self.answer_command_prompt(false);
         } else if self.link_prompt.is_some() {
             self.answer_link_prompt(false);
@@ -533,9 +541,16 @@ impl Game<'_> {
         let Some(batch) = self.gui_batch() else {
             return targets;
         };
+        self.add_menu_focus_targets(&batch, &mut targets);
+        targets
+    }
+
+    /// Station actions, recipe book controls and creative tabs are supplied by their
+    /// screens rather than the frame's widget drawers. Both focus and inspection need them.
+    pub(super) fn add_menu_focus_targets(&self, batch: &HudBatch, targets: &mut Vec<Target>) {
         match self.screen {
             Screen::Inventory => {
-                let (ox, oy) = self.inventory_origin(&batch);
+                let (ox, oy) = self.inventory_origin(batch);
                 targets.extend(
                     self.station_targets()
                         .into_iter()
@@ -547,7 +562,7 @@ impl Game<'_> {
                 targets.extend(self.recipe_book_targets());
             }
             Screen::Creative => {
-                let (ox, oy) = Self::creative_origin(&batch);
+                let (ox, oy) = Self::creative_origin(batch);
                 for (i, t) in self.creative_screen.tabs.iter().enumerate() {
                     // A tab of another page of mods' tabs isn't drawn: its place is another's.
                     if !self.creative_screen.on_page(t) {
@@ -562,7 +577,6 @@ impl Game<'_> {
             }
             _ => {}
         }
-        targets
     }
 
     /// The creative inventory's Destroy Item slot, while its tab is open: A empties the hand
@@ -679,6 +693,65 @@ impl Game<'_> {
         self.pad_focus_mode() && self.pad.menu.focus.is_some()
     }
 
+    fn pad_quick_move(&mut self, event_loop: &dyn EventLoopCtl) {
+        let in_keys = self.keys.held(Action::Sneak);
+        self.keys.insert(KeyCode::ShiftLeft);
+        self.pad_with_modifier(KeyCode::ShiftLeft, |game| {
+            game.pad_pointer_button(event_loop, false, true);
+            game.pad_pointer_button(event_loop, false, false);
+        });
+        if !in_keys {
+            self.keys.remove(&KeyCode::ShiftLeft);
+        }
+    }
+
+    /// The mouse already points at a visible slot. Leave it there and apply
+    /// the same operations as Shift-click, a number key and right click.
+    fn pad_mouse_slot(&mut self, event_loop: &dyn EventLoopCtl, button: Button) -> bool {
+        if !matches!(
+            button,
+            Button::LeftTrigger | Button::LeftBumper | Button::RightBumper
+        ) || self.pad.menu.mouse_aimed != Some(self.key_screen())
+            || self.pad.menu.pos.is_some()
+            || self.screen != Screen::Inventory
+            || self.title.is_some()
+            || self.dialog_open()
+            || self.native_screen_shown()
+            || self.recipe_book_under_pointer()
+        {
+            return false;
+        }
+        // Never interrupt a mouse drag or turn it into a page change.
+        if !self.physical_buttons.is_empty() || self.inv_drag.is_some() {
+            return true;
+        }
+        let Some(slot) = self.inventory_target().0 else {
+            return false;
+        };
+        match button {
+            Button::LeftTrigger if self.carried.is_none() && self.slot_view(slot).is_some() => {
+                // A trigger pull is one transfer. Do not combine its synthetic
+                // Shift-click with a neighbouring mouse click into a double-click.
+                self.last_inv_click = None;
+                self.pad_quick_move(event_loop);
+                self.last_inv_click = None;
+            }
+            Button::LeftBumper if self.carried.is_none() && slot != self.selected => {
+                if let Some(&key) = super::HOTBAR_DIGITS.get(self.selected)
+                    && self.inventory_hotkey(key)
+                {
+                    self.last_inv_click = None;
+                }
+            }
+            Button::RightBumper => {
+                self.pad_pointer_button(event_loop, true, true);
+                self.pad_pointer_button(event_loop, true, false);
+            }
+            _ => {}
+        }
+        true
+    }
+
     /// A button in a menu.
     pub(super) fn pad_menu_button(
         &mut self,
@@ -688,6 +761,11 @@ impl Game<'_> {
     ) -> Result<()> {
         if !down {
             match button {
+                Button::RightTrigger if std::mem::take(&mut self.pad.menu.next_category) => {
+                    if self.pad_recipe_book_showing() {
+                        self.pad_tab(event_loop, true);
+                    }
+                }
                 Button::LeftTrigger if self.pad.menu.trigger.is_some() => {
                     let pressed_a = self.pad.menu.trigger.take().is_some_and(|t| t.pressed_a);
                     if !pressed_a && self.pad_recipe_book_showing() {
@@ -830,6 +908,12 @@ impl Game<'_> {
         {
             return Ok(());
         }
+        if !prompt
+            && self.settings.controller.mixed_input
+            && self.pad_mouse_slot(event_loop, button)
+        {
+            return Ok(());
+        }
         // A with nothing focused lands the focus, as the D-pad does: nothing
         // fires on a widget the player hasn't seen highlighted.
         if button == Button::South && self.pad_focus_mode() && self.pad.menu.focus.is_none() {
@@ -933,15 +1017,7 @@ impl Game<'_> {
                 if self.pad_lands_pointer(event_loop) {
                     return Ok(());
                 }
-                let in_keys = self.keys.held(Action::Sneak);
-                self.keys.insert(KeyCode::ShiftLeft);
-                self.pad_with_modifier(KeyCode::ShiftLeft, |game| {
-                    game.pad_pointer_button(event_loop, false, true);
-                    game.pad_pointer_button(event_loop, false, false);
-                });
-                if !in_keys {
-                    self.keys.remove(&KeyCode::ShiftLeft);
-                }
+                self.pad_quick_move(event_loop);
             }
             // View / left stick in an inventory: throw one / the stack from
             // the slot under focus (Q / Ctrl+Q).
@@ -969,8 +1045,17 @@ impl Game<'_> {
             Button::LeftBumper | Button::RightBumper if self.pad_recipe_book_showing() => {
                 self.pad_recipe_page(button == Button::RightBumper);
             }
-            // On the crafting book LT waits for its release, as LT + A crafts there; RT, and
-            // either on a furnace's book, change the category as they go down.
+            // The analog edge can precede a full-pull mouse click. Only a pull
+            // without a click changes category, on release, with the crosshair up.
+            Button::RightTrigger
+                if self.settings.controller.mixed_input && self.pad_recipe_book_showing() =>
+            {
+                self.pad.menu.next_category = self.pad.menu.pos.is_some()
+                    && !self
+                        .physical_buttons
+                        .contains(&winit::event::MouseButton::Left);
+            }
+            // LT waits for its release on the crafting book, where LT + A crafts.
             Button::LeftTrigger
                 if self.pad_recipe_book_showing()
                     && self.active_book()
@@ -1033,11 +1118,8 @@ impl Game<'_> {
         // Destroy Item is never reached by a held direction, nor by a drag.
         let destroy = self.pad_destroy_slot();
         if self.pad.menu.held[0] {
-            let slots: Vec<Target> = self
-                .pad_targets()
-                .into_iter()
-                .filter(|t| matches!(t.kind, Kind::Slot))
-                .collect();
+            let mut slots = self.pad_targets();
+            slots.retain(|t| matches!(t.kind, Kind::Slot));
             let on_slot = slots.iter().map(Target::center).collect::<Vec<_>>();
             if snap::nearest(self.cursor.input(), &on_slot, 0.5).is_some() {
                 let spread = slots.iter().filter(|t| Some(**t) != destroy);
@@ -1046,6 +1128,15 @@ impl Game<'_> {
                     && (self.pad.menu.repeats == 0
                         || !gamepad::repeat_crosses_slots(self.cursor.input(), centres[i], true))
                 {
+                    // A drag collects slots on motion, and the D-pad jumps straight
+                    // to the next centre. Send its first move over the starting slot.
+                    if self
+                        .inv_drag
+                        .as_ref()
+                        .is_some_and(|(_, slots)| slots.is_empty())
+                    {
+                        self.pad_pointer_to(event_loop, self.cursor.input());
+                    }
                     self.pad_pointer_to(event_loop, centres[i]);
                 }
                 return;
@@ -1370,6 +1461,10 @@ impl Game<'_> {
     /// comes back. Called before the new screen's targets are read, so the
     /// focus is still the left screen's.
     pub(super) fn pad_remember_focus(&mut self, screen: u64) {
+        // The new screen may already have received motion before this poll.
+        if self.pad.menu.mouse_aimed == Some(screen) {
+            self.pad.menu.mouse_aimed = None;
+        }
         self.pad.menu.left_screen = widgets::generation();
         let Some(focus) = self.pad.menu.focus else {
             return;
@@ -1528,6 +1623,7 @@ impl Game<'_> {
             let menu = &mut self.pad.menu;
             menu.keyboard = false;
             menu.slider_edit = false;
+            menu.mouse_aimed = None;
             menu.open_polls = 0;
             menu.pos = None;
             menu.repeat = None;
@@ -1538,6 +1634,7 @@ impl Game<'_> {
             menu.pending = None;
             menu.stick_scrolled = None;
             menu.trigger = None;
+            menu.next_category = false;
             menu.anchors = None;
             menu.layout = None;
             menu.nudge = None;
@@ -1565,7 +1662,7 @@ impl Game<'_> {
                 || (at.1 - self.cursor.input().1).abs() > 0.5)
         {
             self.pad_gives_pointer();
-            self.pad_yield_input(event_loop);
+            self.pad_yield_to_desktop(event_loop);
         }
         // Focus lands on the menu as it opens when the pad was in use.
         if self.pad.in_use && self.pad.menu.pos.is_none() && self.pad.menu.open_polls == 3 {
@@ -1656,7 +1753,11 @@ impl Game<'_> {
             if !self.pad.menu.stick_canceled {
                 if dx != 0.0 || dy != 0.0 {
                     self.pad.menu.glide = None;
-                    self.pad_take_pointer(event_loop);
+                    // Continuing from the mouse starts here, not on the selected hotbar slot.
+                    if !self.settings.controller.mixed_input || self.pad.menu.real_pointer.is_none()
+                    {
+                        self.pad_take_pointer(event_loop);
+                    }
                     let at = self.cursor.input();
                     self.pad.menu.gesture.get_or_insert(at);
                     self.pad_pointer_to(event_loop, (at.0 + dx, at.1 + dy));
@@ -2150,6 +2251,13 @@ impl Game<'_> {
         }
     }
 
+    pub(super) fn os_pointer_visible(&self) -> bool {
+        self.window.is_some()
+            && (!self.options.offscreen || self.split_window)
+            && !self.captured
+            && !self.pad.menu.os_hidden
+    }
+
     fn pad_show_os_pointer(&mut self, show: bool) {
         // While the game's grab is internal the system pointer stays as it is; the first poll
         // after shows or hides it.
@@ -2162,6 +2270,7 @@ impl Game<'_> {
             return;
         }
         if let Some(window) = &self.window {
+            self.apply_native_cursor(window);
             window.set_cursor_visible(show && !self.captured);
         }
     }
@@ -2215,6 +2324,7 @@ impl Game<'_> {
         self.pad.menu.wheel = [0.0; 2];
         self.pad.menu.moving = false;
         self.pad.menu.trigger = None;
+        self.pad.menu.next_category = false;
         self.pad.menu.glide = None;
         self.pad.menu.gesture = None;
         self.pad.menu.pending = None;
@@ -2538,6 +2648,8 @@ mod tests {
         let [x, y, w, h] = rect;
         widgets::Widget {
             id: None,
+            control: None,
+            focused: false,
             label: label.to_owned(),
             x,
             y,
@@ -2691,6 +2803,43 @@ mod tests {
         fn set_control_flow(&self, _: winit::event_loop::ControlFlow) {
             unreachable!("a press in a menu does not change the event loop");
         }
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn inventory_handoff_survives_the_creative_keyboard_closing() {
+        use horizon_protocol::packets::play::{self, Clientbound};
+
+        crate::game::native_entity_refs::tests::with_client_game(|game| {
+            game.title = None;
+            game.screen = Screen::Creative;
+            game.focused = true;
+            let search = game.creative_screen.search_tab().unwrap();
+            game.creative_screen.select(search);
+            game.pad_open_horizon_keyboard();
+            let tilt = |game: &mut Game<'_>, left| {
+                game.pad.feed = Some(gamepad::PadState {
+                    left,
+                    ..Default::default()
+                });
+                game.poll_pads(&NoEventLoop);
+                game.pad.state.left
+            };
+            let forward = [0.0, 1.0];
+            assert_eq!(tilt(game, forward), forward);
+            assert!(game.pad_keyboard_captures());
+
+            game.handle_packet(Clientbound::ContainerClose(play::ContainerClose {
+                container: 0,
+            }))
+            .unwrap();
+            assert_eq!(game.screen, Screen::Playing);
+            assert_eq!(tilt(game, forward), [0.0; 2]);
+            assert!(!game.pad_keyboard_captures());
+            // The next poll sees the keyboard gone. The old tilt still must not walk.
+            assert_eq!(tilt(game, forward), [0.0; 2]);
+            assert_eq!(tilt(game, [1.0, 0.0]), [1.0, 0.0]);
+        });
     }
 
     fn name_dialog() -> horizon_core::nbt::Tag {

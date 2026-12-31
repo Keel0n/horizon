@@ -28,6 +28,8 @@ pub struct Reach {
     pub mapping: Option<Mapping>,
     pub mapping_error: Option<String>,
     pub public_ip: Option<IpAddr>,
+    /// [`Self::lan_ip`].
+    pub(crate) lan_ip: Option<Ipv4Addr>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,16 +79,27 @@ fn virtual_interface(name: &str) -> bool {
 /// LAN), shared IPv4 (Tailscale's 100.64/10, CGNAT), other IPv4, one global
 /// IPv6. No link-local or unique-local; loopback on request.
 pub fn interface_addresses(loopback: bool) -> Vec<IpAddr> {
-    select_interface_addresses(
-        if_addrs::get_if_addrs()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|i| {
-                let ip = i.ip();
-                (i.name, ip)
-            }),
-        loopback,
-    )
+    select_interface_addresses(interfaces(), loopback)
+}
+
+fn interfaces() -> Vec<(String, IpAddr)> {
+    if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|i| {
+            let ip = i.ip();
+            (i.name, ip)
+        })
+        .collect()
+}
+
+/// The private IPv4 address of `addrs`, when there is one only.
+fn only_private_address(addrs: &[(String, IpAddr)]) -> Option<Ipv4Addr> {
+    let mut private = addrs.iter().filter_map(|(name, ip)| match ip {
+        IpAddr::V4(v4) if v4.is_private() && !virtual_interface(name) => Some(*v4),
+        _ => None,
+    });
+    private.next().filter(|_| private.next().is_none())
 }
 
 fn select_interface_addresses<I: IntoIterator<Item = (String, IpAddr)>>(
@@ -150,7 +163,9 @@ fn select_interface_addresses<I: IntoIterator<Item = (String, IpAddr)>>(
 impl Reach {
     /// Find out (takes a few seconds: router discovery and STUN).
     pub fn discover(port: u16, options: &Options) -> Self {
-        let local = interface_addresses(options.loopback);
+        let interfaces = interfaces();
+        let lan_ip = only_private_address(&interfaces);
+        let local = select_interface_addresses(interfaces, options.loopback);
         let stun = {
             let servers = options.stun.clone();
             std::thread::spawn(move || crate::stun::public_ip(&servers, Duration::from_secs(2)))
@@ -182,6 +197,7 @@ impl Reach {
             mapping,
             mapping_error,
             public_ip,
+            lan_ip,
         }
     }
 
@@ -246,12 +262,32 @@ impl Reach {
         out
     }
 
-    /// The LAN address a port forward should point at.
+    /// The address for players who type one (no code to try them all): the public one, unless only
+    /// a VPN's (100.64/10) or the LAN's can work. Without the router's help it is still the public
+    /// one, which works once the port is forwarded by hand; the LAN finds the world by itself.
+    pub fn single_endpoint(&self) -> Option<SocketAddr> {
+        let direct = |ip: IpAddr| SocketAddr::new(ip, self.port);
+        let own = |f: fn(IpAddr) -> bool| self.local.iter().copied().find(|ip| f(*ip)).map(direct);
+        let vpn = || own(|ip| shared(ip) && !matches!(ip, IpAddr::V4(v4) if v4.is_private()));
+        let lan = || self.local.first().copied().map(direct);
+        let typed = || vpn().or_else(|| self.public_ip.map(direct)).or_else(lan);
+        match self.verdict() {
+            Verdict::Mapped(_) => self.mapped_endpoint().or_else(typed),
+            Verdict::Public => self
+                .public_ip
+                .filter(|p| self.local.contains(p))
+                .map(direct)
+                .or_else(|| own(public_ipv6)),
+            Verdict::LocalOnly { cgnat: true } => vpn().or_else(lan),
+            Verdict::LocalOnly { cgnat: false } => typed(),
+        }
+    }
+
+    /// The LAN address a port forward should point at. None with several private addresses (a VPN's
+    /// among them, even in the same range): which one the router is on is unknown, and naming the wrong one sends
+    /// the forward nowhere.
     pub fn lan_ip(&self) -> Option<Ipv4Addr> {
-        self.local.iter().find_map(|ip| match ip {
-            IpAddr::V4(v4) if v4.is_private() => Some(*v4),
-            _ => None,
-        })
+        self.lan_ip
     }
 
     /// What the host reads under the code.
@@ -302,15 +338,17 @@ mod tests {
             mapping: None,
             mapping_error: Some("no router answered".into()),
             public_ip: public.map(|s| s.parse().unwrap()),
+            lan_ip: None,
         }
     }
 
     #[test]
     fn endpoints_put_the_public_side_first() {
-        let r = reach(
+        let mut r = reach(
             Some("203.0.113.5"),
             &["192.168.1.20", "100.72.51.8", "2001:db8::20"],
         );
+        r.lan_ip = Some(Ipv4Addr::new(192, 168, 1, 20));
         assert_eq!(
             r.endpoints(),
             [
@@ -419,6 +457,22 @@ mod tests {
     }
 
     #[test]
+    fn a_forward_names_this_computer_only_when_one_address_can_be_meant() {
+        let named = |vpn: &str| {
+            let addrs = [
+                ("docker0", "172.17.0.1"),
+                ("tun0", vpn),
+                ("en0", "192.168.1.20"),
+            ];
+            only_private_address(&addrs.map(|(n, a)| (n.to_owned(), a.parse().unwrap())))
+        };
+        assert_eq!(named("100.101.1.2"), Some(Ipv4Addr::new(192, 168, 1, 20)));
+        // A VPN's private network: the router is on the other, even in the same range.
+        assert_eq!(named("10.8.0.2"), None);
+        assert_eq!(named("192.168.1.7"), None);
+    }
+
+    #[test]
     fn shared_ranges() {
         assert!(shared("100.72.51.8".parse().unwrap()));
         assert!(shared("10.1.2.3".parse().unwrap()));
@@ -489,5 +543,31 @@ mod tests {
                 "100.72.51.8".parse::<IpAddr>().unwrap()
             ]
         );
+    }
+
+    #[test]
+    fn a_typed_address_is_the_one_that_can_work() {
+        let at = |r: &Reach| r.single_endpoint().map(|a| a.to_string());
+        // Nothing opened the port: the public address, for a port forwarded by hand.
+        let home = reach(Some("203.0.113.7"), &["192.168.1.20"]);
+        assert_eq!(at(&home).as_deref(), Some("203.0.113.7:25580"));
+        // A tailnet reaches this computer without the router.
+        let tailnet = reach(Some("203.0.113.7"), &["192.168.1.20", "100.101.1.2"]);
+        assert_eq!(at(&tailnet).as_deref(), Some("100.101.1.2:25580"));
+        // No internet: the LAN.
+        let lan = reach(None, &["192.168.1.20"]);
+        assert_eq!(at(&lan).as_deref(), Some("192.168.1.20:25580"));
+        // A public address of its own.
+        let public = reach(Some("203.0.113.7"), &["192.168.1.20", "203.0.113.7"]);
+        assert_eq!(at(&public).as_deref(), Some("203.0.113.7:25580"));
+        let six = reach(None, &["192.168.1.20", "2a01:db0::5"]);
+        assert_eq!(at(&six).as_deref(), Some("[2a01:db0::5]:25580"));
+        // The router opened the port without its address, and STUN didn't answer: the LAN's.
+        let mut mapped = reach(None, &["192.168.1.20"]);
+        mapped.mapping = Some(crate::portmap::Mapping::granted(
+            crate::portmap::Method::NatPmp,
+            "0.0.0.0:40123".parse().unwrap(),
+        ));
+        assert_eq!(at(&mapped).as_deref(), Some("192.168.1.20:25580"));
     }
 }

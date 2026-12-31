@@ -1,6 +1,7 @@
 use super::*;
 use horizon_client::chunk::ColumnLayout;
 use horizon_core::geometry::Vec3;
+use horizon_world::registry::BlockStateId;
 
 #[test]
 fn a_hole_inside_a_coarse_envelope_remains_visible() {
@@ -32,6 +33,7 @@ fn ray_wall() -> (Arc<OcclusionSnapshot>, Vec<Arc<Chunk>>) {
     (
         Arc::new(OcclusionSnapshot {
             chunks,
+            ghosts: Default::default(),
             opaque_states: Arc::from([false, true]),
         }),
         live,
@@ -98,6 +100,7 @@ fn stale_world_results_cannot_replace_a_current_proof_in_the_same_camera_cell() 
     culler.stamp = SnapshotKey {
         world_revision: 2,
         chunks_revision: 4,
+        ghosts_revision: 0,
         bottom_y: 0,
     };
     let bounds = Aabb::new(Vec3::new(8.0, -1.0, -1.0), Vec3::new(10.0, 1.0, 1.0));
@@ -120,6 +123,7 @@ fn stale_world_results_cannot_replace_a_current_proof_in_the_same_camera_cell() 
         stamp: SnapshotKey {
             world_revision: 1,
             chunks_revision: 4,
+            ghosts_revision: 0,
             bottom_y: 0,
         },
         camera: stale_key.camera,
@@ -160,6 +164,7 @@ fn stale_camera_visible_results_are_discarded_for_a_fresh_query() {
     culler.stamp = SnapshotKey {
         world_revision: 2,
         chunks_revision: 4,
+        ghosts_revision: 0,
         bottom_y: 0,
     };
     culler.camera = [0.1, 0.0, 0.0];
@@ -279,7 +284,7 @@ fn entity_ray_walks_negative_axes_without_skipping_an_opaque_cell() {
     let (snapshot, live) = ray_wall();
     let mut last_chunk = LastChunk::default();
     let mut opacity_grid = OpacityGrid::default();
-    assert!(!ray_reaches_without_opaque(
+    assert!(!ray_reaches_without_opaque::<true>(
         [8.0, 0.0, 0.0],
         [0.0, 0.0, 0.0],
         &snapshot,
@@ -289,18 +294,54 @@ fn entity_ray_walks_negative_axes_without_skipping_an_opaque_cell() {
     drop(live);
 }
 
+/// What a ghost block hides or shows, not the server's block, decides what is seen past it: an air
+/// ghost opens the wall, a stone one closes the hole.
+#[test]
+fn entity_rays_meet_the_drawn_blocks() {
+    let mut world = World::new(BlockStateId(0), 0);
+    let mut chunk = Chunk::with_layout(0, 0, ColumnLayout::VANILLA);
+    chunk.set(4, 0, 0, 1);
+    world.chunks.insert((0, 0), Arc::new(chunk));
+    let reaches = |world: &World, y: f64| {
+        let mut snapshot = OcclusionSnapshot {
+            chunks: Vec::new(),
+            ghosts: Default::default(),
+            opaque_states: Arc::from([false, true]),
+        };
+        let column = ChunkBounds {
+            min_x: 0,
+            max_x: 0,
+            min_z: 0,
+            max_z: 0,
+        };
+        snapshot.refresh_chunks(world, column);
+        ray_reaches_without_opaque::<true>(
+            [8.5, y, 0.5],
+            [0.5, y, 0.5],
+            &snapshot,
+            &mut LastChunk::default(),
+            &mut OpacityGrid::default(),
+        )
+    };
+    assert!(!reaches(&world, 0.5) && reaches(&world, 1.5));
+    assert!(world.set_ghost([4, 0, 0], BlockStateId(0), |_| 0));
+    assert!(world.set_ghost([4, 1, 0], BlockStateId(1), |_| 0));
+    assert!(reaches(&world, 0.5) && !reaches(&world, 1.5));
+}
+
 #[test]
 fn entity_ray_fails_open_when_the_traversal_budget_is_exhausted() {
     let chunk = Chunk::with_layout(0, 0, ColumnLayout::VANILLA);
     let chunk = Arc::new(chunk);
     let snapshot = OcclusionSnapshot {
         chunks: vec![((0, 0), Arc::downgrade(&chunk))],
+        ghosts: Default::default(),
         opaque_states: Arc::from([false, true]),
     };
     let snapshot = Arc::new(snapshot);
     let mut last_chunk = LastChunk::default();
     let mut opacity_grid = OpacityGrid::default();
-    assert!(ray_reaches_without_opaque(
+    assert!(ray_reaches_without_opaque::<true>(
         [0.5, 0.5, 0.5],
         [f64::from(MAX_OCCLUSION_RAY_STEPS as u32) + 1.5, 0.5, 0.5],
         &snapshot,

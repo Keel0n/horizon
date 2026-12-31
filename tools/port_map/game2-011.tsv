@@ -10,10 +10,10 @@ NaturalSpawner.SpawnState.canSpawnForCategoryLocal	port	crates/horizon-client/sr
 NoiseColumn.getBlock	port	crates/horizon-world/src/worldgen/structure/start.rs::NoiseColumn::get	air outside the column height
 NoiseColumn.setBlock	skip:other		no callers in vanilla; Horizon builds the column once and never writes it
 PotentialCalculator.PointCharge.getPotentialChange	inline	crates/horizon-client/src/mobs/spawn_selection.rs::SpawnState::energy_change	one charge's term charge over distance, infinity at zero distance, summed in energy_change
-ServerExplosion.interactWithBlocks	inline	crates/horizon-client/src/game/entities/explosion.rs::Game::server_explode_as	shuffles the targets, runs each block's explosion hit, then pops the merged drops
-ServerExplosion.createFire	inline	crates/horizon-client/src/game/entities/explosion.rs::Game::server_explode_as	one in three chance on air above a solid block, with the block's fire state
+ServerExplosion.interactWithBlocks	inline	crates/horizon-client/src/game/entities/explosion/blocks.rs::Game::server_explode_as	shuffles the targets, runs each block's explosion hit, then pops the merged drops
+ServerExplosion.createFire	inline	crates/horizon-client/src/game/entities/explosion/blocks.rs::Game::server_explode_as	one in three chance on air above a solid block, with the block's fire state
 ServerExplosion.canTriggerBlocks	inline	crates/horizon-client/src/game/interface/wind.rs::Game::wind_burst	breeze charges need mob griefing before the trigger pass; the trigger-only check is implicit because only wind bursts reach it
-ServerExplosion.StackCollector.tryMerge	port	crates/horizon-client/src/game/entities/explosion.rs::add_or_append_stack	merges up to 16 of the same item and damage
+ServerExplosion.StackCollector.tryMerge	port	crates/horizon-client/src/game/entities/explosion/blocks.rs::add_or_append_stack	merges up to 16 of the same item and damage
 SignalGetter.getBestOwnOrNeighbourSignal	inline	crates/horizon-client/src/game/mobs/sulfur_cubes.rs::Game::sulfur_cube_power_priming	best_neighbor_signal at the cube; no block overrides ownSignal
 SpawnData.CustomSpawnRules.checkLightBoundaries	skip:java		codec validation of the light limit range; Horizon decodes the limits in spawner.rs
 StructureManager.forWorldGenRegion	skip:other		wraps the level as a worldgen region view; Horizon passes the level into worldgen fns, no manager object
@@ -41,7 +41,7 @@ BiomeGenerationSettings.PlainBuilder.addFeatureStepsUpTo	skip:java		builder for 
 BiomeGenerationSettings.PlainBuilder.build	skip:java		builder for the biome bootstrap
 BiomeManager.getFiddledDistance	inline	crates/horizon-core/src/biome.rs::BiomeZoom::quart_at_block	the eight corner distances with fiddled offsets; the nearest one is picked there
 BiomeManager.getFiddle	port	crates/horizon-core/src/biome.rs::fiddle	uniform offset of plus or minus 0.45
-BiomeResolver.getBiomesWithin	inline	crates/horizon-world/src/worldgen/structure/start.rs::try_generate	the monument's surrounding check walks the same quart box of radius 29 around the sea level
+BiomeResolver.getBiomesWithin	inline	crates/horizon-world/src/worldgen/structure/start/generate.rs::try_generate	the monument's surrounding check walks the same quart box of radius 29 around the sea level
 Climate.parameters	skip:data		builds parameter points from float literals in the biome bootstrap; Horizon reads quantized points from data
 Climate.Parameter.span	port	crates/horizon-world/src/worldgen/climate/index.rs::Parameter::span	union of two parameter ranges
 Climate.Parameter.toString	skip:debug		debug text only
@@ -62,7 +62,7 @@ Climate.RTree.Node.distance	port	crates/horizon-world/src/worldgen/climate/index
 Climate.RTree.SubTree.search	port	crates/horizon-world/src/worldgen/climate/index.rs::ClimateIndex::search_bounded	recursive search over the children
 Climate.Sampler.sample	port	crates/horizon-world/src/worldgen/climate.rs::ClimateSampler::sample	samples the six climate fields at a quart
 FixedBiomeSource.findBiomeHorizontal	port	crates/horizon-world/src/worldgen/structure/stronghold.rs::RingSearch::find_fixed	the one biome is allowed or it is not; an allowed one draws a random point of the square (two draws, no reservoir search), and the ring search takes the ring chunk itself when it is not
-FixedBiomeSource.findClosestBiome3d	port	crates/horizon-world/src/worldgen/generator.rs::Pipeline::find_closest_biome	generic 3D search; for one biome its first sample is the origin
+FixedBiomeSource.findClosestBiome3d	port	crates/horizon-world/src/worldgen/generator/seeded.rs::Pipeline::find_closest_biome	generic 3D search; for one biome its first sample is the origin
 MobSpawnSettings.SpawnerData.toString	skip:debug		debug text only
 MultiNoiseBiomeSource.stable	skip:other		preset check used only by world creation dimension validation
 MultiNoiseBiomeSource.createResolver	port	crates/horizon-world/src/worldgen/biome.rs::MultiNoiseBiomeSource::resolver	resolver over the sampler
@@ -95,7 +95,7 @@ AnvilBlock.getMenuProvider	inline	crates/horizon-world/src/level/interact.rs::Si
 AnvilBlock.rotate	port	crates/horizon-world/src/worldgen/structure.rs::StateTransforms::rotate	facing rotated through the state transform table
 BambooStalkBlock.createBlockStateDefinition	skip:data		state definition comes from the block data tables
 BambooStalkBlock.getShape	skip:data		the stalk box comes from the block data tables by leaves size
-BambooStalkBlock.getStateForPlacement	port	crates/horizon-world/src/level/place.rs::Sim::placement_class	no placement in fluid, age and stage from the bamboo below
+BambooStalkBlock.getStateForPlacement	port	crates/horizon-world/src/level/place.rs::Sim::placement_class	Reject fluid. Above a sapling use age zero. Otherwise copy the stalk age below or above, or place a sapling. Check support for that candidate. Stage stays at its default.
 BambooStalkBlock.tick	port	crates/horizon-world/src/level/tick.rs::Sim::tick_block	breaks the stalk when it cannot survive on the scheduled tick
 BambooStalkBlock.updateShape	port	crates/horizon-world/src/level/shapes.rs::Sim::update_shape_class	schedules the survive check and cycles age when the bamboo above grows
 BambooStalkBlock.isValidBonemealTarget	port	crates/horizon-world/src/level/bonemeal.rs::Sim::bonemeal_valid	height and stage limits for growth
@@ -140,7 +140,7 @@ BeehiveBlock.spawnFluidParticle	inline	crates/horizon-client/src/animate_tick.rs
 BeehiveBlock.animateTick	port	crates/horizon-client/src/animate_tick.rs::block_animate_tick	full honey: the attempt loop draws its nextInt(1) bound again on the check that ends it
 BeehiveBlock.trySpawnDripParticles	port	crates/horizon-client/src/animate_tick.rs::beehive_drip	the 0.3 roll, the impermeable tag and the face the hive hangs over
 BeehiveBlock.createBlockStateDefinition	skip:data		state definition comes from the block data tables
-BeehiveBlock.playerWillDestroy	port	crates/horizon-client/src/game.rs::Game::break_block_as_player	a creative break drops the hive with its bees and honey level
+BeehiveBlock.playerWillDestroy	port	crates/horizon-client/src/game/loop_split/game_world_tick.rs::Game::break_block_as_player	a creative break drops the hive with its bees and honey level
 BeehiveBlock.rotate	port	crates/horizon-world/src/worldgen/structure.rs::StateTransforms::rotate	rotation through the state transform table
 OverworldBiomeBuilder.getDebugStringForPeaksAndValleys	port	crates/horizon-world/src/worldgen/climate/debug.rs::peaks_and_valleys_name	F3's Biome builder PV name
 OverworldBiomeBuilder.getDebugStringForContinentalness	port	crates/horizon-world/src/worldgen/climate/debug.rs::continentalness_name	F3's Biome builder C name

@@ -103,24 +103,28 @@ fn refuses_bad_ids_and_retired_manifests() {
     );
     let server = Manifest::parse(&format!("{EXAMPLE}side = \"server\"\n")).unwrap();
     assert_eq!(server.side, Side::Server);
-    let id = &server.id;
-    assert_eq!(
-        server.server_only_declaration(
-            [
-                ("block", "minecraft:stone"),
-                ("item", &format!("{id}:marker")[..])
-            ]
-            .into_iter()
-        ),
-        Some(format!(
-            "{id}: a side = \"server\" mod declares the item {id}:marker, which every client \
-             must have; declare side = \"both\""
-        ))
-    );
-    assert_eq!(
-        server.server_only_declaration([("block", "minecraft:stone")].into_iter()),
-        None
-    );
+    let both_optional = Manifest::parse(&format!("{EXAMPLE}side = \"both_optional\"\n")).unwrap();
+    assert_eq!(both_optional.side, Side::BothOptional);
+    for (manifest, side) in [(&server, "server"), (&both_optional, "both_optional")] {
+        let id = &manifest.id;
+        assert_eq!(
+            manifest.server_only_declaration(
+                [
+                    ("block", "minecraft:stone"),
+                    ("item", &format!("{id}:marker")[..])
+                ]
+                .into_iter()
+            ),
+            Some(format!(
+                "{id}: a side = \"{side}\" mod declares the item {id}:marker, which every client \
+                 must have; declare side = \"both\""
+            ))
+        );
+        assert_eq!(
+            manifest.server_only_declaration([("block", "minecraft:stone")].into_iter()),
+            None
+        );
+    }
 }
 
 #[test]
@@ -276,6 +280,25 @@ fn dependencies_and_pair_rules_refuse_positional_arrays() {
             "{table}: {error}"
         );
     }
+}
+
+#[test]
+fn directory_files_rechecks_the_manifest_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(MANIFEST);
+    std::fs::write(&path, EXAMPLE).unwrap();
+    let package = Package::read(dir.path()).unwrap();
+    std::fs::File::create(path)
+        .unwrap()
+        .set_len(MAX_MANIFEST + 1)
+        .unwrap();
+    let Err(error) = package.directory_files(dir.path()) else {
+        panic!("accepted an oversized manifest");
+    };
+    assert!(
+        error.contains(MANIFEST) && error.contains("over"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -722,6 +745,31 @@ fn wasm_packages_refuse_unknown_native_fields() {
 }
 
 #[test]
+fn large_folder_checks_every_header_and_reports_the_first_refusal_in_walk_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("ok"), b"data").unwrap();
+    std::fs::write(root.join("first"), b"MZ..").unwrap();
+    std::fs::write(root.join("last"), b"\0asm").unwrap();
+    // Supply the walk order directly: directory enumeration order varies by filesystem.
+    let mut files = vec![("ok".to_owned(), 4); 512];
+    files[511].0 = "last".into();
+    files[510].0 = "first".into();
+    let error = check_folder_parallel(root, &files, 4).unwrap_err();
+    assert!(
+        error.starts_with("first: unsupported executable"),
+        "{error}"
+    );
+    std::fs::write(root.join("first"), b"data").unwrap();
+    let error = check_folder_parallel(root, &files, 4).unwrap_err();
+    assert!(error.starts_with("last: unsupported executable"), "{error}");
+    // No spawned workers: the caller must still reach the last file.
+    assert_eq!(check_folder_parallel(root, &files, 1).unwrap_err(), error);
+    std::fs::write(root.join("last"), b"data").unwrap();
+    check_folder_parallel(root, &files, 4).unwrap();
+}
+
+#[test]
 fn content_round_trips_and_executable_files_are_refused() {
     use std::io::Write;
     let root = std::env::temp_dir().join(format!("horizon-mods-{}", std::process::id()));
@@ -985,4 +1033,18 @@ fn folder_links_and_executable_modes_are_refused() {
     let error = Package::read(&link).err().unwrap();
     assert!(error.contains("unsupported file type"), "{error}");
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn items_run_together_keep_their_order() {
+    let items: Vec<u32> = (0..100).collect();
+    let doubled = run_together(&items, |item| {
+        // The first item finishes last.
+        if *item == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        item * 2
+    });
+    assert_eq!(doubled, items.iter().map(|i| i * 2).collect::<Vec<_>>());
+    assert!(run_together(&[] as &[u32], |item| *item).is_empty());
 }

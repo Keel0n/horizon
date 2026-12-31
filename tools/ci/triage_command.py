@@ -28,9 +28,10 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
+from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import nightly_set as ns  # noqa: E402  (the same list, owner and paused rule as /nightly)
+import nightly_set as ns  # noqa: E402  (the same lists and pause rule as /nightly)
 
 MAX_PER_DAY = 60
 PREFIX = "🤖 Triage: "
@@ -93,6 +94,8 @@ def parse(body: str) -> Command | None:
 
 def label_refusal(name: str, verb: str = "label") -> str | None:
     low = name.lower()
+    if low in ("design-approved", "needs-design", "belongs-in-mod", "architecture-review"):
+        return "The design workflow manages decisions and the Greptile review budget."
     if "release" in low or low == "full-parity":
         return f"`{safe(name)}` is a release or parity label: only the council touches those."
     # run-parity runs a fork's code on the Mac mini once a maintainer has read it; needs-proof holds a risky pull
@@ -104,7 +107,7 @@ def label_refusal(name: str, verb: str = "label") -> str | None:
 
 def authorize(actor: ns.Actor, reviewers: ns.Reviewers) -> None:
     """The council always; a listed reviewer unless the list is paused; nobody else. By numeric ID."""
-    if ns.is_owner(actor):
+    if ns.on_council(actor.id):
         return
     if not reviewers.listed(actor.id):
         raise Refused(f"Only the council and the trusted reviewers listed in `{ns.REVIEWERS}` can triage this way.")
@@ -116,7 +119,7 @@ def target_refusal(issue: dict, cmd: Command, actor: ns.Actor) -> str | None:
     """Why this thread can't be acted on (None when it can). `issue` is GitHub's issue object."""
     is_pr = "pull_request" in issue
     kind = "pull request" if is_pr else "issue"
-    if not ns.is_owner(actor) and ns.is_owner_id((issue.get("user") or {}).get("id")):
+    if not ns.on_council(actor.id) and ns.on_council((issue.get("user") or {}).get("id")):
         return f"This {kind} is a council member's: triage commands don't touch it."
     if is_pr and (issue["pull_request"] or {}).get("merged_at"):
         return "That pull request is already merged."
@@ -145,8 +148,11 @@ def gh(*args: str, check: bool = True) -> str:
 
 
 def encode_label(name: str) -> str:
-    """One URL path segment: `/` would otherwise become a path segment of its own."""
-    return name.replace("/", "%2F").replace(" ", "%20")
+    """One URL path segment: `/` would become a segment of its own, `?`/`#` would
+    end the path, `%` could smuggle an escape, and a bare `.`/`..` segment would
+    collapse the path onto a different endpoint (quote leaves dots alone)."""
+    encoded = quote(name, safe="")
+    return encoded.replace(".", "%2E") if encoded in (".", "..") else encoded
 
 
 class Api:
@@ -222,7 +228,7 @@ def run(api, cmd: Command, actor: ns.Actor, number: int, url: str, reviewers: ns
             raise Refused("An item cannot be a duplicate of itself.")
         if api.issue(cmd.original) is None:
             raise Refused(f"There is no #{cmd.original} in Horizon.")
-    if not ns.is_owner(actor) and actions_by(api, login, now) >= MAX_PER_DAY:
+    if not ns.on_council(actor.id) and actions_by(api, login, now) >= MAX_PER_DAY:
         raise Refused(f"You used your {MAX_PER_DAY} triage actions of the last 24 hours. Try again later.")
     is_pr = "pull_request" in issue
     if cmd.verb == "reopen":

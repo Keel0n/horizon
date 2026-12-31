@@ -1,3 +1,4 @@
+import contextlib
 import io
 import json
 import os
@@ -16,9 +17,16 @@ try:
     from .test_class_index import Pool
 except ImportError:  # unittest discover -s tests imports this module at top level
     from test_class_index import Pool
+from tests.environment import patched_environment
 from tools import port_ledger
 
 SCRIPT = Path(port_ledger.__file__).resolve()
+
+
+def setUpModule():
+    """The builds here keep what they parse in their own output folder, whatever the caller's environment says."""
+    unittest.enterModuleContext(patched_environment())
+    os.environ.pop("PORT_LEDGER_PARSED", None)
 
 
 def class_bytes(name: str, parent: str, fields: tuple[str, ...] = (), methods: tuple[str, ...] = ()) -> bytes:
@@ -34,6 +42,36 @@ def class_bytes(name: str, parent: str, fields: tuple[str, ...] = (), methods: t
 
 
 class PortLedgerJarOnlyTests(unittest.TestCase):
+    def test_truncated_class_cannot_replace_the_ledger_even_on_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            jar, out = root / "game.jar", root / "output"
+            env = dict(os.environ, PORT_LEDGER_ROOT=str(root), PORT_LEDGER_OUT=str(out))
+
+            def build():
+                return subprocess.run([sys.executable, str(SCRIPT), "build", "--jobs", "1", "--jar", str(jar)],
+                                      cwd=root, env=env, capture_output=True, text=True, timeout=30)
+
+            def write_jar(second):
+                with zipfile.ZipFile(jar, "w") as archive:
+                    archive.writestr("net/minecraft/First.class", class_bytes(
+                        "net/minecraft/First", "java/lang/Object", methods=("tick",)))
+                    archive.writestr("net/minecraft/Second.class", second)
+
+            data = class_bytes("net/minecraft/Second", "java/lang/Object", methods=("run",))
+            write_jar(data)
+            done = build()
+            self.assertEqual(done.returncode, 0, done.stderr)
+            ledger = out / "ledger.json"
+            complete = ledger.read_bytes()
+            self.assertIn("net/minecraft/Second#run", json.loads(complete)["methods"])
+            write_jar(data[:-1])
+            for _ in range(2):
+                done = build()
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn("net/minecraft/Second.class", done.stderr)
+                self.assertEqual(ledger.read_bytes(), complete)
+
     def test_default_build_inventories_the_lab_imported_jars(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -105,6 +143,107 @@ class PortLedgerJarOnlyTests(unittest.TestCase):
                         self.assertNotIn("Child.sourceOnly", stale)
                         self.assertNotIn("Child.tick", stale)
                         self.assertIn("Child.missing", stale)
+
+
+class PortLedgerParsedStoreTests(unittest.TestCase):
+    """A rebuild parses only the files whose content changed, and gives what a build from nothing gives."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.files = ["crates/example/src/a.rs", "crates/example/src/b.rs"]
+        self.write(self.files[0], "/// Thing.tick\nfn tick() { helper(); }\n")
+        self.write(self.files[1], "fn helper() {}\n")
+        self.write("sources/net/minecraft/test/Thing.java",
+                   "package net.minecraft.test;\n"
+                   "public class Thing { void tick() { int a = 1; } void other() { int b = 2; } }\n")
+
+    def write(self, path, text):
+        path = self.root / path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    def build(self, out="output", before_parse=lambda path: None):
+        """The ledger, and the Rust files this build parsed."""
+        read = []
+        parse = port_ledger.parse_rust
+
+        def parse_rust(path):
+            read.append(path)
+            before_parse(path)
+            return parse(path)
+
+        out = self.root / out
+        with mock.patch.multiple(port_ledger, ROOT=self.root, OUT=out, LEDGER=out / "ledger.json",
+                                 MAP_DIR=self.root / "maps", ORACLE_DIR=self.root / "oracles",
+                                 ProcessPoolExecutor=ThreadPoolExecutor, parse_rust=parse_rust), \
+                mock.patch.object(port_ledger, "rust_files", return_value=list(self.files)), \
+                contextlib.redirect_stdout(io.StringIO()):
+            port_ledger.build([str(self.root / "sources")], [], 1)
+        return json.loads((out / "ledger.json").read_text()), read
+
+    def test_only_changed_files_are_parsed_again(self):
+        first, read = self.build()
+        self.assertEqual(read, self.files)
+        again, read = self.build()
+        self.assertEqual((again, read), (first, []))
+        self.write(self.files[1], "\n\n/// Thing.other\nfn other() {}\n")
+        changed, read = self.build()
+        self.assertEqual(read, [self.files[1]])
+        self.assertIn("net/minecraft/test/Thing#other", changed["ported"])
+        self.assertEqual(changed, self.build("fresh")[0])
+
+    def test_a_failed_parse_is_retried_after_the_file_is_readable_again(self):
+        with mock.patch.object(port_ledger, "parse_java", return_value=port_ledger.ParseFailure()):
+            failed, _ = self.build()
+        retry, read = self.build()
+        self.assertEqual(read, [])  # Rust stayed warm. The Java file had to be parsed again.
+        self.assertEqual(retry, self.build("fresh")[0])
+        self.assertNotEqual(failed, retry)
+
+    def test_removed_and_renamed_files_leave_nothing_behind(self):
+        self.build()
+        self.files = ["crates/example/tests/a.rs"]
+        self.write(self.files[0], (self.root / "crates/example/src/a.rs").read_text())
+        moved, read = self.build()
+        self.assertEqual(read, self.files)  # the same text under another path is another result
+        self.assertEqual({fn["file"] for fn in moved["fns"]}, set(self.files))
+        self.assertEqual(moved, self.build("fresh")[0])
+
+    def test_a_file_saved_during_the_build_is_not_kept_under_its_old_content(self):
+        before = (self.root / self.files[1]).read_text()
+
+        def save(path):
+            if path == self.files[1]:
+                self.write(path, "/// Thing.other\nfn other() {}\n")
+
+        self.build(before_parse=save)
+        self.write(self.files[1], before)
+        again, read = self.build()
+        self.assertEqual(read, [self.files[1]])
+        self.assertEqual(again, self.build("fresh")[0])
+
+    def test_a_store_that_cannot_be_replaced_does_not_stop_the_build(self):
+        with mock.patch.object(port_ledger.os, "replace", side_effect=PermissionError("in use")), \
+                contextlib.redirect_stderr(io.StringIO()) as errors:
+            built, _ = self.build()
+        self.assertIn("in use", errors.getvalue())
+        self.assertEqual(list((self.root / "output/parsed").iterdir()), [])
+        self.assertEqual(built, self.build("fresh")[0])
+
+    def test_a_damaged_store_or_another_parser_starts_over(self):
+        first, _ = self.build()
+        store = self.root / "output/parsed/rust.pickle"
+        intact = store.read_bytes()
+        too_long = bytearray(intact)
+        too_long[10] |= 0x80  # a frame length no file can have: OverflowError
+        for damaged in (intact[:40], bytes(too_long), b"", b"not a pickle"):
+            with self.subTest(damaged=damaged[:12]):
+                store.write_bytes(damaged)
+                self.assertEqual(self.build(), (first, self.files))
+        with mock.patch.object(port_ledger, "parser_digest", return_value=["another"]):
+            self.assertEqual(self.build(), (first, self.files))
 
 
 class PortLedgerStaleScanTests(unittest.TestCase):
@@ -222,6 +361,25 @@ class PortLedgerCliTests(unittest.TestCase):
             helped = self.run_cli(tmp, "where", "--help")
             self.assertEqual(helped.returncode, 0, helped.stderr)
             self.assertIn("--json", helped.stdout)
+
+    def test_coverage_groups_a_shallow_package_whole(self):
+        found, missing = "client/Minecraft", "client/Options"
+        classes = (found, missing, "world/entity/Entity", "world/entity/Entity$RemovalReason",
+                   "world/entity/animal/Sheep", "SharedConstants")
+        methods = {f"net/minecraft/{c}#tick": {"class": f"net/minecraft/{c}", "name": "tick", "accessor": False,
+                                               "abstract": False, "size": 40} for c in classes}
+        ledger = {"methods": methods, "ported": {f"net/minecraft/{found}#tick": ["f"]}, "mentioned": {}, "inferred": {}}
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "ledger.json").write_text(json.dumps(ledger), encoding="utf-8")
+            for depth, expected in (("2", {"client": 2, "world/entity": 3, "net/minecraft": 1}),
+                                    ("3", {"client": 2, "world/entity": 2, "world/entity/animal": 1,
+                                           "net/minecraft": 1})):
+                with self.subTest(depth=depth):
+                    done = self.run_cli(tmp, "coverage", "--depth", depth, "--json")
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                    rows = {row["package"]: row for row in json.loads(done.stdout)}
+                    self.assertEqual({name: row["total"] for name, row in rows.items()}, expected)
+                    self.assertEqual(rows["client"]["found_pct"], 50.0)
 
 
 class PortLedgerFixTests(unittest.TestCase):
@@ -357,6 +515,114 @@ class PortLedgerMapRustCheckTests(unittest.TestCase):
             cwd=root, env=env, capture_output=True, text=True, timeout=60,
         )
 
+    @staticmethod
+    def track_sources(root):
+        subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+        subprocess.run(["git", "add", "--", "crates"], cwd=root, check=True)
+
+    def test_whole_map_requires_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            folder = root / "tools/port_map"
+            for case in ("missing", "empty", "comments"):
+                if case == "empty":
+                    folder.mkdir(parents=True)
+                if case == "comments":
+                    (folder / "batch.tsv").write_text("# no rows\n")
+                with self.subTest(case=case):
+                    result = self.run_rust_check(root, "--json")
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertTrue(json.loads(result.stdout)["errors"])
+
+    def test_only_tracked_production_definitions_count(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            rs = root / "crates/demo/src/lib.rs"
+            rs.parent.mkdir(parents=True)
+            rs.write_text("""
+                #[cfg(test)] pub fn single() {}
+                #[cfg(any())] mod disabled { fn hidden() {} }
+                mod hidden { #![cfg(test)] use super::*; fn helper_only() {} }
+                macro_rules! generate { () => { fn generated() {} } }
+                mod inner { pub fn real() { fn nested() {} } }
+                #[test] fn unit() {}
+                impl Widget { #[cfg(test)] fn helper(&self) {} }
+                #[cfg(all(test, unix))] pub fn compound_test() {}
+                #[cfg(all(false, unix))] pub fn compound_false() {}
+                #[cfg(any(false, all(test, unix)))] pub fn compound_nested() {}
+                mod compound_hidden { #![cfg(all(test, unix))] use super::*; fn compound_helper_only() {} }
+                impl Widget { #[cfg(all(test, unix))] fn compound_method(&self) {} }
+                #[cfg(test,)] pub fn trailing_comma() {}
+                #[cfg(any(),)] mod trailing_empty { fn trailing_hidden() {} }
+                mod trailing_inner { #![cfg(test,)] use super::*; fn trailing_helper() {} }
+                #[cfg(any(test, unix))] pub fn kept_any() {}
+                #[cfg(not(test))] pub fn kept_not() {}
+                #[cfg(all(not(test), unix))] pub fn kept_all_not() {}
+                #[cfg(not(any(test, unix)))] pub fn kept_not_any() {}
+                #[cfg(all(feature = "a", not(feature = "b")))] pub fn kept_features() {}
+                mod kept_inner_mod { #![cfg(any(test, unix))] pub fn kept_inner() {} }
+                #[cfg(unix)] #[cfg(not(unix))] pub fn stacked_conflict() {}
+                #[cfg(unix)] mod stacked_outer { #[cfg(not(unix))] pub fn stacked_nested() {} }
+                mod stacked_inner { #![cfg(unix)] #![cfg(not(unix))] pub fn stacked_inner_fn() {} }
+                mod stacked_inner2 { #![cfg(unix)] use super::*; #![cfg(not(unix))] pub fn stacked_inner2_fn() {} }
+                mod inner_outer { #![cfg(unix)] #[cfg(not(unix))] pub fn inner_outer_fn() {} }
+                #[cfg(all(mode = "a", not(mode = "\\x61")))] pub fn escaped_equal() {}
+                #[cfg(unix)] #[cfg(not(windows))] pub fn stacked_kept() {}
+                #[cfg(all(mode = r"\\x61", not(mode = "\\x61")))] pub fn raw_escaped_kept() {}
+                #[cfg(unix)] mod kept_outer { #[cfg(not(windows))] pub fn nested_kept() {} }
+            """)
+            tautologies = ",".join(f"any(x{i},not(x{i}))" for i in range(17))
+            flat = ",".join(f"x{i}" for i in range(1100))
+            with rs.open("a") as f:
+                f.write(f"#[cfg(all({tautologies},all(z,not(z))))] pub fn tautology_contradiction() {{}}\n")
+                f.write(f"#[cfg(all({flat}))] pub fn flat_many_atoms() {{}}\n")
+            self.track_sources(root)
+            paths = ["../outside.rs", "crates/loose.rs", "crates/file.txt"]
+            for name in paths:
+                (root / name).write_text("fn fake() {}")
+            tsv = root / "tools/port_map/batch.tsv"
+            tsv.parent.mkdir(parents=True)
+            names = ["single", "hidden", "generated", "nested", "unit", "helper", "helper_only",
+                     "compound_test", "compound_false", "compound_nested", "compound_helper_only",
+                     "compound_method", "trailing_comma", "trailing_hidden", "trailing_helper",
+                     "stacked_conflict", "stacked_nested", "stacked_inner_fn", "stacked_inner2_fn",
+                     "inner_outer_fn", "escaped_equal", "tautology_contradiction"]
+            kept = ["real", "kept_any", "kept_not", "kept_all_not", "kept_not_any", "kept_features",
+                    "kept_inner", "stacked_kept", "raw_escaped_kept", "nested_kept", "flat_many_atoms"]
+            tsv.write_text("".join(f"Foo.{name}\tport\tcrates/demo/src/lib.rs::{name}\n" for name in names + kept)
+                           + "".join(f"Foo.fake{i}\tinline\t{path}::fake\n" for i, path in enumerate(paths))
+                           + "Foo\thome\tcrates/demo/src/lib.rs, ../outside.rs\n")
+            result = self.run_rust_check(root, "--json")
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertCountEqual([e["vanilla"] for e in json.loads(result.stdout)["errors"]],
+                                  [f"Foo.{name}" for name in names] + ["Foo.fake0", "Foo.fake1", "Foo.fake2", "Foo"])
+
+    def test_cfg_search_is_bounded_and_conservative(self):
+        # Pigeonhole predicates: unsatisfiable, but the larger one exhausts the
+        # search budget, which must keep the item rather than disable it or stall.
+        def pigeonhole(pigeons, holes):
+            clauses = [f"any({','.join(f'p{p}_{h}' for h in range(holes))})" for p in range(pigeons)]
+            clauses += [f"any(not(p{p}_{h}),not(p{q}_{h}))"
+                        for h in range(holes) for p in range(pigeons) for q in range(p + 1, pigeons)]
+            return "all(" + ",".join(clauses) + ")"
+
+        self.assertTrue(port_ledger._cfg_never_in_production(pigeonhole(5, 4)))
+        self.assertFalse(port_ledger._cfg_never_in_production(pigeonhole(8, 7)))
+        # Deep nesting is rejected conservatively instead of recursing.
+        self.assertFalse(port_ledger._cfg_never_in_production("not(" * 5000 + "test" + ")" * 5000))
+
+    def test_conflicting_verdicts_across_batches_fail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            folder = root / "tools/port_map"
+            folder.mkdir(parents=True)
+            (folder / "a.tsv").write_text("Foo.f\tskip:other\n")
+            (folder / "b.tsv").write_text("Foo.f\tmissing\n")
+            result = self.run_rust_check(root)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn("a.tsv:1", result.stderr)
+            self.assertIn("b.tsv:1", result.stderr)
+
     def test_moved_function_fails_and_repointed_passes(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -382,6 +648,7 @@ class PortLedgerMapRustCheckTests(unittest.TestCase):
             tsv.parent.mkdir(parents=True)
             tsv.write_text("Foo.bar\tport\tcrates/demo/src/old.rs::Widget::moved_fn\tredirect\n", encoding="utf-8")
 
+            self.track_sources(root)
             failed = self.run_rust_check(root)
             self.assertEqual(failed.returncode, 1, failed.stdout + failed.stderr)
             self.assertIn("no fn moved_fn in crates/demo/src/old.rs", failed.stderr)
@@ -416,6 +683,7 @@ class PortLedgerMapRustCheckTests(unittest.TestCase):
             baseline = root / "tools/port_map/known-stale.txt"
             baseline.write_text("tools/port_map/batch.tsv\tFoo.moved\tcrates/demo/src/lib.rs::gone_fn\n", encoding="utf-8")
 
+            self.track_sources(root)
             warned = self.run_rust_check(root)
             self.assertEqual(warned.returncode, 0, warned.stdout + warned.stderr)
             self.assertIn("warning:", warned.stderr)

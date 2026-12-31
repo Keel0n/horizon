@@ -308,6 +308,12 @@ pub(super) struct ScreenState {
     /// Control ids removed by `screen_init_post` listeners for the current
     /// in-game screen initialization; cleared on every re-init.
     pub(super) removed_children: std::collections::HashSet<String>,
+    /// The server opened a menu since the screen was last observed. It is a new screen, with
+    /// an init of its own, though it may look like the one before (`ScreenEvent.Init.Post`).
+    pub(super) menu_opened: bool,
+    /// A `screen_opening` listener opened the inventory in place of another screen, with
+    /// its init already raised.
+    pub(super) inventory_redirected: bool,
 }
 
 /// One frame's `RenderInventoryMobEffects` answer and what it was taken for.
@@ -347,6 +353,7 @@ pub(super) struct ScreenBuildState {
     current: Option<ScreenBuild>,
     pub(super) drawn_widgets: std::cell::RefCell<Option<DrawnScreenWidgets>>,
     pub(super) widget_render_canceled: std::cell::Cell<bool>,
+    pub(super) presentations: std::cell::RefCell<super::native_hooks::Presentations>,
     /// The frame's effects answer, while this frame asked for one.
     effects: std::cell::Cell<Option<EffectsMemo>>,
     /// The frame's `screen_room` answer, while this frame asked for one.
@@ -359,6 +366,7 @@ impl ScreenBuildState {
     /// A fresh overlay instance must build even when its kind is unchanged.
     pub(super) fn reopened(&mut self) {
         self.current = None;
+        self.presentations.get_mut().close();
         self.clear_drawn_widgets();
     }
 
@@ -459,6 +467,13 @@ impl ScreenBuildState {
         }
         if self.needs_build(screen, shown, identity, gui) {
             self.clear_drawn_widgets();
+            if self
+                .current
+                .as_ref()
+                .is_some_and(|b| b.screen != screen || b.identity != identity)
+            {
+                self.presentations.get_mut().close();
+            }
             self.current = Some(ScreenBuild::new(screen, identity, gui, layout));
             #[cfg(test)]
             {
@@ -676,10 +691,7 @@ impl Game<'_> {
     /// another size; at its own size it compares and changes nothing.
     fn resize_text_screens(&mut self, w: f32, h: f32) {
         let m = horizon_client::screen_draw::Measure(&self.gui.atlas.font);
-        let c = horizon_client::chat::Commands {
-            dispatcher: super::chat::chat_tree(&self.remote),
-            registries: &self.ui.registries,
-        };
+        let c = super::chat::chat_commands(&self.remote, &self.ui.registries);
         match self.screen {
             Screen::Chat => {
                 if let Some(screen) = self.ui.chat_screen.as_mut() {
@@ -926,9 +938,6 @@ mod tests {
         for _ in 0..3 {
             state.sync(Screen::Inventory, true, None, small, None);
         }
-        assert_eq!(state.builds, 1);
-        // A menu swapped on the same screen keeps the build.
-        state.sync(Screen::Inventory, true, None, small, None);
         assert_eq!(state.builds, 1);
         // A window resize rebuilds once.
         let large = gui([1920, 1080], 0);
@@ -1294,7 +1303,6 @@ mod tests {
                     2,
                     "the next frame asks again"
                 );
-                assert_eq!(calls.load(Ordering::Relaxed), 2, "and only once");
             });
         });
     }

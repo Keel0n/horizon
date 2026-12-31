@@ -314,7 +314,9 @@ fn std_units_are_the_wasm_units_build_std_marks() {
 
 #[test]
 fn staged_paths_keep_aliases_features_and_target_dependencies() {
-    let root = std::env::temp_dir().join(format!("horizon-group-paths-{}", std::process::id()));
+    // A Mac's temporary folder is behind a link, and the paths written are the real ones.
+    let root = dunce::canonicalize(std::env::temp_dir()).unwrap();
+    let root = root.join(format!("horizon-group-paths-{}", std::process::id()));
     let library = root.join("library");
     let ordinary = root.join("ordinary");
     std::fs::create_dir_all(&library).unwrap();

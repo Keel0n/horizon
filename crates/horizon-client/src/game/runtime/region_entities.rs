@@ -10,14 +10,14 @@
 //! for it. The server thread's game does the same for the levels with resident regions, for the entities it holds
 //! in ground a region owns.
 //!
-//! What travels together: a vehicle with its passengers, and a leashed mob with whoever holds its lead, both go
+//! What travels together: a vehicle with its passengers, and a leashed mob or boat with its holder, both go
 //! where the root (the bottom vehicle, the lead's holder, a fence knot) stands. A tree with a player in it is
 //! left alone: players move between regions by their own hand-off (region_handoff.rs).
 //!
 //! References to entities that stay behind become UUIDs ([`Far`]): an attack target, a lead's holder, a
 //! projectile's owner. The new region resolves each against its own entities, or asks the entity's queue
 //! where it is (`region_tasks.rs`): a target out of the mob's follow range or in another level is dropped (vanilla's
-//! `TargetGoal.canContinueToUse`), a holder within the lead's reach takes the mob to its own region, one beyond it
+//! `TargetGoal.canContinueToUse`), a holder within the lead's reach takes the leashed entity to its region, one beyond it
 //! or in another level breaks the lead (`Leashable.tickLeash`).
 use super::region_map::RegionId;
 use super::regions::Route;
@@ -25,7 +25,7 @@ use super::{Dim, Game, Mob};
 use horizon_client::fast_hash::{FxHashMap, FxHashSet};
 use horizon_client::join_seq::{JoinList, Joined, ResidentList};
 use horizon_client::mobs::Who;
-use horizon_client::mobs::leash::{Holder, Pending};
+use horizon_client::mobs::leash::{Distances, Holder, Pending};
 use horizon_core::geometry::Vec3;
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -56,9 +56,9 @@ pub(super) struct Crossing {
     /// A server game shares this crossing across level passes, but only the
     /// current level's pets can consume or invalidate their landing checks.
     pets: FxHashMap<Dim, PetReplies>,
-    /// Mobs whose lead's holder is in another region: the question asked about the holder.
+    /// Mobs and boats whose lead's holder is in another region: the question asked about the holder.
     leashes: FxHashMap<u32, FarRef>,
-    /// Mobs that go where another entity stands at the next hand-off (a lead's holder in another region): the
+    /// Entities that go where another entity stands at the next hand-off (a lead's holder in another region): the
     /// place to route them by.
     follow: FxHashMap<u32, (f64, f64)>,
     /// Players whose portal trip into another level began this tick: handed to the server thread at its end
@@ -74,7 +74,7 @@ pub(super) struct Crossing {
 /// A reference to an entity in another region, by UUID, and what was asked about it.
 struct FarRef {
     uuid: u128,
-    /// The level of the mob that holds the reference: the server thread's game keeps them for every level.
+    /// The level of the entity that holds the reference: the server thread's game keeps them for every level.
     dim: Dim,
     asked: Option<(std::sync::mpsc::Receiver<Option<FarPlace>>, u64)>,
     /// The server tick after which it is asked again (a target still in range).
@@ -86,6 +86,8 @@ struct FarRef {
 pub(super) struct FarPlace {
     pub dim: Dim,
     pub position: [f64; 3],
+    /// Leads measure between the two boxes' centres. Routing and attack range use position.
+    center: Vec3,
 }
 
 /// What a parcel's entities pointed at that did not travel with them.
@@ -93,7 +95,7 @@ pub(super) struct FarPlace {
 enum Far {
     /// A mob's attack target.
     Target { mob: u32, uuid: u128 },
-    /// A mob's lead holder (now its `leash_pending`).
+    /// A mob's or boat's lead holder (now its `leash_pending`).
     Leash { mob: u32, uuid: u128 },
 }
 
@@ -125,6 +127,9 @@ pub(super) struct Parcel {
     rockets: Vec<super::fireworks::Rocket>,
     ominous_spawners: Vec<super::ominous_item_spawner::OminousItemSpawner>,
     tnts: Vec<super::tnt::PrimedTnt>,
+    paintings: Vec<horizon_client::entities::Painting>,
+    item_frames: Vec<horizon_client::entities::ItemFrame>,
+    fangs: Vec<super::fangs::Fangs>,
     memory: Memory,
     far: Vec<Far>,
 }
@@ -132,10 +137,13 @@ pub(super) struct Parcel {
 /// What a game remembers of entities by id, outside their own structs.
 #[derive(Default)]
 struct Memory {
+    off_level: Vec<(u32, super::persist::OffLevel)>,
+    anon: Vec<(&'static str, Vec3, horizon_core::nbt::Tag)>,
     stored_items: super::save_together::StoredItems,
     attachments: Vec<(u32, horizon_mod_runtime::attachments::Attachments)>,
     uuids: Vec<(u32, [i32; 4])>,
     raw: Vec<(u32, horizon_core::nbt::Tag)>,
+    custom: Vec<(u32, std::sync::Arc<horizon_core::nbt::SavedTag>)>,
     passenger_slots: Vec<(u32, Vec<super::persist::PassengerSlot>)>,
     unsaved: Vec<u32>,
     no_physics: Vec<(u32, bool)>,
@@ -251,6 +259,9 @@ impl Parcel {
             + self.rockets.len()
             + self.ominous_spawners.len()
             + self.tnts.len()
+            + self.paintings.len()
+            + self.item_frames.len()
+            + self.fangs.len()
             + self
                 .memory
                 .gateway_arrivals
@@ -279,6 +290,9 @@ impl Parcel {
         ids.extend(self.rockets.iter().map(|r| r.id));
         ids.extend(self.ominous_spawners.iter().map(|o| o.id));
         ids.extend(self.tnts.iter().map(|t| t.id));
+        ids.extend(self.paintings.iter().map(|p| p.id));
+        ids.extend(self.item_frames.iter().map(|f| f.id));
+        ids.extend(self.fangs.iter().map(|f| f.id));
         ids.extend(
             self.memory
                 .gateway_arrivals
@@ -601,10 +615,8 @@ fn a3(p: &[f64; 3]) -> Option<(f64, f64)> {
 }
 
 impl Game<'_> {
-    /// Where each mob goes when it leaves its region's ground: where its root stands (the bottom vehicle it
-    /// rides, the holder of its lead, the fence knot it is tied to), and nowhere (it stays) when a player is in its
-    /// tree. Only mobs that ride, are leashed or follow another entity are in the map; the others go by their own
-    /// place.
+    /// Route a mob or boat by its root (bottom vehicle, lead holder or fence knot).
+    /// A tree with a player stays here. Unlinked entities go by their own place.
     fn mob_anchors(&self, pinned_gateway: &FxHashSet<u32>) -> FxHashMap<u32, Option<(f64, f64)>> {
         let mut out = FxHashMap::default();
         let mut ridden: FxHashSet<u32> = self
@@ -615,19 +627,24 @@ impl Game<'_> {
         // Entities waiting on a locally-owned End gateway arrival stay pinned here until their
         // exit chunk loads and resolves, rather than bouncing back to their source region.
         ridden.extend(pinned_gateway.iter().copied());
-        let index: FxHashMap<u32, usize> = self
+        let linked: Vec<_> = self
             .mobs
             .iter()
-            .enumerate()
-            .filter(|(_, m)| {
+            .filter(|m| {
                 m.extra.mount.is_some()
                     || m.extra.leash.is_some()
                     || m.extra.rider.is_some()
                     || ridden.contains(&m.id)
             })
-            .map(|(i, m)| (m.id, i))
+            .map(|m| m.id)
+            .chain(
+                self.boats
+                    .iter()
+                    .filter(|b| b.leash.is_some())
+                    .map(|b| b.id),
+            )
             .collect();
-        if index.is_empty() && self.regions.crossing.follow.is_empty() {
+        if linked.is_empty() && self.regions.crossing.follow.is_empty() {
             return out;
         }
         let all: FxHashMap<u32, usize> = self
@@ -636,51 +653,55 @@ impl Game<'_> {
             .enumerate()
             .map(|(i, m)| (m.id, i))
             .collect();
+        let boats: FxHashMap<_, _> = self.boats.iter().map(|b| (b.id, b)).collect();
         let vehicle_at = |id: u32| -> Option<(f64, f64)> {
-            if let Some(b) = self.boats.iter().find(|b| b.id == id) {
-                return Some((b.position.x, b.position.z));
-            }
             self.carts
                 .iter()
                 .find(|c| c.id == id)
                 .map(|c| (c.position.x, c.position.z))
+                .or_else(|| self.general_row(id).and_then(|row| v3(&row.position)))
         };
-        for &id in index.keys() {
+        for id in linked {
             let mut at = None;
             let mut pinned = false;
             let mut cur = id;
-            for _ in 0..8 {
+            let mut seen = FxHashSet::default();
+            loop {
+                if !seen.insert(cur) {
+                    break;
+                }
                 if ridden.contains(&cur) {
                     pinned = true;
                     break;
                 }
-                let Some(&i) = all.get(&cur) else {
-                    // A boat or cart at the bottom of the tree, or a mob this game does not hold.
-                    if ridden.contains(&cur) {
-                        pinned = true;
-                    }
-                    at = vehicle_at(cur).or(at);
-                    break;
-                };
-                let m = &self.mobs[i];
-                at = Some((m.position.x, m.position.z));
                 if let Some(&p) = self.regions.crossing.follow.get(&cur) {
                     at = Some(p);
                     break;
                 }
-                if let Some(v) = m.extra.mount {
-                    cur = v;
-                    continue;
-                }
-                match m.extra.leash {
+                let (holder, player) = if let Some(&i) = all.get(&cur) {
+                    let m = &self.mobs[i];
+                    at = v3(&m.position);
+                    if let Some(v) = m.extra.mount {
+                        cur = v;
+                        continue;
+                    }
+                    (m.extra.leash, m.extra.leash_player)
+                } else if let Some(b) = boats.get(&cur) {
+                    at = v3(&b.position);
+                    (b.leash, b.leash_player)
+                } else {
+                    at = vehicle_at(cur).or(at);
+                    break;
+                };
+                match holder {
                     Some(Holder::Mob(h)) | Some(Holder::Boat(h)) => cur = h,
                     Some(Holder::Knot(p)) => {
                         at = Some((f64::from(p[0]) + 0.5, f64::from(p[2]) + 0.5));
                         break;
                     }
                     Some(Holder::Player) => {
-                        // The holder is a player of this game: the mob stays with them.
-                        let held_here = m.extra.leash_player.is_some_and(|u| {
+                        // The holder is a player of this game: the entity stays with them.
+                        let held_here = player.is_some_and(|u| {
                             self.lan.as_ref().is_some_and(|h| {
                                 h.hub.guests.iter().any(|g| {
                                     horizon_client::lan::playerdata::uuid_ints(g.uuid) == u
@@ -810,6 +831,353 @@ impl Game<'_> {
         }
     }
 
+    /// All games have parked. A vehicle the player takes on leaving has
+    /// to stay with that player until the player file has been written.
+    pub(super) fn stop_handover(
+        &mut self,
+        workers: &mut [&mut Game<'static>],
+        shared: &super::regions::SetShared,
+    ) {
+        let mut columns = FxHashMap::default();
+        let mut prepare = |game: &mut Game<'_>, index: usize| {
+            game.adopt_parcels_for_terminal_write();
+            game.spawn_loaded_entities();
+            game.sweep_removals_before_save();
+            game.unique_entity_uuids();
+            game.keep_terminal_references();
+            for &key in game.world.chunks.keys() {
+                columns.insert(key, index);
+            }
+        };
+        prepare(self, 0);
+        for (index, w) in workers.iter_mut().enumerate() {
+            prepare(w, index + 1);
+        }
+
+        // Unclaimed columns stay with each source. Terminal writes flush in
+        // order, so each merge sees the preceding writer's stored record.
+        // Respect the same fence as chunk_owned_by_other_region.
+        // The resident set is out of the server while the workers are parked.
+        let owners: FxHashMap<_, _> = workers
+            .iter()
+            .enumerate()
+            .filter_map(|(i, w)| w.regions.link.as_ref().map(|link| (link.id, i + 1)))
+            .collect();
+        let lent = self.streaming.lent.clone();
+        let have_worker = !workers.is_empty();
+        let writer = |key, source| {
+            if let Some(owner) = shared.map.owner_of_chunk(key) {
+                owners
+                    .get(&owner.id)
+                    .copied()
+                    .or_else(|| shared.server_holds(key).then_some(0))
+            } else if source == 0
+                && lent.as_ref().is_some_and(|l| l.contains(&key))
+                && !shared.server_holds(key)
+            {
+                // No worker claims the section, so any parked worker can merge it.
+                have_worker.then_some(1)
+            } else {
+                Some(source)
+            }
+        };
+        let mut moving = Vec::new();
+        loop {
+            let mut present = FxHashSet::default();
+            let mut plans = Vec::new();
+            let mut register = |game: &mut Game<'_>, index: usize| {
+                game.with_save_index(|game| {
+                    let ridden: FxHashSet<_> = game
+                        .lan
+                        .as_ref()
+                        .into_iter()
+                        .flat_map(|h| {
+                            game.ridden_by_others(&h.hub.guests, game.dim.id(), None, true)
+                        })
+                        .map(|id| game.save_root(id))
+                        .collect();
+                    let mut plan = Vec::new();
+                    // The root decides whether and where the whole tree saves.
+                    // Its passengers need neither a chunk save of their own nor residency.
+                    let inventory = game.collect_save_entity_inventory();
+                    let saveable: FxHashMap<_, _> = inventory
+                        .iter()
+                        .filter(|e| e.saveable)
+                        .map(|e| (e.id, e))
+                        .collect();
+                    for id in inventory
+                        .iter()
+                        .map(|e| e.id)
+                        .chain(game.persist.off_level.keys().copied())
+                    {
+                        let vehicle = game.save_root(id);
+                        let Some(entity) = saveable.get(&vehicle) else {
+                            continue;
+                        };
+                        let key = game.world.chunks.canonical(entity.chunk);
+                        let Some(to) = columns.get(&key).copied().or_else(|| writer(key, index))
+                        else {
+                            log::error!(
+                                "regions: no writer at stop for {} {} in unloaded chunk {:?} of {}",
+                                entity.kind,
+                                vehicle,
+                                key,
+                                game.dim.id()
+                            );
+                            continue;
+                        };
+                        let uuid = game.persist.uuids.get(&id).copied();
+                        if to == index || ridden.contains(&vehicle) {
+                            if let Some(uuid) = uuid {
+                                present.insert((to, uuid));
+                            }
+                        } else {
+                            plan.push((id, uuid, to));
+                        }
+                    }
+                    plans.push(plan);
+                });
+            };
+            register(self, 0);
+            for (index, w) in workers.iter_mut().enumerate() {
+                register(w, index + 1);
+            }
+
+            // Reject before moving anything. A detached rider may now be
+            // rooted in another column, so build a fresh inventory on conflict.
+            let mut routes = Vec::new();
+            for plan in plans {
+                let mut dest = FxHashMap::default();
+                let mut rejected = FxHashMap::default();
+                for (id, uuid, to) in plan {
+                    if let Some(uuid) = uuid
+                        && !present.insert((to, uuid))
+                    {
+                        log::warn!("regions: the destination already has UUID {uuid:?} at stop");
+                        rejected.insert(id, to);
+                    } else {
+                        dest.insert(id, to);
+                    }
+                }
+                routes.push((dest, rejected));
+            }
+            let mut removed = false;
+            let mut unresolved = false;
+            for (index, (_, conflicts)) in routes.iter().enumerate() {
+                if conflicts.is_empty() {
+                    continue;
+                }
+                let count = if index == 0 {
+                    self.take_terminal_trees(conflicts, None)
+                } else {
+                    workers[index - 1].take_terminal_trees(conflicts, None)
+                };
+                removed |= count != 0;
+                unresolved |= count != conflicts.len();
+            }
+            if removed {
+                continue;
+            }
+            if unresolved {
+                log::warn!(
+                    "regions: leaving conflicting entities that could not be taken in their original game"
+                );
+            }
+            for (index, (dest, _)) in routes.iter().enumerate() {
+                if !dest.is_empty() {
+                    if index == 0 {
+                        self.take_terminal_trees(dest, Some(&mut moving));
+                    } else {
+                        workers[index - 1].take_terminal_trees(dest, Some(&mut moving));
+                    }
+                }
+            }
+            break;
+        }
+        for (index, parcel) in moving {
+            if index == 0 {
+                self.adopt_parcel_now(parcel);
+            } else {
+                workers[index - 1].adopt_parcel_now(parcel);
+            }
+        }
+    }
+
+    /// Either end can move. Resolve both while the original game still
+    /// knows the UUIDs, including those of holders that will be rejected.
+    fn keep_terminal_references(&mut self) {
+        self.keep_terminal_mob_references();
+        for i in 0..self.creatures.projectiles.len() {
+            let owner = self.projectile_owner_uuid(i);
+            let p = &self.creatures.projectiles[i];
+            let mut target = p.target_uuid;
+            if target.is_none()
+                && let horizon_client::projectiles::ProjectileKind::ShulkerBullet {
+                    target: Some(who),
+                    ..
+                } = &p.kind
+            {
+                target = self.save_who_uuid(*who);
+            }
+            self.creatures.projectiles.update(i, |p| {
+                p.owner_uuid = owner;
+                p.target_uuid = target;
+            });
+        }
+        for i in 0..self.tnts.len() {
+            let t = &self.tnts[i];
+            if t.primer.is_none()
+                && let Some(uuid) = self.tnt_owner_uuid(t.owner, t.guest)
+            {
+                self.tnts.update(i, |t| {
+                    t.primer = Some(horizon_client::lan::playerdata::ints_uuid(uuid))
+                });
+            }
+        }
+        self.fangs.list.for_each_mut(|f| {
+            f.owner_uuid = self.persist.uuid_of(f.owner).or(f.owner_uuid);
+        });
+        for i in 0..self.mobs.len() {
+            if let Some(Holder::Mob(id) | Holder::Boat(id)) = self.mobs[i].extra.leash {
+                let uuid = self.uuid_for(id);
+                let mob = &mut self.mobs[i];
+                mob.extra.leash = None;
+                mob.extra.leash_pending = Some(Pending::Uuid(uuid));
+            }
+        }
+        for i in 0..self.boats.len() {
+            if let Some(Holder::Mob(id) | Holder::Boat(id)) = self.boats[i].leash {
+                let uuid = self.uuid_for(id);
+                self.boats.update(i, |boat| {
+                    boat.leash = None;
+                    boat.leash_pending = Some(Pending::Uuid(uuid));
+                });
+            }
+        }
+    }
+
+    fn take_terminal_trees(
+        &mut self,
+        dest: &FxHashMap<u32, usize>,
+        moving: Option<&mut Vec<(usize, Parcel)>>,
+    ) -> usize {
+        let mut rejected = FxHashSet::default();
+        let mut parcels: FxHashMap<usize, Parcel> = FxHashMap::default();
+        if !self.persist.off_level.is_empty() {
+            // Recover a retained rider before deleting the vehicle's slots.
+            // The next pass routes it by its own position.
+            if moving.is_none() {
+                let detached: Vec<_> = self.with_save_index(|game| {
+                    game.persist
+                        .off_level
+                        .keys()
+                        .copied()
+                        .filter(|id| {
+                            !dest.contains_key(id)
+                                && game
+                                    .passenger_object_vehicle(*id)
+                                    .is_some_and(|v| dest.contains_key(&v))
+                        })
+                        .collect()
+                });
+                for id in detached {
+                    use super::persist::OffLevel;
+                    match self.persist.off_level.remove(&id).unwrap() {
+                        OffLevel::Mob(mut mob) => {
+                            mob.extra.mount = None;
+                            self.mobs.push(mob);
+                        }
+                        OffLevel::Boat(boat) => self.boats.push(boat),
+                        OffLevel::Cart(cart) => self.carts.push(cart),
+                    }
+                }
+            }
+            for (id, object) in self
+                .persist
+                .off_level
+                .extract_if(|id, _| dest.contains_key(id))
+            {
+                if moving.is_none() {
+                    rejected.insert(id);
+                } else {
+                    parcels
+                        .entry(dest[&id])
+                        .or_default()
+                        .memory
+                        .off_level
+                        .push((id, object));
+                }
+            }
+        }
+        macro_rules! take {
+            ($list:ident) => {
+                take!($list, self.$list)
+            };
+            ($field:ident, $list:expr) => {
+                for item in $list.extract_if(|item| dest.contains_key(&item.id)) {
+                    if moving.is_none() {
+                        rejected.insert(item.id);
+                    } else {
+                        parcels.entry(dest[&item.id]).or_default().$field.push(item);
+                    }
+                }
+            };
+        }
+        take!(mobs);
+        take!(dropped);
+        take!(orbs);
+        take!(projectiles, self.creatures.projectiles);
+        take!(falling);
+        take!(armor_stands);
+        take!(cushions);
+        take!(others);
+        take!(general, self.resident_entities.general.rows);
+        take!(boats);
+        take!(carts);
+        take!(crystals);
+        take!(dragons, self.dragon);
+        take!(breath_clouds);
+        take!(tridents);
+        take!(rockets);
+        take!(ominous_spawners);
+        take!(tnts);
+        take!(paintings);
+        take!(item_frames);
+        take!(fangs, self.fangs.list);
+        // The holder keeps its own entity. A passenger whose parent
+        // was rejected travels as a root, retaining any riders of its own.
+        if !rejected.is_empty() {
+            for mob in self.mobs.iter_mut() {
+                if mob.extra.mount.is_some_and(|id| rejected.contains(&id)) {
+                    mob.extra.mount = None;
+                }
+            }
+            for stand in self.armor_stands.iter_mut() {
+                if stand.vehicle.is_some_and(|id| rejected.contains(&id)) {
+                    stand.vehicle = None;
+                }
+            }
+            for row in self.resident_entities.general.rows.iter_mut() {
+                if row.mount.is_some_and(|id| rejected.contains(&id)) {
+                    row.mount = None;
+                }
+            }
+            for &id in &rejected {
+                self.unlink_passenger(id);
+                self.persist.passenger_slots.remove(&id);
+                self.forget_entity(id);
+            }
+        }
+        if let Some(moving) = moving {
+            for parcel in parcels.values_mut() {
+                self.pack_memory(parcel);
+            }
+            moving.extend(parcels);
+        }
+        self.bind_lan_residents();
+        rejected.len()
+    }
+
     /// Takes out of this game every entity that stands in a chunk it does not hold and another region (`owner`)
     /// owns, one parcel per region. `held` is this game's own chunks.
     fn take_strays(
@@ -819,6 +1187,7 @@ impl Game<'_> {
         self.follow_remote_owners(owner);
         let gateway_waiting: FxHashSet<u32> = self
             .end
+            .travel
             .arrivals
             .iter()
             .filter(|a| owner(a.target_chunk()).is_none())
@@ -860,8 +1229,7 @@ impl Game<'_> {
             owner,
             dests: RefCell::new(Vec::new()),
         };
-        // Mobs by their root's place; a boat or cart another mob rides goes with that tree's root, which is the
-        // vehicle itself (its passengers are routed to it above).
+        // Mobs, boats and their passengers go by the root's place.
         let mobs = take_from(&mut self.mobs, &route, |m| {
             if gateway_waiting.contains(&m.id) {
                 return None;
@@ -886,12 +1254,18 @@ impl Game<'_> {
         let cushions = take_from(&mut self.cushions, &route, |c| v3(&c.position));
         let others = take_resident(&mut self.others, &route, |o| v3(&o.position));
         let general = take_from(&mut self.resident_entities.general.rows, &route, |g| {
-            v3(&g.position)
+            (!pinned_vehicles.contains(&g.id))
+                .then_some(())
+                .and_then(|()| v3(&g.position))
         });
         let boats = take_from(&mut self.boats, &route, |b| {
-            (!pinned_vehicles.contains(&b.id) && !gateway_waiting.contains(&b.id))
-                .then_some(())
-                .and_then(|()| v3(&b.position))
+            if pinned_vehicles.contains(&b.id) || gateway_waiting.contains(&b.id) {
+                return None;
+            }
+            anchors
+                .get(&b.id)
+                .copied()
+                .unwrap_or_else(|| v3(&b.position))
         });
         let carts = take_from(&mut self.carts, &route, |c| {
             (!pinned_vehicles.contains(&c.id) && !gateway_waiting.contains(&c.id))
@@ -998,45 +1372,93 @@ impl Game<'_> {
     /// What this game remembers of the parcel's entities, moved into it; references to entities that stay become
     /// UUIDs.
     fn pack_memory(&mut self, parcel: &mut Parcel) {
-        let ids = parcel.ids();
+        let mut ids = parcel.ids();
+        ids.extend(parcel.memory.off_level.iter().map(|(id, _)| *id));
+        // Save overlays keyed by kind and position travel once even when
+        // several rows share one. Leaving one here would let a later merge
+        // replace the receiver's current fields with those of the old game.
+        if !self.persist.anon.is_empty() {
+            let mut take = |kind: &'static str, at: Vec3| {
+                if let Some((_, raw)) = self
+                    .persist
+                    .anon
+                    .remove(&super::persist::anon_key(kind, at))
+                {
+                    parcel.memory.anon.push((kind, at, raw));
+                }
+            };
+            for c in &parcel.crystals {
+                take("minecraft:end_crystal", c.position);
+            }
+            for d in &parcel.dragons {
+                take("minecraft:ender_dragon", d.position);
+            }
+            for orb in &parcel.orbs {
+                take("minecraft:experience_orb", orb.position);
+            }
+            for p in &parcel.projectiles {
+                take(p.kind.id(), p.position);
+            }
+            for f in &parcel.falling {
+                if f.saved.is_none() {
+                    take("minecraft:falling_block", f.position);
+                }
+            }
+        }
         let going: FxHashSet<u32> = ids.iter().copied().collect();
         // References out of the parcel: by UUID from here on.
-        for i in 0..parcel.mobs.len() {
-            let mob = parcel.mobs[i].id;
-            if let Some(Who::Mob(t)) = parcel.mobs[i].ai.target
+        for m in &mut parcel.mobs {
+            if let Some(Who::Mob(t)) = m.ai.target
                 && !going.contains(&t)
             {
                 let uuid = self.uuid_for(t);
-                parcel.mobs[i].ai.target = None;
+                m.ai.target = None;
                 parcel.far.push(Far::Target {
-                    mob,
-                    uuid: horizon_client::lan::playerdata::ints_uuid(uuid),
-                });
-            }
-            // A lead held by a player who stays (in this region's hub) or by an entity that stays.
-            let far_holder = match parcel.mobs[i].extra.leash {
-                Some(Holder::Mob(h) | Holder::Boat(h)) if !going.contains(&h) => {
-                    Some(self.uuid_for(h))
-                }
-                Some(Holder::Player) => parcel.mobs[i].extra.leash_player,
-                _ => None,
-            };
-            if let Some(uuid) = far_holder {
-                let m = &mut parcel.mobs[i];
-                m.extra.leash = None;
-                m.extra.leash_player = None;
-                m.extra.leash_pending = Some(Pending::Uuid(uuid));
-                parcel.far.push(Far::Leash {
-                    mob,
+                    mob: m.id,
                     uuid: horizon_client::lan::playerdata::ints_uuid(uuid),
                 });
             }
             if let Some(replies) = self.regions.crossing.pets.get_mut(&self.dim) {
-                replies.remove(&mob);
+                replies.remove(&m.id);
             }
-            self.regions.crossing.follow.remove(&mob);
-            self.regions.crossing.targets.remove(&mob);
-            self.regions.crossing.leashes.remove(&mob);
+            self.regions.crossing.targets.remove(&m.id);
+        }
+        let mobs = parcel.mobs.iter_mut().map(|m| {
+            let e = &mut m.extra;
+            (
+                m.id,
+                &mut e.leash,
+                &mut e.leash_player,
+                &mut e.leash_pending,
+            )
+        });
+        let boats = parcel.boats.iter_mut().map(|b| {
+            (
+                b.id,
+                &mut b.leash,
+                &mut b.leash_player,
+                &mut b.leash_pending,
+            )
+        });
+        for (entity, holder, player, pending) in mobs.chain(boats) {
+            let far_holder = match *holder {
+                Some(Holder::Mob(h) | Holder::Boat(h)) if !going.contains(&h) => {
+                    Some(self.uuid_for(h))
+                }
+                Some(Holder::Player) => *player,
+                _ => None,
+            };
+            if let Some(uuid) = far_holder {
+                *holder = None;
+                *player = None;
+                *pending = Some(Pending::Uuid(uuid));
+                parcel.far.push(Far::Leash {
+                    mob: entity,
+                    uuid: horizon_client::lan::playerdata::ints_uuid(uuid),
+                });
+            }
+            self.regions.crossing.follow.remove(&entity);
+            self.regions.crossing.leashes.remove(&entity);
         }
         for i in 0..parcel.projectiles.len() {
             if parcel.projectiles[i].owner_uuid.is_none()
@@ -1063,6 +1485,9 @@ impl Game<'_> {
             if let Some(t) = self.persist.raw.remove(&id) {
                 m.raw.push((id, t));
             }
+            if let Some(t) = self.persist.custom.remove(&id) {
+                m.custom.push((id, t));
+            }
             if let Some(s) = self.persist.passenger_slots.remove(&id) {
                 m.passenger_slots.push((id, s));
             }
@@ -1088,10 +1513,10 @@ impl Game<'_> {
             if let Some(v) = self.lead_killers.remove(&id) {
                 m.lead_killers.push((id, v));
             }
-            if let Some(s) = self.portals.entities.remove(&id) {
+            if let Some(s) = self.portals.level.entities.remove(&id) {
                 m.portal.push((id, s));
             }
-            if let Some(g) = self.end.gateways.remove(&id) {
+            if let Some(g) = self.end.travel.travellers.remove(&id) {
                 m.gateway.push((id, g));
             }
             if let Ok(i) = self.persist.live.binary_search_by_key(&id, |entry| entry.0) {
@@ -1163,6 +1588,9 @@ impl Game<'_> {
             rockets,
             ominous_spawners,
             tnts,
+            paintings,
+            item_frames,
+            fangs,
             memory,
             far,
             dim: _,
@@ -1192,11 +1620,17 @@ impl Game<'_> {
         self.ominous_spawners
             .append(&mut ominous_spawners.into_iter().collect());
         self.tnts.extend(tnts);
+        self.paintings.extend(paintings);
+        self.item_frames.extend(item_frames);
+        self.fangs.list.append(&mut fangs.into_iter().collect());
         let Memory {
+            off_level,
+            anon,
             mut stored_items,
             attachments,
             uuids,
             raw,
+            custom,
             passenger_slots,
             unsaved,
             no_physics,
@@ -1213,6 +1647,13 @@ impl Game<'_> {
             mob_players,
             mob_state,
         } = memory;
+        self.persist.off_level.extend(off_level);
+        for (kind, at, tag) in anon {
+            self.persist
+                .anon
+                .entry(super::persist::anon_key(kind, at))
+                .or_insert((at, tag));
+        }
         self.entity_attachments.extend(attachments);
         if !general.is_empty() {
             for row in &mut general {
@@ -1226,6 +1667,7 @@ impl Game<'_> {
             self.persist.uuids.insert(id, u);
         }
         self.persist.raw.extend(raw);
+        self.persist.custom.extend(custom);
         self.persist.passenger_slots.extend(passenger_slots);
         self.persist.stored_items.crossed(&mut stored_items);
         self.persist.unsaved.extend(unsaved);
@@ -1236,9 +1678,9 @@ impl Game<'_> {
         self.love_cause.extend(love_cause);
         self.last_hurt_by_player.extend(last_hurt_by_player);
         self.lead_killers.extend(lead_killers);
-        self.portals.entities.extend(portal);
-        self.end.gateways.extend(gateway);
-        self.end.arrivals.extend(gateway_arrivals);
+        self.portals.level.entities.extend(portal);
+        self.end.travel.travellers.extend(gateway);
+        self.end.travel.arrivals.extend(gateway_arrivals);
         let dim = self.dim;
         if let Some(host) = self.lan.as_mut() {
             host.mob_players.extend(mob_players);
@@ -1258,9 +1700,9 @@ impl Game<'_> {
                         },
                     );
                 }
-                Far::Leash { mob, uuid } => {
+                Far::Leash { mob: entity, uuid } => {
                     self.regions.crossing.leashes.insert(
-                        mob,
+                        entity,
                         FarRef {
                             uuid,
                             dim: self.dim,
@@ -1425,9 +1867,14 @@ impl Game<'_> {
     pub(super) fn place_of_entity(&self, uuid: u128) -> Option<FarPlace> {
         let t = self.target_by_uuid(uuid)?;
         let position = self.target_position(t)?;
+        let center = self.selector_target_bounds(t).map_or_else(
+            || Vec3::new(position[0], position[1], position[2]),
+            |bounds| bounds.center(),
+        );
         Some(FarPlace {
             dim: self.dim,
             position,
+            center,
         })
     }
 
@@ -1485,7 +1932,7 @@ impl Game<'_> {
         }
     }
 
-    /// The references this game's mobs hold to entities in other regions, resolved as far as they can be this
+    /// The references this game's mobs and boats hold to entities in other regions, resolved as far as they can be this
     /// tick ([`Far`]).
     pub(super) fn resolve_far_refs(&mut self) {
         if self.regions.crossing.targets.is_empty() && self.regions.crossing.leashes.is_empty() {
@@ -1524,41 +1971,72 @@ impl Game<'_> {
         });
         self.regions.crossing.targets.extend(targets);
         let mut leashes = std::mem::take(&mut self.regions.crossing.leashes);
-        leashes.retain(|&mob, r| {
+        leashes.retain(|&id, r| {
             if r.dim != dim {
                 return true;
             }
-            let Some(i) = self.mobs.iter().position(|m| m.id == mob && !m.removed) else {
+            enum Slot {
+                Mob(usize),
+                Boat(usize),
+            }
+            let pending = Some(Pending::Uuid(horizon_client::lan::playerdata::uuid_ints(
+                r.uuid,
+            )));
+            let (slot, at, center, snap) = if let Some((i, m)) = self
+                .mobs
+                .iter()
+                .enumerate()
+                .find(|(_, m)| m.id == id && !m.removed && m.extra.leash_pending == pending)
+            {
+                (
+                    Slot::Mob(i),
+                    m.position,
+                    m.bounds().center(),
+                    Distances::for_mob(m).snap,
+                )
+            } else if let Some((i, b)) = self
+                .boats
+                .iter()
+                .enumerate()
+                .find(|(_, b)| b.id == id && b.leash_pending == pending)
+            {
+                (
+                    Slot::Boat(i),
+                    b.position,
+                    b.bounds().center(),
+                    b.leash_distances.snap,
+                )
+            } else {
+                // The lead was restored, replaced or dropped while waiting.
+                self.regions.crossing.follow.remove(&id);
                 return false;
             };
-            if self.mobs[i].extra.leash_pending.is_none() {
-                // Resolved by the lead's own tick (`tick_leads`), or dropped.
-                return false;
-            }
             match self.poll_far(r, now) {
-                // `tick_leads` ties it next tick.
-                FarPoll::Here(_) => false,
+                // The lead's own tick restores a local holder, or expires a missing one.
+                FarPoll::Here(_) | FarPoll::Gone => {
+                    self.regions.crossing.follow.remove(&id);
+                    false
+                }
                 FarPoll::Waiting => true,
                 FarPoll::There(place) => {
-                    let m = &self.mobs[i];
-                    let d = distance_sq(m.position, place.position);
-                    let snap = horizon_client::mobs::leash::SNAP;
-                    if place.dim == self.dim && d <= snap * snap {
-                        // Within the lead's reach: the mob goes to its holder's region, where the lead ties again.
+                    if place.dim == self.dim && center.distance(place.center) <= snap {
+                        // Within reach: route to the holder's region, where the lead ties again.
                         self.regions
                             .crossing
                             .follow
-                            .insert(mob, (place.position[0], place.position[2]));
+                            .insert(id, (place.position[0], place.position[2]));
                         true
                     } else {
-                        // `Leashable.tickLeash`: a holder beyond the lead's reach, or in another level, breaks it.
-                        let at = [m.position.x, m.position.y, m.position.z];
-                        self.mobs.update(i, |m| m.extra.leash_pending = None);
-                        self.drop_lead_item(at);
+                        // `Leashable.tickLeash`: a holder beyond reach or in another level breaks it.
+                        self.regions.crossing.follow.remove(&id);
+                        match slot {
+                            Slot::Mob(i) => self.mobs.update(i, |m| m.extra.leash_pending = None),
+                            Slot::Boat(i) => self.boats.update(i, |b| b.leash_pending = None),
+                        }
+                        self.drop_lead_item([at.x, at.y, at.z]);
                         false
                     }
                 }
-                FarPoll::Gone => false,
             }
         });
         self.regions.crossing.leashes.extend(leashes);
@@ -1577,8 +2055,9 @@ impl Game<'_> {
             .map(|e| e.uuid)
     }
 
-    /// The UUID of the player who threw pearl `p` when another region's game holds them and the pearl has no
-    /// connection to go by (it joined this game from a chunk or a file, with its thrower elsewhere).
+    /// The UUID of the player who threw pearl `p` when another region's game holds them, whatever connection the
+    /// pearl is linked to: none (it joined this game from a chunk or a file, with its thrower elsewhere) or one
+    /// they have left since.
     pub(super) fn far_pearl_owner_by_uuid(
         &self,
         p: &horizon_client::projectiles::Projectile,
@@ -1609,6 +2088,22 @@ impl Game<'_> {
         );
     }
 
+    pub(super) fn send_far_pearl_hit(
+        &mut self,
+        uuid: u128,
+        to: Vec3,
+        on_cooldown: bool,
+        impact: super::native_projectiles::PearlImpact,
+    ) {
+        let dim = self.dim;
+        self.regions.tasks.entity(
+            uuid,
+            move |w| w.take_far_pearl_hit(uuid, dim, to, on_cooldown, Some(impact)),
+            None,
+            self.regions.abandoned.as_deref(),
+        );
+    }
+
     /// The pearl of the player `uuid` this game holds landed at `to` in level `dim`, in another game: as
     /// `ThrownEnderpearl.onHit` does for an owner it can take, 5% an endermite where they stood (when monsters
     /// spawn), 5 damage, and the teleport, handed on when `to` is another game's ground.
@@ -1618,6 +2113,17 @@ impl Game<'_> {
         dim: Dim,
         to: horizon_core::geometry::Vec3,
         on_cooldown: bool,
+    ) {
+        self.take_far_pearl_hit(uuid, dim, to, on_cooldown, None);
+    }
+
+    fn take_far_pearl_hit(
+        &mut self,
+        uuid: u128,
+        dim: Dim,
+        mut to: Vec3,
+        on_cooldown: bool,
+        impact: Option<super::native_projectiles::PearlImpact>,
     ) {
         use horizon_core::random::RandomSource;
         let Some(conn) = self
@@ -1630,15 +2136,36 @@ impl Game<'_> {
         };
         let taken = self
             .as_guest(conn, |g| {
-                let Some(from) = g.player.as_ref().and_then(|pl| {
-                    horizon_client::projectiles::owner_can_take_pearl(
-                        !pl.health.dead_or_dying(),
-                        g.sleeping.is_some(),
-                    )
-                    .then_some(pl.position)
-                }) else {
+                let Some(from) = g.player.as_ref().map(|pl| pl.position) else {
                     return false;
                 };
+                let mut damage = 5.0;
+                if let Some(impact) = impact
+                    && let Some(owner) = g.native_acting_player().map(|p| p.entity())
+                {
+                    let before = g.dim;
+                    let (target, amount, cancel) =
+                        g.pearl_teleport_event(owner, impact, from, to, damage);
+                    if cancel
+                        || g.dim != before
+                        || g.native_acting_player().map(|p| p.entity()) != Some(owner)
+                        || g.player.as_ref().is_none_or(|p| p.position != from)
+                    {
+                        return false;
+                    }
+                    if target.iter().all(|v| v.is_finite()) {
+                        to = Vec3::new(target[0], target[1], target[2]);
+                    }
+                    damage = amount;
+                }
+                if !g.player.as_ref().is_some_and(|p| {
+                    horizon_client::projectiles::owner_can_take_pearl(
+                        !p.health.dead_or_dying(),
+                        g.sleeping.is_some(),
+                    )
+                }) {
+                    return false;
+                }
                 if g.world.random.next_float() < 0.05
                     && g.ui
                         .rules
@@ -1650,7 +2177,11 @@ impl Game<'_> {
                 if on_cooldown {
                     g.portals.player.cooldown = super::nether_portal::PLAYER_DELAY;
                 }
-                g.hurt_player_by("minecraft:ender_pearl", 5.0);
+                if damage >= 0.0 {
+                    g.hurt_player_by("minecraft:ender_pearl", damage);
+                }
+                // Vanilla moves first. Finish the handoff even on lethal damage
+                // so the player or their drops end up at the landing spot.
                 true
             })
             .unwrap_or(false);
@@ -1674,7 +2205,7 @@ impl Game<'_> {
         );
     }
 
-    /// Whether the lead of mob `id` waits for its holder's region to answer: its pending lead is not dropped yet.
+    /// Whether the lead of mob or boat `id` waits for its holder's region to answer: its pending lead is not dropped yet.
     pub(super) fn far_leash_waits(&self, id: u32) -> bool {
         self.regions.crossing.leashes.contains_key(&id)
             || self.regions.crossing.follow.contains_key(&id)
@@ -1725,6 +2256,10 @@ impl Game<'_> {
             else {
                 continue;
             };
+            // The hook would leave this ground with its owner, and no region could end it there.
+            if let Some(play) = self.lan.as_mut().and_then(|h| h.play.get_mut(&conn)) {
+                play.hook.discard();
+            }
             let Some(kit) = self.take_player_kit(conn, dim) else {
                 continue;
             };
@@ -1795,7 +2330,7 @@ impl Game<'_> {
         &mut self,
         shared: Option<&super::regions::SetShared>,
     ) {
-        if self.end.arrivals.is_empty() {
+        if self.end.travel.arrivals.is_empty() {
             return;
         }
         use super::region_tasks::SERVER;
@@ -1825,7 +2360,7 @@ impl Game<'_> {
         let mut parcels: Vec<Parcel> = Vec::new();
         let mut live_dest: FxHashMap<u32, usize> = FxHashMap::default();
         let saved = self.save_round_written();
-        for arrival in std::mem::take(&mut self.end.arrivals) {
+        for arrival in std::mem::take(&mut self.end.travel.arrivals) {
             let Some(dest) = dest_for(arrival.target_chunk()) else {
                 kept.push(arrival);
                 continue;
@@ -1846,7 +2381,7 @@ impl Game<'_> {
             }
             parcels[idx].memory.gateway_arrivals.push(arrival);
         }
-        self.end.arrivals = kept;
+        self.end.travel.arrivals = kept;
         if dests.is_empty() {
             return;
         }
@@ -1964,4 +2499,286 @@ fn pet_replies_survive_another_level_pass_and_region_absorption() {
     let replies = server.take_pet_replies(Dim::Overworld);
     assert_eq!(replies[&611].try_recv().unwrap().0, 13);
     assert_eq!(replies[&612].try_recv().unwrap().0, 14);
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_mob_crosses_a_region_border_with_the_mods_entity_it_rides() {
+    use crate::game::{
+        general::save_load_tests::{record_tag, with_types},
+        region_teleport_tests::on_server_stack,
+        regions::tests::spare_game,
+    };
+    use horizon_client::items::ItemStack;
+
+    on_server_stack(|| {
+        with_types(|g| {
+            let mut other = spare_game(g);
+            other.save = Arc::clone(&g.save);
+            other.world_root = g.save.root.clone();
+            g.world
+                .chunks
+                .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
+            other
+                .world
+                .chunks
+                .insert((1, 0), Arc::new(horizon_client::chunk::Chunk::empty(1, 0)));
+            let tag = record_tag("mymod:robot", [1, 2, 3, 4], b"cargo", vec![]);
+            g.load_listed("mymod:robot", None, None, tag).unwrap();
+            let robot = g.resident_entities.general.rows[0].id;
+            let pig = g.take_entity_id();
+            let ty = g.res.mob_types().get("minecraft:pig").unwrap().clone();
+            let mut mob = Mob::new(pig, ty, Vec3::new(15.9, 64.0, 1.0), 0.0);
+            mob.extra.equipment[0] = Some(ItemStack::new("minecraft:diamond", 1));
+            g.mobs.push(mob);
+            g.persist.uuids.insert(pig, [1, 2, 3, 5]);
+            assert!(g.entity_start_riding(g.entity(pig).unwrap(), g.entity(robot).unwrap(), true));
+            let owner = |key| (key == (1, 0)).then_some(2);
+            g.resident_entities.general.rows[0].position.x = 15.9;
+            g.mobs[0].position.x = 16.1;
+            assert!(g.take_strays(&owner).is_empty());
+            g.mobs[0].position.x = 15.9;
+            g.resident_entities.general.rows[0].position.x = 16.1;
+            for (dest, parcel) in g.take_strays(&owner) {
+                assert_eq!(dest, 2);
+                other.adopt_parcel(parcel);
+            }
+            assert!(g.mobs.is_empty() && g.resident_entities.general.rows.is_empty());
+            assert_eq!(other.resident_entities.general.rows[0].id, robot);
+            let chunk = other.world.chunks.remove(&(1, 0)).unwrap();
+            other.unload_entities(&[chunk]);
+            assert!(other.mobs.is_empty() && other.resident_entities.general.rows.is_empty());
+            other.save.flush().unwrap();
+            let disk = horizon_client::save::SaveDir::new(
+                other.world_root.clone(),
+                horizon_client::save::LevelShape::OVERWORLD,
+            );
+            let mut other = spare_game(g);
+            other
+                .world
+                .chunks
+                .insert((1, 0), Arc::new(horizon_client::chunk::Chunk::empty(1, 0)));
+            other
+                .world
+                .queue_entity_nbt((1, 0), disk.try_load_entities(1, 0).unwrap());
+            other.spawn_loaded_entities();
+            assert_eq!(other.resident_entities.general.rows.len(), 1);
+            let robot = &other.resident_entities.general.rows[0];
+            assert_eq!(robot.uuid, [1, 2, 3, 4]);
+            assert_eq!(other.mobs.len(), 1);
+            assert_eq!(
+                other.persist.uuids.get(&other.mobs[0].id),
+                Some(&[1, 2, 3, 5])
+            );
+            assert_eq!(other.mobs[0].extra.mount, Some(robot.id));
+            assert_eq!(
+                &*other.mobs[0].extra.equipment[0].as_ref().unwrap().item,
+                "minecraft:diamond"
+            );
+        })
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_guest_keeps_the_whole_mod_vehicle_in_its_region() {
+    use crate::game::general::save_load_tests::{record_tag, with_types};
+    with_types(|g| {
+        let _rx = crate::game::lan::world_spawn_sync_tests::host_for(g);
+        let tag = record_tag("mymod:robot", [1, 2, 3, 4], b"", vec![]);
+        g.load_listed("mymod:robot", None, None, tag).unwrap();
+        let robot = g.resident_entities.general.rows[0].id;
+        let pig = g.take_entity_id();
+        let ty = g.res.mob_types().get("minecraft:pig").unwrap().clone();
+        g.mobs
+            .push(Mob::new(pig, ty, Vec3::new(16.1, 64.0, 1.0), 0.0));
+        assert!(g.entity_start_riding(g.entity(pig).unwrap(), g.entity(robot).unwrap(), true));
+        g.lan
+            .as_mut()
+            .unwrap()
+            .hub
+            .update_guest(1, |guest| {
+                guest.dimension = "minecraft:overworld".into();
+                guest.vehicle = Some(robot);
+            })
+            .unwrap();
+        g.resident_entities.general.rows[0].position.x = 16.1;
+        assert!(
+            g.take_strays(&|key| (key == (1, 0)).then_some(2))
+                .is_empty()
+        );
+        assert_eq!(
+            g.mobs[0].extra.mount,
+            Some(g.resident_entities.general.rows[0].id)
+        );
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn short_and_long_leashes_follow_a_remote_holder_by_box_center() {
+    use crate::game::{boats::Boat, regions::tests::region_of_two_far_players};
+    use horizon_client::lan::playerdata::uuid_ints;
+
+    crate::game::region_teleport_tests::on_server_stack(|| {
+        region_of_two_far_players(|a, spare, _shared, spares| {
+            spares.give(spare);
+            let mut b = a.region_topology().born.into_iter().next().unwrap().game;
+            a.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .update_guest(12, |p| {
+                    p.position = [0.5, 64.0, 5.0];
+                })
+                .unwrap();
+            // A forced handoff separated the leads from their player. The pig's feet
+            // are 0.45 blocks above the player's, their centres only 0.1 apart.
+            let pig = a.res.mob_types().get("minecraft:pig").unwrap().clone();
+            let mut pig = Mob::new(701, pig, Vec3::new(0.6, 64.45, 5.0), 0.0);
+            pig.extra.leash = Some(Holder::Player);
+            pig.extra.leash_player = Some(uuid_ints(12));
+            pig.extra.leash_distances = Some(Arc::new(Distances {
+                elastic: 0.2,
+                snap: 0.2,
+            }));
+            // A happy ghast's unmodified lead reaches 16 blocks, enough for this 13-block gap.
+            let ghast = a
+                .res
+                .mob_types()
+                .get("minecraft:happy_ghast")
+                .unwrap()
+                .clone();
+            let mut ghast = Mob::new(702, ghast, Vec3::new(13.5, 64.0, 5.0), 0.0);
+            ghast.extra.leash = Some(Holder::Player);
+            ghast.extra.leash_player = Some(uuid_ints(12));
+            // The boat is still in B's ground. Its long tow line reaches the player in A.
+            let mut boat = Boat::new(710, "oak".into(), Vec3::new(4800.5, 64.0, 5.0), 0.0);
+            boat.leash = Some(Holder::Player);
+            boat.leash_player = Some(uuid_ints(12));
+            boat.leash_distances = Distances {
+                elastic: 5000.0,
+                snap: 5000.0,
+            };
+            boat.age = 200;
+            let mut parcel = Parcel {
+                dim: Some(a.dim),
+                mobs: vec![pig, ghast],
+                boats: vec![boat],
+                ..Parcel::default()
+            };
+            a.pack_memory(&mut parcel);
+            b.adopt_parcel(parcel);
+            // An old boat must wait for the reply even past the saved-leash timeout.
+            let mut boat = b.boats.remove(0);
+            b.tick_boat_leash(&mut boat);
+            b.boats.push(boat);
+            a.run_region_tasks();
+            b.resolve_far_refs();
+            assert!(!b.dropped.iter().any(|d| &*d.stack.item == "minecraft:lead"));
+
+            b.hand_off_strays(None);
+            a.run_region_tasks();
+            a.tick_leads();
+            for id in [701, 702] {
+                let m = a.mobs.iter().find(|m| m.id == id).unwrap();
+                assert_eq!(m.extra.leash, Some(Holder::Player));
+            }
+            let mut boat = a.boats.remove(0);
+            a.tick_boat_leash(&mut boat);
+            assert_eq!(boat.leash, Some(Holder::Player));
+            a.boats.push(boat);
+            // Once restored, its holder anchors it in A even though the boat stands in B.
+            a.hand_off_strays(None);
+            assert_eq!(a.boats[0].id, 710);
+        });
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_leashed_mob_and_its_rider_follow_the_knot_across_a_region_border() {
+    crate::game::region_teleport_tests::on_server_stack(|| {
+        crate::game::native_entity_refs::tests::with_game(|g| {
+            let mut other = crate::game::regions::tests::spare_game(g);
+            g.world
+                .chunks
+                .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
+            other
+                .world
+                .chunks
+                .insert((1, 0), Arc::new(horizon_client::chunk::Chunk::empty(1, 0)));
+            let kind = g.res.mob_types().get("minecraft:pig").unwrap().clone();
+            let root = g.take_entity_id();
+            let rider = g.take_entity_id();
+            let mut leashed = Mob::new(root, kind.clone(), Vec3::new(15.9, 64.0, 4.0), 0.0);
+            leashed.extra.leash = Some(Holder::Knot([16, 64, 4]));
+            let mut passenger = Mob::new(rider, kind, Vec3::new(16.1, 64.0, 4.0), 0.0);
+            passenger.extra.mount = Some(root);
+            passenger.extra.vehicle_order = i64::from(rider);
+            g.mobs.extend([leashed, passenger]);
+            g.persist.uuids.insert(root, [9, 5, 0, 0]);
+            g.persist.uuids.insert(rider, [9, 5, 1, 0]);
+
+            let parcels = g.take_strays(&|key| (key == (1, 0)).then_some(2));
+            assert_eq!(parcels.len(), 1);
+            let (destination, parcel) = parcels.into_iter().next().unwrap();
+            assert_eq!(destination, 2);
+            other.adopt_parcel(parcel);
+            assert!(g.mobs.is_empty());
+            let root = other.mobs.iter().find(|m| m.id == root).unwrap();
+            assert_eq!(root.extra.leash, Some(Holder::Knot([16, 64, 4])));
+            let rider = other.mobs.iter().find(|m| m.id == rider).unwrap();
+            assert_eq!(rider.extra.mount, Some(root.id));
+        });
+    });
+}
+
+#[cfg(test)]
+fn hand_over_chain(bottom: &'static [&'static str]) {
+    use horizon_core::nbt::Tag;
+    crate::game::region_teleport_tests::on_server_stack(move || {
+        crate::game::native_entity_refs::tests::with_game(|g| {
+            let mut other = crate::game::regions::tests::spare_game(g);
+            let mut tags = vec![];
+            let seats = bottom.len() as i32 + 10;
+            for n in (0..seats).rev() {
+                let kind = bottom.get(n as usize).copied().unwrap_or("minecraft:pig");
+                let x = if n == 0 { 16.1f64 } else { 15.9 };
+                tags = vec![Tag::compound([
+                    ("id", Tag::String(kind.into())),
+                    ("UUID", Tag::IntArray(vec![1, 2, 3, n])),
+                    (
+                        "Pos",
+                        Tag::List([x, 64.0, 1.0].map(|v| Tag::Double(v.to_bits())).to_vec()),
+                    ),
+                    ("Passengers", Tag::List(tags)),
+                ])];
+            }
+            g.world.queue_entity_nbt((0, 0), tags);
+            g.spawn_loaded_entities();
+            assert_eq!(g.mobs.len(), 10);
+            for (_, parcel) in g.take_strays(&|key| (key == (1, 0)).then_some(2)) {
+                other.adopt_parcel(parcel);
+            }
+            assert!(
+                g.mobs.is_empty()
+                    && g.boats.is_empty()
+                    && g.armor_stands.is_empty()
+                    && g.others.is_empty()
+            );
+            let mut vehicle = None;
+            for n in 0..seats {
+                let id = other.vehicle_by_uuid([1, 2, 3, n]).unwrap();
+                assert_eq!(other.passenger_vehicle(id), vehicle);
+                vehicle = Some(id);
+            }
+        });
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_region_hands_over_every_seat_above_a_boat() {
+    hand_over_chain(&["minecraft:oak_boat"]);
 }

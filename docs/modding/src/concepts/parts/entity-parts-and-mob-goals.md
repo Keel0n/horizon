@@ -44,6 +44,16 @@ stuck check and per-node timeout still drop it as for any path. Unloaded and out
 are classified using void air without loading chunks; finite positions are not refused for their
 size. Submission, classification and trimming take linear work and allocate per-node storage.
 Optional per-node type overrides are not supported: the engine supplies every classification.
+
+To choose a destination in a goal, call `cx.random_pos(RandomPos::Land, 10, 7)`.
+The two radii apply to the initial horizontal and vertical samples, in blocks. A shift toward
+home or a climb out of solid blocks can put the destination beyond those radii. The mob uses its
+own random stream, home restriction and path costs. Pass the result to `cx.move_to(pos, speed)`
+to try a path. A search can return `None` and leaves any current path alone.
+`RandomPos::Default` uses the mob's navigation rules. Both `Default` and `Land` have
+`Towards` and `Away` variants. For flight, `AirTowards` takes a target, a vertical offset
+in blocks and a maximum angle in radians to either side of the bearing.
+
 Other writes include `look_at(pos)` (`LookControl`), `jump()`,
 `delta_movement()`, `set_delta_movement([x, y, z])`, and `add_delta_movement([dx, dy, dz])`
 (`Entity.getDeltaMovement`, `setDeltaMovement`, and `addDeltaMovement` on the ticking mob,
@@ -59,6 +69,42 @@ target controls its creepy flag and attacking speed modifier; clearing it also c
 flag. A zombified piglin schedules its first anger sound and next alert when it acquires a target
 from none, not when switching between targets. Targeting a player does not count as player damage.
 
+
+## Look for a path before walking
+
+A server mod can compare destinations without interrupting the mob's route. In a goal use
+`ctx.mob().find_path(ctx.host(), target, reach)` and `ctx.move_to_path(path.nodes, speed)`.
+In a server hook the same handles work from native and Wasm mods.
+
+```rust,ignore
+// Accept a path to within one block of the chest.
+fn walk_to_chest(mob: MobRef, host: &mut dyn ServerHost, chest: [i32; 3]) -> bool {
+    match mob.find_path(host, chest, 1) {
+        Ok(Some(path)) if path.can_reach => mob.move_to_path(host, path.nodes, 1.0).is_ok(),
+        _ => false,
+    }
+}
+```
+
+`find_path` uses the mob's navigation and its own terrain costs. It runs a fresh search, even
+if the mob is already walking to the target. For a ground mob, `path.target` includes the usual
+surface adjustment. Reach is Manhattan distance in blocks from that target. The search leaves
+the mob's current path, recompute target, stuck timer and random stream alone. It loads no
+chunks. All mods and regions share 16 searches per server tick. Each uses the mob's own visit
+limit up to 4,096 nodes. A search that finds nothing also counts toward the limit.
+On `PathQueryError::SearchLimit`, retry next server tick.
+
+`mob.current_path(host)` reads the whole route, including nodes already passed, without using a
+search. The next node is `path.nodes.get(path.next)`. A finished path can still be present until
+the mob stops. `Ok(None)` means there is no path. When a supplied path replaces the active route,
+its target is the last block and it counts as reachable, even if an obstacle later prevents
+movement. If the nodes match the active route, navigation keeps its original target, reachability
+and cursor. Reading a path longer than 32,768 nodes returns `PathQueryError::TooLong` without
+truncating it.
+
+Both calls return `PathQueryError::Unavailable` for a stale handle, client copy, dragon or mob
+known only from a tick snapshot. A goal can query its own mob and other live mobs lent to it.
+A negative reach or target outside the level's spawnable bounds gives `InvalidTarget` on a search.
 
 ## Part state
 

@@ -42,7 +42,7 @@ Which number answers which question:
 - The columns, `server_generation` and `renderer.*` are censuses: each walks its structures and adds up the bytes it finds. What no census reaches shows as the resident set less the parts. A census is a count of what is reachable, so it does not see leaked or forgotten blocks; the heap census does.
 - `renderer.gpu` is video memory, not RAM.
 
-F3 shows three vanilla memory lines on Linux and Windows, read every half second: `Mem:` and `Allocation rate:` come from the anonymous resident memory (on Windows the private working set), `Allocated:` from all resident memory. The allocation rate is the growth of that figure per second, so it is zero while memory shrinks and it does not count blocks that are allocated and freed within the interval.
+F3 shows two process-memory lines on Linux and Windows, read every half second: `Used:` shows anonymous resident memory (on Windows the private working set, approximated on older Windows), and `Resident memory (RSS):` shows the entire resident set (the working set on Windows). The percentages are relative to the machine's physical RAM. Resident memory is not an allocation counter: allocations and frees can cancel out, and pages may become resident without new allocations. For the real allocation rate, use an `alloc-count` build and `horizon-ctl stats` below.
 
 ## How much a frame allocates: `alloc-count`
 

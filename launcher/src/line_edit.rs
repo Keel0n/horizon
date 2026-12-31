@@ -460,10 +460,15 @@ impl LineEdit {
     }
 }
 
-/// What a paste puts in a one-line field: the clipboard's first line, spaces at its ends kept
-/// (` --world Test` after an argument is a new argument).
+/// What a paste puts in a one-line field: the clipboard's first line with text on it, spaces at its
+/// ends kept (` --world Test` after an argument is a new argument). Text copied with the line break
+/// in front of it is still pasted.
 fn pasted(clipboard: &str) -> &str {
-    clipboard.lines().next().unwrap_or_default()
+    clipboard
+        .lines()
+        .find(|line| line.chars().any(|c| !c.is_whitespace() && !c.is_control()))
+        .or_else(|| clipboard.lines().next())
+        .unwrap_or_default()
 }
 
 /// Windows reports AltGr as Ctrl plus Alt: the system presses a left Control in front of the
@@ -518,6 +523,8 @@ pub(super) fn mouse<T: 'static, E: InteractiveElement>(
     el.on_mouse_down(
         MouseButton::Left,
         cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+            // The field may have the focus already, and its keyboard put away.
+            window.request_virtual_keyboard();
             let e = get(this);
             if let Some(at) = e.index_at(window, ev.position) {
                 match ev.click_count {
@@ -580,6 +587,7 @@ pub(super) fn content_with(
         return div()
             .flex()
             .items_center()
+            .children(focused.then(typed_into))
             .child(div().flex_none().w(px(1.)).h(px(14.)).bg(t.ink))
             .child(div().text_color(color).child(placeholder));
     }
@@ -599,6 +607,7 @@ pub(super) fn content_with(
         .flex()
         .items_center()
         .text_color(t.ink)
+        .children(focused.then(typed_into))
         .child(text(before))
         .when(focused && caret_first, |d| d.child(caret()))
         .when(!selected.is_empty(), |d| {
@@ -629,6 +638,22 @@ pub(super) fn content_with(
         )
 }
 
+/// Tells the window that a field has the focus: a phone's keyboard comes for it, and its text comes
+/// as key presses. Elsewhere the keys need nothing.
+fn typed_into() -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        |_, _, window, cx| {
+            #[cfg(target_os = "android")]
+            if let Some(focus) = window.focused(cx) {
+                window.handle_input(&focus, horizon_gpui_android::Field, cx);
+            }
+            let _ = (window, cx);
+        },
+    )
+    .absolute()
+}
+
 /// Draw a one-line field in its actual laid-out width, including proportional fonts.
 pub(super) fn content_in_width(
     edit: &LineEdit,
@@ -652,7 +677,8 @@ pub(super) fn content_in_width(
     let selection = t.accent.opacity(theme::SELECTION);
     let area = edit.area.clone();
     let hit_area = area.clone();
-    div().w_full().min_w_0().h_full().child(
+    let typed = focused.then(typed_into);
+    div().w_full().min_w_0().h_full().children(typed).child(
         canvas(
             move |bounds, window, _| {
                 let style = window.text_style();
@@ -862,6 +888,22 @@ mod tests {
         assert_eq!(e.text(), "--name Steve");
         e.key("left", None, false, true);
         assert_eq!(e.key("c", None, true, false), Key::Copy("e".into()));
+    }
+
+    /// Text copied with the line break in front of it is pasted, not dropped.
+    #[test]
+    fn a_paste_is_the_first_line_with_text() {
+        assert_eq!(pasted("one\ntwo"), "one");
+        assert_eq!(pasted("\nhttps://example.org\n"), "https://example.org");
+        assert_eq!(pasted("\r\n  \r\n --world Test\r\n"), " --world Test");
+        // A field drops control characters: a line of them alone would paste nothing.
+        assert_eq!(
+            pasted("\n\u{7}\nhttps://example.org"),
+            "https://example.org"
+        );
+        assert_eq!(pasted("  "), "  ");
+        assert_eq!(pasted("\n\n"), "");
+        assert_eq!(pasted(""), "");
     }
 
     #[test]

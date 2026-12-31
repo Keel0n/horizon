@@ -21,7 +21,8 @@ pub struct BlockInfo {
 }
 #[derive(Clone, Debug)]
 pub struct JigsawInfo {
-    pub info: BlockInfo,
+    pub pos: [i32; 3],
+    pub state: BlockStateId,
     pub rollable: bool,
     pub name: String,
     pub pool: String,
@@ -695,7 +696,8 @@ impl StructureTemplate {
                         target: text("target", "minecraft:empty"),
                         placement_priority: int("placement_priority"),
                         selection_priority: int("selection_priority"),
-                        info: info.to_info(),
+                        pos: info.pos,
+                        state: info.state,
                     })
                 })
                 .collect()

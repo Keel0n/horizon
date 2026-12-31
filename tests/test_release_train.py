@@ -95,7 +95,7 @@ def launcher_path_crates():
 NOW = dt.datetime(2026, 10, 15, 12, 0, tzinfo=dt.timezone.utc)
 
 
-def pr(number, title="Fix a thing", labels=(), paths=("crates/horizon-client/src/game.rs",), issues=(), author="ludovic111",
+def pr(number, title="Fix a thing", labels=(), paths=("crates/horizon-client/src/game.rs",), issues=(), author="dev",
        merged=dt.timedelta(hours=9)):
     return {"number": number, "title": title, "labels": list(labels), "paths": list(paths), "issues": list(issues),
             "author": author, "url": f"https://github.com/horizon-rust/horizon/pull/{number}", "merged_at": NOW - merged}
@@ -108,8 +108,9 @@ def merged_node(number, commit):
             "labels": {"nodes": []}, "closingIssuesReferences": {"nodes": []}}
 
 
-def metadata_page(nodes):
-    return {"data": {"repository": {"pullRequests": {"nodes": nodes}}}}
+def metadata_page(nodes, more=False):
+    return {"data": {"repository": {"pullRequests": {
+        "nodes": nodes, "pageInfo": {"hasNextPage": more, "endCursor": f"after-{nodes[-1]['number']}" if nodes else "x"}}}}}
 
 
 class ReleaseTrainTests(unittest.TestCase):
@@ -119,15 +120,16 @@ class ReleaseTrainTests(unittest.TestCase):
                     mock.patch.object(train, "run", return_value="root"), \
                     mock.patch.object(train, "merged_pull_requests", return_value=[
                         (27, "imported"), (28, "collision"), (28, "own")]), \
-                    mock.patch.object(train, "gh_json", return_value=[metadata_page([]),
+                    mock.patch.object(train, "gh_json", side_effect=[metadata_page([], more=True),
                         metadata_page([merged_node(28, "own")])]) as api, \
                     mock.patch.object(train, "changed_paths", return_value=["launcher/src/main.rs"]):
                 last, prs = train.gather("launcher", "head", releases=[])
                 self.assertIsNone(last)
                 self.assertEqual([p["number"] for p in prs], [28])
-                api.assert_called_once()
+                # An imported pair is in no page, so the lookup reads to the last one.
+                self.assertEqual(api.call_count, 2)
                 args = api.call_args.args
-                self.assertEqual(args[:4], ("api", "graphql", "--paginate", "--slurp"))
+                self.assertEqual(args[:2], ("api", "graphql"))
                 self.assertIn(f"owner={repository.split('/')[0]}", args)
                 self.assertIn("name=horizon", args)
                 release, _ = train.decision("launcher", prs, NOW)
@@ -139,7 +141,7 @@ class ReleaseTrainTests(unittest.TestCase):
     def test_first_fork_release_with_only_imported_history(self):
         with mock.patch.object(train, "run", return_value="root"), \
                 mock.patch.object(train, "merged_pull_requests", return_value=[(27, "imported")]), \
-                mock.patch.object(train, "gh_json", return_value=[metadata_page([])]):
+                mock.patch.object(train, "gh_json", return_value=metadata_page([])):
             last, prs = train.gather("launcher", "head", releases=[])
             self.assertIsNone(last)
             self.assertEqual(prs, [])
@@ -157,7 +159,7 @@ class ReleaseTrainTests(unittest.TestCase):
         broken = merged_node(28, "own")
         broken["mergedAt"] = "invalid date"
         with mock.patch.object(train, "merged_pull_requests", return_value=[(28, "own")]), \
-                mock.patch.object(train, "gh_json", return_value=[metadata_page([broken])]):
+                mock.patch.object(train, "gh_json", return_value=metadata_page([broken])):
             with self.assertRaises(ValueError):
                 train.merged_between("launcher", "base", "head")
 
@@ -166,12 +168,14 @@ class ReleaseTrainTests(unittest.TestCase):
         nodes[0]["author"] = None
         nodes[0]["labels"]["nodes"] = [{"name": "bug"}]
         nodes[0]["closingIssuesReferences"]["nodes"] = [{"number": 9}, {"number": 3}]
-        pages = [metadata_page(nodes[i:i + 100]) for i in range(0, 300, 100)]
+        # Newest first, as the query orders them; the 300 wanted ones are on the first three of four pages.
+        older = [merged_node(n, f"old-{n}") for n in range(1001, 1101)]
+        pages = [metadata_page(nodes[i:i + 100], more=True) for i in range(0, 300, 100)] + [metadata_page(older)]
         # Support the old N+1 implementation too: it returns the same records but must
         # fail the request-count assertion, rather than failing on a changed fixture shape.
         def response(*args):
             if args[1] == "graphql":
-                return pages
+                return pages.pop(0)
             if args[0] == "api":
                 return [[{"number": n["number"], "merge_commit_sha": n["mergeCommit"]["oid"],
                           "merged_at": n["mergedAt"]} for n in nodes]]
@@ -191,8 +195,10 @@ class ReleaseTrainTests(unittest.TestCase):
         self.assertEqual(prs[0]["author"], "")
         self.assertEqual(prs[-1]["number"], 300)
         self.assertEqual(prs[-1]["merged_at"], NOW - dt.timedelta(hours=9))
-        api.assert_called_once()
-        self.assertEqual(api.call_args.args[:4], ("api", "graphql", "--paginate", "--slurp"))
+        # One request a page, and none past the last wanted pull request.
+        self.assertEqual(api.call_count, 3)
+        self.assertEqual(len(pages), 1)
+        self.assertIn("endCursor=after-200", api.call_args.args)
 
     def test_the_launcher_paths_are_every_crate_the_launcher_builds_in(self):
         listed = {path for path in train.LAUNCHER_PATHS if path.startswith("crates/")}
@@ -471,7 +477,7 @@ class ReleaseTrainTests(unittest.TestCase):
 
     def test_a_game_release_needs_the_vanilla_harnesses_and_the_checks_at_one_commit(self):
         gate, green = train.parity_gate(), {"a", "b"}
-        with mock.patch.object(gate, "newest_green", lambda also: next((sha for sha in "cba" if also(sha)), None)), \
+        with mock.patch.object(gate, "newest_green", lambda also, going: next((sha for sha in "cba" if also(sha)), None)), \
                 mock.patch.object(train, "passed_on", lambda workflow, sha: workflow == "checks" and sha in green):
             self.assertEqual(train.green_main_head(parity=True), "b")
             green.clear()
@@ -488,6 +494,58 @@ class ReleaseTrainTests(unittest.TestCase):
         for broken in ({**drew, "frames": 1499}, {**drew, "chunks": 0}, {**drew, "meshed_sections": 0},
                        {**drew, "player": None}, {}):
             self.assertEqual(train.smoke_problem(broken), "the smoke run did not draw a world", broken)
+
+    def test_a_smoke_report_of_the_wrong_shape_does_not_pass_the_gate(self):
+        # The game writes unsigned counters, player [x, y, z], error a string or null; truthy stand-ins for
+        # those (a string count, NaN frames, "nobody") are not a world drawn, however they compare.
+        drew = {"error": None, "frames": 1500, "chunks": 1, "meshed_sections": 1, "player": [0, 64, 0]}
+        self.assertIsNone(train.smoke_problem(drew), "exactly 1500 frames, integer coordinates")
+        self.assertIsNone(train.smoke_problem({k: v for k, v in drew.items() if k != "error"}), "no error field")
+        broken = [[], "drew", 1500, True,
+                  {**drew, "error": ""}, {**drew, "error": 0}, {**drew, "error": False},
+                  {**drew, "error": []}, {**drew, "error": {}},
+                  {**drew, "frames": 1500.0}, {**drew, "frames": "1500"}, {**drew, "frames": True},
+                  {**drew, "frames": float("nan")}, {**drew, "frames": float("inf")},
+                  {**drew, "frames": -1500}, {**drew, "frames": 2**64},
+                  {**drew, "chunks": -5}, {**drew, "chunks": "81"}, {**drew, "chunks": True},
+                  {**drew, "chunks": 1.0}, {**drew, "meshed_sections": -1},
+                  {**drew, "meshed_sections": "x"}, {**drew, "meshed_sections": True},
+                  {**drew, "player": "nobody"}, {**drew, "player": {}}, {**drew, "player": []},
+                  {**drew, "player": [0, 64]}, {**drew, "player": [0, 64, 0, 0]},
+                  {**drew, "player": [0, "64", 0]}, {**drew, "player": [0, True, 0]},
+                  {**drew, "player": [0, float("nan"), 0]}, {**drew, "player": [0, float("inf"), 0]},
+                  {k: v for k, v in drew.items() if k != "frames"},
+                  {k: v for k, v in drew.items() if k != "player"}]
+        for report in broken:
+            self.assertEqual(train.smoke_problem(report), "the smoke run did not draw a world", report)
+
+    def test_a_smoke_report_is_parsed_as_strict_json(self):
+        drew = '{"error": null, "frames": 1500, "chunks": 1, "meshed_sections": 1, "player": [0, 64.0, 0]}'
+        self.assertIsNone(train.smoke_problem(train.smoke_report(drew)))
+        for text in ('{"error": "boom", "error": null, "frames": 1500, "chunks": 1,'
+                     ' "meshed_sections": 1, "player": [0, 64, 0]}',  # a later key must not hide the error
+                     '{"frames": 1500, "player": {"x": 1, "x": 2}}',  # duplicate keys at any depth
+                     '{"frames": NaN}', '{"frames": Infinity}', '{"frames": -Infinity}',
+                     '{"player": [0, 1e999, 0]}',  # a number that overflows a float
+                     '[]', '"drew"', '1500', 'null', '{', '[' * 10000 + ']' * 10000):
+            with self.assertRaises(ValueError, msg=text):
+                train.smoke_report(text)
+
+    def test_the_gate_command_refuses_a_malformed_smoke_report(self):
+        with tempfile.TemporaryDirectory() as folder:
+            smoke = Path(folder) / "smoke-test.json"
+            gate = [sys.executable, str(train.ROOT / "tools/release_train.py"), "gate", "--kind", "game",
+                    "--smoke", str(smoke)]
+            smoke.write_text('{"error": "boom", "error": null, "frames": NaN, "chunks": -5,'
+                             ' "meshed_sections": "x", "player": "nobody"}')
+            refused = subprocess.run(gate, text=True, capture_output=True)
+            self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
+            self.assertIn("Not publishing: smoke-test.json is not a valid smoke report", refused.stdout)
+            smoke.write_text('{"error": null, "frames": 1500, "chunks": 1, "meshed_sections": 1,'
+                             ' "player": [0, 64, 0]}')
+            passed = subprocess.run(gate, text=True, capture_output=True)
+            self.assertEqual(passed.returncode, 0, passed.stdout + passed.stderr)
+            self.assertIn("Ready to publish", passed.stdout)
 
     def test_notes_never_call_a_release_alpha_or_beta(self):
         _, body = train.notes("game", "v0.2.12", [pr(1)], [])
@@ -507,7 +565,7 @@ class ReleaseTrainTests(unittest.TestCase):
         self.assertIn("### Known issues\n- Sound cuts out after an hour.", body)
         self.assertNotIn("#7", body)
         self.assertNotIn("#8", body)
-        self.assertIn("### Contributors\nThanks to @cosmic.", body)
+        self.assertIn("### Contributors\nThanks to @cosmic, @dev.", body)
         self.assertTrue(body.endswith("---\n" + train.DISCLAIMER + "\n"), body)
         self.assertLess(body.index("### New"), body.index("### Fixed"))
         title, _ = train.notes("game", "v2026.10.15.2", [pr(9, "Horizon's mark", labels=["feature"]),

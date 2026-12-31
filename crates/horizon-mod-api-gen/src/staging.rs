@@ -140,8 +140,7 @@ mod tests {
 
     #[test]
     fn staging_writes_the_build_data_and_slots_and_refuses_reuse() {
-        // Each iteration starts from fresh source, not the preceding staged fixture.
-        for copy in 0..3 {
+        for fail_output in [false, true] {
             let temporary = tempfile::tempdir().unwrap();
             let root = temporary.path().to_path_buf();
             let source = root.join("crates/horizon-client/src/game.rs");
@@ -178,7 +177,7 @@ mod tests {
             )
             .unwrap();
             let output = root.join("points.json");
-            if copy == 2 {
+            if fail_output {
                 // Refuse retries even when a late output failure leaves edited source.
                 std::fs::create_dir(&output).unwrap();
                 assert!(stage(&root, &output, &root.join("internals.json"), Mode::Build).is_err());
@@ -200,7 +199,7 @@ mod tests {
             let before = std::fs::read(&source).unwrap();
             let text = String::from_utf8_lossy(&before);
             // The slots follow points.json: a pass that failed between them left none.
-            assert_eq!(text.contains("__fnr_unit"), copy != 2);
+            assert_eq!(text.contains("__fnr_unit"), !fail_output);
             for mode in [Mode::Build, Mode::Discovery] {
                 let error = stage(&root, &output, &root.join("internals.json"), mode)
                     .err()
@@ -211,7 +210,6 @@ mod tests {
                 );
                 assert_eq!(std::fs::read(&source).unwrap(), before);
             }
-            std::fs::remove_dir_all(root).unwrap();
         }
     }
 }

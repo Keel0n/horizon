@@ -62,6 +62,13 @@ Use `host.block_state_default(key)` for a block's default state and
 `host.block_in_tag(key, tag)` for membership in a string tag name. On a restricted
 level host, `schedule_block_tick(pos, key, delay)` also takes a `BlockKey`.
 
+From any server hook, use `level.schedule_block_tick(host, pos, block, delay)`
+with a `BlockKey` or `level.schedule_fluid_tick(host, pos, fluid, delay)` with a
+`FluidKey` on the current `LevelRef`. Both queue a normal-priority tick after
+`delay` game ticks. A duplicate returns `true` and keeps the first deadline.
+A transaction queues the tick on commit. Neither call loads chunks. A fluid
+registered only for tanks has no world tick and returns `false`.
+
 `host.block_states().states_of(key)` returns `Option<BlockStateRange>` in immutable
 local ordinal order. It returns `None` before metadata is published, for an unknown block,
 or without a game-backed host. Its iterator yields owned `BlockState`s; it is not a span of world
@@ -345,9 +352,29 @@ read and write an optional owned NBT patch; a plain stack has no patch allocatio
 `host.tags()` and a restricted level host's `tags()` expose the same `Tags` service. Resolve
 a validated identifier once with `tags.key(&identifier)` and retain its `TagKey`. The runtime
 owns tag-name slots for the process; reload replaces membership, not names or key identity.
-`tags.is_in_tag(item_key, tag_key)` tests merged item membership. `tags.items(tag_key)`
+For a single name, use `tags.lookup_items(tag_key)`, `tags.lookup_blocks(tag_key)` or
+`tags.lookup_fluids(tag_key)`. They return `ItemTagLookup`, `BlockTagLookup` or `FluidTagLookup`
+on native and Wasm, including in loot callbacks.
+
+- `Unavailable` means the requested tag data has not been published or a member cannot be
+  mapped to its key. Retry after `tags_updated`.
+- `Missing` means the name did not bind in that registry. A required member or nested tag that
+  cannot be resolved prevents the entire tag from binding.
+- `Members(keys)` gives the bound tag in vanilla order. `Members(vec![])` is a real tag,
+  for example when all its entries are absent and optional.
+
+Clients receive data pack tags from the server, sometimes in separate updates for each
+registry. Until the server sends block tags, a lookup for a data pack block tag returns
+`Unavailable`. The client generates `horizon:class/*` tags locally from block definitions
+when it applies its first tag update. For example, an item-only update can make
+`horizon:class/fence` readable while `minecraft:logs` remains unavailable.
+
+Use `item_tag_names()`, `block_tag_names()` or `fluid_tag_names()` to enumerate bound names,
+including empty tags. Keep the key across reloads and look up its current members each time.
+
+`tags.is_in_tag(item_key, tag_key)` tests merged item membership. `tags.items(tag_key)`,
 `tags.blocks(tag_key)` and `tags.fluids(tag_key)` return registered keys in vanilla's member order. Unknown tags
-return false or empty lists. Clients read the tags sent by their server. Membership reads return `None` before
+return false or empty lists. Membership reads return `None` before
 authoritative tags are applied or if the relevant registry mapping is unavailable. Key resolution itself can be
 refused if the runtime cannot allocate a name slot. No lookup stringifies a retained key.
 Block enumeration returns `BlockKey` values, including blocks no mod requested. An unresolved
@@ -405,8 +432,9 @@ unknown items and empty tags return `Ok(None)`. Result objects retain their
 ## Checking an entity type id
 
 `host.entity_type_exists(id)` answers whether `id` is a registered entity type (`EntityType.byString`), with its
-namespace as written: `minecraft:zombie` is in, `zombie` and an unknown id are not. It reads the entity-type registry
-the world loads, so it answers `false` before a world has loaded it. Use it to check configured ids (for example
+namespace as written: `minecraft:zombie` is in, `zombie` and an unknown id are not. A general type a
+mod declared answers `true` once the mods' declarations are installed. The other answers come from the entity-type
+registry the world loads, so they are `false` before a world has loaded it. Use it to check configured ids (for example
 whitelist or blacklist entries, which the game drops when unknown) before a mod acts on them.
 
 `host.entity_type_is_enemy(id)` and `host.entity_type_is_animal(id)` answer `instanceof Enemy` and
@@ -414,3 +442,61 @@ whitelist or blacklist entries, which the game drops when unknown) before a mod 
 zombie horse is in the monster category and only an `Animal`, the shulker and the slime are enemies, the ender dragon is
 one too, fish, dolphins, villagers and golems are neither. A spawn-control mod counts and matches its hostile and
 passive mobs by them. Both read the world's mob types and answer `false` for any other id.
+
+## Server-side code registries
+
+A smelter library can let add-ons define fuels with a custom value type. The library
+and add-ons share the registry name and the [Wire layout](wire-types.md) of a fuel.
+Each builds its own copy of the value type when they target different runtimes.
+
+```rust
+use mod_api::{ModRegistry, ModRegistryReader, Registrar, ServerHost};
+
+#[derive(mod_api::Wire)]
+struct Fuel {
+    heat: u32,
+    residue: String,
+}
+
+const FUELS: ModRegistry<Fuel> = ModRegistry::new("smelter:fuel");
+
+// The smelter mod calls this in Hooks::register and keeps the reader with its Parts.
+fn smelter(r: &mut dyn Registrar) -> ModRegistryReader<Fuel> {
+    r.declare_registry(&FUELS)
+}
+
+// The add-on lists smelter under [dependencies] and contributes in Hooks::register.
+fn forestry(r: &mut dyn Registrar) -> ModRegistryReader<Fuel> {
+    let reader = r.read_registry(&FUELS);
+    let _ = r.register(&FUELS, "forestry:charcoal", Fuel {
+        heat: 1600,
+        residue: "forestry:ash".into(),
+    });
+    reader
+}
+
+fn heat(fuels: &ModRegistryReader<Fuel>, host: &dyn ServerHost, name: &str) -> Option<u32> {
+    fuels.by_name(host, name).map(|fuel| fuel.heat)
+}
+```
+
+Only the owner declares a registry. Each contributor names its entries in its own
+mod id's namespace. Use full identifiers. A registry can have no entries. A duplicate
+name, a collision with a built-in or datapack registry, a missing declaration, a
+Wire layout mismatch or a value containing a handler refuses the load.
+
+The game assigns slots in mod dispatch order, then entry registration order. When
+registration seals, each reader decodes the final values on its own target. No
+values are visible during registration. Cloning the reader shares its decoded table.
+Use `reader.get(host, &key)` with a `ModRegistryEntry<Fuel>` returned by
+`register`, or `reader.iter(host)` for names and values in slot order.
+Save `key.name()` and resolve it with `by_name` in the next session. A removed
+entry gives `None`. The server also lists names through `host.registry_entries`.
+
+The same limits as datapack registries apply to code registries. A load can have
+256 registries, 65,536 entries per registry and 65,536 reader bindings. One encoded
+value can use 1 MiB. Names and values have a 64 MiB total budget, and the batches
+sent to all readers together have a separate 64 MiB budget.
+
+This API handles server code and both-side mods reading on the server. It sends
+nothing to joining clients. Code registries have no datapack entries or tags.

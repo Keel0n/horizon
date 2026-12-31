@@ -105,6 +105,59 @@ impl SamplerContext {
         sampler.sample_volume(self, output, volume)
     }
 
+    /// How many of `volume`'s rows, from the bottom, can hold a value that is not negative: `bound`
+    /// is a [`super::graph::SkyBound`] with cells of `cell`, and this context has no world fields.
+    /// Rows at or below `keep` always count.
+    pub fn rows_below_sky(
+        &mut self,
+        bound: &dyn DensitySampler,
+        cell: [i32; 3],
+        volume: DensityVolume,
+        keep: i32,
+    ) -> Result<usize, SampleError> {
+        let ([sx, sy, sz], [x, y, z]) = (volume.sizes(), volume.minimum());
+        let aligned = volume.steps() == [1; 3]
+            && cell.iter().all(|size| *size > 0)
+            && (0..3).all(|axis| {
+                volume.sizes()[axis].is_multiple_of(cell[axis] as usize)
+                    && volume.minimum()[axis].rem_euclid(cell[axis]) == 0
+            });
+        if !aligned {
+            return Ok(sy);
+        }
+        let height = cell[1] as usize;
+        let kept = (i64::from(keep) - i64::from(y) + 1).clamp(0, sy as i64) as usize;
+        let first = kept.div_ceil(height);
+        if first * height >= sy {
+            return Ok(sy);
+        }
+        let corners = DensityVolume::new(
+            [
+                sx as i32 / cell[0] + 1,
+                (sy / height - first) as i32 + 1,
+                sz as i32 / cell[2] + 1,
+            ],
+            [x, y.wrapping_add((first * height) as i32), z],
+            cell,
+        )?;
+        let rows = corners.sizes()[1];
+        self.with_buffer(corners.size(), |context, values| {
+            bound.sample_volume(context, values, corners)?;
+            // The highest corner that is not surely negative keeps the cells it touches.
+            // NaN keeps its cells too.
+            let top = values
+                .chunks_exact(rows)
+                .filter_map(|column| {
+                    column
+                        .iter()
+                        .rposition(|value| *value >= -1e-3 || value.is_nan())
+                })
+                .max();
+            let cells = top.map_or(0, |row| row + 1);
+            Ok(((first + cells) * height).min(sy))
+        })
+    }
+
     /// Whether [`Self::sample_slabs`] of `cell` gives `volume` the bits `sample_volume` gives it.
     fn splits_into_slabs(
         &self,

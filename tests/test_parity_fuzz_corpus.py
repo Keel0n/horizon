@@ -218,6 +218,13 @@ class PromoteAndCorpusTests(unittest.TestCase):
             'read_entity': {'k': 'read_entity', 'n': 0},
             'read_near': {'k': 'read_near', 'type': 'pig', 'at': [7, 0, 7]},
             'read_block': {'k': 'read_block', 'at': [7, 0, 7]},
+            'use': {'k': 'use', 'at': [7, 0, 7], 'face': 1, 'cursor': [0.5, 1.0, 0.5]},
+            'break': {'k': 'break', 'at': [7, 0, 7]},
+            'interact': {'k': 'interact', 'n': 0, 'at': [0.0, 0.9, 0.0]},
+            'click': {'k': 'click', 'slot': 0, 'button': 0, 'input': 0},
+            'close': {'k': 'close'},
+            'states': {'k': 'states', 'from': [6, 0, 6], 'to': [8, 1, 8]},
+            'read_player': {'k': 'read_player', 'path': 'Inventory'},
         }
         self.assertEqual(set(samples), fuzz.STEP_KINDS)
         for kind, step in samples.items():

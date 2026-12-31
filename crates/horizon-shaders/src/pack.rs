@@ -7,13 +7,18 @@ use std::fmt;
 use std::fs;
 use std::io::{self, Cursor, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use zip::ZipArchive;
+use zip::unstable::read::ZipIterable;
 
 /// The most bytes one file of a zipped pack unpacks to: far above any `.properties`, `.lang` or
 /// GLSL file, with room for the largest textures packs carry.
 pub const MAX_FILE: u64 = 64 << 20;
-use std::sync::Arc;
-
-use zip::ZipArchive;
+// The compressed archive stays in memory for lazy reads. Allow several large textures
+// together, but bound the ZIP directory's entry count separately from their bytes.
+const MAX_ARCHIVE: u64 = 256 << 20;
+const MAX_ENTRIES: usize = 16_384;
 
 const ROOT: &str = "shaders";
 
@@ -67,25 +72,26 @@ impl Pack {
         let name = path
             .file_name()
             .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-        let files = if path.is_dir() {
-            let root = path.join(ROOT);
-            if !root.is_dir() {
-                return Err(PackError::NoShadersFolder);
-            }
-            Files::Folder(root)
-        } else {
-            Self::zip_files(fs::read(path)?)?
-        };
+        if !path.is_dir() {
+            let file = fs::File::open(path)?;
+            let len = file.metadata()?.len();
+            let bytes = read_archive(file, len)?;
+            return Self::from_zip_bytes(&name, bytes);
+        }
+        let root = path.join(ROOT);
+        if !root.is_dir() {
+            return Err(PackError::NoShadersFolder);
+        }
         Ok(Self {
             name,
-            files,
+            files: Files::Folder(root),
             chosen: BTreeMap::new(),
         })
     }
 
     /// An archive held in memory; `name` is what [`Pack::name`] returns.
     pub fn from_zip_bytes(name: &str, bytes: Vec<u8>) -> Result<Self, PackError> {
-        let files = Self::zip_files(bytes)?;
+        let files = Self::zip_files(bytes, MAX_ARCHIVE, MAX_ENTRIES)?;
         Ok(Self {
             name: name.to_owned(),
             files,
@@ -93,7 +99,17 @@ impl Pack {
         })
     }
 
-    fn zip_files(bytes: Vec<u8>) -> Result<Files, PackError> {
+    fn zip_files(bytes: Vec<u8>, max_bytes: u64, max_entries: usize) -> Result<Files, PackError> {
+        check_archive_size(bytes.len() as u64, max_bytes)?;
+        // ZipArchive builds its entire index before len() is available. Check the end record
+        // on the same snapshot first, including entries outside shaders/ and duplicate names.
+        let directory = ZipIterable::try_new(Cursor::new(bytes.as_slice()), Default::default())
+            .map_err(|e| PackError::Zip(e.to_string()))?;
+        if directory.len() > max_entries {
+            return Err(PackError::Zip(format!(
+                "archive has over {max_entries} entries"
+            )));
+        }
         let archive = ZipArchive::new(Cursor::new(Arc::from(bytes)))
             .map_err(|e| PackError::Zip(e.to_string()))?;
         let mut entries = BTreeMap::new();
@@ -252,6 +268,21 @@ impl Pack {
     }
 }
 
+fn read_archive(file: impl Read, len: u64) -> Result<Vec<u8>, PackError> {
+    check_archive_size(len, MAX_ARCHIVE)?;
+    // The file may grow after metadata(). Check the bytes again in from_zip_bytes.
+    let mut bytes = Vec::with_capacity(len as usize);
+    file.take(MAX_ARCHIVE + 1).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn check_archive_size(size: u64, limit: u64) -> Result<(), PackError> {
+    if size > limit {
+        return Err(PackError::Zip(format!("archive is over {limit} bytes")));
+    }
+    Ok(())
+}
+
 /// `a/./b/../c` → `a/c`; `None` for a path that climbs out of `shaders` or names a drive (`C:/x`, `C:x`),
 /// which `Path::join` would take in place of the pack's folder.
 pub(crate) fn normalize(path: &str) -> Option<String> {
@@ -310,6 +341,52 @@ pub(crate) mod tests {
             normalize("/lib/common.glsl").as_deref(),
             Some("lib/common.glsl")
         );
+    }
+
+    #[test]
+    fn zip_limits_include_files_outside_the_shaders_folder() {
+        let bytes = zip(&[("readme.txt", "notes"), ("shaders/final.fsh", "source")]);
+        let size = bytes.len() as u64;
+        assert!(Pack::zip_files(bytes.clone(), size, 2).is_ok());
+        assert!(matches!(
+            Pack::zip_files(bytes.clone(), size - 1, 2),
+            Err(PackError::Zip(_))
+        ));
+        assert!(matches!(
+            Pack::zip_files(bytes, size, 1),
+            Err(PackError::Zip(_))
+        ));
+    }
+
+    #[test]
+    fn oversized_metadata_rejects_the_zip_before_reading() {
+        let mut reader = Cursor::new(b"unread");
+        assert!(matches!(
+            read_archive(&mut reader, MAX_ARCHIVE + 1),
+            Err(PackError::Zip(_))
+        ));
+        assert_eq!(reader.position(), 0);
+    }
+
+    #[test]
+    fn disk_zip_accepts_large_textures_and_rejects_oversized_archives() {
+        let dir = temp_dir("zip-intake");
+        let path = dir.join("P.zip");
+        let texture = vec![42; 2 << 20];
+        fs::write(&path, zip(&[("shaders/noise.raw", &texture)])).unwrap();
+        let pack = Pack::open(&path).unwrap();
+        assert_eq!(pack.read("noise.raw").unwrap(), texture);
+
+        // Set the length only. Opening must reject the file before reading its contents.
+        fs::File::create(&path)
+            .unwrap()
+            .set_len(MAX_ARCHIVE + 1)
+            .unwrap();
+        assert!(matches!(
+            Pack::open(&path),
+            Err(PackError::Zip(message)) if message.contains("archive is over")
+        ));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

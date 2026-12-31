@@ -32,6 +32,9 @@ use horizon_core::geometry::{Aabb, BlockHit, COLLISION_EPSILON, Direction, Vec3,
 use horizon_core::position::BlockPos;
 use std::fmt;
 
+mod sweep;
+use sweep::SweptBoxes;
+
 /// Design trust-boundary limit: a translation step moves at most one block
 /// per axis. Larger steps are refused, never clamped.
 pub const MAX_TRANSLATION: f64 = 1.0;
@@ -44,9 +47,8 @@ pub const MAX_ROTATION_RADIANS: f64 = 5.0 * std::f64::consts::PI / 180.0;
 const ADVANCEMENT_SHARE: f64 = 0.5;
 /// Remaining step fraction below which a rotation interval counts as swept.
 const FRACTION_RESOLUTION: f64 = 1.0e-9;
-/// Closing-rate threshold for touching rotation contacts: a rate this small
-/// cannot spend more than a billionth of the epsilon band per unit step
-/// fraction, far inside the zero-penetration tolerance.
+/// A constant closing rate this small spends at most a billionth of a
+/// block over a full turn, well inside the contact tolerance.
 const RATE_EPSILON: f64 = 1.0e-9;
 /// The world coordinate axes, the face axes of axis-aligned obstacle boxes.
 const WORLD_AXES: [Vec3; 3] = [
@@ -475,12 +477,27 @@ impl Obstacle {
 /// A carrier voxel box transformed to an oriented world box.
 #[derive(Clone, Copy, Debug)]
 struct OrientedBox {
+    local_center: Vec3,
     center: Vec3,
     axes: [Vec3; 3],
     half: Vec3,
     local_cell: BlockPos,
 }
 impl OrientedBox {
+    /// Exact world bounds from the half-diagonal's reach on each axis.
+    #[inline(always)]
+    fn bounds(&self) -> Aabb {
+        let mut reach = Vec3::ZERO;
+        for (axis, h) in self.axes.iter().zip(self.half.components()) {
+            reach = reach.add_vector(Vec3::new(
+                axis.x.abs() * h,
+                axis.y.abs() * h,
+                axis.z.abs() * h,
+            ));
+        }
+        Aabb::new(self.center.subtract(reach), self.center.add_vector(reach))
+    }
+
     fn corners(&self) -> [Vec3; 8] {
         let mut corners = [Vec3::ZERO; 8];
         let mut index = 0;
@@ -533,12 +550,34 @@ enum PairState {
     Clear(f64),
     /// Touching and closing, or overlapping: the sweep presses this pair.
     Blocked { overlap: bool },
-    /// Touching without closing anywhere: excluded from the sub-step
-    /// restriction. `constant_gap` marks pairs whose touching normal is
-    /// parallel to the rotation axis — the contact plane is invariant under
-    /// rotation about its own normal, so the gap cannot change and the pair
-    /// is dropped for the whole step.
-    Excluded { constant_gap: bool },
+    /// Touching without closing. A separating plane that holds for the
+    /// whole turn also removes the need for a curvature bound.
+    Excluded { plane_holds: bool },
+}
+
+/// Does every corner stay behind the support plane along `normal`,
+/// within the remaining contact tolerance, throughout this turn?
+fn holds_for_turn(
+    corners: &[Vec3; 8],
+    normal: Vec3,
+    support: f64,
+    allowance: f64,
+    unit_axis: Vec3,
+    angle_rad: f64,
+    pivot: Vec3,
+) -> bool {
+    let tangent = normal.cross(unit_axis).scale(angle_rad);
+    // For a corner at r from the pivot, Rodrigues' formula gives the
+    // displacement along the normal at angle a as sin(a)/angle_rad times
+    // r · (tangent + (tangent × unit_axis) tan(a/2)). The factor is
+    // in [0, 1] and tan(a/2) is monotone over a signed five-degree
+    // turn, so both endpoints fitting the available gap suffices.
+    let chord = tangent.add_vector(tangent.cross(unit_axis).scale((angle_rad * 0.5).tan()));
+    corners.iter().all(|corner| {
+        let r = corner.subtract(pivot);
+        let gap = support - corner.dot(normal) + allowance;
+        r.dot(tangent) <= gap && r.dot(chord) <= gap
+    })
 }
 
 /// Classifies one carrier-box/obstacle pair under a rotation step by
@@ -552,11 +591,9 @@ enum PairState {
 /// pivot — projected onto the touching axis's oriented normal, maximized
 /// over the face's corners (a box's support set along an axis is exactly
 /// one face's corners). A touch with no closing axis only slides or pulls
-/// away. If additionally some touching normal is parallel to the rotation
-/// axis, that axis's gap is provably constant for any rotation about that
-/// axis — rotation about a plane's normal maps the plane to itself — so the
-/// pair can be dropped entirely. A non-closing touch with no such invariant
-/// axis still cannot slip into closing unnoticed within a sub-step: the
+/// away. If the box stays behind any touching plane throughout the turn,
+/// the pair can be dropped entirely. A non-closing touch with no such
+/// plane still cannot slip into closing unnoticed within a sub-step: the
 /// caller caps the sub-step by the corner paths' curvature (at most
 /// `2 * angle^2 * radius` of gap change per unit fraction squared), so at
 /// most `COLLISION_EPSILON` of gap can be lost before the next
@@ -573,23 +610,29 @@ fn rotation_pair_state(
     let corners = carrier.corners();
     let mut separation = f64::NEG_INFINITY;
     let mut closing = false;
-    let mut constant_gap = false;
+    let mut aligned_touch = false;
+    let mut separating_plane = false;
     for_each_sat_axis(&carrier.axes, |axis| {
         let offset = center_offset.dot(axis);
         let gap = offset.abs()
             - projected_half(carrier.half, &carrier.axes, axis)
             - projected_half(obstacle_half, &WORLD_AXES, axis);
         separation = separation.max(gap);
-        if gap.abs() > COLLISION_EPSILON {
+        // Once a touching plane holds, later axes can still increase
+        // separation for advancement but cannot make the pair close.
+        if (aligned_touch && separating_plane) || gap.abs() > COLLISION_EPSILON {
+            return;
+        }
+        if axis == unit_axis || axis == unit_axis.reverse() {
+            aligned_touch = true;
+            separating_plane = true;
             return;
         }
         let normal = if offset >= 0.0 { axis } else { axis.reverse() };
-        if normal.dot(unit_axis).abs() >= 1.0 - 1.0e-9 {
-            // Rotation about the contact plane's own normal leaves this
-            // axis's gap unchanged.
-            constant_gap = true;
-            return;
-        }
+        // Near alignment alone cannot establish that the plane holds.
+        // At an edge another touching plane can keep the boxes apart
+        // even as this one closes. Check both regardless of axis order.
+        aligned_touch |= normal.dot(unit_axis).abs() >= 1.0 - 1.0e-9;
         let support = corners
             .iter()
             .map(|corner| corner.dot(normal))
@@ -604,17 +647,38 @@ fn rotation_pair_state(
                     .dot(normal)
             })
             .fold(f64::NEG_INFINITY, f64::max);
-        if rate > RATE_EPSILON {
+        // Allow the same negligible motion in both tests. Keep half
+        // the remaining contact band in reserve for rounding.
+        let allowance = RATE_EPSILON.min(0.5 * (COLLISION_EPSILON + gap));
+        if rate > allowance {
             closing = true;
+        } else if !separating_plane
+            && holds_for_turn(
+                &corners, normal, support, allowance, unit_axis, angle_rad, pivot,
+            )
+        {
+            separating_plane = true;
         }
     });
     if separation < -COLLISION_EPSILON {
         PairState::Blocked { overlap: true }
     } else if separation <= COLLISION_EPSILON {
-        if closing && !constant_gap {
+        // Different corners can approach the two sides of an edge.
+        // The projection along the rotation axis itself never changes,
+        // so disjoint interiors on that axis still rule out penetration.
+        let plane_holds = aligned_touch
+            && (separating_plane
+                || center_offset.dot(unit_axis).abs()
+                    >= projected_half(carrier.half, &carrier.axes, unit_axis)
+                        + projected_half(obstacle_half, &WORLD_AXES, unit_axis));
+        // At the limit, even an initially stationary edge may curve
+        // through the floor before the next sample. Require a proof
+        // that the plane holds when less than a rate tolerance remains.
+        let at_limit = aligned_touch && COLLISION_EPSILON + separation < RATE_EPSILON;
+        if (closing || at_limit) && !plane_holds {
             PairState::Blocked { overlap: false }
         } else {
-            PairState::Excluded { constant_gap }
+            PairState::Excluded { plane_holds }
         }
     } else {
         PairState::Clear(separation)
@@ -744,12 +808,7 @@ impl CarrierGeometry {
         placement: &RigidTransform,
         box_budget: usize,
     ) -> Result<(Vec<OrientedBox>, Option<Aabb>), Refused> {
-        let rotation = placement.rotation();
-        let axes = [
-            rotation.rotate(Vec3::new(1.0, 0.0, 0.0)),
-            rotation.rotate(Vec3::new(0.0, 1.0, 0.0)),
-            rotation.rotate(Vec3::new(0.0, 0.0, 1.0)),
-        ];
+        let axes = WORLD_AXES.map(|axis| placement.rotation().rotate(axis));
         let mut result = Vec::new();
         let mut bounds: Option<Aabb> = None;
         for cell in &self.cells {
@@ -759,29 +818,20 @@ impl CarrierGeometry {
                     return Err(Refused::BoxBudget);
                 }
                 let half = box_bounds.size().scale(0.5);
-                let center = placement.to_world(local_origin.add_vector(box_bounds.center()));
-                // The exact world AABB of the oriented box: its half-diagonal
-                // reach along the world axes.
-                let [hx, hy, hz] = half.components();
-                let mut reach = Vec3::ZERO;
-                for (axis, h) in axes.iter().zip([hx, hy, hz]) {
-                    reach = reach.add_vector(Vec3::new(
-                        axis.x.abs() * h,
-                        axis.y.abs() * h,
-                        axis.z.abs() * h,
-                    ));
-                }
-                let exact_bounds = Aabb::new(center.subtract(reach), center.add_vector(reach));
+                let local_center = local_origin.add_vector(box_bounds.center());
+                let oriented = OrientedBox {
+                    local_center,
+                    center: placement.to_world(local_center),
+                    axes,
+                    half,
+                    local_cell: cell.local,
+                };
+                let exact_bounds = oriented.bounds();
                 bounds = Some(match bounds {
                     None => exact_bounds,
                     Some(previous) => previous.union_bounds(exact_bounds),
                 });
-                result.push(OrientedBox {
-                    center,
-                    axes,
-                    half,
-                    local_cell: cell.local,
-                });
+                result.push(oriented);
             }
         }
         Ok((result, bounds))
@@ -827,9 +877,9 @@ impl CarrierGeometry {
         };
         // Broad phase: the union of the transformed bounds at both ends of
         // the sweep.
-        let swept = current
-            .union_bounds(current.move_by(delta))
-            .inflate(sweep_margin());
+        let translate = SweptBoxes::translation(delta);
+        let swept = translate(current);
+        let mut index = None;
         let mut iterations = 0usize;
         let mut impacts: Vec<(f64, Contact)> = Vec::new();
         for obstacle in obstacles {
@@ -839,8 +889,10 @@ impl CarrierGeometry {
             if !swept.intersects(obstacle_bounds) {
                 continue;
             }
+            let index = index.get_or_insert_with(|| SweptBoxes::new(&boxes, current, &translate));
             for obstacle_box in obstacle.world_boxes() {
-                for carrier_box in &boxes {
+                for i in index.candidates(obstacle_box) {
+                    let carrier_box = &boxes[i];
                     iterations += 1;
                     if iterations > budget.iterations {
                         return Err(Refused::IterationBudget);
@@ -904,12 +956,12 @@ impl CarrierGeometry {
         }
         let unit_axis = normalized_axis(axis)?;
         let (boxes, bounds) = self.oriented_boxes(placement, budget.boxes)?;
-        if bounds.is_none() || angle_rad == 0.0 || obstacles.is_empty() || boxes.is_empty() {
+        let Some(bounds) = bounds.filter(|_| angle_rad != 0.0 && !obstacles.is_empty()) else {
             return Ok(StepContact {
                 fraction: 1.0,
                 contacts: Vec::new(),
             });
-        }
+        };
         // Broad phase: rotation about the pivot keeps every corner at its
         // full distance from the pivot, so the sphere over the corners'
         // pivot distances covers every swept configuration. The radial
@@ -931,7 +983,7 @@ impl CarrierGeometry {
             Vec3::new(2.0 * pivot_radius, 2.0 * pivot_radius, 2.0 * pivot_radius),
         )
         .inflate(sweep_margin());
-        let candidates: Vec<&Obstacle> = obstacles
+        let mut candidates: Vec<&Obstacle> = obstacles
             .iter()
             .filter(|obstacle| {
                 obstacle
@@ -939,7 +991,14 @@ impl CarrierGeometry {
                     .is_some_and(|bounds| swept.intersects(bounds))
             })
             .collect();
-        if candidates.is_empty() {
+        let travel = angle_rad.abs() * max_radius;
+        let rotate = SweptBoxes::rotation(unit_axis, travel);
+        let arc = rotate(bounds);
+        let can_index = SweptBoxes::worth_indexing(&boxes);
+        let within_arc = |o: &&Obstacle| o.world_bounds().is_some_and(|b| arc.intersects(b));
+        // A second, tighter bound can discard an entire group at once,
+        // for example the floor beneath a platform turning about Y.
+        if candidates.is_empty() || (can_index && !candidates.iter().any(within_arc)) {
             return Ok(StepContact {
                 fraction: 1.0,
                 contacts: Vec::new(),
@@ -954,7 +1013,16 @@ impl CarrierGeometry {
         // (see `rotation_pair_state`); a non-closing touch without an
         // invariant axis additionally caps the sub-step by the corner
         // paths' curvature, so it cannot slip into closing while unobserved.
-        let travel = angle_rad.abs() * max_radius;
+        // A distant box can still set the minimum separation that controls
+        // advancement. Keep those sub-steps while two full passes fit. On
+        // the last affordable pass, dropping provably unreachable boxes
+        // leaves current contacts unchanged and can only increase a safe
+        // step. A shorter step would require another pass and be refused.
+        let full_pass = candidates.iter().fold(0usize, |sum, obstacle| {
+            sum.saturating_add(obstacle.shape().boxes().len().saturating_mul(boxes.len()))
+        });
+        let direct = SweptBoxes::direct(boxes.len());
+        let mut pruned = None;
         let curvature_cap = if max_radius > 0.0 {
             (COLLISION_EPSILON / (2.0 * angle_rad * angle_rad * max_radius)).sqrt()
         } else {
@@ -965,20 +1033,43 @@ impl CarrierGeometry {
         let mut iterations = 0usize;
         let mut current = *placement;
         loop {
-            let (boxes, _) = self.oriented_boxes(&current, budget.boxes)?;
+            let index = if !can_index || full_pass <= (budget.iterations - iterations) / 2 {
+                &direct
+            } else {
+                pruned.get_or_insert_with(|| {
+                    let index = SweptBoxes::new(&boxes, bounds, &rotate);
+                    // A hollow frame can surround many blocks it cannot
+                    // reach. Drop those once for the entire turn.
+                    candidates.retain(|o| {
+                        within_arc(o)
+                            && o.world_boxes()
+                                .any(|b| index.candidates(b).next().is_some())
+                    });
+                    index
+                })
+            };
+            let axes = WORLD_AXES.map(|axis| current.rotation().rotate(axis));
             let mut separation = f64::INFINITY;
             let mut contacts: Vec<Contact> = Vec::new();
             let mut overlap_block = false;
             let mut touch_capped = false;
             for obstacle in &candidates {
                 for obstacle_box in obstacle.world_boxes() {
-                    for carrier_box in &boxes {
+                    for i in index.candidates(obstacle_box) {
                         iterations += 1;
                         if iterations > budget.iterations {
                             return Err(Refused::IterationBudget);
                         }
+                        // Transform only candidate boxes. A long turn at a
+                        // single corner must not rebuild the whole carrier
+                        // at every advancement step.
+                        let carrier_box = OrientedBox {
+                            center: current.to_world(boxes[i].local_center),
+                            axes,
+                            ..boxes[i]
+                        };
                         match rotation_pair_state(
-                            carrier_box,
+                            &carrier_box,
                             obstacle_box,
                             unit_axis,
                             angle_rad,
@@ -993,8 +1084,8 @@ impl CarrierGeometry {
                                 });
                             }
                             PairState::Clear(gap) => separation = separation.min(gap),
-                            PairState::Excluded { constant_gap } => {
-                                if !constant_gap {
+                            PairState::Excluded { plane_holds } => {
+                                if !plane_holds {
                                     touch_capped = true;
                                 }
                             }
@@ -1003,9 +1094,8 @@ impl CarrierGeometry {
                 }
             }
             if !contacts.is_empty() {
-                // A closing touch stops here (zero penetration); an overlap,
-                // which only a start pose that already penetrated can
-                // produce, rolls back to the last proven-safe configuration.
+                // A closing touch stops here. An overlap rolls back to
+                // the last configuration that passed the contact tests.
                 let fraction = if overlap_block { last_clear } else { advanced };
                 contacts.sort_by_key(contact_order);
                 return Ok(StepContact { fraction, contacts });
@@ -1024,8 +1114,8 @@ impl CarrierGeometry {
                     contacts: Vec::new(),
                 });
             }
-            advanced += step;
             last_clear = advanced;
+            advanced += step;
             current = placement.rotated(axis, angle_rad * advanced)?;
         }
     }

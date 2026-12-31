@@ -1,0 +1,2 @@
+# PACKAGE TEST TARGET daily REASON; exact logical libtest identities.
+horizon-client-lib mod_content::tests::a_mod_block_tag_naming_a_shared_tag_resolves_in_both_bundles lib daily resources

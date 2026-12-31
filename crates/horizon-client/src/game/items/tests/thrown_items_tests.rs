@@ -101,6 +101,7 @@ fn a_death_scatter_takes_the_throwers_random_not_the_levels() {
     let level = game.world.random.state();
     game.drop_inventory(
         [8.5, 70.0, 8.5],
+        Vec::new(),
         &crate::game::creatures::DyingDrops {
             entity: 0,
             kind: "minecraft:player",

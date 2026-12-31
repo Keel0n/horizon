@@ -7,9 +7,12 @@ use super::{
     placement::{PlacementContext, PlacementQueryError},
     required,
 };
-use crate::{heightmap::HeightmapType, registry::BlockStateId};
+use crate::{
+    heightmap::HeightmapType,
+    registry::{BlockStateId, StateSet},
+};
 use horizon_core::random::{InvalidBound, RandomSource};
-use std::{collections::BTreeSet, sync::Arc};
+use std::sync::Arc;
 #[derive(Clone, Debug)]
 pub struct BambooFeature {
     probability: f32,
@@ -18,7 +21,7 @@ pub struct BambooFeature {
     trunk: BlockStateId,
     caps: [BlockStateId; 3],
     podzol: BlockStateId,
-    replaceable: Arc<BTreeSet<BlockStateId>>,
+    replaceable: Arc<StateSet>,
 }
 #[derive(Debug)]
 pub enum BambooError<E> {
@@ -39,7 +42,7 @@ impl<E: std::fmt::Display> std::fmt::Display for BambooError<E> {
 }
 impl<E: std::error::Error + 'static> std::error::Error for BambooError<E> {}
 impl BambooFeature {
-    pub fn from_json(json: &str, bindings: &FeatureBlockBindings<'_>) -> Result<Self, DecodeError> {
+    pub fn from_json(json: &str, bindings: &FeatureBlockBindings) -> Result<Self, DecodeError> {
         let object: Object = serde_json::from_str(json)?;
         let probability = number_text(required(&object, "probability")?)?
             .parse::<f64>()

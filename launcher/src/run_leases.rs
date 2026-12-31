@@ -1,6 +1,7 @@
 //! Shared tree-lock primitives. Persistent files are lock inodes, never busy markers.
 use crate::native_cache::{Error, LockMode, Release};
 use cap_std::fs::Dir;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{fs, path::Path, process::Command, sync::Arc};
 
 pub(crate) const SOURCE: &str = "HORIZON_RUNTIME_SOURCE";
@@ -137,14 +138,16 @@ pub(crate) fn shared(command: &Command) -> Result<Vec<Claim>, Error> {
         for relative in [".horizon-cache", "wasm-cache", "cache"] {
             stamp(&home.join(relative))?;
         }
-        use horizon_platform::mod_package::{mod_list, Package};
+        use horizon_platform::mod_package::{manifest::run_together, mod_list, Package};
         for folder in [mod_list::DIR, mod_list::NATIVE_DIR] {
-            for path in horizon_platform::mod_package::find(&home.join(folder)) {
-                if let Ok(package) = Package::read(&path) {
-                    if crate::browser::java::is_enabled(&home, &package.manifest.id) {
-                        for jar in package.manifest.jar {
-                            stamp(&jar.cache_path(&home.join("jars")))?;
-                        }
+            let paths = horizon_platform::mod_package::find(&home.join(folder));
+            for package in run_together(&paths, |path| Package::read(path))
+                .into_iter()
+                .flatten()
+            {
+                if crate::browser::java::is_enabled(&home, &package.manifest.id) {
+                    for jar in package.manifest.jar {
+                        stamp(&jar.cache_path(&home.join("jars")))?;
                     }
                 }
             }
@@ -321,20 +324,67 @@ pub(crate) fn snapshot(command: &mut Command) {
     );
 }
 
-/// Unix holder owns the wrapped program; Windows retains its existing launch path.
-pub(crate) fn spawn(command: &mut Command, piped: bool) -> std::io::Result<std::process::Child> {
-    spawn_inner(command, piped).map_err(|error| {
+/// How long a game may take to answer the launcher. macOS checks all of a new program before its
+/// first start: about 3 s for the game's 220 MB on a fast Mac, over 10 s on a busy one. A game
+/// that ends instead is noticed at once.
+#[cfg(unix)]
+const ANSWER: std::time::Duration =
+    std::time::Duration::from_secs(if cfg!(target_os = "macos") { 60 } else { 10 });
+
+/// Unix holder owns the wrapped program; Windows retains its existing launch path. Once `stop` is
+/// set, a game that has not answered yet is given up (`ErrorKind::Interrupted`).
+pub(crate) fn spawn(
+    command: &mut Command,
+    piped: bool,
+    stop: Option<&AtomicBool>,
+) -> std::io::Result<std::process::Child> {
+    spawn_captured(command, piped, stop).map(|(child, _)| child)
+}
+
+/// Like [`spawn`], also returning the holder's `run-records/<nonce>` capture directory when the
+/// child runs behind a Unix holder with piped stdio (whose `Capture::install` redirects fds 1/2
+/// into `{stdout,stderr}.log` inside that directory).
+pub(crate) fn spawn_captured(
+    command: &mut Command,
+    piped: bool,
+    stop: Option<&AtomicBool>,
+) -> std::io::Result<(std::process::Child, Option<std::path::PathBuf>)> {
+    spawn_inner(command, piped, stop).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::Interrupted && stopped(stop) {
+            return error;
+        }
+        let said = said(&error);
         match write_launch_failure(&crate::backend::data_dir().join("logs"), command, &error) {
             Ok(path) => std::io::Error::new(
                 error.kind(),
-                format!("{error}; diagnostic log: {}", path.display()),
+                format!("{said}; diagnostic log: {}", path.display()),
             ),
             Err(log_error) => std::io::Error::new(
                 error.kind(),
-                format!("{error}; could not write launcher diagnostic log: {log_error}"),
+                format!("{said}; could not write launcher diagnostic log: {log_error}"),
             ),
         }
     })
+}
+
+/// What the player reads of a failed launch: in their language when the game ended before it
+/// answered.
+#[cfg(not(target_os = "android"))]
+fn said(error: &std::io::Error) -> String {
+    use horizon_platform::mod_package::holder::Ended;
+    match error.get_ref().and_then(|error| error.downcast_ref()) {
+        Some(Ended(status)) => crate::i18n::trf(
+            "the game ended while it was starting ({status})",
+            &[("status", &status.to_string())],
+        ),
+        None => error.to_string(),
+    }
+}
+
+/// Android's launcher starts no game itself: the app opens it as an activity.
+#[cfg(target_os = "android")]
+fn said(error: &std::io::Error) -> String {
+    error.to_string()
 }
 
 fn write_launch_failure(
@@ -433,10 +483,20 @@ fn record_launch_path(file: &mut fs::File, role: &str, path: &Path) -> std::io::
     }
 }
 
-fn spawn_inner(command: &mut Command, piped: bool) -> std::io::Result<std::process::Child> {
-    #[cfg(not(unix))]
-    let _ = piped;
-    #[cfg(unix)]
+fn stopped(stop: Option<&AtomicBool>) -> bool {
+    stop.is_some_and(|stop| stop.load(Ordering::Relaxed))
+}
+
+fn spawn_inner(
+    command: &mut Command,
+    piped: bool,
+    stop: Option<&AtomicBool>,
+) -> std::io::Result<(std::process::Child, Option<std::path::PathBuf>)> {
+    #[cfg(any(not(unix), target_os = "android"))]
+    let _ = (piped, stop);
+    #[cfg(target_os = "android")]
+    crate::android::open(command)?;
+    #[cfg(all(unix, not(target_os = "android")))]
     {
         use horizon_platform::mod_package::{holder, selection::LaunchArguments};
         let encoded = override_value(command, GAME)
@@ -487,6 +547,7 @@ fn spawn_inner(command: &mut Command, piped: bool) -> std::io::Result<std::proce
                 };
                 let prepared =
                     holder::Prepared::new(data.clone(), trees, program, &selection.context)?;
+                let capture_dir = piped.then(|| prepared.record_dir().to_owned());
                 let marker = horizon_platform::mod_package::local_control::Marker::runtime()?;
                 let mut holder_command = Command::new(executable);
                 // Private bootstrap ignores arguments; retaining the final command's arguments
@@ -505,13 +566,17 @@ fn spawn_inner(command: &mut Command, piped: bool) -> std::io::Result<std::proce
                     use std::os::unix::process::CommandExt;
                     holder_command.process_group(0);
                 }
-                return match holder::launch(
+                return match holder::launch_while(
                     holder_command,
                     &marker,
                     &prepared,
-                    std::time::Instant::now() + std::time::Duration::from_secs(10),
+                    std::time::Instant::now() + ANSWER,
+                    || match stopped(stop) {
+                        true => Err(std::io::ErrorKind::Interrupted.into()),
+                        false => Ok(()),
+                    },
                 )? {
-                    holder::Started::Holder { child } => Ok(child),
+                    holder::Started::Holder { child } => Ok((child, capture_dir)),
                     holder::Started::Legacy(mut legacy) => {
                         if piped {
                             legacy
@@ -521,14 +586,14 @@ fn spawn_inner(command: &mut Command, piped: bool) -> std::io::Result<std::proce
                             use std::os::unix::process::CommandExt;
                             legacy.process_group(0);
                         }
-                        spawn_program(&mut legacy)
+                        spawn_program(&mut legacy).map(|child| (child, None))
                     }
                 };
             }
         }
     }
     command.env_remove(GAME);
-    spawn_program(command)
+    spawn_program(command).map(|child| (child, None))
 }
 
 fn spawn_program(command: &mut Command) -> std::io::Result<std::process::Child> {

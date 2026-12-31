@@ -44,6 +44,26 @@ pub trait DrawClientHost {
         part: &ModelPart,
     ) -> Result<KeptModel, KeptModelError>;
     /// Side: client.
+    /// [`keep_model`](Self::keep_model) for a tree given as a flat list, each part naming its
+    /// parent by place in the list: a parent comes before its parts, and the first part is the
+    /// only root. A `ModelPart` crosses to the game as JSON with a depth limit that about a
+    /// dozen joints in a chain reach; a list has no depth limit but
+    /// [`KEPT_MODEL_MAX_PARTS`] parts. [`KeptModelPart::from_tree`] makes one from a
+    /// `ModelPart`. A [`PartOverride`]'s index is a part's place in `parts`, and parts under
+    /// one parent draw in the list's order. It shares ids, handles and budgets with
+    /// `keep_model`, so either replaces a model the other kept.
+    ///
+    /// Refused by name, with nothing kept, as [`KeptModelPartsError`] lists: `BadParent` for
+    /// a list that is not one tree, and `Kept` with what `keep_model` would answer. An engine
+    /// without this call refuses a wasm mod that imports it, whole, when it loads. API
+    /// @API:model_layers@.
+    #[access(WorldOnly)]
+    fn keep_model_parts(
+        &mut self,
+        id: &Identifier,
+        parts: &[KeptModelPart],
+    ) -> Result<KeptModel, KeptModelPartsError>;
+    /// Side: client.
     /// Frees the calling mod's kept model `id`: draws by its handle draw nothing from now on,
     /// and the handle never comes back. Refused, with nothing changed: `NotOwned` for an id
     /// outside the mod's namespaces or another mod's model, `Unknown` for an id that names no
@@ -98,6 +118,18 @@ pub trait DrawContext {
     /// non-finite before or after translation, the whole call draws nothing.
     fn triangles(&mut self, triangles: &[[GuiVertex; 3]]) {
         unimplemented!("DrawContext::triangles")
+    }
+    /// Textured triangles using sprite `name` (a GUI sprite id such as `container/slot`,
+    /// `minecraft:container/slot`, or `mymod:panel`, as well as dynamic textures and registered
+    /// atlas sprites). Each corner carries a GUI-pixel position, a UV in the sprite's own pixels,
+    /// and a straight-alpha ARGB tint (`0xAARRGGBB`). Either winding draws, under the current
+    /// translation and clip ([`push_clip`](Self::push_clip)). Returns `false` and draws nothing
+    /// if `triangles` is empty, the sprite is unknown, any corner or UV is non-finite before or
+    /// after translation, or (for GUI atlas sprites) any UV falls outside the sprite's pixel
+    /// bounds (`0..=width`, `0..=height`). Standalone dynamic textures keep their configured
+    /// sampler addressing mode.
+    fn sprite_triangles(&mut self, name: &str, triangles: &[[GuiTexturedVertex; 3]]) -> bool {
+        unimplemented!("DrawContext::sprite_triangles")
     }
     /// Part `src` (`[x, y, w, h]` in the sprite's own pixels) of sprite
     /// `name` (a GUI sprite id such as `container/slot`, `minecraft:container/slot`,
@@ -366,10 +398,8 @@ pub trait DrawContext {
     /// A button as the game's screens draw one (`AbstractButton`): `label` centred on the
     /// `widget/button` sprite (`button_highlighted` when `highlighted`, `button_disabled` and
     /// grey when not `active`), scrolling when it doesn't fit, and recorded for the narrator and
-    /// a controller's focus. `rect` is `[x, y, w, h]` in GUI pixels. What
-    /// [`crate::client::widgets::Widgets`] draws its buttons with when they carry no custom
-    /// sprites ([`widget_button_with_sprites`](Self::widget_button_with_sprites) is that same
-    /// draw with sprites).
+    /// a controller's focus. `rect` is `[x, y, w, h]` in GUI pixels.
+    /// [`Self::widget_button_with_sprites`] is that same draw with custom sprites.
     /// Refuses text deeper than 512 component nodes before applying any changes.
     fn widget_button(
         &mut self,
@@ -384,7 +414,7 @@ pub trait DrawContext {
     /// `sprites` is `Some`, draws the sprite for the button's state (falling back to `normal`,
     /// then to the vanilla nine-slice sprite if absent or unknown) stretched across `rect`, and
     /// shifts only the label by `sprites.label_offset` when finite; pass `None` for vanilla art.
-    /// What [`crate::client::widgets::Widgets`] draws its buttons with.
+    /// See [`Self::widget_button_with_state`] for a button retained by a group.
     /// Refuses text deeper than 512 component nodes before applying any changes.
     fn widget_button_with_sprites(
         &mut self,
@@ -400,10 +430,57 @@ pub trait DrawContext {
     /// character `field.scroll` shows, scrolled on to keep the cursor in view, the selection
     /// highlighted, the caret, the suggestion, the `widget/text_field` sprite when bordered, and
     /// a record for the narrator and a controller's focus. Answers the scroll it drew with and
-    /// the x of each shown character boundary, for the next press. What
-    /// [`crate::client::widgets::Widgets`] draws its fields with.
+    /// the x of each shown character boundary, for the next press. See [`Self::widget_text_field_with_state`] for a retained field.
     fn widget_text_field(&mut self, field: &TextFieldView) -> TextFieldLayout {
         unimplemented!("DrawContext::widget_text_field")
+    }
+    /// Draw and narrate a non-interactive label in a clipped GUI rectangle. The active
+    /// language and font determine line breaks, scrolling and ellipsis.
+    fn widget_label(
+        &mut self,
+        rect: [f32; 4],
+        label: &Text,
+        layout: LabelLayout,
+        argb: u32,
+    ) -> Result<(), TextFormError> {
+        unimplemented!("DrawContext::widget_label")
+    }
+    /// Draw, narrate and register a retained control. `next` is the next cycle label.
+    /// Use [`crate::client::widgets::Widgets`] for input.
+    fn widget_control(
+        &mut self,
+        rect: [f32; 4],
+        label: &Text,
+        next: Option<&Text>,
+        face: WidgetFace,
+        state: WidgetState,
+    ) -> Result<(), TextFormError> {
+        unimplemented!("DrawContext::widget_control")
+    }
+    /// [`Self::widget_button_with_sprites`] with a stable identity and separate hover and focus.
+    fn widget_button_with_state(
+        &mut self,
+        rect: [f32; 4],
+        label: &Text,
+        sprites: Option<&ButtonSprites>,
+        state: WidgetState,
+    ) -> Result<(), TextFormError> {
+        self.widget_button_with_sprites(
+            rect,
+            label,
+            state.active,
+            state.active && (state.hovered || state.focused),
+            sprites,
+        )
+    }
+    /// [`Self::widget_text_field`] with a stable identity and explicit enabled state. The
+    /// snapshot uses its accessible name. The value stays private to the editor.
+    fn widget_text_field_with_state(
+        &mut self,
+        field: &TextFieldView,
+        state: WidgetState,
+    ) -> TextFieldLayout {
+        self.widget_text_field(field)
     }
     /// Draw a [`InputGlyph`] at the top-left of its layout box, using its stock artwork or key
     /// label. `argb` multiplies its colours (`0xFFFFFFFF` leaves them unchanged). Returns `false`
@@ -508,6 +585,32 @@ pub trait DrawContext {
         view: GuiEntityView,
     ) -> Result<(), GuiPlayerProfileError> {
         Err(GuiPlayerProfileError::Unavailable)
+    }
+    /// [`player_skin`](Self::player_skin) wearing and holding `equipment`: armour, an elytra,
+    /// what the head slot shows and both hands, as `InventoryScreen`'s player draws them
+    /// (`HumanoidArmorLayer`, `WingsLayer`, `CustomHeadLayer`, `ItemInHandLayer`). No real
+    /// player or inventory is read or changed, mods' entity layers do not run for it, and it
+    /// draws no cape. Refuses as [`PlayerEquippedPreviewError`] lists, drawing nothing. An
+    /// engine without this call refuses a wasm mod that imports it, whole, when it loads.
+    fn player_skin_equipped(
+        &mut self,
+        texture: &Identifier,
+        model: PlayerModel,
+        equipment: &PlayerPreviewEquipment,
+        view: GuiEntityView,
+    ) -> Result<(), PlayerEquippedPreviewError> {
+        Err(PlayerEquippedPreviewError::Unavailable)
+    }
+    /// [`player_profile`](Self::player_profile) wearing and holding `equipment`, drawn as
+    /// [`player_skin_equipped`](Self::player_skin_equipped) draws it. The profile is resolved
+    /// and cached as `player_profile` does it: nothing more is asked of anyone.
+    fn player_profile_equipped(
+        &mut self,
+        profile: &GuiPlayerProfile,
+        equipment: &PlayerPreviewEquipment,
+        view: GuiEntityView,
+    ) -> Result<(), PlayerEquippedPreviewError> {
+        Err(PlayerEquippedPreviewError::Unavailable)
     }
 }
 /// What a block entity, mob or player submit hook draws with, in blocks under a pose stack (`PoseStack`): one per hook call.
@@ -620,6 +723,21 @@ pub trait BlockEntityDrawContext {
     /// entity, a render hook, an entity renderer).
     fn model_frame(&mut self) -> bool {
         unimplemented!("BlockEntityDrawContext::draw_model_frame")
+    }
+    /// Shades the default geometry of the hand `render_hand` is asked about (the arm, the item
+    /// or the map, not what mods draw with this context) with the registered render pipeline
+    /// `pipeline`: its `pipeline_fragment` is given, for each fragment vanilla would draw,
+    /// `color` (vanilla's colour, tint, light and glint included), `texel` and `light`, and its
+    /// result takes vanilla's colour's place. Returning `input.color` changes nothing. The
+    /// hand keeps its own depth and blending, whatever the pipeline registered, and has no
+    /// `position` (zero) or `frame.eye`. The pipeline must be a WGSL one with no texture, scene
+    /// depth, buffers or depth writes: `Invalid` otherwise, and outside `render_hand`. The last
+    /// call in a hook wins. Under a shader pack it is accepted and not applied. Client-side.
+    fn shade_hand(
+        &mut self,
+        pipeline: crate::RenderPipelineRef,
+    ) -> Result<(), crate::RenderPipelineError> {
+        unimplemented!("BlockEntityDrawContext::draw_shade_hand")
     }
     /// Draws a quad with `corners` in blocks under `draw`'s pose, in a model
     /// face's order (top left, bottom left, bottom right, top right as seen
@@ -849,6 +967,32 @@ pub trait BlockEntityDrawContext {
     ) -> bool {
         unimplemented!("BlockEntityDrawContext::draw_kept_model")
     }
+    /// Like [`model_part`](Self::model_part), with vanilla's red hurt overlay on this draw
+    /// only. Pass [`LivingRenderState::has_red_overlay`](crate::LivingRenderState::has_red_overlay)
+    /// each frame to flash while hurt or dying. The overlay mixes over the tinted, shaded
+    /// texture before the lightmap and glint, leaving cutouts clear. `false` draws normally.
+    fn model_part_with_hurt_overlay(
+        &mut self,
+        part: &ModelPart,
+        sprite: &str,
+        tint: u32,
+        hurt: bool,
+    ) -> bool {
+        unimplemented!("BlockEntityDrawContext::draw_model_part_with_hurt_overlay")
+    }
+    /// Like [`kept_model`](Self::kept_model), with the same per-draw red overlay as
+    /// [`model_part_with_hurt_overlay`](Self::model_part_with_hurt_overlay). The kept tree
+    /// and subsequent draws are unchanged.
+    fn kept_model_with_hurt_overlay(
+        &mut self,
+        model: KeptModel,
+        parts: &[PartOverride],
+        sprite: &str,
+        tint: u32,
+        hurt: bool,
+    ) -> bool {
+        unimplemented!("BlockEntityDrawContext::draw_kept_model_with_hurt_overlay")
+    }
     /// Draws `stack` as a still fluid filling `bounds` (`[x0, y0, z0, x1, y1, z1]` in blocks
     /// under `draw`'s pose), as a tank's contents: `minecraft:water`, `minecraft:lava`, or any
     /// fluid with a declared look (`data/<mod>/horizon/fluid/<name>.json`). Components on `stack`
@@ -871,6 +1015,25 @@ pub trait BlockEntityDrawContext {
         options: FluidBoxOptions,
     ) -> Result<(), FluidBoxError> {
         unimplemented!("BlockEntityDrawContext::draw_fluid_box")
+    }
+    /// Draws living entity `entity` standing on the pose's origin under `draw`'s pose, as the
+    /// world draws one of its type: the mob in a display cage, a statue, a figure on a stand.
+    /// A mod's renderer for the type draws in place of the model, and the layers mods added
+    /// follow. It is lit by `draw.light`, or full bright and unshaded under `unlit`. The entity
+    /// is not in the level: it has no name tag, shadow, flames, outline or cosmetics, and
+    /// `render_living_pre`, `render_living_post`, `render_living_tint` and `render_worn_equipment`
+    /// don't hear of it.
+    ///
+    /// `pose` is how it stands; `None` draws an entity of the level as it is this frame, at this
+    /// draw's place, and a new one standing still facing south. With [`keep`](Self::keep) it stands
+    /// as it was drawn, so don't keep a moving one.
+    fn draw_living(
+        &mut self,
+        entity: &GuiEntity,
+        pose: Option<LivingPose>,
+    ) -> Result<(), LivingDrawError> {
+        let _ = (entity, pose);
+        Err(LivingDrawError::Entity(GuiEntityError::Unavailable))
     }
     /// The pose of the entity being drawn this frame, when one is: its
     /// current and previous position and rotation, for a renderer that
@@ -1019,6 +1182,18 @@ pub trait WorldDrawContext {
     ) -> Result<(), InstanceError> {
         let _ = (model, instances);
         unimplemented!("WorldDrawContext::draw_model_instances")
+    }
+    /// Draw living entity `entity` at a place in the world, as
+    /// [`BlockEntityDrawContext::draw_living`] draws one, once per call and view. One out of view is
+    /// accepted, draws nothing and doesn't count against [`WORLD_LIVING_LIMIT`]. A shader pack
+    /// shades it as an entity of its type. On `Err`, nothing is drawn.
+    fn draw_living(
+        &mut self,
+        entity: &GuiEntity,
+        placement: &WorldLiving,
+    ) -> Result<(), LivingDrawError> {
+        let _ = (entity, placement);
+        Err(LivingDrawError::Entity(GuiEntityError::Unavailable))
     }
     /// Supply a per-frame shader-pack uniform declared by a registered [`RenderPipeline`]'s
     /// [`PackBinding`]. True when a kept pipeline declares `name` with the type of `value`, whether

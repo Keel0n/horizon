@@ -19,6 +19,10 @@ impl Home {
             .current_dir(self.0.path())
             .env("HORIZON_HOME", self.0.path().join("game"))
             .env("HORIZON_LAUNCHER_HOME", self.0.path().join("launcher"))
+            .env(
+                "HORIZON_LAUNCHER_LOCATION_FILE",
+                self.0.path().join("location.json"),
+            )
             .env("XDG_DATA_HOME", self.0.path().join("data"))
             .env("XDG_CONFIG_HOME", self.0.path().join("config"))
             .env("HORIZON_LAUNCHER_TRASH", self.0.path().join("trash"))
@@ -463,4 +467,64 @@ fn explicit_version_removal_refuses_before_changing_install_metadata() {
     );
     assert_eq!(fs::read(marker).unwrap(), b"installed");
     assert_eq!(fs::read(game).unwrap(), b"game binary");
+}
+
+#[test]
+fn java_instance_version_rejects_new_pins_and_can_clear_a_retained_pin() {
+    let home = Home::new();
+    let unused = "nightly-2026-11-20-aaaaaaa";
+    let retained = "nightly-2026-11-21-bbbbbbb";
+    let unused_marker = home.file(&format!("launcher/versions/{unused}/.installed"), b"");
+    let retained_marker = home.file(&format!("launcher/versions/{retained}/.installed"), b"");
+    // The default Horizon instance follows the newest Nightly.
+    home.file(
+        "launcher/versions/nightly-2026-11-22-ccccccc/.installed",
+        b"",
+    );
+    fs::create_dir_all(home.0.path().join("game/instances/java-fixture")).unwrap();
+    fs::create_dir_all(home.0.path().join("game/instances/switched-fixture")).unwrap();
+    home.file(
+        "launcher/instances.json",
+        &serde_json::to_vec(&serde_json::json!({
+            "instances": {
+                "java-fixture": {"java": {"minecraft": "1.21.4"}},
+                "switched-fixture": {"java": {"minecraft": "1.21.4"}, "version": retained},
+            }
+        }))
+        .unwrap(),
+    );
+
+    let pin = home.run(&["--json", "instance", "version", "java-fixture", unused]);
+    assert!(!pin.status.success(), "{pin:?}");
+    let error = String::from_utf8_lossy(&pin.stderr);
+    assert!(
+        error.contains("java-fixture") && error.contains("1.21.4"),
+        "{pin:?}"
+    );
+    let remove = home.run(&["--json", "remove", unused]);
+    assert!(remove.status.success(), "{remove:?}");
+    assert!(!unused_marker.exists());
+
+    // A previous Horizon pin protects its build while the instance plays Java.
+    let remove = home.run(&["--json", "remove", retained]);
+    assert!(!remove.status.success(), "{remove:?}");
+    assert!(
+        String::from_utf8_lossy(&remove.stderr).contains("switched-fixture"),
+        "{remove:?}"
+    );
+    assert!(retained_marker.exists());
+    let clear = home.run(&[
+        "--json",
+        "instance",
+        "version",
+        "switched-fixture",
+        "latest",
+    ]);
+    assert!(clear.status.success(), "{clear:?}");
+    let instance: serde_json::Value = serde_json::from_slice(&clear.stdout).unwrap();
+    assert_eq!(instance["java"]["minecraft"], "1.21.4");
+    assert_eq!(instance["version"], serde_json::Value::Null);
+    let remove = home.run(&["--json", "remove", retained]);
+    assert!(remove.status.success(), "{remove:?}");
+    assert!(!retained_marker.exists());
 }

@@ -6,7 +6,7 @@ pub(crate) const VELOCITY_UNIT: f64 = 8000.0;
 
 /// Changed packet layouts, before the later release steps and registry renumbering.
 pub(super) fn clientbound(
-    session: &Session,
+    _session: &Session,
     state: State,
     id: i32,
     payload: &[u8],
@@ -46,7 +46,9 @@ pub(super) fn clientbound(
         }
         cb::SET_DEFAULT_SPAWN_POSITION => {
             let pos = crate::buf::Pos::read(&mut r)?;
-            w.string(&session.dimension.lock().unwrap());
+            // The packet names no dimension: the world spawn counts as the Overworld's,
+            // also when it arrives in another level.
+            w.string("minecraft:overworld");
             crate::buf::Pos::write(&pos, &mut w);
             w.f32(r.f32()?);
             w.f32(0.0); // No pitch was sent before RespawnData.
@@ -172,7 +174,7 @@ mod tests {
         .unwrap()
         .unwrap();
         let p = play::SetDefaultSpawnPosition::read(&mut Reader::new(&body)).unwrap();
-        assert_eq!(p.pos.dimension, "minecraft:the_nether");
+        assert_eq!(p.pos.dimension, "minecraft:overworld");
         assert_eq!((p.pos.pos, p.yaw, p.pitch), ([-5, 70, 8], 180.0, 0.0));
     }
 

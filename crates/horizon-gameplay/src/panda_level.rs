@@ -13,8 +13,8 @@ pub trait PandaLevel: MobLevel {
     /// `Animal.setInLove` for the panda fed by the acting player: who gets the credit,
     /// the mods' enter-love hook, and entity event 18, the love hearts.
     fn panda_in_love(&mut self, index: usize);
-    /// `ItemStack.consume(1)` on the held stack of the player who clicked.
-    fn consume_held(&mut self);
+    /// `Mob.usePlayerItem` with the held stack of the player who clicked.
+    fn use_player_item(&mut self);
     /// Called after the mobs were lifted out of the level for a pass and before the pass
     /// reads the level: the game's tests spawn a mob here.
     fn after_mobs_lifted(&mut self) {}

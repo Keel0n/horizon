@@ -95,9 +95,10 @@ installed. Every cancellable hook's event has a `cancelled` field: a mod without
 `false`, since it is not called once the event is cancelled. A mod that receives cancelled events and sets it back to
 `false` lets the game's behaviour run, and the mods after it are told again. An event the game hands over already
 cancelled reaches only mods that receive cancelled events. `receive_cancelled` on a hook without a cancel does not
-compile, and `#[listener]` is for a mod's hooks only: a part is called for its own thing, in no order. A native
-`serverbound_packet_body` listener can also carry `packets = [...]` to select the packet type ids it hears
-(`minecraft:sign_update` or `sign_update`); omitted means every packet, wasm mods cannot use it, and
+compile, and `#[listener]` is for a mod's hooks only: a part is called for its own thing, in no order.
+A `client_packet_body` listener can select the packet types it hears with `packets = ["minecraft:ping"]`
+or `packets = "ping"`. Native mods can also select `serverbound_packet_body` types such as
+`sign_update`. Omitting `packets` selects every packet. The separate `client_packet` and
 `serverbound_packet` listeners stay independent.
 
 A mod that records what happened (a block log, an audit) listens last, `#[listener(priority = i32::MIN)]`, without
@@ -212,7 +213,16 @@ so check `is_loaded` first. It also answers tag and fluid questions without a `H
 `fluid_state(pos)` (`getFluidState`, `None` where the block read is),
 `state_fluid_state(state)` and `fluid_in_tag(fluid_name, tag)`. Fluid reads return `FluidState` with a
 `FluidKey`, amount, falling flag and engine-derived source flag; `is_empty()` and `is_source()` report
-those states without a registry lookup. `block_state_id(name)` parses a block and properties, and `block_state_default(block)` gives a block's default state, as on `Host`; both return `None` for invalid input or unavailable context. Tag reads are `None` when authoritative tags are unavailable, including on a client before its server's tags are applied. For item membership and member lists, use `Host::tags()`: resolve a `TagKey` with `Tags::key`, then call `Tags::is_in_tag`, `Tags::items` or `Tags::fluids`. Membership reads return `None` on clients until server-sent tags are applied, which `tags_updated` announces; they never substitute local resource-pack tags.
+those states without a registry lookup. `block_state_id(name)` parses a block and properties, and `block_state_default(block)` gives a block's default state, as on `Host`; both return `None` for invalid input or unavailable context.
+
+For [tag reads](registry-keys.md#item-values-and-tag-names), resolve a `TagKey` with `host.tags().key(&id)`.
+Use `lookup_items`, `lookup_blocks` or `lookup_fluids` to distinguish an unavailable snapshot,
+a missing tag and a bound list (possibly empty). `items`, `blocks` and `fluids` still give an
+empty list for a missing tag. Before the first tag update, list and membership reads return
+`None`. On a client, typed lookups for data pack tags return `Unavailable` until the server
+supplies that registry. The first applied tag update also makes locally generated
+`horizon:class/*` block tags readable, even if the server has yet to send block tags.
+The `tags_updated` notice announces each applied update.
 `default_components_bound` precedes `tags_updated` after item defaults are published and readable.
 Both notices carry `TagsUpdateCause`: `ServerDataLoad { reload }` for the server's initial data
 load or reload, and `ClientPacketReceived { integrated_server }` for a client's applied tags.

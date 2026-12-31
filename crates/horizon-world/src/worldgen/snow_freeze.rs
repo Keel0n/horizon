@@ -28,7 +28,7 @@ impl<E: std::fmt::Display> std::fmt::Display for SnowAndFreezeError<E> {
 }
 impl<E: std::error::Error + 'static> std::error::Error for SnowAndFreezeError<E> {}
 impl SnowAndFreezeFeature {
-    pub fn new(bindings: &FeatureBlockBindings<'_>) -> Result<Self, DecodeError> {
+    pub fn new(bindings: &FeatureBlockBindings) -> Result<Self, DecodeError> {
         let registry = bindings.registry();
         let get = |name| {
             registry
@@ -49,14 +49,14 @@ impl SnowAndFreezeFeature {
                 .iter()
             {
                 let mut descriptor = registry
-                    .state(*state)
+                    .state(state)
                     .ok_or(DecodeError::Field("snowy state"))?
                     .clone();
                 descriptor
                     .properties
                     .insert("snowy".to_owned(), "true".to_owned());
                 snowy.insert(
-                    *state,
+                    state,
                     registry
                         .id(&descriptor)
                         .ok_or(DecodeError::Field("snowy true state"))?,

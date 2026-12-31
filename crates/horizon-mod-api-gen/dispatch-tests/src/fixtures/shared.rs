@@ -25,6 +25,9 @@ impl ItemStack {
 enum StackWriteError {}
 mod content {
     pub(super) mod crash {
+        pub fn catch_in_recovery_scope<T>(f: impl FnOnce() -> T) -> std::thread::Result<T> {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+        }
         pub fn current_native_mod() -> Option<&'static str> {
             None
         }
@@ -127,8 +130,8 @@ mod generated {
         // The generated standalone-model dispatch builds the stub `Answered` and names the type through this path.
         pub(super) use super::super::Answered;
         pub(super) use super::super::{
-            Command, Config, Dispensed, InteractionResult, MapDecoration, MapInfo, Minimap, MinimapMarker, Screen,
-            Zoom,
+            Command, Config, Dispensed, InteractionResult, MapDecoration, MapInfo, Minimap,
+            MinimapMarker, Screen, Zoom,
         };
         pub struct FluidModel;
         #[derive(Clone, Copy)]
@@ -137,7 +140,8 @@ mod generated {
     }
     include!(concat!(env!("OUT_DIR"), "/mod_api_generated.rs"));
     pub(super) use self::mod_api::{
-        BlockEntityTickReply, BlockFace, BlockKey, BlockState, ClickInput, LegacyRandom,
+        BlockEntityTickReply, BlockFace, BlockKey, BlockState, ClickInput, DrawnTextKind,
+        LegacyRandom,
     };
     pub use horizon_mod_api_macros::__subscriptions;
 }
@@ -186,8 +190,14 @@ fn receives_cancelled(hook: HookId) -> bool {
 fn packet_filter_matches(_: &ModEntry, _: &ClientPacket) -> bool {
     true
 }
+fn entered_client_packet_body(_: &ClientPacket) -> impl Iterator<Item = &'static dyn Hooks> {
+    entered(HookId::ClientPacketBody, "client_packet_body")
+}
 fn contain_listener_refusal(f: impl FnOnce() -> bool) -> bool {
     f()
+}
+fn taken_alone(host: &mut dyn ServerHost, ask: impl FnOnce(&mut dyn ServerHost) -> Flow) -> bool {
+    matches!(ask(host), Flow::Cancel)
 }
 fn entered(hook_id: HookId, hook: &'static str) -> impl Iterator<Item = &'static dyn Hooks> {
     entered_with_id(hook_id, hook).map(|(_, hooks)| hooks)

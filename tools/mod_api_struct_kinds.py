@@ -44,12 +44,15 @@ PLATFORM_SOCKET_FILES = frozenset(
 
 
 def _tokens(source):
-    # Preserve offsets while making arrows indivisible for angle-depth scans.
-    pairs = list(code_tokens(source))
+    # Keep raw names indivisible, but strip r# only in name positions so an
+    # inherent impl for r#for doesn't look like a trait impl.
     out = []
-    for token, offset in pairs:
+    for token, offset in code_tokens(source):
         if token == '>' and out and out[-1][0] == '-':
             out[-1] = ('->', out[-1][1])
+        elif (len(out) >= 2 and out[-1][0] == '#' and out[-2] == ('r', offset - 2)
+              and token.isidentifier()):
+            out[-2:] = [('r#' + token, offset - 2)]
         else:
             out.append((token, offset))
     return out
@@ -74,7 +77,7 @@ def _modules(ts, file=""):
     scopes = {}
     for i in range(len(ts) - 2):
         if ts[i] == 'mod' and ts[i + 2] == '{':
-            scopes[i + 2] = ts[i + 1]
+            scopes[i + 2] = ts[i + 1].removeprefix('r#')
     stack, module, result = [], _file_module(file), []
     for i, token in enumerate(ts):
         result.append(module)
@@ -89,8 +92,13 @@ def _modules(ts, file=""):
 
 def _skip_group(ts, i, open_, close):
     """Index just past the group opened at `i`."""
+    delimiters = {'(': ')', '[': ']', '{': '}'}
     depth = 0
     while i < len(ts):
+        if open_ == '<' and ts[i] in delimiters:
+            # A const expression inside a type can contain comparison or shift operators.
+            i = _skip_group(ts, i, ts[i], delimiters[ts[i]])
+            continue
         depth += (ts[i] == open_) - (ts[i] == close)
         i += 1
         if not depth:
@@ -115,22 +123,97 @@ def _attributes(ts, i):
     return attrs
 
 
+def _split_top_level(ts):
+    """Split tokens on commas outside any (), [] or {} group."""
+    parts, start, depth = [], 0, 0
+    for i, t in enumerate(ts):
+        depth += (t in ('(', '[', '{')) - (t in (')', ']', '}'))
+        if t == ',' and not depth:
+            parts.append(ts[start:i])
+            start = i + 1
+    parts.append(ts[start:])
+    return parts
+
+
+def _cfg_truth(condition):
+    """True/False when a cfg predicate is decided whatever the cfgs are, else None.
+
+    Mirrors `check_health._cfg_truth`: `all()`/`true`/`not(false)` always hold,
+    `any()`/`false` never do, and a real condition (`test`, `feature = "..."`,
+    whose string token is already dropped) is undecided.
+    """
+    if condition in (['true'], ['false']):
+        return condition == ['true']
+    if len(condition) >= 3 and condition[0] in ('all', 'any', 'not') \
+            and condition[1] == '(' and condition[-1] == ')' \
+            and _skip_group(condition, 1, '(', ')') == len(condition):
+        values = [_cfg_truth(part) for part in _split_top_level(condition[2:-1]) if part]
+        if condition[0] == 'not':
+            return None if len(values) != 1 or values[0] is None else not values[0]
+        if condition[0] == 'all':
+            return False if False in values else (True if all(v is True for v in values) else None)
+        return True if True in values else (False if all(v is False for v in values) else None)
+    return None
+
+
+def _collect_attribute(item, out):
+    """Append an attribute item, expanding only unconditional `cfg_attr(...)`.
+
+    A conditional `#[cfg_attr(feature = "x", non_exhaustive)]` must not hide a
+    struct from the census when the feature is off, so anything whose cfg is
+    not trivially true is dropped (the census-safe direction). Nested
+    `cfg_attr` is reached only through a trivially-true outer condition.
+    """
+    if item[:2] == ['cfg_attr', '('] and item[-1:] == [')'] \
+            and _skip_group(item, 1, '(', ')') == len(item):
+        parts = _split_top_level(item[2:-1])
+        if parts and _cfg_truth(parts[0]) is True:
+            for part in parts[1:]:
+                if part:
+                    _collect_attribute(part, out)
+        return
+    out.append(item)
+
+
+def _effective_attributes(attrs):
+    """Attribute items that apply unconditionally, from flat attribute tokens."""
+    out, i = [], 0
+    while i + 1 < len(attrs):
+        if attrs[i:i + 2] != ['#', '[']:
+            i += 1
+            continue
+        end = _skip_group(attrs, i + 1, '[', ']')
+        _collect_attribute([t.removeprefix('r#') for t in attrs[i + 2:end - 1]], out)
+        i = end
+    return out
+
+
 def _fields_public(body):
     """True when every named field in a struct body is plain `pub`."""
-    depth, expect_field, public = 0, True, True
+    stack, angles, expect_field, public = [], 0, True, True
+    pairs = {'(': ')', '[': ']', '{': '}'}
     i = 0
     while i < len(body):
         t = body[i]
-        if t in ('(', '[', '{', '<'):
-            depth += 1
-        elif t in (')', ']', '}', '>'):
-            depth -= 1
-        elif depth == 0 and t == ',':
-            expect_field = True
-        elif depth == 0 and expect_field and t == '#':
+        top = not stack and not angles
+        if top and expect_field and t == '#':
             i = _skip_group(body, i + 1, '[', ']')
             continue
-        elif depth == 0 and expect_field:
+        if t in pairs:
+            stack.append(t)
+        elif t in pairs.values():
+            if stack and pairs[stack[-1]] == t:
+                stack.pop()
+        elif t in ('<', '>') and not stack:
+            # Inside any delimiter group a `<`/`>` is a comparison or shift in
+            # an array length / const or macro expression (`[u8; 1 << 4]`,
+            # `Foo<{1 < 2}>`, `m!(1 < 2)`), not generic nesting; the group
+            # itself already shields commas. Only top-level angles (a field
+            # type's generics, `HashMap<u8, u8>`) need tracking.
+            angles = max(0, angles + (1 if t == '<' else -1))
+        elif top and t == ',':
+            expect_field = True
+        elif top and expect_field:
             expect_field = False
             # `pub name:` is public; `pub(crate) name:` and `name:` are not.
             if not (t == 'pub' and i + 2 < len(body) and body[i + 2] == ':'):
@@ -143,8 +226,7 @@ def _platform_plumbing(source, offset, attrs, file):
     """Exclude an explicitly hidden record only inside an engine socket file."""
     if file not in PLATFORM_SOCKET_FILES:
         return False
-    if not any(attrs[i:i + 4] == ['doc', '(', 'hidden', ')']
-               for i in range(len(attrs) - 3)):
+    if ['doc', '(', 'hidden', ')'] not in attrs:
         return False
     marker = '// hidden: platform-owned instrumentation plumbing, not a mod authoring surface.'
     for line in reversed(source[:offset].splitlines()):
@@ -168,16 +250,17 @@ def structs(source, file=""):
         if ts[i] != 'pub' or ts[i + 1] != 'struct' or ('__private', 'built') == modules[i][:2] or any(
                 modules[i][k:k + 2] == ('__private', 'built') for k in range(len(modules[i]) - 1)):
             continue
-        name = ts[i + 2]
+        name = ts[i + 2].removeprefix('r#')
         if not re.match(r'^[A-Za-z_]\w*$', name):
             continue  # a macro template, not a declaration
-        attrs = _attributes(ts, i)
+        attrs = _effective_attributes(_attributes(ts, i))
         if _platform_plumbing(source, pairs[i][1], attrs, file):
             continue
-        non_exhaustive = 'non_exhaustive' in attrs
+        non_exhaustive = ['non_exhaustive'] in attrs
         derives_default = any(
-            attrs[k] == 'derive' and 'Default' in attrs[k:_skip_group(attrs, k + 1, '(', ')')]
-            for k in range(len(attrs))
+            item[:2] == ['derive', '('] and item[-1:] == [')']
+            and any(path[-1:] == ['Default'] for path in _split_top_level(item[2:-1]) if path)
+            for item in attrs
         )
         j = i + 3
         if j < len(ts) and ts[j] == '<':
@@ -196,9 +279,33 @@ def structs(source, file=""):
     return out
 
 
+def _has_receiver(params):
+    """Recognize the first parameter's receiver binding, before its type or the next parameter."""
+    i = 0
+    while params[i:i + 2] == ['#', '[']:
+        i = _skip_group(params, i + 1, '[', ']')
+    if params[i:i + 1] == ['&']:
+        i += 1
+        if params[i:i + 1] == ["'"]:
+            i += 2  # Lifetimes are tokenized as an apostrophe and a name.
+    if params[i:i + 1] == ['mut']:
+        i += 1
+    if params[i:i + 1] != ['self']:
+        return False
+    following = params[i + 1:i + 3]
+    # A single colon introduces a receiver type; a double colon starts a path in a pattern.
+    return not following or following[0] == ',' or (following[0] == ':' and following != [':', ':'])
+
+
+def _type_path(tokens):
+    """Module and type names before the impl target's generic arguments."""
+    path = tokens[:tokens.index('<')] if '<' in tokens else tokens
+    return tuple(t.removeprefix('r#') for t in path if t != ':')
+
+
 def defaults_and_constructors(source, file=""):
     """Names with a hand-written `Default` impl, and names with a constructor
-    (a `pub fn` without a `self` receiver that returns `Self` or the type)."""
+    (a public function without a `self` receiver that returns `Self` or the type)."""
     ts = [v for v, _ in _tokens(source)]
     modules = _modules(ts, file)
     defaults, constructors = set(), set()
@@ -214,37 +321,44 @@ def defaults_and_constructors(source, file=""):
             j += 1
         if 'for' in head:
             trait, target = head[:head.index('for')], head[head.index('for') + 1:]
-            if trait and trait[-1] == 'Default' and target:
-                path = target[:target.index('<')] if '<' in target else target
-                defaults.add((file, modules[i] + tuple(t for t in path if t != ':' )))
+            if trait and trait[-1].removeprefix('r#') == 'Default' and target:
+                defaults.add((file, modules[i] + _type_path(target)))
             continue
-        if not head:
+        path = _type_path(head)
+        if not path:
             continue
-        path = head[:head.index('<')] if '<' in head else head
-        path = tuple(t for t in path if t != ':')
         name = path[-1]
         key = (file, modules[i] + path)
         end = _skip_group(ts, j, '{', '}')
         body = ts[j + 1:end - 1]
-        for k in range(len(body) - 1):
-            if body[k] == 'pub' and body[k + 1] == 'fn':
-                params_at = body.index('(', k)
-                params_end = _skip_group(body, params_at, '(', ')')
-                params = body[params_at:params_end]
-                if 'self' in params[:4]:
-                    continue
-                ret = []
-                m = params_end
-                if m < len(body) and body[m] == '->':
+        for k, token in enumerate(body):
+            if token != 'pub':
+                continue
+            fn_at = k + 1
+            if body[fn_at:fn_at + 1] == ['const']:
+                fn_at += 1
+            if body[fn_at:fn_at + 1] != ['fn']:
+                continue
+            params_at = fn_at + 2  # Skip `fn` and the function name.
+            if body[params_at:params_at + 1] == ['<']:
+                params_at = _skip_group(body, params_at, '<', '>')
+            if body[params_at:params_at + 1] != ['(']:
+                continue
+            params_end = _skip_group(body, params_at, '(', ')')
+            if _has_receiver(body[params_at + 1:params_end - 1]):
+                continue
+            ret = []
+            m = params_end
+            if m < len(body) and body[m] == '->':
+                m += 1
+                while m < len(body) and body[m] not in ('{', 'where', ';'):
+                    ret.append(body[m].removeprefix('r#'))
                     m += 1
-                    while m < len(body) and body[m] not in ('{', 'where', ';'):
-                        ret.append(body[m])
-                        m += 1
-                for value in (['Self'], [name]):
-                    if (ret == value or ret == ['Option', '<'] + value + ['>']
-                            or (ret[:2] == ['Result', '<'] and ret[2:3] == value
-                                and ret[3:4] == [','] and ret[-1:] == ['>'])):
-                        constructors.add(key)
+            for value in (['Self'], [name]):
+                if (ret == value or ret == ['Option', '<'] + value + ['>']
+                        or (ret[:2] == ['Result', '<'] and ret[2:3] == value
+                            and ret[3:4] == [','] and ret[-1:] == ['>'])):
+                    constructors.add(key)
     return defaults, constructors
 
 

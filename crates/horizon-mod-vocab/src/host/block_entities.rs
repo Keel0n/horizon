@@ -1,12 +1,12 @@
 //! Host method declarations; access defaults and game forwarders are generated.
-#![allow(unused_variables)]
 use crate::*;
 /// The host's methods both sides share of the `block_entities` area, implemented by the game and reached through [`Host`].
 #[horizon_mod_api_macros::host_area]
 pub trait BlockEntitiesHost {
     /// Side: both.
-    /// Find a block entity in a loaded chunk of an open level, or on a client in
-    /// the level it shows. An entity taken out for its tick cannot be read in that tick.
+    /// Find a block entity in a loaded chunk of an open level. On the client this
+    /// includes mod block entities in viewed levels. An entity taken out for
+    /// its tick cannot be read in that tick.
     #[access(WorldOnly)]
     fn block_entity(&self, level: LevelRef, pos: [i32; 3]) -> Option<BlockEntityRef>;
     /// Side: both.
@@ -250,4 +250,13 @@ pub trait BlockEntitiesBackendMut {
         slot: u32,
         stack: Option<ItemStack>,
     ) -> Result<bool, BlockEntityItemError>;
+    /// Side: server.
+    /// Finish a root transfer after its local charge. Only success consumes the seal.
+    #[access(WorldOnly)]
+    fn commit_block_item_transfer(
+        &mut self,
+        seal: &TransactionSeal,
+        local: BlockSlotChange,
+        remote: BlockSlotChange,
+    ) -> Result<(), BlockTransferError>;
 }

@@ -1,15 +1,16 @@
 # Version ports: from a new Minecraft release to Horizon
 
 Goal: every Minecraft Java release is turned into Rust by Horizon with as little human work as possible. A new
-release is detected, downloaded and prepared on the Mac mini, compared with the version Horizon pins, everything
+release is detected, downloaded and prepared on a parity host (originally the Mac mini, now retired — see
+[parity-workflow.md](parity-workflow.md#other-machines)), compared with the version Horizon pins, everything
 data-driven is regenerated, every parity harness runs against it, and what is left is a ranked list of agent-sized
 work items, each a GitHub issue and a Kira card. This page is the design; `tools/version_port.py` implements it
 (status at the end).
 
-The downloads are for development only, on the Mac mini: nothing from them is ever committed, published or shipped
+The downloads are for development only, on the prepared dev host: nothing from them is ever committed, published or shipped
 to players. Players still prepare their own copy from their official launcher (`horizon-prepare`), as today.
 
-## How Horizon pins and prepares 26.3 today
+## How Horizon pins and prepares 26.4.1 today
 
 - **The pin.** `research-lock.json` `minecraft`: the version id, the sha1 of Mojang's version JSON (and of the
   republished ones it accepts), the client and server jar sha1s, the Java major version. Vineflower, REA and JADX
@@ -17,7 +18,7 @@ to players. Players still prepare their own copy from their official launcher (`
 - **The vanilla data.** `tools/lab.py prepare` imports the client jar, the server jar and the client libraries from
   the user's own launcher install, unpacks the server bundler into `server-game.jar`, and writes the class
   inventories; `tools/lab.py decompile` runs Vineflower on both jars. On the Mac mini all of this lives once in
-  `~/code/horizon-parity/shared-local/` (`minecraft/26.3/{jars,libraries,sources,reports}`, 366 MB), and every
+  `~/code/horizon-parity/shared-local/` (`minecraft/26.4.1/{jars,libraries,sources,reports}`), and every
   worktree links to it from `.local/`. Release builds never do this: `horizon-prepare` imports the user's copy.
 - **The data generator.** `horizon-prepare` runs `java -DbundlerMainClass=net.minecraft.data.Main -jar server.jar
   --reports` into `.local/datagen/out/reports/`: `blocks.json`, `registries.json`, `packets.json`,
@@ -25,8 +26,8 @@ to players. Players still prepare their own copy from their official launcher (`
   exporters (`mods/horizon/src/test/java/dev/horizonlab/parity/Vanilla*Exporter.java`) against the jar for block
   behaviours, worldgen bundles and the like. CI does the same through `tools/ci/vanilla-data.sh`, keyed by the
   version in `research-lock.json`.
-- **Version facts in the code.** The client jar's own `version.json` states them (26.3: world version 5023,
-  protocol 777, resource pack 97.1, data pack 121.0, Java 25). `tools/gen_version_consts.py` writes them into
+- **Version facts in the code.** The client jar's own `version.json` states them (26.4.1: world version 5141,
+  protocol 779, resource pack 104.0, data pack 129.0, Java 25). `tools/gen_version_consts.py` writes them into
   one generated file, `crates/horizon-core/src/version.rs` (`VANILLA_VERSION`, `PROTOCOL_VERSION`,
   `DATA_VERSION`, the pack formats, Java, `/version`'s build time), and every Rust site reads them from there
   (`horizon_protocol::PROTOCOL_VERSION`, `horizon_world::DATA_VERSION` and the save's version name are aliases
@@ -95,7 +96,7 @@ latest release (and, with `--snapshots`, the latest snapshot) with the pin and w
 `versions/detect-state.json`, and prints what is new; exit status 0 means "nothing new", 10 "new release",
 11 "new snapshot". It needs only the network, so it can run anywhere:
 
-- **Mac mini, launchd (chosen):** the agent `dev.horizon.version-port` (`tools/ci/dev.horizon.version-port.plist`)
+- **Mac mini, launchd (historical; the Mac mini has since been retired):** the agent `dev.horizon.version-port` (`tools/ci/dev.horizon.version-port.plist`)
   runs `tools/ci/version-port-daily.sh` daily at 16:00 Zurich time (14:00 UTC in summer, 15:00 in winter; Mojang
   publishes on weekdays around 10:00-14:00 UTC), in a dedicated worktree of `origin/main`
   (`~/code/horizon-parity/port-main`), at nice 10 with low-priority I/O (the plist's `Nice` and
@@ -124,10 +125,12 @@ warning: agents can read what 26.4 changes weeks before it ships.
    interfaces, fields, and methods; each method's hash is over its bytecode with every constant-pool reference
    replaced by what it names (class, member, descriptor, literal), so recompiling unchanged code with a shifted
    constant pool hashes the same, and lambda bodies (`lambda$name$N`) are folded into the method that declares them
-   so renumbered lambdas don't show as changes. This is exact where a decompiled-source diff is noisy, and takes
+   so renumbered lambdas don't show as changes. Local lambda references include a normalized body fingerprint:
+   swapping bodies at two call sites cannot hide behind renumbering. This is exact where a decompiled-source diff is noisy, and takes
    seconds instead of the 10 minutes of a full Vineflower run.
 
-The pinned version is indexed from `shared-local/` the same way, without copying its jars.
+The pinned version is indexed from `shared-local/` the same way, without copying its jars. Re-run `prepare` for both
+versions after a class-index hash normalization change before comparing their saved indexes; `port` already does this.
 
 ### Diff
 
@@ -405,9 +408,13 @@ longer compiles, 0 fail; 0 newly failing".
 
 ## Implementation status
 
+The commands below illustrate the earlier 26.3 → 26.4 port. The current pin is 26.4.1;
+preparing an older version downloads it instead of indexing the pinned data in `.local/`.
+
 ```sh
 python3 tools/version_port.py detect --snapshots     # exit 10: new release, 11: new snapshot
-python3 tools/version_port.py prepare 26.3           # the pinned version: indexes .local, downloads nothing
+python3 tools/version_port.py prepare 26.4.1         # the pinned version: indexes .local, downloads nothing
+python3 tools/version_port.py prepare 26.3           # downloads and prepares the older version
 python3 tools/version_port.py prepare 26.4           # downloads, verifies, runs the data generator (about 10 s)
 python3 tools/version_port.py diff 26.3 26.4         # summary; the full diff in versions/diff-26.3-26.4/diff.json
 python3 tools/version_port.py regen 26.4            # ports/26.4 on port/26.4: pinned, every table regenerated

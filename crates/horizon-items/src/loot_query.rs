@@ -114,6 +114,20 @@ impl ItemStack {
         apply_loot(&before, value, &mut stack);
         stack
     }
+
+    /// The component patch a loot condition's item predicate reads.
+    pub fn loot_components(&self) -> Vec<(String, Option<horizon_core::nbt::Tag>)> {
+        let patch = self
+            .data()
+            .and_then(|_| crate::item_data::encode_components(self));
+        let Some(horizon_core::nbt::Tag::Compound(patch)) = patch else {
+            return Vec::new();
+        };
+        patch
+            .into_iter()
+            .map(|(id, value)| (id.to_string_lossy(), Some(value)))
+            .collect()
+    }
 }
 
 impl Items {
@@ -194,7 +208,9 @@ mod tests;
 
 /// Whether `c` is vanilla's `HAS_SHEARS`: a `match_tool` whose whole predicate is the shears.
 fn is_has_shears(c: &Value) -> bool {
-    c["type"].as_str() == Some("minecraft:match_tool")
+    c["type"]
+        .as_str()
+        .is_some_and(|kind| full(kind) == "minecraft:match_tool")
         && c["predicate"].as_object().is_some_and(|p| {
             p.len() == 1 && p.get("items").and_then(Value::as_str) == Some("minecraft:shears")
         })

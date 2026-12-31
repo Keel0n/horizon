@@ -169,7 +169,7 @@ fn the_merge_keeps_the_live_orb_and_its_portal_process() {
             time: 5,
             inside: true,
         };
-        game.portals.entities.insert(
+        game.portals.level.entities.insert(
             id,
             PortalState {
                 cooldown: 300,
@@ -183,7 +183,7 @@ fn the_merge_keeps_the_live_orb_and_its_portal_process() {
             )
             .0
         );
-        let state = game.portals.entities.get(&id).unwrap();
+        let state = game.portals.level.entities.get(&id).unwrap();
         let kept = state.process.map(|p| (p.entry, p.time, p.inside));
         assert_eq!(
             (state.cooldown, kept),
@@ -195,7 +195,7 @@ fn the_merge_keeps_the_live_orb_and_its_portal_process() {
             "{Pos:[8.5d,100d,8.5d],Value:1s,Age:0s,Health:5s,Count:1}",
             2,
         );
-        assert!(!game.portals.entities.contains_key(&other));
+        assert!(!game.portals.level.entities.contains_key(&other));
         assert!(
             run(
                 game,
@@ -203,7 +203,7 @@ fn the_merge_keeps_the_live_orb_and_its_portal_process() {
             )
             .0
         );
-        let state = game.portals.entities.get(&other).unwrap();
+        let state = game.portals.level.entities.get(&other).unwrap();
         assert_eq!((state.cooldown, state.process.is_none()), (120, true));
         assert_eq!(game.orbs.len(), 2);
     });
@@ -309,5 +309,118 @@ fn a_summoned_portal_cooldown_is_saved_for_an_orb_and_an_arrow() {
             .unwrap();
         let (_, saved) = game.save_projectile(index, &keys).unwrap();
         assert_eq!(saved.get("PortalCooldown"), Some(&Tag::Int(120)));
+    });
+}
+
+/// Entity's two UUID longs precede ExperienceOrb's yaw and three velocity draws.
+#[test]
+#[ignore = "daily"]
+fn awarded_orb_has_its_constructor_uuid_before_the_first_tick() {
+    use horizon_client::{
+        entity_nbt::uuid, lan::playerdata::uuid_ints, random_source::repeat_seeds,
+    };
+
+    game(|game| {
+        game.tickets.update(None);
+        // 26.4.1 LegacyRandomSource seeded by the first clock-free uniquifier.
+        let expected = uuid_ints(0xe96869c4_48d34f4e_9f51a938_3a58c3da);
+        repeat_seeds(0, || game.spawn_orbs([4.5, 100.0, 4.5], 1));
+        let orb = &game.orbs[0];
+        assert_eq!(game.persist.uuid_of(orb.id), Some(expected));
+        assert_eq!(orb.rotation, [f32::from_bits(0x42b64ce4), 0.0]);
+        assert_eq!(
+            [orb.velocity.x, orb.velocity.y, orb.velocity.z],
+            [
+                -0.10744162970509602,
+                0.21074338216749702,
+                -0.14879154250100823
+            ]
+        );
+        #[cfg(feature = "state-digest")]
+        {
+            game.state_dispatch = Some(Default::default());
+        }
+        game.begin_ordered_ticks();
+        game.finish_ordered_ticks().unwrap();
+        #[cfg(feature = "state-digest")]
+        assert_eq!(
+            serde_json::Value::Array(game.state_dispatch.take().unwrap().into_inner()),
+            serde_json::json!([{
+                "type":"minecraft:experience_orb",
+                "uuid":"e96869c4-48d3-4f4e-9f51-a9383a58c3da",
+                "passenger":false
+            }])
+        );
+        let keys = [(0, 0)].into_iter().collect();
+        assert_eq!(uuid(&game.save_orb(0, &keys).unwrap().1), Some(expected));
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn orb_summon_and_reload_each_take_one_uuid_stream() {
+    use horizon_client::{lan::playerdata::uuid_ints, random_source::repeat_seeds};
+
+    game(|game| {
+        repeat_seeds(0, || {
+            assert!(game.run_command("summon experience_orb 2.5 100 4.5 {UUID:[I;9,0,0,1]}"));
+            let id = game.orbs[0].id;
+            assert_eq!(game.persist.uuid_of(id), Some([9, 0, 0, 1]));
+            let keys = [(0, 0)].into_iter().collect();
+            let (_, saved) = game.save_orb(0, &keys).unwrap();
+            game.orbs.remove(0);
+            game.forget_entity(id);
+            game.load_orb(saved, Some([9, 0, 0, 1]));
+            assert_eq!(game.persist.uuid_of(game.orbs[0].id), Some([9, 0, 0, 1]));
+            assert!(game.run_command("summon experience_orb 6.5 100 4.5"));
+            assert_eq!(
+                game.persist.uuid_of(game.orbs[1].id),
+                Some(uuid_ints(0xd52ca999_6b4f441f_bbeae9d1_28e4f407))
+            );
+            assert!(game.run_command("summon experience_orb 8.5 100 4.5 {Value:3s}"));
+            assert_eq!(
+                game.persist.uuid_of(game.orbs[2].id),
+                Some(uuid_ints(0xe9ce7730_3ab64fcf_9c87dd12_9ff57144))
+            );
+        });
+    });
+}
+
+/// `new ExperienceOrb(level, pos, roughly, value)` gives the orb a random yaw
+/// (`setYRot(random.nextFloat() * 360)`) and leaves its pitch at 0.
+#[test]
+#[ignore = "daily"]
+fn a_dropped_orb_faces_a_random_way() {
+    game(|game| {
+        // Enough that all of them landing in one half circle is out of the question.
+        for _ in 0..64 {
+            game.add_orb([4.5, 100.0, 4.5], 1);
+        }
+        let turns: Vec<[f32; 2]> = game.orbs.iter().map(|o| o.rotation).collect();
+        assert_eq!(turns.len(), 64);
+        assert!(
+            turns
+                .iter()
+                .all(|&[y, x]| (0.0..360.0).contains(&y) && x == 0.0),
+            "{turns:?}"
+        );
+        assert!(turns.iter().any(|t| t[0] < 180.0), "{turns:?}");
+        assert!(turns.iter().any(|t| t[0] > 180.0), "{turns:?}");
+    });
+}
+
+/// A guest's copy of the orb faces the way the spawn packet says.
+#[test]
+#[ignore = "daily"]
+fn a_remote_orb_keeps_the_spawn_rotation() {
+    game(|game| {
+        game.spawn_entity(
+            40,
+            40,
+            "minecraft:experience_orb",
+            [4.5, 100.0, 4.5],
+            [90.0, 0.0, 0.0],
+        );
+        assert_eq!(game.orbs.last().expect("an orb").rotation, [90.0, 0.0]);
     });
 }

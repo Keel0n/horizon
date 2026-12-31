@@ -160,7 +160,7 @@ fn resources(dir: &std::path::Path) -> StructureResources {
     )
     .unwrap();
     StructureResources::new(
-        Box::leak(Box::new(registry)),
+        &registry,
         transforms,
         dir,
         Default::default(),
@@ -219,7 +219,7 @@ fn place_block(
             ])]),
         ),
     ]);
-    let template = StructureTemplate::from_nbt(&tag, resources.registry, &resources.transforms);
+    let template = StructureTemplate::from_nbt(&tag, &resources.registry, &resources.transforms);
     let mut world = World {
         state: BlockStateId(0),
         stored: None,
@@ -279,7 +279,7 @@ fn structure_transform_placement_rotations_mirrors_unset_and_refusal() {
         mod_platform::__private::part_tests::install_parts_fixture(&mods).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let resources = resources(dir.path());
-        prepare(resources.registry);
+        prepare(&resources.registry);
         for (rotation, mirror, input, expected, api_rotation, api_mirror) in [
             (
                 Rotation::None,
@@ -469,7 +469,7 @@ fn structure_transform_hostile_output_keeps_original_identity() {
         mod_platform::__private::part_tests::install_parts_fixture(&mods).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let resources = resources(dir.path());
-        prepare(resources.registry);
+        prepare(&resources.registry);
         let (world, _) = place(
             &resources,
             "test:hostile",
@@ -516,7 +516,7 @@ fn structure_transform_survives_real_datapack_reload_with_its_registry() {
             .unwrap();
             request.save_root = dir.path().to_owned();
             game.load_world(request).unwrap();
-            let registry = game.pack.assets.registry;
+            let registry = &game.pack.assets.registry.clone();
             let frozen = registry
                 .structure_block_entity_transform
                 .get()
@@ -559,7 +559,7 @@ fn structure_transform_survives_real_datapack_reload_with_its_registry() {
             };
             check_placement();
             assert!(game.run_command("reload"));
-            assert!(std::ptr::eq(registry, game.pack.assets.registry));
+            assert!(registry.same_installation(&game.pack.assets.registry));
             assert!(Arc::ptr_eq(
                 &frozen,
                 game.pack

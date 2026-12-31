@@ -42,6 +42,9 @@ impl Ids {
 pub struct Builtin {
     pub registries: HashMap<String, Ids>,
 }
+
+/// The repair command shown when prepared resources are incomplete.
+pub const PREPARE_COMMAND: &str = "horizon-prepare --prepare";
 /// The names of both kinds of registry a connection knows: the built-in ones
 /// first (as a hub's `SyncData::id` does), then those the server synced.
 pub struct SyncedNames<'a> {
@@ -157,6 +160,17 @@ impl Builtin {
         ];
         candidates.into_iter().find(|p| p.is_file())
     }
+
+    /// Find the built-in registry report or explain how to repair the prepared resources.
+    pub fn require(resources: &Path) -> Result<std::path::PathBuf> {
+        Self::find(resources).ok_or_else(|| {
+            Error::new(
+                format!(
+                    "registries.json is missing from prepared resources. Prepare again in the launcher, or run: {PREPARE_COMMAND}"
+                ),
+            )
+        })
+    }
 }
 
 /// Registries synchronized during configuration, in arrival order.
@@ -170,6 +184,8 @@ pub struct Dynamic {
     /// The `horizon:menu_extra` payload layout the peer serves: the revision its
     /// configuration query carried, 0 when it never asked (the legacy layout).
     pub menu_extra_revision: u8,
+    /// The server sent the same both-side mod ids and versions during configuration.
+    pub matching_mods: bool,
     /// Running [`Self::try_add`] accounting for `registries`, so a cap check
     /// costs the incoming packet, not everything kept so far. Maintained only
     /// by `add`/`try_add`; `counted` is false until the first call rebuilds the
@@ -222,6 +238,7 @@ impl Dynamic {
             tags,
             custom_components: _,
             menu_extra_revision: _,
+            matching_mods: _,
             entry_count: _,
             entry_bytes: _,
             counted: _,

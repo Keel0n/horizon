@@ -107,6 +107,108 @@ fn a_keyboard_release_keeps_the_sneak_the_pad_went_on_to_hold() {
 
 #[test]
 #[ignore = "daily"]
+fn a_touch_jump_reaches_one_movement_tick_even_if_the_finger_lifted() {
+    playing(|game| {
+        let jump = |game: &mut Game, down| {
+            game.pad_action_from("key.jump", down, Source::Touch)
+                .unwrap();
+        };
+        jump(game, true);
+        jump(game, false);
+        assert!(game.jump_for_tick(true));
+        assert!(!game.jump_for_tick(true));
+
+        jump(game, true);
+        assert!(game.jump_for_tick(true));
+        assert!(game.jump_for_tick(true));
+        jump(game, false);
+        assert!(!game.jump_for_tick(true));
+
+        jump(game, true);
+        jump(game, false);
+        assert!(!game.jump_for_tick(false));
+        assert!(!game.jump_for_tick(true));
+
+        jump(game, true);
+        jump(game, false);
+        game.set_screen(Screen::Paused);
+        game.set_screen(Screen::Playing);
+        assert!(!game.jump_for_tick(true));
+
+        jump(game, true);
+        jump(game, false);
+        game.touch_yield();
+        assert!(!game.jump_for_tick(true));
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_touch_sneak_tap_lets_go_with_the_pads_toggle_sneak_on() {
+    playing(|game| {
+        // Toggle Sneak is the controller's setting: a touch tap holds
+        // sneak while the finger is down and lets go with it.
+        game.settings.controller.toggle_sneak = true;
+        game.settings.toggle_crouch = false;
+        for _ in 0..2 {
+            game.pad_action_from("key.sneak", true, Source::Touch)
+                .unwrap();
+            assert!(game.keys.held(Action::Sneak), "the finger is down");
+            game.pad_action_from("key.sneak", false, Source::Touch)
+                .unwrap();
+            assert!(
+                !game.keys.held(Action::Sneak),
+                "Shift is free once the finger lifts"
+            );
+        }
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn mixed_input_keeps_the_stick_and_jump_while_aiming_only_in_play() {
+    playing(|game| {
+        game.focused = true;
+        let mut held = PadState {
+            left: [0.0, 1.0],
+            ..PadState::default()
+        };
+        held.set(Button::South, true);
+        game.pad.feed = Some(held);
+        game.poll_pads(&NoEventLoop);
+        assert!(game.pad_move().is_some() && game.keys.held(Action::Jump));
+        // The mouse discards the first move after capture.
+        game.play_mouse_motion(&NoEventLoop, 0.0, 0.0);
+        game.play_mouse_motion(&NoEventLoop, 3.0, 0.0);
+        game.poll_pads(&NoEventLoop);
+        assert!(game.pad_move().is_none());
+        assert!(!game.keys.held(Action::Jump));
+
+        game.pad.feed = Some(PadState::default());
+        game.poll_pads(&NoEventLoop);
+        game.settings.controller.mixed_input = true;
+        game.pad.feed = Some(held);
+        game.poll_pads(&NoEventLoop);
+        let motion = |x| winit::event::WindowEvent::CursorMoved {
+            device_id: winit::event::DeviceId::dummy(),
+            position: winit::dpi::PhysicalPosition::new(x, 15.0),
+        };
+        // A window can report both the new cursor position and raw mouse deltas.
+        game.key_focus_mouse(&NoEventLoop, &motion(2.0));
+        game.play_mouse_motion(&NoEventLoop, 8.0, -4.0);
+        game.poll_pads(&NoEventLoop);
+        assert_eq!(game.mouse.accumulated(), (11.0, -4.0));
+        assert!(game.mapping("key.forward").unwrap().unwrap().down);
+        assert!(game.keys.held(Action::Jump));
+
+        game.screen = Screen::Paused;
+        game.key_focus_mouse(&NoEventLoop, &motion(4.0));
+        assert!(!game.keys.held(Action::Jump));
+    });
+}
+
+#[test]
+#[ignore = "daily"]
 fn keyboard_handoff_keeps_what_the_pad_holds() {
     playing(|game| {
         game.mapped_key(KeyCode::KeyW, true, false, KeyCode::KeyW, Source::Keyboard)
@@ -245,12 +347,12 @@ fn pad_number_actions_select_the_hotbar_as_their_keys_do() {
         // Second drain in the same tick must not consume the repeated Digit2 press.
         game.select_queued_hotbar();
         assert_eq!(game.selected, 6);
-        assert_eq!(game.physical_hotbar_presses.count(1), 1);
+        assert_eq!(game.hand_input.hotbar.physical.count(1), 1);
         game.release_tick_targets();
         // Next tick consumes the retained repeat of Digit2.
         game.select_queued_hotbar();
         assert_eq!(game.selected, 1);
-        assert!(game.physical_hotbar_presses.is_empty());
+        assert!(game.hand_input.hotbar.physical.is_empty());
         game.release_tick_targets();
 
         // Arrival order across sources: a mod click queued first does not override a physical
@@ -446,4 +548,175 @@ fn the_pad_that_plays_is_not_the_last_one_touched() {
     played.gone(1);
     assert_eq!(played.pad(), None, "its id may be another's now");
     assert_eq!(Played::<usize>::KeyboardMouse.pad(), None);
+}
+
+#[test]
+#[ignore = "daily"]
+fn mouse_clicks_leave_both_gameplay_sticks_live() {
+    use winit::event::{DeviceId, ElementState, WindowEvent};
+
+    playing(|game| {
+        game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
+        game.focused = true;
+        game.settings.controller.mixed_input = true;
+        game.captured = true;
+        game.pad.feed = Some(PadState {
+            left: [0.0, 1.0],
+            right: [1.0, 0.0],
+            ..Default::default()
+        });
+        game.poll_pads(&NoEventLoop);
+        for button in [MouseButton::Left, MouseButton::Right] {
+            for state in [ElementState::Pressed, ElementState::Released] {
+                game.handle_window_event_inner(
+                    &NoEventLoop,
+                    WindowEvent::MouseInput {
+                        device_id: DeviceId::dummy(),
+                        button,
+                        state,
+                    },
+                );
+                game.poll_pads(&NoEventLoop);
+                let yaw = game.yaw;
+                game.input_look(0.02);
+                assert_ne!(game.yaw, yaw, "{button:?} {state:?} stopped looking");
+                assert_eq!(
+                    game.input_move(),
+                    Some([0.0, 1.0]),
+                    "{button:?} {state:?} stopped walking"
+                );
+                assert_eq!(
+                    if button == MouseButton::Left {
+                        game.left
+                    } else {
+                        game.right
+                    },
+                    state.is_pressed()
+                );
+            }
+        }
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn inventory_pointer_handoff_keeps_the_sticks_independent() {
+    use winit::event::{DeviceId, WindowEvent};
+
+    playing(|game| {
+        game.focused = true;
+        game.settings.controller.mixed_input = true;
+        let tilt = |game: &mut Game<'_>, left, right| {
+            game.pad.feed = Some(PadState {
+                left,
+                right,
+                ..Default::default()
+            });
+            game.poll_pads(&NoEventLoop);
+        };
+        let up = [0.0, 1.0];
+        let right = [1.0, 0.0];
+        let rest = [0.0; 2];
+        tilt(game, up, up);
+        game.screen = Screen::Inventory;
+        tilt(game, up, up);
+        game.handle_window_event_inner(
+            &NoEventLoop,
+            WindowEvent::CursorMoved {
+                device_id: DeviceId::dummy(),
+                position: winit::dpi::PhysicalPosition::new(12.0, 16.0),
+            },
+        );
+        tilt(game, right, up);
+        assert_eq!(
+            game.pad.state.left, right,
+            "the mouse stranded the inventory pointer"
+        );
+        assert_eq!(game.pad.state.right, rest, "a held look scrolled");
+        game.screen = Screen::Playing;
+        tilt(game, right, right);
+        assert_eq!(game.input_move(), None, "the old pointer tilt walked");
+        assert_eq!(game.pad.state.right, right, "the new look was lost");
+        tilt(game, up, right);
+        assert_eq!(game.input_move(), Some(up));
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn overlapping_trigger_and_mouse_attack_once_until_both_release() {
+    use crate::game::input_trace::InputOrigin;
+    use winit::event::{DeviceId, ElementState, WindowEvent};
+    use winit::window::WindowId;
+
+    playing(|game| {
+        game.options.headless = true;
+        game.focused = true;
+        game.settings.controller.mixed_input = true;
+        game.captured = true;
+        let mut clicks = [0, 0];
+        for (slot, button) in [MouseButton::Left, MouseButton::Right]
+            .into_iter()
+            .enumerate()
+        {
+            let held = |game: &Game<'_>| [game.left, game.right][slot];
+            let mouse = |game: &mut Game<'_>, state| {
+                game.handle_window_event(
+                    &NoEventLoop,
+                    WindowId::dummy(),
+                    WindowEvent::MouseInput {
+                        device_id: DeviceId::dummy(),
+                        state,
+                        button,
+                    },
+                    InputOrigin::User,
+                );
+            };
+            let trigger = |game: &mut Game<'_>, value| {
+                let mut triggers = [0.0; 2];
+                // RT attacks and LT uses.
+                triggers[1 - slot] = value;
+                game.pad.feed = Some(PadState {
+                    triggers,
+                    ..Default::default()
+                });
+                game.poll_pads(&NoEventLoop);
+            };
+            for toggle in [false, true] {
+                game.settings.toggle_attack = toggle;
+                game.settings.toggle_use = toggle;
+                for press_mouse_first in [false, true] {
+                    for release_mouse_first in [false, true] {
+                        let expected = !toggle || !held(game);
+                        if press_mouse_first {
+                            mouse(game, ElementState::Pressed);
+                            trigger(game, 1.0);
+                        } else {
+                            trigger(game, 1.0);
+                            mouse(game, ElementState::Pressed);
+                        }
+                        assert_eq!(game.hand_input.attack.take_tick(), u32::from(slot == 0));
+                        assert_eq!(game.hand_input.use_item.take_tick(), u32::from(slot == 1));
+                        clicks[slot] += 1;
+                        assert_eq!(game.native_clicks(), (clicks[0], clicks[1]));
+                        assert_eq!(held(game), expected);
+
+                        game.ticks += 1;
+                        if release_mouse_first {
+                            mouse(game, ElementState::Released);
+                            assert!(!game.physical_buttons.contains(&button));
+                            assert_eq!(held(game), expected);
+                            trigger(game, 0.0);
+                        } else {
+                            trigger(game, 0.0);
+                            assert!(game.physical_buttons.contains(&button));
+                            assert_eq!(held(game), expected);
+                            mouse(game, ElementState::Released);
+                        }
+                        assert_eq!(held(game), toggle && expected);
+                    }
+                }
+            }
+        }
+    });
 }

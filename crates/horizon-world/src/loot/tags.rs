@@ -1,11 +1,27 @@
 //! Engine-owned tag reads passed only while evaluating custom loot kinds.
 
+/// One tag from the current evaluator, without copying its ordered members.
+pub enum BoundTag<'a> {
+    /// This source cannot establish binding for the requested registry.
+    Unavailable,
+    /// The registry was bound without this name.
+    Missing,
+    /// Ordered IDs in an item table, possibly empty.
+    Members(&'a [String]),
+    /// A loot tag flattened to direct, deduplicated IDs by the binder.
+    Layer(&'a TagLayers),
+}
+
 /// Authoritative tag reads without a game or registry borrow.
 /// Registry names are vanilla directory names (`item`, `block`, `fluid`, `entity_type`,
 /// `block_entity_type`).
 pub trait LootTags {
     /// Members of one tag in its resolved order. Unknown tags are empty.
     fn members(&self, registry: &str, tag: &str) -> Vec<String>;
+    /// Look up a single item, block or fluid tag in the successfully bound snapshot.
+    fn bound_tag(&self, _registry: &str, _tag: &str) -> BoundTag<'_> {
+        BoundTag::Unavailable
+    }
     /// Whether one registry value belongs to a tag.
     fn contains(&self, registry: &str, tag: &str, id: &str) -> bool {
         self.members(registry, tag)
@@ -27,6 +43,19 @@ pub trait LootTags {
 }
 
 impl LootTags for super::LootData {
+    fn bound_tag(&self, registry: &str, tag: &str) -> BoundTag<'_> {
+        // Items bind against item facts. Without a frozen block or fluid registry,
+        // a resource-only load cannot verify required entries.
+        match registry {
+            "item" => {}
+            "block" | "fluid" if self.frozen_tag_registries.contains(registry) => {}
+            _ => return BoundTag::Unavailable,
+        }
+        let Some(tags) = self.tags.get(registry) else {
+            return BoundTag::Unavailable;
+        };
+        tags.get(tag).map_or(BoundTag::Missing, BoundTag::Layer)
+    }
     fn contains(&self, registry: &str, tag: &str, id: &str) -> bool {
         self.in_tag(registry, tag, id)
     }
@@ -93,8 +122,14 @@ pub(super) fn bind(
             "potion",
         ],
     );
-    // These two data-driven registries are not among the holder-set universes.
-    for kind in ["damage_type", "worldgen/structure"] {
+    // These data-driven registries are not among the holder-set universes.
+    for kind in [
+        "damage_type",
+        "worldgen/structure",
+        "trim_material",
+        "trim_pattern",
+        "jukebox_song",
+    ] {
         if let Some(known) = ids.get_mut(kind) {
             known.retain(|name| !overlay.hides_id(kind, name));
         }
@@ -130,6 +165,10 @@ pub(super) fn bind(
         "loot_table",
         "predicate",
         "item_modifier",
+        "trim_material",
+        "trim_pattern",
+        "jukebox_song",
+        "attribute",
         "potion",
     ] {
         // Item and enchantment lists are sorted by identifier. Instrument and

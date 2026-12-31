@@ -33,7 +33,7 @@ impl Game<'_> {
             .canceled_swing()
         {
             if swing {
-                self.swing_hand(Hand::Main, SwingAnimation::DEFAULT);
+                self.with_hand(Hand::Main, Game::swing_arm);
             }
             self.suppress_legacy_block();
             return;
@@ -52,10 +52,12 @@ impl Game<'_> {
         );
     }
     pub(in crate::game) fn remote_use(&mut self, attempt: mod_api::InteractionAttempt) {
-        self.with_interaction_swing_scope(|game| game.remote_use_inner(attempt));
+        self.with_interaction_swing_scope(|game| {
+            game.with_use_animations(|game| game.remote_use_inner(attempt));
+        });
     }
     fn remote_start_attack_inner(&mut self) -> bool {
-        if self.clicks.miss_time > 0 || self.hands_busy() {
+        if self.hand_input.clicks.miss_time > 0 || self.hands_busy() {
             return false;
         }
         if self.spectator() {
@@ -66,12 +68,14 @@ impl Game<'_> {
             self.send(S::SpectatorAction(play::SpectatorAction { target }));
             return true;
         }
+        if self.cannot_attack_with_item(self.hand_strength.ticker, 0) {
+            return false;
+        }
         let spear = self
             .held()
             .and_then(|s| horizon_client::spear::Kinetic::of(&s.item));
-        if spear.is_some() && self.cannot_attack_with_item(self.hand_strength.ticker, 0) {
-            return false;
-        }
+        // Read here, as in vanilla: a mod's callback may change the held stack.
+        let animation = self.attack_animation();
         // InputEvent.InteractionKeyMappingTriggered, after the checks that stop
         // an attack: a cancel ends it there, swinging unless the mod said not to.
         if let Some(swing) = self
@@ -83,7 +87,6 @@ impl Game<'_> {
             .canceled_swing()
         {
             if swing {
-                let animation = spear.map_or(SwingAnimation::DEFAULT, |k| k.attack_animation());
                 self.swing_hand(Hand::Main, animation);
             }
             return false;
@@ -94,10 +97,21 @@ impl Game<'_> {
         // again. No movement packet goes out here: the server uses the
         // rotation the tick's own position packet carried, as for vanilla.
         if let Some(kinetic) = spear {
-            if let Some((i, distance, _)) = self.mob_hit()
-                && self.before_block(distance)
-                && self.held_range_allows(distance)
-            {
+            // The jab goes along the view, wherever a mod aimed the crosshair.
+            let answered = self.crosshair_answer.get().is_some()
+                && matches!(
+                    self.crosshair.mob,
+                    crate::game::client_targeting::Pick::Fixed(_)
+                );
+            let hit = self.without_crosshair_answer(|game| {
+                let mob = if answered {
+                    game.tick_mob_pick()
+                } else {
+                    game.mob_hit()
+                };
+                mob.filter(|(_, d, _)| game.before_block(*d) && game.held_range_allows(*d))
+            });
+            if let Some((i, distance, _)) = hit {
                 self.pvp_attacked(self.mobs[i].id as i32, distance);
             }
             // ServerboundPlayerActionPacket.Action.STAB.
@@ -108,12 +122,12 @@ impl Game<'_> {
                 sequence: 0,
             }));
             self.hand_strength.reset_attack();
-            self.swing_hand(Hand::Main, kinetic.attack_animation());
+            self.swing_hand(Hand::Main, animation);
             self.play_at_feet(kinetic.attack_sound);
             return true;
         }
         if self.mod_attack_targets() {
-            self.remote_swing_packet();
+            self.remote_swing_packet(animation);
             return false;
         }
         let mut instant = false;
@@ -122,10 +136,11 @@ impl Game<'_> {
         if let Some(pick) = self.crosshair_entity(true) {
             // A ghast's fireball or a wind charge the server turns (game/items/deflect.rs),
             // a vehicle, frame, stand, painting, crystal, falling block or TNT it hurts: the
-            // server decides; a mob is the one the held item's attack range must hold.
+            // held item must reach the hit, then the server decides what it does.
             self.remote_attack_entity(pick.id, pick.distance);
         } else if !self.entity_targeted()
             && let Some(hit) = self.pick()
+            && !self.ghost_over_nothing(hit.pos)
         {
             // A block hit on air falls through to MISS. `instant` below reads the
             // block again after the dig, which may have broken it.
@@ -151,11 +166,11 @@ impl Game<'_> {
                 self.native_left_click_empty();
             }
             if !self.creative {
-                self.clicks.miss_time = 10;
+                self.hand_input.clicks.miss_time = 10;
             }
             self.reset_attack_strength();
         }
-        self.remote_swing_packet();
+        self.remote_swing_packet(animation);
         instant
     }
     pub(in crate::game) fn remote_start_attack(&mut self) -> bool {
@@ -163,10 +178,10 @@ impl Game<'_> {
     }
     fn remote_continue_attack_inner(&mut self, down: bool) {
         if !down {
-            self.clicks.miss_time = 0;
+            self.hand_input.clicks.miss_time = 0;
         }
         // A piercing weapon neither breaks blocks nor swings on its own.
-        if self.clicks.miss_time > 0
+        if self.hand_input.clicks.miss_time > 0
             || self.using.is_some()
             || self
                 .held()
@@ -174,10 +189,12 @@ impl Game<'_> {
         {
             return;
         }
+        let animation = self.attack_animation();
         let entity = self.entity_targeted();
         if down
             && !entity
             && let Some(hit) = self.pick()
+            && !self.ghost_over_nothing(hit.pos)
         {
             let state = self.world.block(hit.pos[0], hit.pos[1], hit.pos[2]);
             // Minecraft.continueAttack: the tick's block hit may already be
@@ -196,14 +213,14 @@ impl Game<'_> {
                 .canceled_swing()
             {
                 if swing {
-                    self.remote_swing_packet();
+                    self.remote_swing_packet(animation);
                 }
                 return;
             }
             // MultiPlayerGameMode.continueDestroyBlock starts with ensureHasSentCarriedItem.
             self.remote_send_carried();
             if !self.remote_break_restricted(hit.pos) && self.remote_mining(false) {
-                self.remote_swing_packet();
+                self.remote_swing_packet(animation);
             }
         } else {
             // `stopDestroyBlock` returns at once for a break that is not running: a pick that

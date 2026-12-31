@@ -1086,6 +1086,16 @@ fn cell_rgba(pixels: &[u8], stride: u32, x: u32, y: u32, w: u32, h: u32) -> Vec<
     out
 }
 
+fn strip_font(name: &str, def: &[u8], texture: &str, png: &[u8]) -> Font {
+    let root = root(
+        name,
+        &[("assets/minecraft/font/default.json", def), (texture, png)],
+    );
+    let font = load(&root);
+    let _ = std::fs::remove_dir_all(&root);
+    font
+}
+
 fn off_atlas_strip_bytes(font: &Font) -> usize {
     let mut seen = std::collections::HashSet::new();
     let mut total = 0;
@@ -1136,15 +1146,12 @@ fn off_atlas_bitmap_strips_upload_exact_pixels_and_bound_decoded_work() {
     }
     let large_png = rgba_png(large_w, large_h, &large_pixels);
     let large_def = br#"{"providers":[{"type":"bitmap","file":"pack:font/large.png","height":64,"ascent":7,"chars":["abcdefgh","ijklmnop"]}]}"#;
-    let large_root = root(
+    let font = strip_font(
         "strips-large",
-        &[
-            ("assets/minecraft/font/default.json", large_def),
-            ("assets/pack/textures/font/large.png", &large_png),
-        ],
+        large_def,
+        "assets/pack/textures/font/large.png",
+        &large_png,
     );
-    let font = load(&large_root);
-    let _ = std::fs::remove_dir_all(&large_root);
 
     let raw_large_bytes = (large_w * large_h * 4) as usize;
     let stored_large = off_atlas_strip_bytes(&font);
@@ -1262,15 +1269,12 @@ fn off_atlas_bitmap_strips_upload_exact_pixels_and_bound_decoded_work() {
         }]
     })
     .to_string();
-    let small_root = root(
+    let small_font = strip_font(
         "strips-small",
-        &[
-            ("assets/minecraft/font/default.json", small_def.as_bytes()),
-            ("assets/pack/textures/font/small.png", &small_png),
-        ],
+        small_def.as_bytes(),
+        "assets/pack/textures/font/small.png",
+        &small_png,
     );
-    let small_font = load(&small_root);
-    let _ = std::fs::remove_dir_all(&small_root);
 
     let mut order: Vec<(u32, u32)> = Vec::with_capacity(80);
     for col in 0..8 {
@@ -1321,15 +1325,12 @@ fn incompressible_off_atlas_strip_stays_raw_without_decompressing() {
     }
     let sheet = rgba_png(w, h, &noise);
     let def = br#"{"providers":[{"type":"bitmap","file":"pack:font/noise.png","height":64,"ascent":7,"chars":["a"]}]}"#;
-    let noise_root = root(
+    let font = strip_font(
         "strips-incompressible",
-        &[
-            ("assets/minecraft/font/default.json", def),
-            ("assets/pack/textures/font/noise.png", &sheet),
-        ],
+        def,
+        "assets/pack/textures/font/noise.png",
+        &sheet,
     );
-    let font = load(&noise_root);
-    let _ = std::fs::remove_dir_all(&noise_root);
 
     assert_eq!(
         off_atlas_strip_bytes(&font),
@@ -1454,15 +1455,12 @@ fn off_atlas_sheet_with_non_multiple_width_and_padding_extracts_exact_cells() {
     }
     let odd_png = rgba_png(odd_w, odd_h, &odd_pixels);
     let odd_def = br#"{"providers":[{"type":"bitmap","file":"pack:font/odd.png","height":8,"ascent":7,"chars":["ab"]}]}"#;
-    let odd_root = root(
+    let odd_font = strip_font(
         "strips-odd-width",
-        &[
-            ("assets/minecraft/font/default.json", odd_def),
-            ("assets/pack/textures/font/odd.png", &odd_png),
-        ],
+        odd_def,
+        "assets/pack/textures/font/odd.png",
+        &odd_png,
     );
-    let odd_font = load(&odd_root);
-    let _ = std::fs::remove_dir_all(&odd_root);
     assert!(odd_font.glyph('a').rect.is_some());
     assert!(odd_font.glyph('b').rect.is_some());
     let odd_patches = odd_font.take_patches();
@@ -1497,15 +1495,12 @@ fn off_atlas_sheet_with_non_multiple_width_and_padding_extracts_exact_cells() {
     }
     let pad_png = rgba_png(pad_w, pad_h, &pad_pixels);
     let pad_def = br#"{"providers":[{"type":"bitmap","file":"pack:font/pad.png","height":32,"ascent":7,"chars":["\u0000\u0000\u0000ab\u0000cd\u0000\u0000"]}]}"#;
-    let pad_root = root(
+    let pad_font = strip_font(
         "strips-padding",
-        &[
-            ("assets/minecraft/font/default.json", pad_def),
-            ("assets/pack/textures/font/pad.png", &pad_png),
-        ],
+        pad_def,
+        "assets/pack/textures/font/pad.png",
+        &pad_png,
     );
-    let pad_font = load(&pad_root);
-    let _ = std::fs::remove_dir_all(&pad_root);
     let expected_cols = [('a', 3u32), ('b', 4), ('c', 6), ('d', 7)];
     for &(ch, _) in &expected_cols {
         assert!(pad_font.glyph(ch).rect.is_some(), "glyph {ch} missing");
@@ -1767,11 +1762,6 @@ fn oversized_true_type_glyph_falls_through_to_following_bitmap_provider() {
 
 #[test]
 fn true_type_canonical_table_matches_codepoint_ids_and_is_compact() {
-    // Option<char> uses char's niche, so each canonical slot is 4 bytes.
-    assert_eq!(
-        std::mem::size_of::<Option<char>>(),
-        std::mem::size_of::<char>()
-    );
     let cases: [(&str, &[u8], &str, &[char]); 2] = [
         (
             "ttf-compact-mono",

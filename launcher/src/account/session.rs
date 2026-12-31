@@ -1,5 +1,5 @@
-//! Launcher-owned authentication operations. UI, CLI and a future game bridge receive only
-//! public status; credentials stay behind SecretStore and the existing session-file handoff.
+//! Launcher-owned authentication operations. UI and CLI receive only public status.
+//! The launcher hands a session file to the game when it starts.
 use super::*;
 use std::fs::{File, OpenOptions};
 use std::sync::MutexGuard;
@@ -24,6 +24,9 @@ impl Phase {
     pub fn label(self) -> &'static str {
         match self {
             Self::Queued => "Waiting for account access…",
+            Self::Keychain if cfg!(target_os = "macos") => {
+                crate::i18n::tr("Reading saved sign-in…")
+            }
             Self::Keychain => "Reading keychain…",
             Self::Microsoft => "Renewing Microsoft sign-in…",
             Self::Xbox => "Signing in to Xbox Live…",
@@ -107,6 +110,9 @@ impl Status {
             message: String::new(),
         };
         status.message = match state {
+            State::SignInRequired if cfg!(target_os = "macos") && secrets.is_none() => {
+                mac_sign_in_again().into()
+            }
             State::SignInRequired => "Sign in again in your browser.".into(),
             State::OwnershipRequired => {
                 "Check Minecraft: Java Edition ownership and your profile at minecraft.net.".into()
@@ -200,18 +206,22 @@ pub(super) fn lock_within(
     })
 }
 
-fn read(store: &dyn SecretStore, uuid: &str) -> Result<Option<Secrets>, String> {
-    store
-        .get(uuid)
-        .map_err(|why| {
-            // This one says what the player can do about it.
-            if why == macos_keychain_refused() {
-                return why;
+fn parse_secret(result: Result<Option<String>, String>) -> Result<Option<Secrets>, String> {
+    result
+        .map_err(|_| {
+            if cfg!(target_os = "macos") {
+                crate::i18n::tr("Could not read the secrets file. Check the launcher folder.")
+                    .into()
+            } else {
+                "Could not read the keychain. Unlock it and retry.".to_string()
             }
-            "Could not read the keychain. Unlock it and retry.".to_string()
         })?
         .map(|text| serde_json::from_str(&text).map_err(|_| DAMAGED_SIGN_IN.into()))
         .transpose()
+}
+
+fn read(store: &dyn SecretStore, uuid: &str) -> Result<Option<Secrets>, String> {
+    parse_secret(store.get(uuid))
 }
 
 /// Inspect local expiry and remembered failures without contacting authentication services.
@@ -247,6 +257,55 @@ fn status_within(
     result.unwrap_or_else(|e| Status::failed(&e))
 }
 
+/// [`status`] for several accounts from one snapshot where the store can, under one account
+/// operation lock. Results are in the order of `uuids`.
+pub fn statuses(store: &dyn SecretStore, uuids: &[String]) -> Vec<Status> {
+    statuses_within(store, uuids, &|_, _| {}, Some(STATUS_WAIT))
+}
+
+/// [`statuses`] for the launcher's own status worker: it waits for the lock instead of answering
+/// [`BUSY`], and reports [`Phase`] per account.
+pub fn statuses_with_progress(
+    store: &dyn SecretStore,
+    uuids: &[String],
+    progress: &dyn Fn(&str, Phase),
+) -> Vec<Status> {
+    statuses_within(store, uuids, progress, None)
+}
+
+fn statuses_within(
+    store: &dyn SecretStore,
+    uuids: &[String],
+    progress: &dyn Fn(&str, Phase),
+    within: Option<Duration>,
+) -> Vec<Status> {
+    if uuids.is_empty() {
+        return Vec::new();
+    }
+    let result = (|| {
+        for uuid in uuids {
+            progress(uuid, Phase::Queued);
+        }
+        let _operation = lock_within(store, within)?;
+        for uuid in uuids {
+            progress(uuid, Phase::Keychain);
+        }
+        let keys: Vec<&str> = uuids.iter().map(String::as_str).collect();
+        let found = store.get_many(&keys);
+        Ok::<_, String>(
+            uuids
+                .iter()
+                .zip(found)
+                .map(|(_, found)| match parse_secret(found) {
+                    Ok(secrets) => Status::from_secrets(secrets.as_ref()),
+                    Err(e) => Status::failed(&e),
+                })
+                .collect(),
+        )
+    })();
+    result.unwrap_or_else(|e| uuids.iter().map(|_| Status::failed(&e)).collect())
+}
+
 /// Whether a background renewal is due for an account whose last status is `status`, at `now`:
 /// a usable sign-in whose token has less than [`RENEW_AHEAD`] left. Play renews only below an
 /// hour; renewing earlier, while the launcher waits, keeps the renewal's round trips off Play.
@@ -271,15 +330,33 @@ pub fn now_secs() -> u64 {
     now()
 }
 
+/// A finished refresh or recheck and whether it saved a changed profile name or skin to
+/// accounts.json.
+#[derive(Clone, Debug)]
+pub struct Refreshed {
+    /// Safe to show or serialize, as [`Status`].
+    pub status: Status,
+    /// The account's saved name or skin changed: the window reloads its account list.
+    pub profile_changed: bool,
+}
+
 /// Asks the services again whether `who` owns the game (and for its profile), renewing its token
 /// only when due: after a Play that started on the kept answer. A "no" is kept, and blocks the
 /// next Play.
 pub fn recheck_with_progress(who: &str, progress: &dyn Fn(Phase)) -> Result<Status, String> {
+    recheck_with_progress_tracked(who, progress).map(|refreshed| refreshed.status)
+}
+
+/// [`recheck_with_progress`], also saying whether the profile saved to accounts.json changed.
+pub fn recheck_with_progress_tracked(
+    who: &str,
+    progress: &dyn Fn(Phase),
+) -> Result<Refreshed, String> {
     let account = Accounts::load()
         .find(who)
         .cloned()
         .ok_or("That account isn't signed in.")?;
-    Ok(refresh_account(
+    Ok(refresh_account_tracked(
         &Endpoints::live(),
         client_id().as_deref(),
         store(),
@@ -291,18 +368,25 @@ pub fn recheck_with_progress(who: &str, progress: &dyn Fn(Phase)) -> Result<Stat
 }
 
 /// Force a renewal even when the access token is fresh. Does not select an account, change
-/// the public account list, or return a token. A future IPC handler can call this same API,
-/// then use write_session_file for an explicit game-session handoff.
+/// the public account list, or return a token.
 pub fn refresh(who: &str) -> Result<Status, String> {
     refresh_with_progress(who, &|_| {})
 }
 
 pub fn refresh_with_progress(who: &str, progress: &dyn Fn(Phase)) -> Result<Status, String> {
+    refresh_with_progress_tracked(who, progress).map(|refreshed| refreshed.status)
+}
+
+/// [`refresh_with_progress`], also saying whether the profile saved to accounts.json changed.
+pub fn refresh_with_progress_tracked(
+    who: &str,
+    progress: &dyn Fn(Phase),
+) -> Result<Refreshed, String> {
     let account = Accounts::load()
         .find(who)
         .cloned()
         .ok_or("That account isn't signed in.")?;
-    Ok(refresh_account(
+    Ok(refresh_account_tracked(
         &Endpoints::live(),
         client_id().as_deref(),
         store(),
@@ -335,6 +419,20 @@ pub(super) fn refresh_account(
     renew: bool,
     progress: &dyn Fn(Phase),
 ) -> Status {
+    refresh_account_tracked(ep, client_id, store, account, accounts, renew, progress).status
+}
+
+/// [`refresh_account`], also saying whether a new profile name or skin was saved.
+pub(super) fn refresh_account_tracked(
+    ep: &Endpoints,
+    client_id: Option<&str>,
+    store: &dyn SecretStore,
+    account: &Account,
+    accounts: &Path,
+    renew: bool,
+    progress: &dyn Fn(Phase),
+) -> Refreshed {
+    let mut profile_changed = false;
     let result = (|| {
         progress(Phase::Queued);
         let _operation = lock(store)?;
@@ -356,7 +454,7 @@ pub(super) fn refresh_account(
                         .any(|a| a.uuid == renewed.uuid && *a != renewed)
                     {
                         saved.update(renewed);
-                        let _ = saved.save_to(accounts);
+                        profile_changed = saved.save_to(accounts).is_ok();
                     }
                     (Status::from_secrets(Some(&s)), s)
                 }
@@ -375,52 +473,21 @@ pub(super) fn refresh_account(
         if before != after {
             progress(Phase::Saving);
         }
-        if before != after && keep_renewed(store, &account.uuid, &account.name, &after).is_err() {
+        if before != after && store.set(&account.uuid, &after).is_err() {
             status.state = State::Retry;
-            status.message =
+            status.message = if cfg!(target_os = "macos") {
+                crate::i18n::tr("Could not save the sign-in. Check the launcher folder.").into()
+            } else {
                 "The renewed sign-in could not be saved in the keychain. Unlock it and retry."
-                    .into();
+                    .into()
+            };
         }
         Ok::<_, String>(status)
     })();
-    result.unwrap_or_else(|e| Status::failed(&e))
-}
-
-/// Renew `who` for a game already running (a server refused its session, or a splitscreen
-/// player joins one) and hand it over as at launch: a fresh read-once file in `dir`. No file
-/// unless the renewal left the account ready; the status then says why (sign in again, retry).
-pub fn renew_for_game(dir: &Path, who: &str) -> Result<PathBuf, Status> {
-    let account = Accounts::load()
-        .find(who)
-        .cloned()
-        .ok_or_else(|| Status::from_secrets(None))?;
-    renew_for_game_with(
-        &Endpoints::live(),
-        client_id().as_deref(),
-        store(),
-        &account,
-        &Accounts::path(),
-        dir,
-    )
-}
-
-pub(super) fn renew_for_game_with(
-    ep: &Endpoints,
-    client_id: Option<&str>,
-    store: &dyn SecretStore,
-    account: &Account,
-    accounts: &Path,
-    dir: &Path,
-) -> Result<PathBuf, Status> {
-    let status = refresh_account(ep, client_id, store, account, accounts, true, &|_| {});
-    if status.state != State::Ready {
-        return Err(status);
+    Refreshed {
+        status: result.unwrap_or_else(|e| Status::failed(&e)),
+        profile_changed,
     }
-    let _operation = lock(store).map_err(|e| Status::failed(&e))?;
-    let secrets = read(store, &account.uuid)
-        .map_err(|e| Status::failed(&e))?
-        .ok_or_else(|| Status::from_secrets(None))?;
-    write_session_file(dir, account, &secrets).map_err(|e| Status::failed(&e))
 }
 
 /// Mojang's session server: what an online-mode server asks to check that a player is who they

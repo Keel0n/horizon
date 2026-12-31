@@ -669,3 +669,36 @@ fn merged_synced_map_decodes_on_server_and_client_reporting_malformed_entry() {
             .collect();
     assert_eq!(summarize(client_items), expected);
 }
+
+#[test]
+fn removal_only_files_apply_and_a_non_list_keeps_the_earlier_list() {
+    let f = files(&[(
+        "data_maps/mymod:item/traits",
+        &[
+            json!({"values": {
+                "minecraft:coal": ["a"],
+                "minecraft:stick": ["x"]
+            }}),
+            // A higher pack's non-list cannot append to coal's list.
+            json!({"values": {"minecraft:coal": "not_a_list"}}),
+            // Removal-only: no `values` at all, as `DataMapFile` defaults it.
+            json!({"remove": ["minecraft:stick"]}),
+            // An explicitly malformed `values` still refuses the whole file,
+            // so its removal does not apply either.
+            json!({"values": [], "remove": ["minecraft:coal"]}),
+        ],
+    )]);
+    let maps = DataMaps::load(
+        &[ty("mymod:traits", "minecraft:item").merger(DataMapMerger::ListAppend)],
+        &horizon_world::loot::PackOverlay {
+            files: &f,
+            ..horizon_world::loot::PackOverlay::NONE
+        },
+        &Fixture::default(),
+    );
+    let MapValues::Json(values) = &maps.maps["minecraft:item"]["mymod:traits"] else {
+        panic!("JSON map");
+    };
+    assert_eq!(values.get("minecraft:coal"), Some(&json!(["a"])));
+    assert_eq!(values.get("minecraft:stick"), None);
+}

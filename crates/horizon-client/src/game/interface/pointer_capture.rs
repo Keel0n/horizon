@@ -49,6 +49,7 @@ impl Game<'_> {
             .handle_accumulated_movement(time, active, grabbed, look)
         {
             self.look_turn(xo, yo);
+            self.agent.mouse_look_applied();
         }
     }
     /// A look from any device, in `Entity.turn` units: the tutorial's "look
@@ -59,26 +60,28 @@ impl Game<'_> {
         let zoom = self.zoom_turn_scale();
         self.turn_player(x * zoom, y * zoom);
     }
-    /// `Minecraft.pause`: a single-player game with a pausing screen open.
+    /// `Minecraft.pause`: a single-player game with a pausing screen open, or
+    /// with the reload's `LoadingOverlay` up (`LoadingOverlay.isPauseScreen`).
     pub(super) fn pauses_game(&self) -> bool {
         self.has_singleplayer_server()
             && !self.is_published()
             && !self.has_split_players()
             && self.title.is_none()
-            && top_screen_pauses(
-                // A dialog (and its warning or waiting screen) is the
-                // screen Minecraft set, over whatever was open.
-                self.dialog_open().then(|| self.dialogs.pauses_world()),
-                self.book.as_ref().map(|book| book.pauses_world()),
-                if self.screen == Screen::Mod {
-                    self.native_replaced_screen
-                        .map(|s| s.is_pause_screen())
-                        .unwrap_or(false)
-                } else {
-                    self.screen.is_pause_screen()
-                },
-                self.win_screen_pauses(),
-            )
+            && (self.reload_overlay_shown()
+                || top_screen_pauses(
+                    // A dialog (and its warning or waiting screen) is the
+                    // screen Minecraft set, over whatever was open.
+                    self.dialog_open().then(|| self.dialogs.pauses_world()),
+                    self.book.as_ref().map(|book| book.pauses_world()),
+                    if self.screen == Screen::Mod {
+                        self.native_replaced_screen
+                            .map(|s| s.is_pause_screen())
+                            .unwrap_or(false)
+                    } else {
+                        self.screen.is_pause_screen()
+                    },
+                    self.win_screen_pauses(),
+                ))
     }
     /// A screen open over gameplay while `screen` stays `Playing`: a book or
     /// lectern, a sign, a server dialog, the code of conduct, a link or
@@ -92,6 +95,7 @@ impl Game<'_> {
         self.dialog_open()
             || self.code_of_conduct.is_some()
             || self.link_prompt.is_some()
+            || self.session_joins.asking()
             || self.command_prompt.is_some()
             || self.server_packs.prompt.is_some()
     }
@@ -105,7 +109,13 @@ impl Game<'_> {
         if self
             .focus_lost
             .is_some_and(|t| t.elapsed() > Duration::from_millis(500))
-            && self.control.is_none()
+        {
+            self.open_focus_pause();
+        }
+    }
+
+    fn open_focus_pause(&mut self) {
+        if self.control.is_none()
             && self.screen == Screen::Playing
             && !self.remote_screen_up()
             // A replay plays on whatever the window's focus.
@@ -117,12 +127,42 @@ impl Game<'_> {
             && self.book.is_none()
             && self.sign_edit.is_none()
             && self.server_packs.prompt.is_none()
+            && !self.session_joins.asking()
             && !self.dialog_open()
         {
             self.pause_focus = None;
             self.set_screen(Screen::Paused);
         }
     }
+    /// Apply the screen's pause policy and let native hooks observe the change.
+    pub(super) fn update_pause_state(&mut self) {
+        let paused = self.pauses_game();
+        if paused != self.pause {
+            let mut cancel = false;
+            self.native_client_pause_change_pre(paused, &mut cancel);
+            if !cancel {
+                self.pause = paused;
+                self.native_client_pause_change_post(paused);
+            }
+        }
+    }
+
+    /// The app may stop receiving events immediately after suspension.
+    #[cfg(any(target_os = "android", test))]
+    pub(super) fn pause_for_android_suspend(&mut self) {
+        if self.title.is_none()
+            && self.has_singleplayer_server()
+            && !self.is_published()
+            && !self.has_split_players()
+        {
+            self.open_focus_pause();
+        }
+        self.update_pause_state();
+        if let Some(server) = &self.integrated {
+            server.set_paused(self.pause);
+        }
+    }
+
     /// `KeyMapping.setAll`: every key physically held is held again, as the
     /// mapping it is bound to, so a key pressed or kept down behind a screen
     /// counts once the game has the keyboard back. A sneak or sprint that
@@ -196,7 +236,7 @@ impl Game<'_> {
             self.captured,
             self.keyboard_mouse,
             self.mouse_grab_hook_active,
-        ) && self.window.is_some()
+        ) && (self.window.is_some() || self.options.agent_session.is_some())
         {
             self.mouse_grab_hook_active = true;
             let mut canceled = false;
@@ -216,7 +256,7 @@ impl Game<'_> {
                 self.lan_acting.is_some(),
             )
         {
-            self.clicks.miss_time = 10000;
+            self.hand_input.clicks.miss_time = 10000;
         }
         // The container screen's press state belongs to the screen: a screen
         // that takes the pointer over starts with its own state, as
@@ -240,6 +280,21 @@ impl Game<'_> {
             // MouseHandler.grabMouse: KeyMapping.setAll unless
             // InputQuirks.RESTORE_KEY_STATE_AFTER_MOUSE_GRAB is off (macOS).
             self.restore_held_keys();
+        }
+        // A session owns a logical pointer, including focus, grab hooks and
+        // the return to centre when a menu opens. It has no desktop cursor.
+        if self.options.agent_session.is_some() {
+            let was_grabbed = std::mem::replace(&mut self.captured, capture);
+            if let Some(metrics) = self.pointer_metrics()
+                && let Some(pos) = horizon_client::mouse::mouse_position_after_grab_change(
+                    capture,
+                    was_grabbed,
+                    metrics.screen,
+                )
+            {
+                self.cursor = metrics.project(pos.into());
+            }
+            return;
         }
         let Some(window) = &self.window else { return };
         let size = self.renderer.as_ref().map_or_else(
@@ -322,6 +377,7 @@ impl Game<'_> {
             self.cursor = metrics.project(pos.into());
         }
         if !self.internal_grab() {
+            self.apply_native_cursor(window);
             window.set_cursor_visible(!self.captured);
         }
     }
@@ -343,6 +399,45 @@ impl Game<'_> {
         self.keyboard_mouse && !self.captured && self.screen_view_now().is_some()
     }
 
+    /// A move `set_pointer` queued while this frame was being made (from `screen_init_post`,
+    /// say) is drawn by it: the pointer is put there for the drawing, and answered where it
+    /// was, so `apply_pointer_request` still makes the move, with its events, afterwards.
+    /// Returns what to hand `end_pointer_for_frame`.
+    pub(in crate::game) fn pointer_for_frame(&mut self) -> Option<[super::GuiPointer; 2]> {
+        let (x, y) = self.pointer_request.get()?;
+        if !self.pointer_free_over_screen() {
+            return None;
+        }
+        let metrics = self.pointer_metrics()?;
+        let scale = metrics.scale;
+        let position =
+            winit::dpi::PhysicalPosition::new(f64::from(x * scale), f64::from(y * scale));
+        let was = self.cursor;
+        self.cursor = metrics.project(position);
+        self.warp_window_pointer(position);
+        Some([was, self.cursor])
+    }
+    /// The frame is made: the pointer is back where the events had it, unless it moved since.
+    pub(in crate::game) fn end_pointer_for_frame(&mut self, moved: Option<[super::GuiPointer; 2]>) {
+        if let Some([was, shown]) = moved
+            && self.cursor.position == shown.position
+            && self.pointer_request.get().is_some()
+        {
+            self.cursor = was;
+        }
+    }
+    /// The window's own pointer to `position` in it, as `glfwSetCursorPos`: only while the
+    /// window has the focus, and never in an agent's run.
+    fn warp_window_pointer(&self, position: winit::dpi::PhysicalPosition<f64>) {
+        if let Some(window) = &self.window
+            && self.focused
+            && !self.internal_grab()
+        {
+            let [vx, vy] = self.view_at.map(f64::from);
+            let at = winit::dpi::PhysicalPosition::new(vx + position.x, vy + position.y);
+            let _ = window.set_cursor_position(at);
+        }
+    }
     /// The move `set_pointer` queued, as GLFW makes it: the window's pointer goes to the GUI
     /// position times the GUI scale (while the window has the focus, and never in an agent's
     /// run, `internal_grab`), and `MouseHandler.onMove` hears of it, here a `CursorMoved` of the
@@ -361,14 +456,7 @@ impl Game<'_> {
         };
         let position =
             winit::dpi::PhysicalPosition::new(f64::from(x * scale), f64::from(y * scale));
-        if let Some(window) = &self.window
-            && self.focused
-            && !self.internal_grab()
-        {
-            let [vx, vy] = self.view_at.map(f64::from);
-            let at = winit::dpi::PhysicalPosition::new(vx + position.x, vy + position.y);
-            let _ = window.set_cursor_position(at);
-        }
+        self.warp_window_pointer(position);
         let id = self
             .window
             .as_ref()
@@ -456,6 +544,7 @@ impl Game<'_> {
             keeps_pointer: self.server_packs.prompt.is_some()
                 || self.dialog_open()
                 || self.command_prompt.is_some()
+                || self.session_joins.asking()
                 || screen_keeps_pointer(self.screen, self.native_screen_pointer.grab),
         }
     }
@@ -579,6 +668,7 @@ impl Game<'_> {
                 None
             };
             self.captured = self.capture_mode.is_some();
+            self.apply_native_cursor(window);
             window.set_cursor_visible(!self.captured);
         }
     }
@@ -588,6 +678,8 @@ impl Game<'_> {
     pub(super) fn apply_cursor_icon(&mut self) {
         use horizon_client::widgets::Cursor;
         let wanted = horizon_client::widgets::take_cursor();
+        #[cfg(target_os = "ios")]
+        self.touch_cursor(wanted);
         // The widgets under the keyboard's hidden pointer aren't under the
         // mouse (`handleCursor` asks only for a hovered widget).
         let effective = if self.settings.allow_cursor_changes && !self.key_focus_driving() {
@@ -595,22 +687,29 @@ impl Game<'_> {
         } else {
             Cursor::Arrow
         };
-        if effective == self.cursor_icon || !self.keyboard_mouse {
+        if !self.keyboard_mouse || effective == self.cursor_icon {
             return;
         }
-        if let Some(window) = &self.window {
-            window.set_cursor(match effective {
-                Cursor::Arrow => winit::window::CursorIcon::Default,
-                Cursor::PointingHand => winit::window::CursorIcon::Pointer,
-                Cursor::Ibeam => winit::window::CursorIcon::Text,
-                Cursor::NotAllowed => winit::window::CursorIcon::NotAllowed,
-                Cursor::ResizeNs => winit::window::CursorIcon::NsResize,
-                Cursor::ResizeEw => winit::window::CursorIcon::EwResize,
-                Cursor::ResizeAll => winit::window::CursorIcon::Move,
-                Cursor::Crosshair => winit::window::CursorIcon::Crosshair,
-            });
-        }
         self.cursor_icon = effective;
+        if !self.internal_grab()
+            && !self.captured
+            && let Some(window) = self.window.clone()
+        {
+            self.apply_native_cursor(&window);
+        }
+    }
+
+    pub(super) fn apply_native_cursor(&self, window: &Window) {
+        match native_cursor(self.captured, self.cursor_icon) {
+            NativeCursor::Hidden => {
+                if let Some(cursor) = &self.hidden_cursor {
+                    window.set_cursor(cursor.clone());
+                }
+            }
+            NativeCursor::Screen(cursor) => {
+                window.set_cursor(cursor_icon(cursor));
+            }
+        }
     }
     /// LevelLoadingScreen.onClose -> Gui.setScreen(null) -> grabMouse.
     pub(super) fn capture_loaded_world(&mut self) {
@@ -716,12 +815,65 @@ fn confined_grab_motion_scale(mode: Option<CursorGrabMode>, x11: bool) -> f64 {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NativeCursor {
+    Hidden,
+    Screen(horizon_client::widgets::Cursor),
+}
+
+fn native_cursor(captured: bool, screen_cursor: horizon_client::widgets::Cursor) -> NativeCursor {
+    if captured {
+        NativeCursor::Hidden
+    } else {
+        NativeCursor::Screen(screen_cursor)
+    }
+}
+
+fn cursor_icon(cursor: horizon_client::widgets::Cursor) -> winit::window::CursorIcon {
+    use horizon_client::widgets::Cursor;
+
+    match cursor {
+        Cursor::Arrow => winit::window::CursorIcon::Default,
+        Cursor::PointingHand => winit::window::CursorIcon::Pointer,
+        Cursor::Ibeam => winit::window::CursorIcon::Text,
+        Cursor::NotAllowed => winit::window::CursorIcon::NotAllowed,
+        Cursor::ResizeNs => winit::window::CursorIcon::NsResize,
+        Cursor::ResizeEw => winit::window::CursorIcon::EwResize,
+        Cursor::ResizeAll => winit::window::CursorIcon::Move,
+        Cursor::Crosshair => winit::window::CursorIcon::Crosshair,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        Grab, confined_grab_motion_scale, grab_hook_fires, grab_refused, grab_sets_miss_time,
-        top_screen_pauses,
+        Grab, NativeCursor, confined_grab_motion_scale, grab_hook_fires, grab_refused,
+        grab_sets_miss_time, native_cursor, top_screen_pauses,
     };
+
+    #[test]
+    #[ignore = "daily"]
+    fn android_suspend_pauses_an_eligible_world_without_waiting_for_a_frame() {
+        use super::{PlayerMotion, Screen, Vec3};
+        use std::time::Instant;
+
+        crate::game::native_entity_refs::tests::with_client_game(|game| {
+            game.title = None;
+            game.screen = Screen::Playing;
+            game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)).unwrap());
+            game.focus_lost = Some(Instant::now());
+
+            game.options.no_pause = true;
+            game.pause_for_android_suspend();
+            assert_eq!(game.screen, Screen::Playing);
+            assert!(!game.pause);
+
+            game.options.no_pause = false;
+            game.pause_for_android_suspend();
+            assert_eq!(game.screen, Screen::Paused);
+            assert!(game.pause);
+        });
+    }
 
     fn grab(
         capture: bool,
@@ -785,6 +937,21 @@ mod tests {
         assert!(!grab_hook_fires(true, false, false, false));
         assert!(!grab_hook_fires(true, false, true, true));
     }
+
+    #[test]
+    fn a_captured_pointer_uses_the_transparent_cursor_and_release_uses_the_screen_cursor() {
+        use horizon_client::widgets::Cursor;
+
+        assert_eq!(
+            native_cursor(true, Cursor::PointingHand),
+            NativeCursor::Hidden
+        );
+        assert_eq!(
+            native_cursor(false, Cursor::PointingHand),
+            NativeCursor::Screen(Cursor::PointingHand)
+        );
+    }
+
     /// `MouseHandler.grabMouse` sets `missTime` only when it takes the
     /// pointer: a fresh grab in a focused window sets it, an already-held
     /// grab, a refused grab, a splitscreen secondary player, a guest action

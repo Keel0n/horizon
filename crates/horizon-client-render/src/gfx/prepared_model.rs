@@ -115,6 +115,9 @@ pub struct EntityRangePass<'a> {
     pub core_models: Option<&'a super::core_models::World>,
     pub vertices: &'a wgpu::Buffer,
     pub indices: &'a wgpu::Buffer,
+    pub(super) blocks: Option<&'a super::block_instances::BlockDraws>,
+    /// A world view with a clip plane.
+    pub clipped: bool,
 }
 
 /// One slice of the ordinary entity stream, then the instanced copies at its end.
@@ -223,10 +226,21 @@ pub fn draw_ordered<'a>(
         let Some(run) = span.run else {
             continue;
         };
-        let Some(models) = models else {
+        let Some(draw) = draws.get(run.first as usize) else {
             continue;
         };
-        let Some(draw) = draws.get(run.first as usize) else {
+        if entities.blocks.is_some_and(|blocks| {
+            blocks.draw(
+                pass,
+                draw,
+                entities.group,
+                entities.indices,
+                entities.clipped,
+            )
+        }) {
+            continue;
+        }
+        let Some(models) = models else {
             continue;
         };
         let Ok(range) = models.indices(draw.generation, draw.slot) else {

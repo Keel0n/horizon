@@ -2,7 +2,7 @@
 //! `Feature.place`): reads and writes go through the behaviour library, so
 //! features placed by saplings, fungi and bone meal get vanilla's
 //! `Level.setBlock` update semantics for the flags they request.
-use super::{LevelAccess, Sim, data::state_flags, update::rel};
+use super::{LevelAccess, Sim, data::state_flags, flags, update::rel};
 use crate::{
     fluid::{FluidKind, FluidState},
     heightmap::HeightmapType,
@@ -13,6 +13,7 @@ use crate::{
         biome_temperature::BiomeTemperature,
         feature::FeatureWorld,
         live::LiveFeatures,
+        mod_features::{FaceSupport, journal},
         placement::{LayerBlock, PlacementContext, PlacementQueryError},
     },
 };
@@ -45,8 +46,134 @@ impl<L: LevelAccess + ?Sized> LevelFeatureWorld<'_, '_, L> {
     }
 }
 
+impl<L: LevelAccess + ?Sized> journal::Sink for LevelFeatureWorld<'_, '_, L> {
+    type Error = PlacementQueryError;
+
+    fn stored_column(&self, x: i32, z: i32) -> (i32, i32) {
+        let stored = self.sim.ticks.stored(BlockPos::new(x, 0, z));
+        (stored.x, stored.z)
+    }
+
+    fn target(&mut self, at: [i32; 3]) -> Result<journal::Target, Self::Error> {
+        let p = pos(at);
+        Ok(
+            if self.sim.is_in_valid_bounds(p) && self.sim.level.can_write_mod_feature(p) {
+                journal::Target::Live
+            } else {
+                journal::Target::Refused
+            },
+        )
+    }
+
+    fn commit(&mut self, edits: Vec<journal::Edit>) -> Result<(), Self::Error> {
+        // The journal preflighted every write under this level's exclusive borrow.
+        // Install all states before calling into any block. Remember the state at each
+        // edit, since a later write can replace the owner of an earlier entity payload.
+        let mut previous = Vec::with_capacity(edits.len());
+        for edit in &edits {
+            let old = match *edit {
+                journal::Edit::Block(at, state, _) => {
+                    let Some(old) = self.sim.level.set_raw(pos(at), state) else {
+                        // A level that refused a preflighted position still has no entities
+                        // or hooks to undo. Restore even repeated writes in reverse order.
+                        for (edit, old) in edits.iter().zip(previous).rev() {
+                            if let journal::Edit::Block(at, ..) = *edit {
+                                self.sim.level.set_raw(pos(at), old);
+                            }
+                        }
+                        return Err(PlacementQueryError::Failed(format!(
+                            "level refused feature write at {at:?}"
+                        )));
+                    };
+                    old
+                }
+                journal::Edit::BlockEntity(at, _) => self.sim.state(pos(at)),
+            };
+            previous.push(old);
+        }
+
+        // Preserve the lifetime of each entity, including contents removed by a later edit.
+        let mut effects = Vec::with_capacity(edits.len());
+        for (edit, old) in edits.into_iter().zip(previous) {
+            match edit {
+                journal::Edit::Block(at, state, flags) => {
+                    let p = pos(at);
+                    let updates = self.sim.remove_replaced_entity(p, old, state, flags);
+                    self.sim.ensure_placed_entity(p, state);
+                    self.placed.push(at);
+                    effects.push((p, old, state, flags, updates));
+                }
+                journal::Edit::BlockEntity(at, nbt) => {
+                    self.sim.level.load_feature_block_entity(pos(at), old, nbt);
+                }
+            }
+        }
+
+        // A hook can read (or change) any of the other blocks and their entities. Run it
+        // once, with the original flags, without replaying writes over those changes.
+        for (p, old, state, update_flags, updates) in effects {
+            self.sim.level.observe_block_changed(p, old, state);
+            if self
+                .sim
+                .run_placement_hooks(p, old, state, update_flags, updates)
+            {
+                self.sim
+                    .finish_block_change(p, old, state, update_flags, flags::UPDATE_LIMIT);
+            }
+        }
+        Ok(())
+    }
+
+    fn opaque(&self, kind: HeightmapType, state: BlockStateId) -> bool {
+        let fluid = || self.sim.b.fluid(state).kind() != FluidKind::Empty;
+        match kind {
+            HeightmapType::WorldSurface | HeightmapType::WorldSurfaceWg => {
+                !self.sim.b.is_air(state)
+            }
+            HeightmapType::OceanFloor | HeightmapType::OceanFloorWg => {
+                self.in_tag(state, "minecraft:blocks_motion_in_heightmap")
+            }
+            HeightmapType::MotionBlocking => {
+                fluid() || self.in_tag(state, "minecraft:blocks_motion_in_heightmap")
+            }
+            HeightmapType::MotionBlockingNoLeaves => {
+                fluid() || self.in_tag(state, "minecraft:blocks_motion_in_heightmap_no_leaves")
+            }
+        }
+    }
+
+    fn in_tag(&self, state: BlockStateId, tag: &str) -> Option<bool> {
+        Some(self.in_tag(state, tag))
+    }
+
+    fn sturdy(
+        &mut self,
+        _: [i32; 3],
+        state: BlockStateId,
+        direction: Direction,
+        support: FaceSupport,
+    ) -> Result<bool, PlacementQueryError> {
+        Ok(match support {
+            FaceSupport::Full => self.sim.b.is_face_sturdy(state, direction),
+            FaceSupport::Center => self.sim.b.is_face_sturdy_center(state, direction),
+        })
+    }
+
+    fn attaches(
+        &mut self,
+        _: [i32; 3],
+        state: BlockStateId,
+        direction: Direction,
+    ) -> Result<bool, PlacementQueryError> {
+        Ok(self.sim.b.multiface_can_attach(state, direction))
+    }
+}
+
 impl<L: LevelAccess + ?Sized> FeatureWorld for LevelFeatureWorld<'_, '_, L> {
     type Error = PlacementQueryError;
+    fn mod_feature_sink(&mut self) -> Option<&mut dyn journal::Sink<Error = Self::Error>> {
+        Some(self)
+    }
     fn block(&mut self, position: [i32; 3]) -> Result<BlockStateId, Self::Error> {
         Ok(self.sim.state(pos(position)))
     }
@@ -270,14 +397,16 @@ impl<L: LevelAccess + ?Sized> PlacementContext for LevelFeatureWorld<'_, '_, L> 
         let settings = features
             .biome_temperature(biome)
             .ok_or(PlacementQueryError::Unavailable)?;
-        if crate::worldgen::generator_decoration::cannot_freeze_fast(
+        let snow_start_offset = self.sim.level.tectonic_snow_start_offset();
+        if crate::worldgen::generator_decoration::cannot_freeze_fast_with_snow_start_offset(
             settings,
             position[1],
             self.sea(),
+            snow_start_offset,
         ) {
             return Ok(false);
         }
-        let mut temperature = BiomeTemperature::new(settings);
+        let mut temperature = BiomeTemperature::with_snow_start_offset(settings, snow_start_offset);
         weather.should_freeze(self, &mut temperature, position, require_edge)
     }
     /// `Biome.shouldSnow(level, pos)` on the live level.
@@ -293,14 +422,16 @@ impl<L: LevelAccess + ?Sized> PlacementContext for LevelFeatureWorld<'_, '_, L> 
         let settings = features
             .biome_temperature(biome)
             .ok_or(PlacementQueryError::Unavailable)?;
-        if crate::worldgen::generator_decoration::cannot_snow_fast(
+        let snow_start_offset = self.sim.level.tectonic_snow_start_offset();
+        if crate::worldgen::generator_decoration::cannot_snow_fast_with_snow_start_offset(
             settings,
             position[1],
             self.sea(),
+            snow_start_offset,
         ) {
             return Ok(false);
         }
-        let mut temperature = BiomeTemperature::new(settings);
+        let mut temperature = BiomeTemperature::with_snow_start_offset(settings, snow_start_offset);
         weather.should_snow(self, &mut temperature, position)
     }
     fn block_brightness(&mut self, position: [i32; 3]) -> Result<i32, PlacementQueryError> {
@@ -457,22 +588,7 @@ impl<L: LevelAccess + ?Sized> PlacementContext for LevelFeatureWorld<'_, '_, L> 
         let (min, max) = (self.sim.level.min_y(), self.sim.level.max_y());
         for y in (min..max).rev() {
             let state = self.sim.state(BlockPos::new(x, y, z));
-            let fluid = self.sim.b.fluid(state).kind() != FluidKind::Empty;
-            let matches = match kind {
-                HeightmapType::WorldSurface | HeightmapType::WorldSurfaceWg => {
-                    !self.sim.b.is_air(state)
-                }
-                HeightmapType::OceanFloor | HeightmapType::OceanFloorWg => {
-                    self.in_tag(state, "minecraft:blocks_motion_in_heightmap")
-                }
-                HeightmapType::MotionBlocking => {
-                    fluid || self.in_tag(state, "minecraft:blocks_motion_in_heightmap")
-                }
-                HeightmapType::MotionBlockingNoLeaves => {
-                    fluid || self.in_tag(state, "minecraft:blocks_motion_in_heightmap_no_leaves")
-                }
-            };
-            if matches {
+            if journal::Sink::opaque(self, kind, state) {
                 return Ok(y + 1);
             }
         }
@@ -526,7 +642,7 @@ mod dungeon_spawner_default_tests {
 }
 
 #[cfg(test)]
-mod level_get_height_tests {
+mod level_feature_world_tests {
     use super::*;
     use crate::{
         level::{
@@ -537,17 +653,22 @@ mod level_get_height_tests {
     };
     use horizon_core::random::LegacyRandom;
 
-    /// A test level at a fixed sea level, so the expected answers do not
-    /// depend on the registered sea levels other tests set.
+    /// A test level with explicit weather settings, independent of process-wide
+    /// level registrations other tests may change.
     const SEA_LEVEL: i32 = 17;
 
     struct FixedSeaLevel<'a> {
         inner: &'a mut TestLevel,
+        sea_level: i32,
+        snow_start_offset: Option<i32>,
     }
     impl crate::level::BlockEntityNeighbors for FixedSeaLevel<'_> {}
     impl LevelAccess for FixedSeaLevel<'_> {
         fn sea_level(&self) -> i32 {
-            SEA_LEVEL
+            self.sea_level
+        }
+        fn tectonic_snow_start_offset(&self) -> Option<i32> {
+            self.snow_start_offset
         }
         fn block_state(&self, pos: BlockPos) -> BlockStateId {
             self.inner.block_state(pos)
@@ -581,7 +702,11 @@ mod level_get_height_tests {
             .expect("feature bundle");
         let mut level = TestLevel::new(&f.behaviours);
         let mut ticks = Ticks::new(0);
-        let mut wrapper = FixedSeaLevel { inner: &mut level };
+        let mut wrapper = FixedSeaLevel {
+            inner: &mut level,
+            sea_level: SEA_LEVEL,
+            snow_start_offset: None,
+        };
         let mut sim = f.behaviours.sim(&mut wrapper, &mut ticks);
         let mut world = LevelFeatureWorld {
             sim: &mut sim,
@@ -618,5 +743,99 @@ mod level_get_height_tests {
                 "all-air column at ({x}, {z}) scans to the minimum Y"
             );
         }
+    }
+
+    fn live_feature_should_snow(
+        f: &crate::level::tests::Fixture,
+        features: &LiveFeatures,
+        biome: BiomeId,
+        snow_start_offset: Option<i32>,
+    ) -> bool {
+        let mut level = TestLevel::new(&f.behaviours);
+        let stone = f
+            .registry
+            .default_state("minecraft:stone")
+            .expect("stone state");
+        level.set_raw(BlockPos::new(0, 129, 0), stone);
+        let mut ticks = Ticks::new(0);
+        let mut wrapper = FixedSeaLevel {
+            inner: &mut level,
+            sea_level: 63,
+            snow_start_offset,
+        };
+        let mut sim = f.behaviours.sim(&mut wrapper, &mut ticks);
+        let mut world = LevelFeatureWorld {
+            sim: &mut sim,
+            features,
+            entities: Vec::new(),
+            placed: Vec::new(),
+        };
+        world
+            .biome_should_snow(biome, [0, 130, 0])
+            .expect("live snow query")
+    }
+
+    fn live_feature_should_freeze(
+        f: &crate::level::tests::Fixture,
+        features: &LiveFeatures,
+        biome: BiomeId,
+        snow_start_offset: Option<i32>,
+    ) -> bool {
+        let mut level = TestLevel::new(&f.behaviours);
+        let water = f
+            .registry
+            .default_state("minecraft:water")
+            .expect("water state");
+        level.set_raw(BlockPos::new(0, 130, 0), water);
+        let mut ticks = Ticks::new(0);
+        let mut wrapper = FixedSeaLevel {
+            inner: &mut level,
+            sea_level: 63,
+            snow_start_offset,
+        };
+        let mut sim = f.behaviours.sim(&mut wrapper, &mut ticks);
+        let mut world = LevelFeatureWorld {
+            sim: &mut sim,
+            features,
+            entities: Vec::new(),
+            placed: Vec::new(),
+        };
+        world
+            .biome_should_freeze(biome, [0, 130, 0], false)
+            .expect("live freeze query")
+    }
+
+    /// Exercises the live placement queries with a Tectonic offset. The
+    /// windswept hills biome is cold enough for snow and ice at Y=130 under
+    /// vanilla's sea-level cooling, while Tectonic's offset keeps it rainy.
+    #[test]
+    #[ignore = "daily"]
+    fn live_feature_snow_and_freeze_use_the_level_snow_start_offset() {
+        let f = fixture();
+        let root = crate::test_prepared::mandatory_prepared_root("worldgen/world_presets.json");
+        let data = GeneratorData::load(&root.join("worldgen"), &f.registry).expect("worldgen data");
+        let features = LiveFeatures::new(&data)
+            .expect("features")
+            .expect("feature bundle");
+        let biome_index = data
+            .biome_names()
+            .iter()
+            .position(|name| name.as_ref() == "minecraft:windswept_hills")
+            .expect("windswept hills biome");
+        let biome = BiomeId(biome_index as u32);
+        let settings = features
+            .biome_temperature(biome)
+            .expect("windswept hills temperature");
+        assert_eq!(settings.base_temperature, 0.2);
+        assert_eq!(
+            settings.modifier,
+            crate::worldgen::biome_temperature::TemperatureModifier::None
+        );
+        assert!(settings.has_precipitation);
+
+        assert!(live_feature_should_snow(f, &features, biome, None));
+        assert!(!live_feature_should_snow(f, &features, biome, Some(128)));
+        assert!(live_feature_should_freeze(f, &features, biome, None));
+        assert!(!live_feature_should_freeze(f, &features, biome, Some(128)));
     }
 }

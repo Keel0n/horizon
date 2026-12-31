@@ -6,4 +6,4 @@ horizon-client game::native_player_visibility_tests::anti_xray_is_inactive_witho
 horizon-client game::native_player_weather_time::tests::a_players_time_is_kept_until_reset lib daily resources
 horizon-client game::native_player_weather_time::tests::a_players_weather_is_sent_to_that_player_and_reset_to_the_levels lib daily resources
 horizon-client game::native_teams::tests::see_friendly_invisibles_is_kept_in_the_worlds_scoreboard lib daily resources
-horizon-client game::native_player_compass::tests::a_compass_target_outside_the_overworld_is_refused lib daily resources
+horizon-client game::native_player_compass::tests::a_compass_target_outside_the_overworld_names_its_level lib daily resources

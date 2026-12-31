@@ -4,6 +4,7 @@
 use super::{
     Game,
     commands::{Target, execute::Source},
+    editor_overlay::EditorOverlay,
 };
 use horizon_client::{
     containers::BlockEntity,
@@ -18,6 +19,9 @@ use winit::{
     keyboard::{KeyCode, PhysicalKey},
 };
 
+/// The most a sign line holds, in UTF-16 units: the sign update packet's limit.
+const LINE_LIMIT: usize = 384;
+
 pub(super) struct SignEditor {
     pub pos: (i32, i32, i32),
     pub front: bool,
@@ -27,12 +31,14 @@ pub(super) struct SignEditor {
     /// `AbstractSignEditScreen.messages`: the side's lines as edited, sent
     /// when the editor closes, even if the sign is gone by then.
     lines: [String; 4],
+    /// The side as it was when the editor opened, which a cancelled submit puts back.
+    opened: horizon_client::signs::SignText,
 }
 
 fn sign_box() -> EditBox {
     let mut edit = EditBox::new(0.0, 0.0, 90.0, 9.0);
     edit.bordered = false;
-    edit.max_length = 384;
+    edit.max_length = LINE_LIMIT;
     edit.focused = true;
     edit
 }
@@ -342,7 +348,7 @@ impl Game<'_> {
             && self.may_build()
             && self.sign_side_has_editable_text(key, front)
         {
-            self.open_text_edit(key, front);
+            self.open_text_edit(key, front, false);
         }
     }
     /// Whether `SignBlock.useWithoutItem` on the sign at `pos` consumes the
@@ -465,9 +471,48 @@ impl Game<'_> {
         self.trigger_block("minecraft:item_used_on_block", pos, stack);
         true
     }
+    /// Opening the editor also authorizes the next sign update. Ask before
+    /// changing that reservation or closing another editor. A listener can
+    /// change the sign or move the player, so check both again afterwards.
+    fn allow_sign_edit(
+        &mut self,
+        pos: (i32, i32, i32),
+        front: bool,
+        placed: bool,
+        who: u128,
+    ) -> bool {
+        let Some(player) = self.native_acting_player() else {
+            return false;
+        };
+        let Some(level) = self.level(self.dim.id()) else {
+            return false;
+        };
+        let at = [pos.0, pos.1, pos.2];
+        let Some(sign) = self.block_entity(level, at) else {
+            return false;
+        };
+        let mut canceled = false;
+        self.native_player_open_sign_pre(player, sign, front, placed, &mut canceled);
+        !canceled
+            && self.native_acting_player() == Some(player)
+            && self.block_entity(level, at) == Some(sign)
+            && matches!(self.world.block_entities.get(&pos), Some(BlockEntity::Sign(s)) if !s.waxed)
+            && !self.other_player_is_editing_sign(pos)
+            && (placed || self.may_build())
+            && self.sign_side_has_editable_text(pos, front)
+            && self.sign_editor_in_range(who, pos)
+    }
+
     /// `SignBlock.openTextEdit`: the sign is this player's to edit while its
     /// editor is open (`setAllowedPlayerEditor`), and it opens.
-    pub(super) fn open_text_edit(&mut self, pos: (i32, i32, i32), front: bool) {
+    pub(super) fn open_text_edit(&mut self, pos: (i32, i32, i32), front: bool, placed: bool) {
+        if self.remote.is_none()
+            && let Some(who) = self.lan_acting_uuid
+            && mod_api::__private::listened(mod_api::HookId::PlayerOpenSignPre)
+            && !self.allow_sign_edit(pos, front, placed, who)
+        {
+            return;
+        }
         // `Minecraft.setScreen` drops the editor already open first, and that
         // sign is nobody's again.
         self.close_sign_editor();
@@ -524,19 +569,27 @@ impl Game<'_> {
         }
     }
     /// `SignBlockEntity.playerIsTooFarAwayToEdit`: a player who left is no
-    /// player at all (`Level.getPlayerByUUID` finds nobody).
+    /// player at all (`Level.getPlayerByUUID` finds nobody). `pos` is a stored position: with a
+    /// chunk alias it is measured at its alias nearest the player.
     fn sign_editor_in_range(&self, who: u128, pos: (i32, i32, i32)) -> bool {
-        let at = [pos.0, pos.1, pos.2];
+        let seen_from = |x: f64, z: f64| {
+            let (x, y, z) = self.in_view(&[[x, z]], pos);
+            [x, y, z]
+        };
         let me = self
             .level
             .player_uuid
             .map(horizon_client::lan::playerdata::ints_uuid);
-        if me == Some(who) && self.player.is_some() {
+        if me == Some(who)
+            && let Some(p) = &self.player
+        {
+            let at = seen_from(p.position.x, p.position.z);
             return self.within_block_interaction_range(at, 4.0);
         }
         self.lan.as_ref().is_some_and(|host| {
             host.hub.guests.iter().any(|g| {
-                g.uuid == who && g.within_interaction_range(&host.hub.loop_context, at, 4.0)
+                let at = || seen_from(g.position[0], g.position[2]);
+                g.uuid == who && g.within_interaction_range(&host.hub.loop_context, at(), 4.0)
             })
         })
     }
@@ -548,17 +601,19 @@ impl Game<'_> {
         self.open_screen_overlay("sign_editor", |game| {
             // Minecraft.setScreen: the editor already open is removed first.
             game.close_sign_editor();
-            let lines = match game.world.block_entities.get(&pos) {
-                Some(BlockEntity::Sign(sign)) if front => sign.front.lines.clone(),
-                Some(BlockEntity::Sign(sign)) => sign.back.lines.clone(),
+            let opened = match game.world.block_entities.get(&pos) {
+                Some(BlockEntity::Sign(sign)) if front => sign.front.clone(),
+                Some(BlockEntity::Sign(sign)) => sign.back.clone(),
                 _ => Default::default(),
             };
+            let lines = opened.lines.clone();
             game.sign_edit = Some(SignEditor {
                 pos,
                 front,
                 line: 0,
                 edit: sign_box(),
                 lines,
+                opened,
             });
             game.sign_load();
             game.keys.clear();
@@ -591,7 +646,11 @@ impl Game<'_> {
         let Some(edit) = &self.sign_edit else {
             return;
         };
-        let (x, y, z) = edit.pos;
+        // `edit.pos` is a stored position: measured at its alias nearest the player.
+        let (x, y, z) = match &self.player {
+            Some(p) => self.in_view(&[[p.position.x, p.position.z]], edit.pos),
+            None => edit.pos,
+        };
         // The integrated world player gets the `block_interaction_range`
         // hook's decision here. A remote client keeps the attribute reach
         // plus four: the hook is server-side (its loop context and mods are
@@ -613,14 +672,35 @@ impl Game<'_> {
     /// and sends it to its guests (`sendBlockUpdated`).
     pub(in crate::game) fn close_sign_editor(&mut self) {
         if let Some(edit) = self.sign_edit.take() {
-            if self.remote.is_some() {
+            let lines = self.submitted_sign_lines(edit.pos, edit.front, edit.lines.clone());
+            // The editor writes as it types: a mod's lines, or a cancel, write over that.
+            if lines.as_ref() != Some(&edit.lines)
+                && let Some(BlockEntity::Sign(sign)) = self.world.block_entities.get_mut(&edit.pos)
+            {
+                let side = if edit.front {
+                    &mut sign.front
+                } else {
+                    &mut sign.back
+                };
+                match &lines {
+                    Some(lines) => {
+                        side.lines.clone_from(lines);
+                        side.filtered = Default::default();
+                    }
+                    None => {
+                        side.lines = edit.opened.lines;
+                        side.filtered = edit.opened.filtered;
+                    }
+                }
+            }
+            if self.remote.is_none() {
+                self.mark_block_entity_updated(edit.pos);
+            } else if let Some(lines) = lines {
                 self.send(S::SignUpdate(play::SignUpdate {
                     pos: [edit.pos.0, edit.pos.1, edit.pos.2],
-                    lines: edit.lines,
+                    lines,
                     front: edit.front,
                 }));
-            } else {
-                self.mark_block_entity_updated(edit.pos);
             }
             // `SignBlockEntity.updateSignText`'s `setAllowedPlayerEditor(null)`:
             // the editor that closes gives the sign up.
@@ -813,6 +893,42 @@ impl Game<'_> {
                 self.sign_change(|edit| edit.insert_text(typed));
             }
         }
+    }
+    /// `ClientHost::set_sign_editor_lines`: each line is emptied and then typed
+    /// a character at a time, so `AbstractSignEditScreen`'s character filter and
+    /// line width decide what stays. False unless the sign editor is the one
+    /// the player's keys reach, or with a line no packet could carry.
+    pub(in crate::game) fn set_sign_editor_lines(&mut self, lines: [String; 4]) -> bool {
+        if self.player.is_none()
+            || self.active_editor_overlay() != Some(EditorOverlay::Sign)
+            || self.loading_overlay_preview_blocks_input()
+            || self.edited_sign().is_none()
+            || lines
+                .iter()
+                .any(|text| text.encode_utf16().count() > LINE_LIMIT)
+        {
+            return false;
+        }
+        let Some(focused) = self.sign_edit.as_ref().map(|edit| edit.line) else {
+            return false;
+        };
+        for (line, text) in lines.iter().enumerate() {
+            if let Some(edit) = self.sign_edit.as_mut() {
+                edit.line = line;
+                edit.edit.set_value("");
+            }
+            self.sign_write();
+            for c in text.chars() {
+                let mut utf8 = [0; 4];
+                let typed = c.encode_utf8(&mut utf8);
+                self.sign_change(|edit| edit.insert_text(typed));
+            }
+        }
+        if let Some(edit) = self.sign_edit.as_mut() {
+            edit.line = focused;
+        }
+        self.sign_load();
+        true
     }
     /// Up or down a line: the box writes the line it leaves and loads the next.
     fn sign_move_line(&mut self, by: usize) {

@@ -13,13 +13,14 @@ import subprocess
 import sys
 from pathlib import Path
 
-# The repository root, appended so a script run finds `tools` without shadowing anything already importable.
-sys.path.append(str(Path(__file__).resolve().parents[1]))
+ROOT = Path(__file__).resolve().parents[1]
+# Append the repository root without shadowing anything already importable.
+sys.path.append(str(ROOT))
 from tools.ci import rust_changes, test_scope  # noqa: E402
 
 
 def git(*arguments):
-    return subprocess.check_output(["git", *arguments]).decode("utf-8")
+    return subprocess.check_output(["git", *arguments], cwd=ROOT).decode("utf-8")
 
 
 def local_changes(base):
@@ -40,6 +41,10 @@ def plan(workspace, paths):
             ["cargo", "clippy", "--workspace", "--all-targets", "--locked", "--", "-D", "warnings"],
             ["cargo", "test", "--locked", "--workspace", "--lib", "--bins", "--tests"],
         ], why
+    if not chosen:
+        # Without a `-p`, Cargo would take the whole workspace.
+        return [], ["No crate of this workspace owns or reads the changed files: nothing to check here "
+                    "(tools/pr_ready.py checks the launcher)."]
     changed = set()
     for path in paths:
         changed |= workspace.owners(path) | workspace.readers(path)
@@ -70,12 +75,12 @@ def main():
     ):
         print("No Rust change: nothing to check.")
         return 0
-    commands, why = plan(test_scope.Workspace(test_scope.cargo_metadata()), paths)
+    commands, why = plan(test_scope.Workspace(test_scope.cargo_metadata(cwd=ROOT)), paths)
     print(f"{len(paths)} files changed since {merge_base[:9]}")
     print("\n".join(why))
     for command in commands:
         print("$ " + shlex.join(command))
-        if not args.dry_run and subprocess.run(command).returncode:
+        if not args.dry_run and subprocess.run(command, cwd=ROOT).returncode:
             print("FAILED: " + shlex.join(command))
             return 1
     return 0

@@ -1,0 +1,1 @@
+horizon-client game::pointer_capture::tests::android_suspend_pauses_an_eligible_world_without_waiting_for_a_frame lib daily resources

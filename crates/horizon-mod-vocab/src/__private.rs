@@ -90,6 +90,13 @@ pub fn mod_index_on(index: usize) -> bool {
     crate::mod_index_on(index)
 }
 
+/// Whether the installed mod `id` is switched on.
+// hidden: a game-side helper, not part of the mod surface
+#[doc(hidden)]
+pub fn mod_enabled(id: &str) -> bool {
+    crate::runtime::mod_enabled(id)
+}
+
 /// How many times a mod has been switched on or off.
 pub fn mods_switched() -> u64 {
     crate::runtime::mods_switched()
@@ -114,6 +121,51 @@ pub fn install(mods: Mods) {
 #[inline]
 pub fn listened(hook: HookId) -> bool {
     crate::listened(hook)
+}
+
+/// Resolve only subscribers to attachment changes. Manifest namespaces are fixed
+/// for an installation, while the player can still disable an individual mod.
+#[inline]
+pub fn attachment_listener(namespace: &str) -> Option<&'static str> {
+    let hook = HookId::AttachmentChanged;
+    if !listened(hook) {
+        return None;
+    }
+    let installed = crate::runtime::installed()?;
+    let owners = installed.attachment_owners.get_or_init(|| {
+        let packages = LoadedMods::new();
+        let mut owners = std::collections::HashMap::new();
+        for index in installed.subscribers.indices(hook as usize) {
+            let id = installed.mods[index].id;
+            owners.insert(id.to_owned(), index);
+            if let Some(package) = packages.get(id) {
+                for namespace in package.namespaces() {
+                    owners.insert(namespace.to_owned(), index);
+                }
+            }
+        }
+        owners
+    });
+    let index = *owners.get(namespace)?;
+    mod_index_on(index).then_some(installed.mods[index].id)
+}
+
+/// Whether the named mod registered this hook, for manifest checks at load.
+pub fn subscribes_to(id: &str, hook: HookId) -> bool {
+    crate::mods().iter().any(|entry| {
+        entry.id == id
+            && crate::parts::heard(entry.hooks.subscribed()).any(|h| h as usize == hook as usize)
+    })
+}
+
+/// Whether the client needs to encode this play packet for a body listener.
+pub fn client_packet_body_listened(id: &Identifier) -> bool {
+    crate::runtime::client_packet_body_listened(id)
+}
+
+#[doc(hidden)]
+pub fn client_packet_body_selections() -> Vec<(&'static str, &'static str)> {
+    crate::runtime::client_packet_body_selections()
 }
 
 /// Whether any installed `serverbound_packet_body` listener selects `packet`.
@@ -243,6 +295,25 @@ pub fn client_requirement(id: &str) -> Option<String> {
     Some(format!("sends the required payload {channel} to clients"))
 }
 
+/// The first required payload channel the installed code mod `id` declares in any direction,
+/// with what it does, as the end of a sentence about the mod. The engine refuses a
+/// `side = "both_optional"` mod that has one: without the other half its required traffic fails.
+pub fn required_payload(id: &str) -> Option<String> {
+    let installed = crate::parts::installed()?;
+    let (channel, direction) = installed.keys.payloads.as_ref()?.any_required(id)?;
+    Some(match direction {
+        crate::PayloadDirection::ToClient => {
+            format!("sends the required payload {channel} to clients")
+        }
+        crate::PayloadDirection::ToServer => {
+            format!("sends the required payload {channel} to servers")
+        }
+        crate::PayloadDirection::Bidirectional => {
+            format!("sends the required payload {channel} in both directions")
+        }
+    })
+}
+
 /// Which mod registered each entry of the last `register_commands` or `register_node_commands`
 /// dispatch, by index, and cleared. Not part of the mod surface.
 pub fn take_usage_owners() -> Vec<&'static str> {
@@ -266,20 +337,18 @@ pub fn command_argument_types() -> Vec<(String, std::sync::Arc<dyn crate::Comman
 
 /// The selector tokens mods registered at startup, by name, for the game's command
 /// registries. Not part of the mod surface.
-pub fn entity_selector_types() -> impl Iterator<Item = (&'static str, &'static crate::SelectorBase)>
-{
-    crate::parts::installed_entity_selectors()
-        .iter()
-        .map(|info| (info.name.as_ref(), &info.base))
+pub fn entity_selector_types() -> impl Iterator<Item = (String, crate::SelectorBase)> {
+    let selectors = crate::parts::installed_entity_selectors();
+    (0..selectors.len()).map(move |i| (selectors[i].name.to_string(), selectors[i].base.clone()))
 }
 
-/// Resolve an installed selector's handler by reference, without allocating or cloning a resource.
-pub fn entity_selector_type(name: &str) -> Option<&'static dyn crate::EntitySelectorType> {
+/// Resolve an installed selector's handler, retaining it during dispatch.
+pub fn entity_selector_type(name: &str) -> Option<std::sync::Arc<dyn crate::EntitySelectorType>> {
     let selectors = crate::parts::installed_entity_selectors();
     selectors
         .binary_search_by(|info| info.name.as_ref().cmp(name))
         .ok()
-        .map(|index| selectors[index].selector.as_ref())
+        .map(|index| selectors[index].selector.clone())
 }
 
 /// The startup package inventory at an owning engine load boundary.
@@ -559,6 +628,10 @@ pub mod game {
     pub fn boss_bar_ref(epoch: WorldEpoch, uuid: u128) -> BossBarRef {
         BossBarRef { epoch, uuid }
     }
+    /// An objective handle the game names.
+    pub fn objective_ref(epoch: WorldEpoch, instance: u64) -> ObjectiveRef {
+        ObjectiveRef { epoch, instance }
+    }
     /// A team handle the game names.
     pub fn team_ref(epoch: WorldEpoch, name: String) -> TeamRef {
         TeamRef { epoch, name }
@@ -688,6 +761,21 @@ pub mod game {
             BossBarRefFields {
                 epoch: self.epoch,
                 uuid: self.uuid,
+            }
+        }
+    }
+
+    #[non_exhaustive]
+    pub struct ObjectiveRefFields {
+        pub epoch: WorldEpoch,
+        pub instance: u64,
+    }
+    impl Fields for ObjectiveRef {
+        type Fields<'a> = ObjectiveRefFields;
+        fn fields(&self) -> ObjectiveRefFields {
+            ObjectiveRefFields {
+                epoch: self.epoch,
+                instance: self.instance,
             }
         }
     }

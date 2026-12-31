@@ -247,6 +247,41 @@ impl Instance {
     pub fn operation_modifiers(&self, op: Operation) -> impl Iterator<Item = &Modifier> {
         self.operations[op as usize].iter().flat_map(|m| m.values())
     }
+    /// Entries left in an old operation by `apply`. Packing the instance only
+    /// includes the current entry for each id. A live cache rebuild needs
+    /// these too, even after the current entry has been removed.
+    pub fn previous_operations(&self) -> impl Iterator<Item = &Modifier> {
+        let count: usize = self
+            .operations
+            .iter()
+            .flatten()
+            .map(OperationMap::len)
+            .sum();
+        (count > self.by_id.len())
+            .then_some(Operation::ALL)
+            .into_iter()
+            .flatten()
+            .flat_map(|op| self.operation_modifiers(op))
+            .filter(|m| {
+                self.modifier(m.id())
+                    .is_none_or(|current| current.operation() != m.operation())
+            })
+    }
+    /// Rebuild an operation entry without making it visible to lookup or save.
+    pub fn restore_previous_operation<O: Observer>(
+        &mut self,
+        m: Modifier,
+        observer: &mut O,
+    ) -> Result<(), AttributeError<O::Error>> {
+        if self
+            .modifier(m.id())
+            .is_some_and(|current| current.operation() == m.operation())
+        {
+            return Ok(());
+        }
+        self.insert_operation(m);
+        self.mark_dirty(observer)
+    }
     fn mark_dirty<O: Observer>(
         &mut self,
         observer: &mut O,
@@ -354,9 +389,16 @@ impl Instance {
         if !self.is_dirty() {
             return self.cached_value();
         }
+        self.compute_value_with([])
+    }
+    /// `calculateValue` with further `add_value` amounts, which this instance does not hold.
+    pub fn compute_value_with(&self, added: impl IntoIterator<Item = f64>) -> f64 {
         let mut base = self.base;
         for m in self.operation_modifiers(Operation::AddValue) {
             base += m.amount();
+        }
+        for amount in added {
+            base += amount;
         }
         let mut value = base;
         for m in self.operation_modifiers(Operation::AddMultipliedBase) {

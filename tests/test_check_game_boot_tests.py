@@ -60,6 +60,60 @@ class RustTests(unittest.TestCase):
         self.assertFalse(found["helper"].is_test)
         self.assertIn("f();", found["helper"].body)
 
+    def test_a_test_attribute_behind_a_condition_makes_a_test(self):
+        for attribute in ("cfg_attr(test, test)", "cfg_attr(not(miri), tokio :: test(flavor = \"x\"))",
+                          "cfg_attr(all(unix, test), allow(dead_code), test)", "cfg_attr(unix, cfg_attr(test, test))"):
+            with self.subTest(attribute=attribute):
+                source = f"#[{attribute}]\nfn t() {{ with_game(); }}\n"
+                self.assertTrue(rust_tests.functions(source)[0].is_test)
+                self.assertEqual(check.offenders(source, ["with_game"])[0][1], "with_game")
+        for attribute in ("cfg_attr(test, allow(dead_code))", "cfg_attr(test, allow(test))", "cfg_attr(test)",
+                          "m([#[cfg_attr(test, test)] fn g() {}])",
+                          "cfg_attr(test, m([#[cfg_attr(test, test)] fn g() {}]))"):
+            with self.subTest(attribute=attribute):
+                self.assertFalse(rust_tests.functions(f"#[{attribute}]\nfn t() {{}}\n")[-1].is_test)
+
+    def test_a_fn_token_tree_inside_an_attribute_is_not_a_function(self):
+        # `#[some_macro(...)]` takes a token tree; the `fn generated` in it is not an item and must not
+        # inherit the `#[test]` of an earlier item and be reported as a test that boots the game.
+        source = textwrap.dedent("""\
+            #[test]
+            #[some_macro(fn generated() { with_game(); })]
+            fn real() {}
+            """)
+        found = {function.name: function for function in rust_tests.functions(source)}
+        self.assertEqual(set(found), {"real"})
+        self.assertTrue(found["real"].is_test)
+        self.assertEqual([(function.name, chain) for function, chain in check.offenders(source, ["with_game"])], [])
+        spaced = source.replace("#[some_macro(", "# [some_macro(")
+        self.assertEqual({f.name for f in rust_tests.functions(spaced)}, {"real"})
+
+    def test_a_fn_token_tree_is_excluded_in_every_attribute_form(self):
+        # Attributes are matched as whole token trees, so a `fn` inside one is skipped however the tree
+        # is written: with `;`/`{}` before the opener, a nested `[`, an inner attribute, or a nested
+        # attribute that must not be lent to the `fn` inside it.
+        for source in ("#[m(struct S; fn g() {})] fn real() {}",
+                       "#[m({} fn g() {})] fn real() {}",
+                       "#[m([fn g() {}])] fn real() {}",
+                       "#![m(fn g() {})] fn real() {}",
+                       "#[m([#[test] fn g() {}])] fn real() {}"):
+            with self.subTest(source=source):
+                found = {function.name: function for function in rust_tests.functions(source)}
+                self.assertEqual(set(found), {"real"})
+                self.assertFalse(found["real"].is_test)
+
+    def test_a_function_with_angle_operators_in_its_signature_is_found(self):
+        # `<` and `<<` in a const expression are operators, not generic delimiters: they must not hide
+        # the function (and its body) from the guards that read it.
+        for signature in ("fn f<T: Foo<{ N < M }>>() { body(); }",
+                          "fn f<const N: usize = { 1 << 2 }>() { body(); }",
+                          "fn f(x: [u8; 1 << 2]) { body(); }",
+                          "fn f(_: [u8; { let b = 2 > 1; b as usize }]) { body(); }"):
+            with self.subTest(signature=signature):
+                found = {function.name: function for function in rust_tests.functions(signature)}
+                self.assertEqual(set(found), {"f"})
+                self.assertIn("body();", found["f"].body)
+
 
 class GameBootCheck(unittest.TestCase):
     NAMES = ["Game::new", "with_game"]

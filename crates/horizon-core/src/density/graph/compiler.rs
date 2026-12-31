@@ -8,6 +8,7 @@ pub struct DensityCompiler {
     graph: DensityGraph,
     samplers: HashMap<FunctionId, Arc<dyn DensitySampler>>,
     prepared: HashMap<FunctionId, FunctionId>,
+    external_inputs: bool,
     next_cache: usize,
     context: Option<seeded::SeededContext>,
     /// Where the level's X/Z noise leaves read (`coordinate_map`); `None` reads them in place.
@@ -83,6 +84,7 @@ fn graph_node_name(node: &GraphNode) -> &'static str {
         GraphNode::Choice { .. } => "Choice",
         GraphNode::Lerp { .. } => "Lerp",
         GraphNode::Slice { .. } => "Slice",
+        GraphNode::DomainWarp { .. } => "DomainWarp",
         GraphNode::Cache(_) => "Cache",
         GraphNode::Interpolated { .. } => "Interpolated",
         GraphNode::Upscale { .. } => "Upscale",
@@ -114,6 +116,7 @@ fn rung2_blocker(node: &GraphNode) -> Option<ProgramExportError> {
         GraphNode::WorldField(_)
         | GraphNode::BlendDensity(_)
         | GraphNode::Slice { .. }
+        | GraphNode::DomainWarp { .. }
         | GraphNode::Interpolated { .. }
         | GraphNode::Upscale { .. }
         | GraphNode::Surface { .. } => NeedsContext,
@@ -140,6 +143,7 @@ impl DensityCompiler {
             graph,
             samplers: HashMap::new(),
             prepared: HashMap::new(),
+            external_inputs: false,
             next_cache: 0,
             context: None,
             coordinate_map: None,
@@ -161,6 +165,11 @@ impl DensityCompiler {
     }
     pub fn graph_mut(&mut self) -> &mut DensityGraph {
         &mut self.graph
+    }
+    /// Has preparing any requested root reached a bound or seeded input?
+    /// A named function can be in the graph without ever being requested.
+    pub fn has_external_inputs(&self) -> bool {
+        self.external_inputs
     }
     pub fn cache_count(&self) -> usize {
         self.next_cache
@@ -212,8 +221,13 @@ impl DensityCompiler {
         {
             id = input;
         }
-        if let Definition::Node(GraphNode::Cache(input)) = self.graph.entry(id)?.definition.clone()
-        {
+        // Check before replacing a cache with our own bound sampler. Its
+        // first preparation visits the input, even if later roots reuse it.
+        let Definition::Node(node) = &self.graph.entry(id)?.definition else {
+            self.external_inputs = true;
+            return Ok(id);
+        };
+        if let GraphNode::Cache(input) = *node {
             if let Some(prepared) = self.prepared.get(&input) {
                 return Ok(*prepared);
             }
@@ -584,6 +598,28 @@ impl DensityCompiler {
                     axes,
                     input: self.compile_raw(child)?,
                 })
+            }
+            GraphNode::DomainWarp { input, offsets } => {
+                let sampler = self.compile_raw(input)?;
+                if let [Some(x), Some(y), Some(z)] = offsets.map(|id| self.constant(id)) {
+                    Arc::new(domain_warp::ConstantWarpSampler {
+                        input: sampler,
+                        offsets: [x as i32, y as i32, z as i32],
+                    })
+                } else {
+                    let [x, y, z] = offsets;
+                    let x = self.compile_raw(x)?;
+                    let z = self.compile_raw(z)?;
+                    let y = if self.domain_axes(input)? & 2 == 0 {
+                        None
+                    } else {
+                        Some(self.compile_raw(y)?)
+                    };
+                    Arc::new(domain_warp::DomainWarpSampler {
+                        input: sampler,
+                        offsets: [Some(x), y, Some(z)],
+                    })
+                }
             }
             GraphNode::Cache(_) => return Err(CompileError::UnpreparedCache),
             GraphNode::Interpolated { input, xz, y } => Arc::new(

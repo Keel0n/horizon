@@ -133,9 +133,9 @@ impl Def for Layers {
 /// what is charged is what each one walks and copies, not what the files hold: a bone costs
 /// one, a submodel also its keys (each lookup walks them), a part also its layers (each lookup
 /// tries them); a box its faces or its keys, whichever is more (at least one); any other item
-/// of `boxes` or `submodels` one; an item of `animations` its pairs (at least one), and a pair
+/// of `boxes` or `submodels` one, and one of `attachments`; an item of `animations` its pairs (at least one), and a pair
 /// kept one more for a number or boolean. On top of that every string read or copied out of the
-/// files (part names, ids, animation targets and expressions, axes, numbers written as text)
+/// files (part names, ids, attachment names, animation targets and expressions, axes, numbers written as text)
 /// costs one per started 64 bytes, each time. `cut`: something was left out for want of them;
 /// `unread`: a part or submodel has `sprites` of its own.
 struct Bake {
@@ -474,19 +474,24 @@ fn bone(def: &(impl Def + ?Sized), size: [f32; 2], bake: &mut Bake) -> Bone {
     // `attachments`: the item anchors this declaring bone carries (`right_handheld_item`,
     // `fox_item`...), each offset flipped on the inverted axes, as EMF's part data does —
     // the file's frame is y up, the baked tree's y down.
-    let attachments = def
+    let mut attachments = Vec::new();
+    for (name, v) in def
         .key("attachments")
         .and_then(Json::as_object)
-        .map(|pairs| {
-            pairs
-                .iter()
-                .filter_map(|(name, v)| {
-                    let at = nums::<3>(Some(v), bake)?;
-                    Some((name.clone(), std::array::from_fn(|i| sign(i) * at[i])))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+        .unwrap_or_default()
+    {
+        if !bake.spend(1 + text_cost(name)) {
+            break;
+        }
+        let at = nums::<3>(Some(v), bake);
+        // An offset written as text that didn't fit was read as zeros.
+        if bake.cut {
+            break;
+        }
+        if let Some(at) = at {
+            attachments.push((name.clone(), std::array::from_fn(|i| sign(i) * at[i])));
+        }
+    }
     let mut out = Bone {
         id: string(def.key("id"), bake).map(str::to_owned),
         pivot: translate,
@@ -558,16 +563,15 @@ struct Shape {
 }
 
 /// A box's faces in `ModelPart.Cube`'s order of corners, keyed by the per-face UV name for the
-/// files' frame (up is vanilla's -y, north -z). `uvWest` is the min-x face and `uvEast` the
-/// max-x one, as in `ModelPart.Cube` and EMF (whose west face takes the middle row's first
-/// strip, its east the third): packs name the sides by the model's own frame, and Fresh
-/// Animations draws 54 models' side art through these two keys.
+/// files' frame (up is vanilla's -y, north -z). EMFModelPartCustom.EMFCube assigns
+/// explicit `uvEast` to -X and `uvWest` to +X. Keep the corner order for `textureOffset`
+/// boxes, whose side strips still follow vanilla's box layout.
 const FACES: [(&str, &str, [usize; 4], [f32; 3]); 6] = [
     ("uvUp", "", [5, 4, 0, 1], [0.0, -1.0, 0.0]),
     ("uvDown", "", [2, 3, 7, 6], [0.0, 1.0, 0.0]),
-    ("uvWest", "uvLeft", [0, 4, 7, 3], [-1.0, 0.0, 0.0]),
+    ("uvEast", "uvRight", [0, 4, 7, 3], [-1.0, 0.0, 0.0]),
     ("uvNorth", "uvFront", [1, 0, 3, 2], [0.0, 0.0, -1.0]),
-    ("uvEast", "uvRight", [5, 1, 2, 6], [1.0, 0.0, 0.0]),
+    ("uvWest", "uvLeft", [5, 1, 2, 6], [1.0, 0.0, 0.0]),
     ("uvSouth", "uvBack", [4, 5, 6, 7], [0.0, 0.0, 1.0]),
 ];
 /// `ModelPart.Cube`'s corners: which of x, y, z take the box's max.
@@ -904,11 +908,12 @@ mod tests {
             assert_eq!(quads.len(), 1, "{key}");
             quads[0].clone()
         };
-        // `uvEast` is the max-x face and `uvWest` the min-x one, as `ModelPart.Cube` and
-        // EMF name them: Fresh Animations draws its side art by these names.
+        // A feather painted along the front edge of either side should meet the
+        // body at z = 0. EMF's custom-UV cube puts east on -X and west on +X.
         let east = face_of("uvEast", "");
-        assert_eq!(east.normal, [1.0, 0.0, 0.0]);
-        assert!(east.vertices.iter().all(|v| v[0] == 2.0));
+        assert_eq!(east.normal, [-1.0, 0.0, 0.0]);
+        assert!(east.vertices.iter().all(|v| v[0] == 0.0));
+        assert!(east.vertices.iter().any(|v| v[2] == 0.0 && v[3] == 0.125));
         assert_eq!(
             uvs(&east, 16.0, 16.0),
             [[2.0, 0.0], [0.0, 0.0], [0.0, 2.0], [2.0, 2.0]]
@@ -921,8 +926,9 @@ mod tests {
             [[2.0, 0.0], [0.0, 0.0], [0.0, 2.0], [2.0, 2.0]]
         );
         let west = face_of("uvWest", "");
-        assert_eq!(west.normal, [-1.0, 0.0, 0.0]);
-        assert!(west.vertices.iter().all(|v| v[0] == 0.0));
+        assert_eq!(west.normal, [1.0, 0.0, 0.0]);
+        assert!(west.vertices.iter().all(|v| v[0] == 2.0));
+        assert!(west.vertices.iter().any(|v| v[2] == 0.0 && v[3] == 0.0));
     }
 
     #[test]
@@ -1155,6 +1161,59 @@ mod tests {
         let model = parse(&format!(r#"{{"models": [{ids}, {{"part": "late"}}]}}"#));
         assert!(model.parts.is_empty());
         assert!(model.warnings[0].contains("models"));
+    }
+
+    /// Entries sharing a `.jpm` each copy its attachments, so each pays for them.
+    #[test]
+    fn attachments_count_for_every_entry_that_copies_them() {
+        let one = r#"{"coordinates": [0, 0, 0, 1, 1, 1], "textureOffset": [0, 0]}"#;
+        let long = "n".repeat(640);
+        for (name, n) in [("a", 10_000), (long.as_str(), 1_000)] {
+            let pairs: Vec<String> = (0..n)
+                .map(|i| format!(r#""{name}{i}": [0, 0, 0]"#))
+                .collect();
+            let jpm = format!(
+                r#"{{"boxes": [{one}], "attachments": {{{}}}}}"#,
+                pairs.join(",")
+            );
+            let entries = vec![r#"{"part": "head", "model": "x.jpm"}"#; 100].join(",");
+            let model = parse_jem(
+                "assets/minecraft/optifine/cem/zombie.jem",
+                &format!(r#"{{"models": [{entries}]}}"#),
+                &mut |_| PartFile::Text(jpm.clone()),
+            )
+            .unwrap();
+            let kept: usize = model.parts.iter().map(|p| p.bone.attachments.len()).sum();
+            assert!((n..MAX_NODES).contains(&kept), "{kept}");
+            assert!(model.parts.len() < 7, "{}", model.parts.len());
+            assert_eq!(model.warnings.len(), 1);
+            // A part they leave no room for is left out, not emptied.
+            assert!(model.parts.iter().all(|p| p.bone.quads.len() == 6));
+        }
+    }
+
+    /// An offset only part of which could be paid for would sit at the wrong place.
+    #[test]
+    fn an_attachment_whose_offset_does_not_fit_is_left_out() {
+        // The head costs three and its box two; its submodel a key and its bone, the
+        // attachment itself two, and its three numbers one each.
+        let after = |left: usize| {
+            let empty = vec!["{}"; MAX_NODES - left - 3].join(",");
+            let model = parse(&format!(
+                r#"{{"models": [{{"part": "body", "submodels": [{empty}]}},
+                    {{"part": "head",
+                      "boxes": [{{"coordinates": [0, 0, 0, 1, 1, 1], "uvUp": [0, 0, 1, 1]}}],
+                      "submodels": [{{"attachments": {{"item": ["1", "2", "3"]}}}}]}}]}}"#
+            ));
+            (
+                model.parts[1].bone.children[0].attachments.clone(),
+                model.warnings.len(),
+            )
+        };
+        assert_eq!(after(12), (vec![("item".to_owned(), [1.0, 2.0, 3.0])], 0));
+        for left in [9, 10, 11] {
+            assert_eq!(after(left), (vec![], 1), "{left}");
+        }
     }
 
     #[test]

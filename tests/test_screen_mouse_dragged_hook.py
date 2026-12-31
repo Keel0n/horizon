@@ -15,12 +15,15 @@ ROOT = Path(__file__).resolve().parents[1]
 class ScreenMouseDraggedHookTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("rustc"), "requires Rust")
     def test_drag_lifecycle_delta_and_cancelled_cursor(self):
-        source = (ROOT / "crates/horizon-client/src/game.rs").read_text(encoding="utf-8")
+        source = "".join(
+            (ROOT / "crates/horizon-client/src/game/loop_split" / path).read_text(encoding="utf-8")
+            for path in ("game_window_events.rs", "game_window_input.rs")
+        )
         hooks = native_hook_sources()
         track = method(hooks, "track_drag_button")
         dispatch = method(hooks, "screen_mouse_dragged")
-        start = source.index("                        let previous = self.cursor;", source.index("WindowEvent::CursorMoved { position"))
-        cursor_end = source.index("                        if self.dialog_open()", start)
+        start = source.index("let previous = self.cursor;", source.index("fn dispatch_cursor_motion("))
+        cursor_end = source.index("if self.dialog_open()", start)
         cursor = source[start:cursor_end]
         start = source.index("        if let WindowEvent::Focused(false)")
         focus = source[start:source.index("        if let WindowEvent::ModifiersChanged", start)]
@@ -75,7 +78,7 @@ impl Game {
     TRACK
     fn pointer(&mut self, position: Point) -> Result<(), ()> {
         let b = Self::gui_metrics([1280, 720], GuiScale { requested: 2, unicode: false });
-        let mut mouse_post = None;
+        let mouse_post = &mut None;
         CURSOR
         self.posts += usize::from(mouse_post.is_some());
         self.handled += 1; Ok(())
@@ -144,14 +147,17 @@ fn lifecycle_and_cancellation() {
 
     @unittest.skipUnless(shutil.which("rustc"), "requires Rust")
     def test_hover_motion_cancel_held_buttons_and_observer(self):
-        source = (ROOT / "crates/horizon-client/src/game.rs").read_text(encoding="utf-8")
+        source = "".join(
+            (ROOT / "crates/horizon-client/src/game/loop_split" / path).read_text(encoding="utf-8")
+            for path in ("game_window_events.rs", "game_window_input.rs")
+        )
         hooks = native_hook_sources()
         track = method(hooks, "track_drag_button")
         drag = method(hooks, "screen_mouse_dragged")
         moved = method(hooks, "screen_mouse_moved_canceled")
         observe_drag = method(hooks, "screen_pointer_motion_drag")
-        start = source.index("                        let previous = self.cursor;", source.index("WindowEvent::CursorMoved { position"))
-        cursor_end = source.index("                        if self.dialog_open()", start)
+        start = source.index("let previous = self.cursor;", source.index("fn dispatch_cursor_motion("))
+        cursor_end = source.index("if self.dialog_open()", start)
         cursor = source[start:cursor_end]
         fixture = r"""
 use std::{cell::RefCell, collections::HashSet};
@@ -218,7 +224,7 @@ impl Game {
     TRACK
     fn pointer(&mut self, position: Point) -> Result<(), ()> {
         let b = Self::gui_metrics([1280, 720], GuiScale { requested: 2, unicode: false });
-        let mut mouse_post = None;
+        let mouse_post = &mut None;
         CURSOR
         let _ = mouse_post;
         self.handled += 1;

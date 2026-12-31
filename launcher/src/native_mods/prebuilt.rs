@@ -458,11 +458,24 @@ fn link_tree(slice: &Path, dir: &Path, into: &Path) -> Result<(), String> {
             ));
         }
         fs::create_dir_all(to.parent().expect("a file has a folder")).map_err(|e| e.to_string())?;
-        if fs::hard_link(&path, &to).is_err() {
-            fs::copy(&path, &to).map_err(|e| format!("{}: {e}", path.display()))?;
-        }
+        share(&path, &to).map_err(|e| format!("{}: {e}", path.display()))?;
     }
     Ok(())
+}
+
+/// The file `from` at `to` as well: linked, or copied where a link can't be made. Android refuses
+/// apps hard links, and phones have no room for a copy of the game each time. A manifest is copied
+/// there: whose crate it is goes by the folder it is in.
+fn share(from: &Path, to: &Path) -> std::io::Result<()> {
+    let linked = fs::hard_link(from, to);
+    #[cfg(target_os = "android")]
+    let linked = linked.or_else(|refused| {
+        if from.file_name().is_some_and(|name| name == "Cargo.toml") {
+            return Err(refused);
+        }
+        std::os::unix::fs::symlink(from.canonicalize()?, to)
+    });
+    linked.or_else(|_| fs::copy(from, to).map(drop))
 }
 
 /// Lay the whole prebuilt game in `whole` out as its three slices under `build` ([`Package`]),
@@ -513,7 +526,7 @@ fn lay_out(whole: &Path, build: &Path, link: bool) -> Result<Package, String> {
         });
         fs::create_dir_all(to.parent().expect("a file has a folder")).map_err(|e| e.to_string())?;
         let moved = if link {
-            fs::hard_link(&file, &to).or_else(|_| fs::copy(&file, &to).map(drop))
+            share(&file, &to)
         } else {
             fs::rename(&file, &to)
         };
@@ -767,8 +780,12 @@ pub(super) fn rustc_with(rust: &Toolchain, search: &[&Path], edition: &str) -> C
         "-C",
         OPT_LEVEL,
     ]);
+    // The compiler on Android is another system's (`rust_toolchain/android.rs`).
+    if cfg!(target_os = "android") {
+        cmd.args(["--target", rust.host.target]);
+    }
     if let Some(origin) = match std::env::consts::OS {
-        "linux" => Some("-Wl,-rpath,$ORIGIN"),
+        "linux" | "android" => Some("-Wl,-rpath,$ORIGIN"),
         "macos" => Some("-Wl,-rpath,@loader_path"),
         _ => None,
     } {
@@ -882,11 +899,15 @@ pub(super) fn compile(
     projects: &[api::Project<'_>],
     declared: &[Vec<dependencies::Dependency>],
     resolution: &dependencies::Resolution,
-    consent: Option<&dyn Fn(&super::RegistryInventory) -> bool>,
+    consent: &super::approval::DependencyConsent<'_>,
     diagnostics: super::Diagnostics,
     on_timings: &dyn Fn(Option<PathBuf>),
     // Each mod is its own library: told which one starts, and how far through them.
     on_mod: &dyn Fn(&str, usize, usize),
+    // The registry route is one cargo build: told its units done and in all.
+    on_units: &dyn Fn(usize, usize),
+    // The steps of copying and patching the game's functions, on the routes that do.
+    on_step: &dyn Fn(super::Step),
 ) -> Result<(PathBuf, Vec<PathBuf>), super::Stopped> {
     let mut names = std::collections::HashSet::new();
     names.insert(dylib_name("horizon_patch").to_ascii_lowercase());
@@ -950,9 +971,11 @@ pub(super) fn compile(
             resolution,
             super::registry_compile::Options {
                 consent,
-                adapter: &std::env::current_exe().map_err(|e| e.to_string())?,
+                adapter: crate::backend::exe_path(),
                 diagnostics,
                 on_timings,
+                on_units,
+                on_step,
                 moved: &moved,
             },
         )
@@ -1056,6 +1079,7 @@ pub(super) fn compile(
         &sdk,
         |edition| rustc(rust, game, out, edition),
         diagnostics.verbose,
+        on_step,
     )?;
     let mut installed = runtime_libraries(rust, &sdk, game)?;
     for &index in &resolution.order {
@@ -1178,6 +1202,19 @@ struct Link {
 }
 
 impl Compiled {
+    /// A library whose recorded inputs are `build`, for tests of what links it.
+    #[cfg(test)]
+    pub(super) fn built_from(build: &str) -> Self {
+        Self {
+            path: PathBuf::new(),
+            link: Link {
+                identity: String::new(),
+                sha256: String::new(),
+                build: build.to_owned(),
+            },
+        }
+    }
+
     pub(super) fn hash_link(&self, hash: &mut Sha256) {
         hash.update(&self.link.build);
         hash.update(&self.link.sha256);
@@ -1391,7 +1428,7 @@ pub fn compiling(id: &str) -> String {
 /// builds, with which crates, the cargo arguments, the compiler plan or how it stages. A build
 /// made by other rules is not used again, neither cargo's output nor the finished one: the next
 /// Play builds anew, and a mod those rules left out gets its chance.
-pub(crate) const RULES: u32 = 4;
+pub(crate) const RULES: u32 = 5;
 
 /// The folder a registry build's cargo output is kept in, under `native/prebuilt-build`: one per
 /// game build, Rust toolchain and launcher settings ([`RULES`]). Inside one, cargo's

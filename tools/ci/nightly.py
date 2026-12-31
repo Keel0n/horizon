@@ -2,10 +2,11 @@
 """The Nightly, the only build Horizon ships (.github/workflows/nightly-build.yml, docs/release-flow.md "Nightly").
 
     nightly.py pick [--force]      which commit tonight's nightly builds: GitHub outputs and nightly-notes.md
+    nightly.py archive-game <sha> <dir>  preserves the verified Nightly files on their commit's SDK release
     nightly.py rotate              renames the current `nightly` pre-release to nightly-<its date>, frees the tag
-    nightly.py prune [--days 7]    deletes the nightly-<date> pre-releases and tags older than that, nothing else
+    nightly.py not-superseded <sha>  fails when the published nightly is not an ancestor of <sha>
     nightly.py prune-builds [--days 7]   deletes the nightly/build-<date>-<n> branches older than that, but the
-                                   newest and any a published nightly points to (Ludovic, 2026-10-27)
+                                   newest and any a published nightly points to
     nightly.py keep-source <sha> <date>  tags the nightly's commit nightly-source/<date>-<short>, for good
     nightly.py sdk-archives        the assets the SDK's packing legs make (tools/prebuilt_game.py gather), one per line
     nightly.py sdk-assets          every asset a complete sdk-<sha> release holds: those, sdk.json and the signed sums
@@ -19,8 +20,8 @@
 A nightly builds main plus the pull requests the trusted reviewers picked (the set: tools/ci/nightly_set.py), merged
 in their order and pushed as nightly/build-<date>-<n>; with no set, main alone. Main is its newest commit where
 this repository's checks and the vanilla harnesses passed (tools/parity_gate.py), as for a release
-(release_train.green_main_head), or NIGHTLY_BASE when the caller gives that commit. It is published as the
-`nightly` pre-release; the previous one stays a week as nightly-<date>.
+(release_train.green_main_head), or still run the harnesses (nothing is published before they pass), or NIGHTLY_BASE when the caller gives that commit. It is published as the
+`nightly` pre-release; the previous one stays as nightly-<date>.
 On horizon-rust/horizon the Nightly is exactly main's commit (PR picks are refused), and the SDK built for that commit
 (`sdk-<sha>`, published first by nightly-build.yml) is its pair: its sdk.json goes into the Nightly's signed sums.
 Its notes list what reached main since the previous nightly, then the picked pull requests. Runs from main's
@@ -28,7 +29,7 @@ checkout with `gh`; it reads and merges the branches with git and never runs any
 
 Each nightly ships its exact source: horizon-source.tar.gz (`git archive` of the commit, signed with the builds) on
 the release, and the tag nightly-source/<date>-<short>, which no prune deletes. Native mods pin a nightly's commit
-(docs/native-mods.md), so that commit must stay downloadable after its release and build branch are gone.
+(docs/native-mods.md), so that commit must stay downloadable after its build branch is gone.
 """
 from __future__ import annotations
 
@@ -39,6 +40,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -127,7 +129,7 @@ def notes(today: str, chosen: Ref, main: Ref, picked: list[dict], left_out: list
         parts.append(f"### Left out ({len(left_out)})\n" + "\n".join(f"- {ns.plain(why, None)}" for why in left_out))
     if issues:
         parts.append("### Known issues\n" + "\n".join(issues))
-    contributors = sorted({pr["author"] for pr in shown if pr["author"] and pr["author"] != train.MAINTAINER})
+    contributors = sorted({pr["author"] for pr in shown if pr["author"]})
     if contributors:
         parts.append("Thanks to " + ", ".join(f"@{name}" for name in contributors) + ".")
     parts.append(train.DISCLAIMER)
@@ -222,7 +224,7 @@ def build_set(main: Ref, prs: list[dict], left_out: list[str], today: str, force
         record = {"ref": name, "sha": sha, "main": main.sha, "at": dt.datetime.now(dt.timezone.utc).isoformat(
             timespec="seconds"), "event": event, "dry_run": dry_run, "run": os.environ.get("GITHUB_RUN_ID", ""),
             "prs": [{k: e[k] for k in ("number", "head", "title", "author", "asked_by")} for e in kept],
-            "left_out": left_out}
+            "request": os.environ.get("NIGHTLY_REQUEST", ""), "left_out": left_out}
         if not dry_run:
             ns.update_state(lambda st, builds: (st, builds + json.dumps(record) + "\n", f"build {name}"), token)
     chosen = Ref(name, sha, dt.datetime.now(dt.timezone.utc))
@@ -443,11 +445,13 @@ def require_sdk(sha: str) -> None:
 def green_base(repo: str, issue: str, base: str = "") -> Ref:
     """The main commit a nightly builds on: `base` or NIGHTLY_BASE, else main's newest commit where checks and
     the vanilla harnesses passed (what releases ship), so a merge that breaks main never reaches a nightly: it builds
-    on the commit before.
+    on the commit before. A real run here may also take one whose harnesses still run: nightly-build.yml's `parity`
+    waits for them before anything is signed or published.
     Only a dry run with NIGHTLY_OFF_MAIN (the `off_main` input) builds a base off main, from a dry-run/* branch
     ([`off_main_base`]); the input set with a base on main stops too, so the run's name never says "off main"
     wrongly."""
-    sha = base or os.environ.get("NIGHTLY_BASE", "").strip() or train.green_main_head(parity=True)
+    going = repo == "horizon-rust/horizon" and os.environ.get("DRY_RUN") != "true"
+    sha = base or os.environ.get("NIGHTLY_BASE", "").strip() or train.green_main_head(parity=True, going=going)
     if not sha:
         stop(repo, issue, "the build stopped: no recent commit of main passed both checks and the "
                           "vanilla harnesses, so none is green to build on. The next build after they pass takes it.")
@@ -499,11 +503,21 @@ def pick(force: bool) -> None:
     git("fetch", "--quiet", "origin", *refs)
     today = dt.datetime.now(dt.timezone.utc).date().isoformat()
     repo, token = os.environ.get("GITHUB_REPOSITORY", ""), os.environ.get("GH_TOKEN", "")
-    main = green_base(repo, os.environ.get("NIGHTLY_ISSUE", ""))
+    issue = os.environ.get("NIGHTLY_ISSUE", "")
+    main = green_base(repo, issue)
     dry_run = os.environ.get("DRY_RUN") == "true"
     if repo == "horizon-rust/horizon":
         if os.environ.get("NIGHTLY_PRS", "").strip():
-            stop(repo, os.environ.get("NIGHTLY_ISSUE", ""), "a Nightly builds main's commit, the one its SDK is built for, not PR picks")
+            stop(repo, issue, "a Nightly builds main's commit, the one its SDK is built for, not PR picks")
+        # An explicit base bypassed green_main_head. Check its resolved SHA before pushing a build branch
+        # or starting any runners, even on a forced cut or an SDK reuse. Publication checks again.
+        if not dry_run and os.environ.get("NIGHTLY_BASE", "").strip():
+            if not train.passed_on("checks", main.sha):
+                stop(repo, issue, f"the build stopped: checks have not passed on main at {main.sha}.")
+            gate = train.parity_gate()
+            if not gate.under_way(main.sha) and not gate.passed(main.sha):
+                stop(repo, issue, "the build stopped: the vanilla harnesses have neither passed nor are running on "
+                                  f"main at {main.sha}.")
         return build_set(main, [], [], today, force, dry_run)
     if spec := os.environ.get("NIGHTLY_PRS", "").strip():  # a dry run's own set; the saved one stays
         return build_set(main, requested(spec, ns.lookup(repo)), [], today, force, dry_run)
@@ -521,6 +535,62 @@ def pick(force: bool) -> None:
             return {**st, "prs": kept}, builds, "the scheduled nightly drops the merged, closed and refused"
         prs = ns.update_state(fresh, token).get("prs", [])
     build_set(main, prs, left_out, today, force, dry_run)
+
+
+def archive_game(sha: str, folder: Path) -> None:
+    """Archive only what the publish job just verified under both Nightly signatures.
+
+    Rotation can displace a same-day build. Its SDK release stays, as do the game's signed pins on
+    the download mirror. Include the digest because rerunning the same commit can produce new bytes.
+    """
+    if not re.fullmatch(r"[a-f0-9]{40}", sha):
+        raise SystemExit("Game archive requires a full commit")
+    tag = f"sdk-{sha}"
+    expected = {}
+    for line in (folder / "SHA256SUMS").read_text().splitlines():
+        match = re.fullmatch(r"([a-f0-9]{64})  (sdk\.json|horizon-[A-Za-z0-9._-]+)", line)
+        if not match:
+            raise SystemExit("Unexpected Nightly checksum entry")
+        digest, name = match.groups()
+        path = folder / name
+        with path.open("rb") as source:
+            if hashlib.file_digest(source, "sha256").hexdigest() != digest:
+                raise SystemExit(f"{name} changed after signature verification")
+        asset = name if name == SDK_INDEX else f"game-{digest}-{name}"
+        expected[asset] = (path, path.stat().st_size, f"sha256:{digest}")
+    if SDK_INDEX not in expected or len(expected) < 2:
+        raise SystemExit("Expected signed Nightly archives and sdk.json")
+    if json.loads((folder / SDK_INDEX).read_bytes())["build"]["commit"] != sha:
+        raise SystemExit(f"Nightly does not match {tag}")
+
+    def missing() -> list[tuple[str, Path, int | None]]:
+        release = json.loads(gh("api", f"repos/{train.REPO}/releases/tags/{tag}"))
+        if release["draft"] or not release["prerelease"] or release["tag_name"] != tag:
+            raise SystemExit(f"Expected published prerelease {tag}")
+        assets = {a["name"]: a for a in release["assets"]}
+        todo = []
+        for name, (path, size, digest) in expected.items():
+            remote = assets.get(name)
+            # A failed GitHub upload can reserve the name with an empty starter. Never replace
+            # published bytes or touch SDK assets. Only a retry can clear this exact placeholder.
+            if remote is None and name != SDK_INDEX:
+                todo.append((name, path, None))
+            elif (name != SDK_INDEX and remote and remote["state"] == "starter" and remote["size"] == 0
+                  and remote.get("digest") is None):
+                todo.append((name, path, int(remote["id"])))
+            elif not remote or (remote["state"], remote["size"], remote.get("digest")) != ("uploaded", size, digest):
+                raise SystemExit(f"{tag}/{name} differs from the verified Nightly")
+        return todo
+
+    for name, path, starter in missing():
+        with tempfile.TemporaryDirectory() as tmp:
+            staged = Path(tmp) / name
+            shutil.copyfile(path, staged)
+            if starter is not None:
+                gh("api", f"repos/{train.REPO}/releases/assets/{starter}", "-X", "DELETE")
+            gh("release", "upload", tag, f"{staged}#Archived game {sha[:7]} · {path.name}", "--repo", train.REPO)
+    if missing():
+        raise SystemExit(f"Incomplete game archive on {tag}")
 
 
 def archive_mod_index(dated: str) -> None:
@@ -583,26 +653,6 @@ def rotate() -> None:
     print(f"nightly -> {dated}")
 
 
-def stale(tags: list[dict], today: dt.date, days: int) -> list[str]:
-    """The dated nightly pre-releases older than `days`: never a release, never `nightly` itself.
-
-    `days` is a retention window and must be non-negative: a negative value would move the
-    cutoff past today and mark every dated nightly, including today's, for deletion.
-    """
-    if days < 0:
-        raise ValueError(f"--days must be non-negative, got {days}")
-    cutoff = today - dt.timedelta(days=days)
-    return [r["tagName"] for r in tags if r["isPrerelease"] and (m := DATED.match(r["tagName"]))
-            and dt.date.fromisoformat(m.group(1)) < cutoff]
-
-
-def prune(days: int) -> None:
-    tags = json.loads(gh("release", "list", "--limit", "200", "--json", "tagName,isPrerelease"))
-    for tag in stale(tags, dt.datetime.now(dt.timezone.utc).date(), days):
-        gh("release", "delete", tag, "--cleanup-tag", "--yes")
-        print(f"deleted {tag}")
-
-
 BUILD = re.compile(r"^nightly/build-(\d{4}-\d{2}-\d{2})-(\d+)$")
 
 
@@ -646,6 +696,17 @@ def prune_builds(days: int) -> None:
           f"nightlies' and the last {days} days')")
 
 
+def not_superseded(sha: str) -> None:
+    """A run started again days later must not put its older commit over a newer Nightly."""
+    published = remote_refs("refs/tags/nightly").get("nightly")
+    if not published or published == sha:
+        return
+    status = gh("api", f"repos/{os.environ['GITHUB_REPOSITORY']}/compare/{published}...{sha}", "--jq", ".status")
+    if status != "ahead":
+        raise SystemExit(f"Nightly publication refused: {sha[:9]} is {status or 'not comparable'} to the published "
+                         f"Nightly's {published[:9]}. Start a new `nightly build` instead of running this one again.")
+
+
 def keep_source(sha: str, today: str) -> None:
     """Tags the published nightly's commit for good (source_tag); a rerun of the same build finds it there."""
     tag = source_tag(today, sha)
@@ -663,8 +724,12 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("pick").add_argument("--force", action="store_true")
+    archive = sub.add_parser("archive-game")
+    archive.add_argument("sha")
+    archive.add_argument("folder", type=Path)
     sub.add_parser("rotate")
     sub.add_parser("require-sdk").add_argument("sha")
+    sub.add_parser("not-superseded").add_argument("sha")
     sub.add_parser("sdk-intel").add_argument("sha")
     sub.add_parser("sdk-optional-legs").add_argument("sha")
     sub.add_parser("sdk-archives")
@@ -677,7 +742,6 @@ def main() -> None:
     previous.add_argument("sha")
     previous.add_argument("surface", type=Path)
     previous.add_argument("calls", type=Path)
-    sub.add_parser("prune").add_argument("--days", type=int, default=7)
     sub.add_parser("prune-builds").add_argument("--days", type=int, default=7)
     keep = sub.add_parser("keep-source")
     keep.add_argument("sha")
@@ -687,6 +751,8 @@ def main() -> None:
         pick(args.force)
     elif args.cmd == "require-sdk":
         require_sdk(args.sha)
+    elif args.cmd == "not-superseded":
+        not_superseded(args.sha)
     elif args.cmd == "sdk-intel":
         print("true" if sdk_has_intel(args.sha) else "false")
     elif args.cmd == "sdk-optional-legs":
@@ -706,14 +772,14 @@ def main() -> None:
             args.surface.write_bytes(released(build, "surface.json"))
             args.calls.write_bytes(previous_calls(build))
             print(build)
+    elif args.cmd == "archive-game":
+        archive_game(args.sha, args.folder)
     elif args.cmd == "rotate":
         rotate()
     elif args.cmd == "prune-builds":
         prune_builds(args.days)
     elif args.cmd == "keep-source":
         keep_source(args.sha, args.date)
-    else:
-        prune(args.days)
 
 
 if __name__ == "__main__":

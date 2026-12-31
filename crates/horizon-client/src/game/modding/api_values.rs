@@ -236,7 +236,7 @@ fn block_definition_import_preserves_defaults_and_is_immutable_after_load() {
         horizon_world::registry::BlockRegistry::from_facts_json(facts.as_bytes()).unwrap();
     resolve_block_definitions(&registry).unwrap();
     let blocks = mod_api::__private::block_definitions().unwrap();
-    let key = blocks.names.slots["minecraft:stairs"] as usize;
+    let key = blocks.names.slot("minecraft:stairs").unwrap() as usize;
     assert_eq!(blocks.definitions[key].of(&[]), Ok(1));
     assert_eq!(
         blocks.definitions[key].property(0, "facing"),
@@ -284,8 +284,11 @@ fn block_values_keep_frozen_ordinals_when_world_state_ids_reorder() {
     let metadata = block_metadata_table().unwrap();
     assert_eq!(east.ordinal(), 1);
     assert_eq!(north.ordinal(), 0);
-    assert_eq!(east.property(metadata, "facing"), Ok(Some("east")));
-    assert_eq!(north.property(metadata, "facing"), Ok(Some("north")));
+    assert_eq!(east.property(metadata.as_ref(), "facing"), Ok(Some("east")));
+    assert_eq!(
+        north.property(metadata.as_ref(), "facing"),
+        Ok(Some("north"))
+    );
     let mut invalid = reordered.state(BlockStateId(1)).unwrap().clone();
     invalid.properties.insert("facing".into(), "south".into());
     assert_eq!(
@@ -320,21 +323,32 @@ impl super::Game<'_> {
         &self,
         block: mod_api::BlockKey,
     ) -> Result<&str, mod_api::BlockStateError> {
-        mod_api::BlockMetadata::name(block_metadata_table()?, block)
+        mod_api::BlockMetadata::name(
+            super::native_worldgen::WorkerResources::definitions(&self.pack.assets.registry)?,
+            block,
+        )
     }
     pub(in crate::game) fn block_metadata_property(
         &self,
         state: mod_api::BlockStateRecord,
         name: &str,
     ) -> Result<Option<&str>, mod_api::BlockStateError> {
-        mod_api::BlockMetadata::property(block_metadata_table()?, state, name)
+        mod_api::BlockMetadata::property(
+            super::native_worldgen::WorkerResources::definitions(&self.pack.assets.registry)?,
+            state,
+            name,
+        )
     }
     pub(in crate::game) fn block_metadata_visit_properties(
         &self,
         state: mod_api::BlockStateRecord,
         visit: &mut dyn FnMut(&str, &str),
     ) -> Result<(), mod_api::BlockStateError> {
-        mod_api::BlockMetadata::visit_properties(block_metadata_table()?, state, visit)
+        mod_api::BlockMetadata::visit_properties(
+            super::native_worldgen::WorkerResources::definitions(&self.pack.assets.registry)?,
+            state,
+            visit,
+        )
     }
     pub(in crate::game) fn block_metadata_with(
         &self,
@@ -342,14 +356,23 @@ impl super::Game<'_> {
         name: &str,
         value: &str,
     ) -> Result<mod_api::BlockStateRecord, mod_api::BlockStateError> {
-        mod_api::BlockMetadata::with(block_metadata_table()?, state, name, value)
+        mod_api::BlockMetadata::with(
+            super::native_worldgen::WorkerResources::definitions(&self.pack.assets.registry)?,
+            state,
+            name,
+            value,
+        )
     }
     pub(in crate::game) fn block_metadata_of(
         &self,
         block: mod_api::BlockKey,
         properties: &[mod_api::StateConstraint],
     ) -> Result<mod_api::BlockStateRecord, mod_api::BlockStateError> {
-        mod_api::BlockMetadata::of(block_metadata_table()?, block, properties)
+        mod_api::BlockMetadata::of(
+            super::native_worldgen::WorkerResources::definitions(&self.pack.assets.registry)?,
+            block,
+            properties,
+        )
     }
 }
 
@@ -438,19 +461,6 @@ where
     call_write(call)?.try_into_api().map_err(Into::into)
 }
 
-impl TryIntoApi for super::spill::BlockItemDrop {
-    type Api = mod_api::ItemDrop;
-    type Error = StackReadError;
-    fn try_into_api(&self) -> Result<Self::Api, Self::Error> {
-        Ok(self.state.to_api(mod_api::ItemDrop::new(
-            self.stack.try_into_api()?,
-            self.position,
-            self.velocity,
-            self.pickup_delay,
-        )))
-    }
-}
-
 /// Edited drops back as engine drops, as `Vec<ItemDrop>::try_into_engine` would. The engine type is
 /// the game's own, so this cannot be a `TryIntoEngine` impl on `ItemDrop`: the trait and the type
 /// both live in other crates.
@@ -499,10 +509,18 @@ pub(crate) fn install_stack_hooks() {
     });
 }
 
+fn pending_map(stack: &EngineStack) -> bool {
+    &*stack.item == "minecraft:filled_map"
+        && stack
+            .data()
+            .is_some_and(|d| d.map_post_processing.is_some())
+}
+
 struct ApiSlot<'a> {
     engine: &'a mut dyn crate::menu::SlotView,
     direction: mod_api::StackedOnOtherDirection,
     invalid: bool,
+    assigned: bool,
 }
 impl mod_api::item::menu::SlotView for ApiSlot<'_> {
     fn stacking_direction(&self) -> mod_api::StackedOnOtherDirection {
@@ -532,6 +550,13 @@ impl mod_api::item::menu::SlotView for ApiSlot<'_> {
                 return;
             }
         };
+        // Reject before a later safe_take in this listener can extract an
+        // unsupported preview. The enclosing edit rolls back the cursor too.
+        if value.as_ref().is_some_and(pending_map) && !self.engine.accepts_pending_map() {
+            self.invalid = true;
+            return;
+        }
+        self.assigned = true;
         self.engine.set(value);
     }
     fn safe_insert(&mut self, stack: Option<ApiStack>, count: u32) -> Option<ApiStack> {
@@ -546,6 +571,35 @@ impl mod_api::item::menu::SlotView for ApiSlot<'_> {
                 return stack;
             }
         };
+        if let Some(input) = value.as_ref()
+            && count > 0
+            && pending_map(input)
+        {
+            if !self.engine.accepts_pending_map() {
+                return stack;
+            }
+            if self.engine.handout_maps(false).is_some() {
+                // `safe_insert` compares the actual destination components, not the preview.
+                // A partial fit leaves the original directive on the caller's remainder.
+                let mut left = input.count;
+                self.engine.with_staged(&mut |slot| {
+                    let mut candidate = input.clone();
+                    let made =
+                        crate::menu::Menu::map_crafted(slot.handout_maps(false), &mut candidate);
+                    left = slot
+                        .safe_insert(Some(candidate.clone()), count)
+                        .map_or(0, |s| s.count);
+                    if made && left < input.count {
+                        slot.record_handout(&candidate, input.count - left);
+                    }
+                    left < input.count
+                });
+                return stack.filter(|_| left > 0).map(|mut stack| {
+                    stack.set_count(left).expect("positive remainder");
+                    stack
+                });
+            }
+        }
         match self.engine.safe_insert(value, count).try_into_api() {
             Ok(value) => value,
             Err(_) => {
@@ -631,10 +685,12 @@ pub(crate) fn stacked_on_other(
     let mut cancellation_result = event.cancellation_result;
     let mut admitted = None;
     let mut run = |clicked: &mut dyn crate::menu::SlotView| {
+        let before = clicked.item();
         let mut slot = ApiSlot {
             engine: clicked,
             direction: event.direction,
             invalid: false,
+            assigned: false,
         };
         let mut api = mod_api::item::menu::StackedOnOther {
             player: event.player,
@@ -666,7 +722,8 @@ pub(crate) fn stacked_on_other(
         if slot.invalid {
             return false;
         }
-        let Ok(slot_value) = slot.engine.item().try_into_api() else {
+        let current = slot.engine.item();
+        let Ok(slot_value) = current.try_into_api() else {
             return false;
         };
         if slot_value.try_into_engine(slot.engine.items()).is_err() {
@@ -677,7 +734,29 @@ pub(crate) fn stacked_on_other(
             .map(|stack| stack.try_into_engine(slot.engine.items()))
             .transpose()
         {
-            Ok(value) => {
+            Ok(mut value) => {
+                // Both writes have passed the registry and count checks. A listener that
+                // only reads, or shrinks a stack in place, hasn't handed out a result.
+                if slot.assigned
+                    && let Some(mut item) = current
+                    && !before
+                        .as_ref()
+                        .is_some_and(|old| old.same_item_same_components(&item))
+                    && crate::menu::Menu::map_crafted(slot.engine.handout_maps(false), &mut item)
+                {
+                    slot.engine.record_handout(&item, item.count);
+                    slot.engine.set(Some(item));
+                }
+                if let Some(item) = &mut value
+                    && !event
+                        .carried
+                        .0
+                        .as_ref()
+                        .is_some_and(|old| old.same_item_same_components(item))
+                    && crate::menu::Menu::map_crafted(slot.engine.handout_maps(true), item)
+                {
+                    slot.engine.record_handout(item, item.count);
+                }
                 admitted = Some(value);
                 true
             }
@@ -836,15 +915,23 @@ impl super::Game<'_> {
         &self,
         pos: [i32; 3],
     ) -> Option<horizon_core::nbt::Compound> {
+        Self::mod_entity_components_in(&self.world, pos, || self.level(self.dim.id()))
+    }
+    /// [`Self::mod_entity_components`] for a caller that holds the world alone.
+    pub(in crate::game) fn mod_entity_components_in(
+        world: &horizon_client::world::World,
+        pos: [i32; 3],
+        level: impl FnOnce() -> Option<mod_api::LevelRef>,
+    ) -> Option<horizon_core::nbt::Compound> {
         if !mod_api::__private::has_part_hook(mod_api::HookId::BlockEntityCollectComponents) {
             return None;
         }
         let Some(crate::containers::BlockEntity::Mod(entity)) =
-            self.world.block_entities.get(&(pos[0], pos[1], pos[2]))
+            world.block_entities.get(&(pos[0], pos[1], pos[2]))
         else {
             return None;
         };
-        let (Some(level), Ok(api)) = (self.level(self.dim.id()), entity.try_into_api()) else {
+        let (Some(level), Ok(api)) = (level(), entity.try_into_api()) else {
             return None;
         };
         let mut added = None;
@@ -980,6 +1067,83 @@ impl super::Game<'_> {
                     log::warn!("mod menu_button cursor write refused: {error:?}");
                 }
             },
+        }
+    }
+    /// `menu_quick_move_v2`: like [`Self::api_menu_quick_move`], but a mod may leave nothing of
+    /// `stack`, whose count is then 0. The ask is one transaction: a click no mod took, or whose
+    /// changes can't all stand, leaves `entity`, `stack` and what the mods moved elsewhere as
+    /// they were.
+    pub(in crate::game) fn api_menu_quick_move_v2(
+        &mut self,
+        pos: [i32; 3],
+        entity: &mut crate::containers::ModBlockEntity,
+        container_slots: usize,
+        slot: usize,
+        stack: &mut EngineStack,
+        handled: &mut bool,
+    ) {
+        if !mod_api::__private::has_part_hook(mod_api::HookId::MenuQuickMoveV2) {
+            return;
+        }
+        let (Ok(mut api), Ok(original)) = (entity.try_into_api(), stack.try_into_api()) else {
+            return;
+        };
+        let revision = api.revision();
+        let fields = (**entity).clone();
+        let queued = entity.take_client_update_fields();
+        if let Some(queued) = &queued {
+            entity.set_client_update_fields(queued.clone());
+        }
+        let mut written = false;
+        let left = self.commit_or_undo(|game| {
+            let mut held = Some(original.clone());
+            let mut taken = false;
+            game.native_menu_quick_move_v2(
+                pos,
+                &mut api,
+                container_slots,
+                slot,
+                &mut held,
+                &mut taken,
+            );
+            if !taken {
+                return None;
+            }
+            let left = if held.as_ref() == Some(&original) {
+                Ok(Some(stack.clone()))
+            } else {
+                held.try_into_engine(game.items())
+                    .map_err(|_| BlockEntitySnapshotError::InvalidStack)
+            };
+            let left = finish_block_entity_writeback(
+                entity,
+                &api,
+                revision,
+                game.items(),
+                "menu_quick_move_v2",
+                left,
+            );
+            written = left.is_ok();
+            left.ok()
+        });
+        match left {
+            Some(left) => {
+                match left {
+                    Some(left) => *stack = left,
+                    None => stack.count = 0,
+                }
+                *handled = true;
+            }
+            // The commit was refused after the block entity took the mod's changes.
+            None if written => {
+                let changes = entity.revision().changes().saturating_add(1);
+                entity.apply_snapshot(fields, changes);
+                drop(entity.take_client_update_fields());
+                if let Some(queued) = queued {
+                    entity.set_client_update_fields(queued);
+                }
+            }
+            None => {}
         }
     }
     pub(in crate::game) fn api_menu_quick_move(
@@ -1191,7 +1355,7 @@ pub(in crate::game) fn game_rule_registry() -> horizon_client_core::gamerules::R
         .map(|rule| rule.try_into_engine(&()).unwrap())
         .collect();
     horizon_client_core::gamerules::RuleRegistry::with_mod_rules(
-        mod_api::__private::game_rule_categories(),
+        &mod_api::__private::game_rule_categories(),
         &rules,
     )
     .expect("validated at registration")

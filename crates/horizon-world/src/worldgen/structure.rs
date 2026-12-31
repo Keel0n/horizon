@@ -38,7 +38,7 @@ use std::{
 };
 pub mod block_entity_transform;
 
-use crate::registry::{BlockRegistry, BlockStateId};
+use crate::registry::{BlockRegistry, BlockStateId, StateSet};
 pub use template::{BlockInfo, BlockRef, EntityInfo, JigsawInfo, StructureTemplate, save_nbt};
 use template_file::TemplateFile;
 
@@ -128,7 +128,7 @@ pub struct StateTransforms {
     rotate: Vec<[u32; 3]>,
     mirror: Vec<[u32; 2]>,
     full: Vec<bool>,
-    loot: BTreeSet<BlockStateId>,
+    loot: StateSet,
     /// Block entity type of every state that has one (`BlockState.hasBlockEntity`).
     entity_types: HashMap<BlockStateId, Arc<str>>,
 }
@@ -270,7 +270,7 @@ fn template_path(dir: &Path, id: &str) -> Option<PathBuf> {
 /// The template files and the ones loaded so far, shared by the resources and
 /// their lazy templates.
 struct TemplateStore {
-    registry: &'static BlockRegistry,
+    registry: BlockRegistry,
     transforms: Arc<StateTransforms>,
     dir: PathBuf,
     loaded: RwLock<HashMap<String, Arc<StructureTemplate>>>,
@@ -290,7 +290,7 @@ impl TemplateStore {
             },
         };
         let loaded = file
-            .and_then(|file| file.template(self.registry, &self.transforms))
+            .and_then(|file| file.template(&self.registry, &self.transforms))
             .inspect_err(|e| template_file::log_refusal(id, e))
             .ok();
         // StructureTemplateManager.getOrCreate: missing templates are empty.
@@ -349,17 +349,18 @@ impl std::fmt::Debug for LazyTemplate {
 /// Lazily loaded templates (`structure/<namespace>/<path>.nbt`, gzip NBT) and
 /// processor lists, shared by all generators of one resource bundle.
 pub struct StructureResources {
-    pub registry: &'static BlockRegistry,
+    pub registry: BlockRegistry,
     pub transforms: Arc<StateTransforms>,
     templates: Arc<TemplateStore>,
     pub processor_lists: BTreeMap<String, String>,
     jigsaw_states: BTreeMap<BlockStateId, bool>,
     pub(crate) waterlogged: HashMap<BlockStateId, BlockStateId>,
-    sources: BTreeSet<BlockStateId>,
+    sources: StateSet,
     /// Block names in each block tag, for processors matching tags by block.
     pub block_tags: BTreeMap<String, BTreeSet<String>>,
     /// The pool elements of saved jigsaw pieces, by their saved JSON ([`Self::saved_element`]).
     saved_elements: RwLock<HashMap<String, Arc<jigsaw::PoolElement>>>,
+    pool_element_types: Option<Arc<jigsaw::PoolElementTypes>>,
 }
 impl std::fmt::Debug for StructureResources {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -368,13 +369,13 @@ impl std::fmt::Debug for StructureResources {
 }
 impl StructureResources {
     pub fn new(
-        registry: &'static BlockRegistry,
+        registry: &BlockRegistry,
         transforms: StateTransforms,
         dir: &Path,
         processor_lists: BTreeMap<String, String>,
         block_tags: &BTreeMap<String, Vec<String>>,
     ) -> Self {
-        let mut sources = BTreeSet::new();
+        let mut sources = StateSet::new();
         let fluids = crate::fluid::FluidStateTable::new(registry).ok();
         let mut jigsaw_states = BTreeMap::new();
         let mut waterlogged = HashMap::new();
@@ -412,10 +413,10 @@ impl StructureResources {
         }
         let transforms = Arc::new(transforms);
         Self {
-            registry,
+            registry: registry.clone(),
             transforms: transforms.clone(),
             templates: Arc::new(TemplateStore {
-                registry,
+                registry: registry.clone(),
                 transforms,
                 dir: dir.to_owned(),
                 loaded: RwLock::new(HashMap::new()),
@@ -430,7 +431,14 @@ impl StructureResources {
                 .map(|(k, v)| (k.clone(), v.iter().cloned().collect()))
                 .collect(),
             saved_elements: RwLock::default(),
+            pool_element_types: jigsaw::POOL_ELEMENT_TYPES.get().cloned(),
         }
+    }
+    /// Bind an explicit immutable codec snapshot when building a resource bundle.
+    pub fn with_pool_element_types(mut self, types: Arc<jigsaw::PoolElementTypes>) -> Self {
+        self.pool_element_types = Some(types);
+        self.saved_elements = RwLock::default();
+        self
     }
     /// The pool element a saved jigsaw piece names (`pool_element`), decoded once and shared by
     /// every piece that saved the same one. A village's houses all save the same few elements,
@@ -454,7 +462,7 @@ impl StructureResources {
         resources: BTreeMap<String, horizon_assets::resource_source::Resource>,
     ) -> Self {
         self.templates = Arc::new(TemplateStore {
-            registry: self.registry,
+            registry: self.registry.clone(),
             transforms: self.transforms.clone(),
             dir: self.templates.dir.clone(),
             loaded: RwLock::new(HashMap::new()),
@@ -501,7 +509,7 @@ impl StructureResources {
     pub fn processor_list(
         &self,
         json: &str,
-        bindings: &super::block_feature::FeatureBlockBindings<'_>,
+        bindings: &super::block_feature::FeatureBlockBindings,
     ) -> Result<ProcessorList, super::DecodeError> {
         ProcessorList::decode(json, self, bindings)
     }

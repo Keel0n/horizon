@@ -8,12 +8,13 @@ use super::Game;
 mod drowned_spawn_tests;
 use horizon_client::{
     mobs::{
+        Species,
         drops::SLOTS,
         finalize::equip_stack,
         gear::{self, MAIN},
         spawner::equipment_table,
     },
-    raid::{self, RaiderType},
+    raid,
 };
 use horizon_core::random::RandomSource;
 use {horizon_core::nbt::Tag, horizon_world::loot::EntityLootParams};
@@ -43,13 +44,16 @@ impl Game<'_> {
             ..EntityLootParams::default()
         };
         let seed = self.level.seed;
-        let stacks = match loot.random_sequence(&name) {
-            Some(sequence) => {
-                let random = self.rand_sequences.get(sequence, seed);
-                loot.roll_entity(&name, random, &params)
+        let place = self.loot_place_at([m.position.x, m.position.y, m.position.z], None);
+        let stacks = horizon_world::loot::with_native_loot_place(place, || {
+            match loot.random_sequence(&name) {
+                Some(sequence) => {
+                    let random = self.rand_sequences.get(sequence, seed);
+                    loot.roll_entity(&name, random, &params)
+                }
+                None => loot.roll_entity(&name, &mut self.world.random, &params),
             }
-            None => loot.roll_entity(&name, &mut self.world.random, &params),
-        };
+        });
         let mut inserted: Vec<usize> = Vec::new();
         for stack in stacks.iter().filter(|s| !s.is_empty()) {
             // `resolveSlot`: an `equippable` item goes in its own slot, any
@@ -102,7 +106,7 @@ impl Game<'_> {
     /// `Pillager` / `Vindicator.applyRaidBuffs` through their raid providers:
     /// Quick Charge on a fresh crossbow after waves 3 and 5, Sharpness on a
     /// fresh axe.
-    pub(super) fn apply_raid_buffs(&mut self, id: u32, kind: RaiderType, wave: i32, odds: f32) {
+    pub(super) fn apply_raid_buffs(&mut self, id: u32, wave: i32, odds: f32) {
         let at = self
             .mobs
             .iter()
@@ -112,6 +116,7 @@ impl Game<'_> {
         let Some(m) = self.mobs.iter_mut().find(|m| m.id == id) else {
             return;
         };
+        let species = m.species();
         let enchant = m.random.next_float() <= odds;
         // `EnchantmentHelper.enchantItemFromProvider` on the fresh weapon,
         // drawn from the raider's own random as vanilla draws it.
@@ -125,8 +130,8 @@ impl Game<'_> {
                 special,
             )
         };
-        match kind {
-            RaiderType::Pillager if enchant => {
+        match species {
+            Species::Pillager if enchant => {
                 let provider = if wave > raid::num_groups(2) {
                     Some("minecraft:raid/pillager_post_wave_5")
                 } else if wave > raid::num_groups(1) {
@@ -146,7 +151,7 @@ impl Game<'_> {
                     }
                 }
             }
-            RaiderType::Vindicator => {
+            Species::Vindicator => {
                 let picked = if enchant {
                     if wave > raid::num_groups(2) {
                         provider_picks(

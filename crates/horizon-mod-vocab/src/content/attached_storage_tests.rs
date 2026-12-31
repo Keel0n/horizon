@@ -53,6 +53,28 @@ static ENERGY: AttachmentType<u32> = AttachmentType {
     copy_on_death: false,
     sync: false,
 };
+/// Energy saved as `{amount: Int}`, so a seeded value that is not an `Int` fails the decode.
+static SAVED_ENERGY: AttachmentType<u32> = AttachmentType {
+    namespace: "attached_storage_test",
+    name: "saved_energy",
+    default: || 0,
+    codec: Some(AttachmentCodec {
+        encode: |value| {
+            let mut saved = Compound::new();
+            saved.insert(
+                "amount".into(),
+                Tag::Int(i32::try_from(*value).map_err(|_| AttachmentError::Encode)?),
+            );
+            Ok(saved)
+        },
+        decode: |saved| match saved.get(&"amount".into()) {
+            Some(Tag::Int(amount)) => u32::try_from(*amount).map_err(|_| AttachmentError::Decode),
+            _ => Err(AttachmentError::Decode),
+        },
+    }),
+    copy_on_death: false,
+    sync: false,
+};
 const CHUNK: Holder = Holder::Chunk([2, 3]);
 
 /// Complete the fixture load's tables with `items` and `fluids`, so the stacks below resolve.
@@ -95,6 +117,37 @@ fn fluid(id: &str) -> FluidResource {
 fn in_world(test: impl FnOnce()) {
     let _world = crate::world::phase::PhaseOwner::scope(crate::world::phase::ModPhase::World);
     test();
+}
+
+/// Puts a raw saved envelope for `name` straight into `host.attachments`, as a restart would
+/// have loaded it: the "attached_storage_test" namespace holding `{name: {value: <value>}}`.
+fn seed_saved(host: &mut FakeHost, name: &str, value: Compound) {
+    let mut envelope = Compound::new();
+    envelope.insert("value".into(), Tag::Compound(value));
+    let mut names = Compound::new();
+    names.insert(name.into(), Tag::Compound(envelope));
+    let mut raw = Compound::new();
+    raw.insert("attached_storage_test".into(), Tag::Compound(names));
+    host.attachments = horizon_mod_runtime::attachments::Attachments::from_nbt(raw);
+}
+
+/// A saved stacks value `{stacks: [{Slot, id, <key>, ...}]}`, each entry given as
+/// `(Slot, id, key, amount)` where `key` names the count (`count` for items, `amount` for
+/// fluids).
+fn stacks_value(entries: &[(i32, &str, &str, i32)]) -> Compound {
+    let stacks = entries
+        .iter()
+        .map(|(slot, id, key, amount)| {
+            let mut entry = Compound::new();
+            entry.insert("Slot".into(), Tag::Int(*slot));
+            entry.insert("id".into(), Tag::String((*id).into()));
+            entry.insert((*key).into(), Tag::Int(*amount));
+            Tag::Compound(entry)
+        })
+        .collect();
+    let mut saved = Compound::new();
+    saved.insert(JavaString::from("stacks"), Tag::List(stacks));
+    saved
 }
 
 /// The water amount the fluids codec saves and reads back, with its index.
@@ -254,11 +307,12 @@ fn a_hostile_slot_is_refused_not_allocated() {
             saved
         };
         assert_eq!(
-            decode_stacks(&hostile(i32::MAX), |_| Some(((), 1))),
+            decode_stacks(&hostile(i32::MAX), |_| Some(Some(((), 1)))),
             Err(AttachmentError::Decode)
         );
         // The boundary itself is fine.
-        let list = decode_stacks(&hostile((MAX_SLOTS - 1) as i32), |_| Some(((), 1))).unwrap();
+        let list =
+            decode_stacks(&hostile((MAX_SLOTS - 1) as i32), |_| Some(Some(((), 1)))).unwrap();
         assert_eq!(list.len(), MAX_SLOTS);
         assert_eq!(list[MAX_SLOTS - 1], Some(((), 1)));
     });
@@ -299,5 +353,188 @@ fn handler_and_codec_limits_agree() {
         assert_eq!((codec.decode)(&hostile), Err(AttachmentError::Decode));
         held.push(Some((dirt, 1)));
         assert_eq!((codec.encode)(&held), Err(AttachmentError::Encode));
+    });
+}
+
+/// An unreadable saved list refuses the write and leaves the value untouched; a fresh host's
+/// first insert takes the `Ok(None)` path and succeeds.
+#[test]
+fn unreadable_stacks_survive_a_refused_write() {
+    in_world(|| {
+        resolve(&["minecraft:dirt"], &[]);
+        let mut host = FakeHost::new();
+        let dirt = item("minecraft:dirt");
+        let saved = stacks_value(&[
+            (0, "minecraft:unknown_xyz", "count", 5),
+            (1, "minecraft:dirt", "count", 3),
+        ]);
+        seed_saved(&mut host, "items", saved);
+        let before = host.attachments.to_nbt();
+        let slots = AttachedItems::new(&ITEMS, CHUNK, 9, 64, |_| true).unwrap();
+        let went = host.transaction(|host, tx| Ok::<_, ()>(slots.insert(host, tx, 1, &dirt, 3)));
+        assert_eq!(went, Ok(0), "an unreadable list refuses the write");
+        let came = host.transaction(|host, tx| Ok::<_, ()>(slots.extract(host, tx, 1, &dirt, 3)));
+        assert_eq!(came, Ok(0), "nothing to take out of an unreadable list");
+        assert_eq!(
+            host.attachments.to_nbt(),
+            before,
+            "the saved value stayed untouched"
+        );
+        // A fresh host has no saved value: the first insert succeeds on the `Ok(None)` path.
+        let mut fresh = FakeHost::new();
+        let slots = AttachedItems::new(&ITEMS, CHUNK, 9, 64, |_| true).unwrap();
+        let went = fresh.transaction(|host, tx| Ok::<_, ()>(slots.insert(host, tx, 0, &dirt, 5)));
+        assert_eq!(went, Ok(5));
+    });
+}
+
+/// An unreadable saved energy refuses the insert and stays untouched; a readable one adds to
+/// what is held.
+#[test]
+fn unreadable_energy_survives_a_refused_insert() {
+    in_world(|| {
+        resolve(&[], &[]);
+        let mut host = FakeHost::new();
+        let mut value = Compound::new();
+        value.insert("amount".into(), Tag::String("lots".into()));
+        seed_saved(&mut host, "saved_energy", value);
+        let before = host.attachments.to_nbt();
+        let battery = AttachedEnergy::new(&SAVED_ENERGY, CHUNK, 1000, 1000, 1000);
+        let went = host.transaction(|host, tx| Ok::<_, ()>(battery.insert(host, tx, 10)));
+        assert_eq!(went, Ok(0), "an unreadable saved value refuses the insert");
+        let came = host.transaction(|host, tx| Ok::<_, ()>(battery.extract(host, tx, 10)));
+        assert_eq!(came, Ok(0));
+        assert_eq!(
+            host.attachments.to_nbt(),
+            before,
+            "the saved value stayed untouched"
+        );
+        // A readable saved value holds its amount, and an insert adds to it.
+        let mut fresh = FakeHost::new();
+        let mut value = Compound::new();
+        value.insert("amount".into(), Tag::Int(40));
+        seed_saved(&mut fresh, "saved_energy", value);
+        let battery = AttachedEnergy::new(&SAVED_ENERGY, CHUNK, 1000, 1000, 1000);
+        let went = fresh.transaction(|host, tx| Ok::<_, ()>(battery.insert(host, tx, 10)));
+        assert_eq!(went, Ok(10));
+        assert_eq!(battery.amount(&mut fresh), 50);
+    });
+}
+
+/// Zero-count entries decode as empty slots, skipped so the other slots still load; the empty
+/// slots accept an insert.
+#[test]
+fn zero_entries_decode_as_empty_and_others_load() {
+    in_world(|| {
+        resolve(
+            &["minecraft:dirt", "minecraft:cobblestone"],
+            &["minecraft:water"],
+        );
+        let cobble = item("minecraft:cobblestone");
+        let water = fluid("minecraft:water");
+        // Items: slot0 dirt count 0 skipped, slot1 cobblestone count 3 loads, slot2 an unknown
+        // id with count 0 skipped too.
+        let saved = stacks_value(&[
+            (0, "minecraft:dirt", "count", 0),
+            (1, "minecraft:cobblestone", "count", 3),
+            (2, "minecraft:unknown_xyz", "count", 0),
+        ]);
+        let codec = ITEMS.codec.as_ref().unwrap();
+        let decoded = (codec.decode)(&saved).unwrap();
+        assert_eq!(
+            decoded.len(),
+            2,
+            "zero-count slots are skipped, not resized"
+        );
+        assert_eq!(decoded[0], None);
+        assert_eq!(decoded[1], Some((cobble, 3)));
+        // Fluids: slot0 water amount 0 skipped, slot1 water 250 loads.
+        let saved = stacks_value(&[
+            (0, "minecraft:water", "amount", 0),
+            (1, "minecraft:water", "amount", 250),
+        ]);
+        let codec = FLUIDS.codec.as_ref().unwrap();
+        let decoded = (codec.decode)(&saved).unwrap();
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded[0], None);
+        assert_eq!(decoded[1], Some((water, 250)));
+        // Handler level: a seeded zero-count slot0 plus dirt slot1 keeps slot1 readable, and the
+        // empty slot0 accepts an insert without disturbing it.
+        let mut host = FakeHost::new();
+        let dirt = item("minecraft:dirt");
+        let saved = stacks_value(&[
+            (0, "minecraft:dirt", "count", 0),
+            (1, "minecraft:dirt", "count", 3),
+        ]);
+        seed_saved(&mut host, "items", saved);
+        let slots = AttachedItems::new(&ITEMS, CHUNK, 9, 64, |_| true).unwrap();
+        assert_eq!(slots.amount(&mut host, 1), 3, "the held slot loaded");
+        let went = host.transaction(|host, tx| Ok::<_, ()>(slots.insert(host, tx, 0, &dirt, 5)));
+        assert_eq!(went, Ok(5), "the empty slot accepts an insert");
+        assert_eq!(slots.amount(&mut host, 1), 3, "the other slot is unchanged");
+    });
+}
+
+/// Wrong tag types for `stacks` and `components` fail the decode and leave the saved value
+/// untouched; an absent field still decodes.
+#[test]
+fn wrong_tag_types_fail_the_decode_and_absent_fields_stay_fine() {
+    in_world(|| {
+        resolve(&["minecraft:dirt"], &["minecraft:water"]);
+        let dirt = item("minecraft:dirt");
+        // Items: a `stacks` field that is not a List.
+        let mut wrong_stacks = Compound::new();
+        wrong_stacks.insert("stacks".into(), Tag::String("lots".into()));
+        let mut host = FakeHost::new();
+        seed_saved(&mut host, "items", wrong_stacks);
+        let before = host.attachments.to_nbt();
+        let slots = AttachedItems::new(&ITEMS, CHUNK, 9, 64, |_| true).unwrap();
+        let went = host.transaction(|host, tx| Ok::<_, ()>(slots.insert(host, tx, 0, &dirt, 3)));
+        assert_eq!(went, Ok(0), "a wrong-type stacks field refuses the write");
+        assert_eq!(
+            host.attachments.to_nbt(),
+            before,
+            "the saved value stayed untouched"
+        );
+        // Items: one valid entry whose `components` field is not a Compound.
+        let mut entry = Compound::new();
+        entry.insert("Slot".into(), Tag::Int(0));
+        entry.insert("id".into(), Tag::String("minecraft:dirt".into()));
+        entry.insert("count".into(), Tag::Int(3));
+        entry.insert("components".into(), Tag::String("bad".into()));
+        let mut wrong_components = Compound::new();
+        wrong_components.insert(
+            JavaString::from("stacks"),
+            Tag::List(vec![Tag::Compound(entry)]),
+        );
+        let mut host = FakeHost::new();
+        seed_saved(&mut host, "items", wrong_components);
+        let before = host.attachments.to_nbt();
+        let slots = AttachedItems::new(&ITEMS, CHUNK, 9, 64, |_| true).unwrap();
+        let went = host.transaction(|host, tx| Ok::<_, ()>(slots.insert(host, tx, 0, &dirt, 3)));
+        assert_eq!(went, Ok(0), "wrong-type components refuse the write");
+        assert_eq!(
+            host.attachments.to_nbt(),
+            before,
+            "the saved value stayed untouched"
+        );
+        // Fluids: a water entry with a wrong-type `components` field fails the decode.
+        let mut entry = Compound::new();
+        entry.insert("Slot".into(), Tag::Int(0));
+        entry.insert("id".into(), Tag::String("minecraft:water".into()));
+        entry.insert("amount".into(), Tag::Int(250));
+        entry.insert("components".into(), Tag::String("bad".into()));
+        let mut saved = Compound::new();
+        saved.insert(
+            JavaString::from("stacks"),
+            Tag::List(vec![Tag::Compound(entry)]),
+        );
+        let codec = FLUIDS.codec.as_ref().unwrap();
+        assert_eq!((codec.decode)(&saved), Err(AttachmentError::Decode));
+        // An empty compound still decodes to an empty list.
+        let codec = ITEMS.codec.as_ref().unwrap();
+        let empty = Compound::new();
+        let decoded = (codec.decode)(&empty).unwrap();
+        assert!(decoded.is_empty());
     });
 }

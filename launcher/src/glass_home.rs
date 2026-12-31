@@ -47,8 +47,8 @@ enum OutdatedChip {
 /// The Version menu's state (Home's picker).
 #[derive(Default)]
 pub(super) struct PickerState {
-    /// The menu is open (the old look's; the glass look keeps versions in instance settings).
     pub(super) open: bool,
+    pub(super) builds: crate::version_picker::Builds,
 }
 
 /// Which of Home's menus is open.
@@ -435,8 +435,12 @@ impl Launcher {
     /// version has a newer one, the progress while preparing, updating or starting.
     fn play_group(&mut self, tag: &str, ready: bool, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
-        let accent = ui::color(self.look.accent);
         let state = self.selected_game_state();
+        if self.picker.builds.busy() && matches!(state, SelectedGameState::Idle) {
+            return div()
+                .child(ui::quiet("picker-wait", tr("Getting ready…"), TALL, &t).cursor_default());
+        }
+        let accent = ui::color(self.look.accent);
         let any_game_active = !matches!(state, SelectedGameState::Idle);
         let is_selected_running = matches!(state, SelectedGameState::SelectedRunning { .. });
         let is_selected_starting = matches!(state, SelectedGameState::SelectedStarting);
@@ -463,23 +467,7 @@ impl Launcher {
         let other_without_home = other_game.as_ref().is_some_and(|(_, _, no_home)| *no_home);
         let other_is_running = matches!(state, SelectedGameState::OtherRunning { .. });
         let other_is_starting = matches!(state, SelectedGameState::OtherStarting { .. });
-        let follows = self
-            .selected_instance()
-            .is_some_and(|i| i.follows_horizon());
-        let stable = self
-            .selected_instance()
-            .is_some_and(|i| i.channel == horizon_launcher::instances::Channel::Stable);
-        // A Stable instance follows the newest stable build, not each Nightly.
-        let stable_update = self.stable_update(tag);
-        let update = if stable {
-            stable_update.as_ref().map(|r| r.tag.clone())
-        } else {
-            self.updates
-                .horizon
-                .as_ref()
-                .filter(|_| follows && !tag.is_empty())
-                .map(|r| r.tag.clone())
-        };
+        let update = self.home_update(tag).map(|r| r.tag.clone());
         let installing = update
             .as_ref()
             .and_then(|u| self.installing.as_ref().filter(|(t, _)| t == u))
@@ -510,12 +498,11 @@ impl Launcher {
             mod_state,
             Some(native_status::State::NotBuilt | native_status::State::Outdated)
         );
-        let waiting_for_update = stable && update.is_some() && self.stable_update_waits();
+        let waiting_for_update = update.is_some() && self.update_waits();
         let busy: Option<(SharedString, Option<f32>)> =
             match (installing, self.preparing, is_selected_starting) {
                 (Some(p), _, _) => Some((tr("Updating").into(), Some(p))),
                 (_, _, _) if own.is_some() => Some((tr("Installing").into(), own.flatten())),
-                // A Stable update never replaces another download: it waits, and says so.
                 _ if waiting_for_update => Some((tr("Waiting for another download").into(), None)),
                 (_, true, _) => Some((
                     tr("Preparing").into(),
@@ -537,7 +524,8 @@ impl Launcher {
                         false => tr("Building mods").into(),
                     },
                     self.native_progress
-                        .map(|p| build_mode::percent(Some(p)) as f32 / 100.),
+                        .and_then(|p| build_mode::percent(Some(p)))
+                        .map(|percent| percent as f32 / 100.),
                 )),
                 _ if wait_for_mod_scan(any_game_active, mods.is_some() && mod_state.is_none())
                     && ready
@@ -644,7 +632,7 @@ impl Launcher {
                     } else if stop_pre_launch {
                         this.stop_pre_launch();
                     } else {
-                        this.stop_client();
+                        this.stop_selected();
                     }
                     cx.notify();
                 }))
@@ -719,7 +707,7 @@ impl Launcher {
                     .rounded(px(radius::LARGE))
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.stop_client();
+                        this.stop_selected();
                         cx.notify();
                     })),
                 glyph,
@@ -800,14 +788,6 @@ impl Launcher {
                                 this.build_native();
                             } else {
                                 this.request_native_build_consent();
-                            }
-                            cx.notify();
-                        }))
-                    }
-                    (Some(_), _) if stable => {
-                        main.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            if let Some(release) = stable_update.clone() {
-                                this.install_stable_update(release);
                             }
                             cx.notify();
                         }))
@@ -1099,23 +1079,21 @@ impl Launcher {
     /// and, unless it is the newest build, the day its build came out), else "Latest version",
     /// "Nov 11 update" or "26.3 · Fabric 0.17". When pinned to an outdated Minecraft version, styles
     /// the button with a clear warning accent and an `Outdated` badge so players never forget.
-    fn version_chip(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+    fn version_chip(&self, cx: &mut Context<Self>) -> Option<Div> {
         let instance = self.selected_instance()?.clone();
         let (label, outdated_chip) = match self.minecraft_chip(&instance) {
             Some((label, outdated)) => (label, outdated),
             None => (self.sheet_version(&instance), None),
         };
         let button = if let Some(outdated_reason) = outdated_chip {
+            let warning = tr("Outdated · Unsupported");
+            let action = tr("Choose a version");
             let tip = match outdated_reason {
-                OutdatedChip::Minecraft(mc_ver) => trf(
-                    "Minecraft {version} is outdated and no longer supported. Change the version in instance settings.",
-                    &[("version", &mc_ver)],
+                OutdatedChip::Minecraft(mc_ver) => format!(
+                    "{} — {warning} — {action}",
+                    trf("Minecraft {version}", &[("version", &mc_ver)]),
                 ),
-                OutdatedChip::Legacy => format!(
-                    "{} — {}",
-                    tr("Outdated · Unsupported"),
-                    tr("Change the version in instance settings"),
-                ),
+                OutdatedChip::Legacy => format!("{warning} — {action}"),
             };
             let id = SharedString::from("home-version");
             let warn = ui::warn();
@@ -1195,13 +1173,22 @@ impl Launcher {
                     &SharedString::from("home-version"),
                     radius::CONTROL,
                 ))
-                .tooltip(ui::tip(tr("Change the version in instance settings")))
+                .tooltip(ui::tip(tr("Choose a version")))
         };
-        Some(
-            button.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+        let trigger = button.on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+            if instance.java.is_some() {
                 this.open_instance_sheet(instance.clone(), glass_sheet::SheetTab::Installation);
-                cx.notify();
-            })),
+            } else if !this.closed_by_this_press(event) {
+                this.picker.open = !this.picker.open;
+            }
+            cx.notify();
+        }));
+        Some(
+            div()
+                .relative()
+                .flex_none()
+                .child(trigger)
+                .children(self.version_menu(TALL, cx)),
         )
     }
 
@@ -1836,7 +1823,6 @@ mod tests {
             icon: None,
             group: None,
             version: None,
-            channel: Default::default(),
             held: Default::default(),
             played: Duration::ZERO,
             last_played: last,

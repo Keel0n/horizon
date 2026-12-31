@@ -3,14 +3,17 @@
 #![forbid(unsafe_code)]
 extern crate horizon_client_lib as horizon_client;
 mod commands;
+mod evidence;
 mod launch;
 mod mcp;
 mod secure_temp;
+mod session;
 
 use std::{
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::ExitCode,
+    sync::{Arc, atomic::AtomicBool},
     thread,
     time::{Duration, Instant},
 };
@@ -53,56 +56,147 @@ impl Failure {
             status: UNREACHABLE,
         }
     }
+    fn timeout(message: impl Into<String>) -> Self {
+        Self {
+            reply: json!({ "error": message.into(), "kind": "timeout" }),
+            status: UNREACHABLE,
+        }
+    }
 }
 
 pub struct Client {
-    writer: Stream,
     reader: BufReader<Stream>,
+    private: bool,
+    owner_closed: Option<Arc<AtomicBool>>,
+    startup: Option<Instant>,
+    timeout: Option<Duration>,
 }
 
 impl Client {
     fn connect(path: &Path, timeout: Option<Duration>) -> Result<Self, Failure> {
-        let stream = horizon_client::control::connect(path).map_err(|e| {
+        let private = session::endpoint_id(path).is_some();
+        if private {
+            let metadata = secure_temp::metadata(path)
+                .map_err(|_| Failure::unreachable("private endpoint unavailable"))?;
+            if horizon_client::control::uses_tcp(path)
+                && (!metadata.is_file() || metadata.len() > 4096)
+            {
+                return Err(Failure::unreachable("invalid private endpoint"));
+            }
+        }
+        let stream = if private {
+            horizon_client::control::connect_bounded(path)
+        } else {
+            horizon_client::control::connect(path)
+        }.map_err(|e| {
+            if private {
+                // A failed auth reply can echo the endpoint's token.
+                return Failure::unreachable(format!("cannot connect to private endpoint ({:?})", e.kind()));
+            }
             Failure::unreachable(format!(
                 "cannot connect to {} ({e}); is the game running with --control? Start one with: horizon-ctl launch --world NAME",
                 path.display()
             ))
         })?;
+        let timeout = timeout.or_else(|| private.then_some(session::START));
         stream
             .set_read_timeout(timeout)
             .map_err(|e| Failure::unreachable(e.to_string()))?;
-        let reader = BufReader::new(
-            stream
-                .try_clone()
-                .map_err(|e| Failure::unreachable(e.to_string()))?,
-        );
         Ok(Self {
-            writer: stream,
-            reader,
+            reader: BufReader::new(stream),
+            private,
+            owner_closed: None,
+            startup: None,
+            timeout,
         })
     }
+    /// Keep one deadline across partial reads and all startup exchanges.
+    /// A closed MCP input interrupts a pending wait without losing an earlier
+    /// fragment of a JSON reply on a short socket timeout.
+    fn private_reply(&mut self) -> Result<String, Failure> {
+        use std::io::ErrorKind;
+        let until = self
+            .startup
+            .unwrap_or_else(|| Instant::now() + self.timeout.unwrap_or(session::START));
+        let mut bytes = Vec::new();
+        loop {
+            if let Some(owner) = &self.owner_closed {
+                session::check_owner(owner)?;
+            }
+            let mut left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(Failure::timeout("timed out waiting for the game's reply"));
+            }
+            if self.owner_closed.is_some() {
+                left = left.min(Duration::from_millis(200));
+            }
+            // Windows can keep separate timeouts on cloned socket handles.
+            // Set the deadline on the same handle that will do the read.
+            self.reader
+                .get_ref()
+                .set_read_timeout(Some(left))
+                .map_err(|e| Failure::unreachable(e.to_string()))?;
+            let buf = match self.reader.fill_buf() {
+                Ok([]) => return Err(Failure::unreachable("the game closed the connection")),
+                Ok(buf) => buf,
+                Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                    continue;
+                }
+                Err(e) => return Err(Failure::unreachable(e.to_string())),
+            };
+            let end = buf.iter().position(|&b| b == b'\n');
+            let n = end.map_or(buf.len(), |i| i + 1);
+            if bytes.len() + n > 16 * 1024 * 1024 {
+                return Err(Failure::unreachable("oversized agent reply (16 MiB limit)"));
+            }
+            bytes.extend_from_slice(&buf[..n]);
+            self.reader.consume(n);
+            if end.is_some() {
+                return String::from_utf8(bytes)
+                    .map_err(|_| Failure::unreachable("private endpoint sent invalid UTF-8"));
+            }
+        }
+    }
+
     /// Send one line and read its JSON reply.
     fn send(&mut self, line: &str) -> Result<Value, Failure> {
-        writeln!(self.writer, "{line}").map_err(|e| Failure::unreachable(e.to_string()))?;
-        let mut reply = String::new();
-        let n = self.reader.read_line(&mut reply).map_err(|e| {
-            Failure::unreachable(
+        // One line in, one reply out: an embedded break would be a second
+        // command whose reply desyncs the next one. Refuse before writing
+        // anything, so the connection stays usable.
+        if line.contains(['\n', '\r', '\0']) {
+            return Err(Failure::usage(
+                "a command must be one line, without line breaks",
+            ));
+        }
+        writeln!(self.reader.get_mut(), "{line}")
+            .map_err(|e| Failure::unreachable(e.to_string()))?;
+        let reply = if self.private {
+            self.private_reply()?
+        } else {
+            let mut reply = String::new();
+            let n = self.reader.read_line(&mut reply).map_err(|e| {
                 if matches!(
                     e.kind(),
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                 ) {
-                    "timed out waiting for the game's reply (--timeout)".to_owned()
+                    Failure::unreachable("timed out waiting for the game's reply (--timeout)")
                 } else {
-                    e.to_string()
-                },
-            )
-        })?;
-        if n == 0 {
-            return Err(Failure::unreachable("the game closed the connection"));
-        }
-        serde_json::from_str(reply.trim_end()).map_err(|_| Failure {
-            reply: json!({ "error": "the game sent a reply that is not JSON", "reply": reply.trim_end() }),
-            status: GAME_ERROR,
+                    Failure::unreachable(e.to_string())
+                }
+            })?;
+            if n == 0 {
+                return Err(Failure::unreachable("the game closed the connection"));
+            }
+            reply
+        };
+        serde_json::from_str(reply.trim_end()).map_err(|_| {
+            if self.private {
+                return Failure::unreachable("private endpoint sent invalid JSON");
+            }
+            Failure {
+                reply: json!({ "error": "the game sent a reply that is not JSON", "reply": reply.trim_end() }),
+                status: GAME_ERROR,
+            }
         })
     }
 }
@@ -155,6 +249,10 @@ pub struct Session {
     /// The pause menu `--paced` opened, which the next action closes.
     pub(crate) held: bool,
     exporting: bool,
+    /// No fallback to a default endpoint, including before launch and after a crash.
+    isolated: bool,
+    owned: Option<session::Game>,
+    owner_closed: Arc<AtomicBool>,
 }
 
 impl Session {
@@ -168,6 +266,9 @@ impl Session {
             paced: false,
             held: false,
             exporting: false,
+            isolated: false,
+            owned: None,
+            owner_closed: Arc::new(AtomicBool::new(false)),
         }
     }
     /// A failure while No AI is on: every command refuses (help aside).
@@ -175,8 +276,17 @@ impl Session {
         horizon_core::no_ai::check(&self.home).map_err(|_| Failure::denied())
     }
     fn client(&mut self) -> Result<&mut Client, Failure> {
+        if self.isolated {
+            self.check_child()?;
+        }
         if self.client.is_none() {
             let mut client = Client::connect(&self.socket, self.timeout)?;
+            if self.isolated {
+                client.owner_closed = Some(self.owner_closed.clone());
+            }
+            if let Some(id) = session::endpoint_id(&self.socket) {
+                session::verify(&mut client, id)?;
+            }
             if let Some(line) = &self.api {
                 check_api(&mut client, line)?;
             }
@@ -186,6 +296,14 @@ impl Session {
     }
     /// Send a line to the game; a reply with a non-null "error" is a failure.
     pub fn game(&mut self, line: &str) -> Result<Value, Failure> {
+        let mut result = self.send_game(line);
+        if let Some(game) = &mut self.owned {
+            game.record(line, &mut result);
+        }
+        result
+    }
+
+    fn send_game(&mut self, line: &str) -> Result<Value, Failure> {
         let result = self.client()?.send(line);
         if result.as_ref().is_err_and(|f| f.status == UNREACHABLE) {
             // Reconnect next time (the game may have restarted).
@@ -214,6 +332,15 @@ impl Session {
         loop {
             let near = self.game("entities 48")?;
             let Some(mob) = find_entity(&near, id) else {
+                if seen.is_null() {
+                    return Err(Failure {
+                        reply: json!({
+                            "error": format!("no entity {id} within 48 blocks"),
+                            "kind": "unknown",
+                        }),
+                        status: GAME_ERROR,
+                    });
+                }
                 break;
             };
             if mob["health"].as_f64().is_some_and(|h| h <= 0.0) {
@@ -326,6 +453,17 @@ impl Session {
 
     /// Run one command (CLI words); Ok(reply) or a failure.
     pub fn run(&mut self, words: &[String]) -> Result<Value, Failure> {
+        let mut result = self.run_command(words);
+        if let Err(f) = &mut result
+            && f.reply["kind"] == "timeout"
+            && let Some(game) = &mut self.owned
+        {
+            game.report(f);
+        }
+        result
+    }
+
+    fn run_command(&mut self, words: &[String]) -> Result<Value, Failure> {
         let Some(name) = words.first().map(String::as_str) else {
             return Err(Failure::usage("no command; try horizon-ctl help"));
         };
@@ -350,6 +488,17 @@ impl Session {
             "sleep" => {
                 thread::sleep(number(1, "SECONDS")?);
                 Ok(json!({ "ok": true }))
+            }
+            "session" if self.isolated => self.start_isolated(&words[1..]),
+            "quit" if self.isolated => {
+                // Closing the owner pipe queues the normal closing save. Waiting for
+                // one last socket reply can race the game's exit on Windows.
+                self.check_child()?;
+                self.finish_isolated(true)?;
+                Ok(json!({ "ok": true }))
+            }
+            "launch" if self.isolated || session::endpoint_id(&self.socket).is_some() => {
+                Err(Failure::usage("use the isolated launch tool"))
             }
             "launch" => {
                 let socket = self.socket.clone();
@@ -422,7 +571,12 @@ impl Session {
                 thread::sleep(seconds);
                 self.game(&format!("key {key} up"))
             }
-            "logs" => logs(&self.home, &words[1..]),
+            "logs" if session::endpoint_id(&self.socket).is_some() => {
+                let home = self.socket.with_file_name("game");
+                horizon_core::no_ai::check(&home).map_err(|_| Failure::denied())?;
+                logs(&home, &words[1..])
+            }
+            "logs" => logs(self.log_home()?, &words[1..]),
             "wait-ready" => {
                 let limit = if words.len() > 1 {
                     number(1, "SECONDS")?
@@ -465,8 +619,12 @@ impl Session {
                 return Ok(status);
             }
             if Instant::now() > deadline {
+                let mut reply = json!({ "error": format!("not ready after {} seconds", limit.as_secs_f64()), "status": status });
+                if self.isolated || session::endpoint_id(&self.socket).is_some() {
+                    reply["kind"] = json!("timeout");
+                }
                 return Err(Failure {
-                    reply: json!({ "error": format!("not ready after {} seconds", limit.as_secs_f64()), "status": status }),
+                    reply,
                     status: GAME_ERROR,
                 });
             }
@@ -645,7 +803,12 @@ fn absolute_paths(words: &mut Vec<String>) {
     };
     match words.first().map(String::as_str) {
         Some("screenshot") => {
-            if let Some(path) = words.get_mut(1) {
+            let index = if words.get(1).is_some_and(|s| s == "--after-input") {
+                3
+            } else {
+                1
+            };
+            if let Some(path) = words.get_mut(index) {
                 *path = cwd.join(&*path).display().to_string();
             }
         }
@@ -735,8 +898,10 @@ fn print(value: &Value, pretty: bool) {
 fn script(session: &mut Session, reader: impl BufRead, keep_going: bool, pretty: bool) -> u8 {
     let mut status = 0;
     for (n, line) in reader.lines().enumerate() {
-        let Ok(line) = line else { break };
-        let words = match split_line(&line) {
+        // Only a line that isn't UTF-8 has lines after it; any other error comes back for good.
+        let ended = matches!(&line, Err(e) if e.kind() != std::io::ErrorKind::InvalidData);
+        let words = line.map_err(|e| e.to_string());
+        let words = match words.and_then(|line| split_line(&line)) {
             Ok(w) if w.is_empty() => continue,
             Ok(w) => w,
             Err(e) => {
@@ -745,7 +910,7 @@ fn script(session: &mut Session, reader: impl BufRead, keep_going: bool, pretty:
                     pretty,
                 );
                 status = USAGE;
-                if keep_going {
+                if keep_going && !ended {
                     continue;
                 }
                 break;
@@ -768,7 +933,7 @@ fn script(session: &mut Session, reader: impl BufRead, keep_going: bool, pretty:
 
 fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
-    let mut socket = horizon_client::control::default_path();
+    let mut socket = None;
     let mut timeout = None;
     let mut pretty = false;
     let mut api: Option<String> = None;
@@ -776,7 +941,7 @@ fn main() -> ExitCode {
     loop {
         match args.first().map(String::as_str) {
             Some("--socket") if args.len() >= 2 => {
-                socket = PathBuf::from(args.remove(1));
+                socket = Some(PathBuf::from(args.remove(1)));
                 args.remove(0);
             }
             Some("--timeout") if args.len() >= 2 => {
@@ -815,9 +980,19 @@ fn main() -> ExitCode {
             return ExitCode::from(USAGE);
         }
     }
+    let name = args.first().cloned();
+    let isolated = name.as_deref() == Some("session")
+        || (name.as_deref() == Some("mcp") && args[1..].iter().any(|a| a == "--isolated"));
+    let explicit_socket = socket.is_some();
+    let socket = socket.unwrap_or_else(|| {
+        if isolated {
+            PathBuf::new()
+        } else {
+            horizon_client::control::default_path()
+        }
+    });
     let mut session = Session::new(socket, timeout);
     session.api = api;
-    let name = args.first().cloned();
     let status = match name.as_deref() {
         None | Some("-h" | "--help") => {
             print!("{}", commands::overview());
@@ -861,11 +1036,42 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Some("mcp")
+            if args[1..]
+                .iter()
+                .any(|a| !matches!(a.as_str(), "--isolated" | "--paced")) =>
+        {
+            eprintln!("usage: horizon-ctl mcp [--paced] [--isolated]");
+            USAGE
+        }
+        Some("session" | "mcp") if explicit_socket && isolated => {
+            print(
+                &Failure::usage("an isolated session creates its own endpoint; remove --socket")
+                    .reply,
+                pretty,
+            );
+            USAGE
+        }
+        Some("session") => {
+            session.isolated = true;
+            match session.run(&args).and_then(|info| {
+                print(&info, pretty);
+                let _ = std::io::stdout().flush();
+                session.finish_isolated(false)
+            }) {
+                Ok(()) => 0,
+                Err(f) => {
+                    print(&f.reply, pretty);
+                    f.status
+                }
+            }
+        }
         Some("mcp") if session.allowed().is_err() => {
             eprintln!("horizon-ctl mcp: {}", horizon_core::no_ai::REFUSAL);
             DENIED
         }
         Some("mcp") => {
+            session.isolated = isolated;
             session.paced = args[1..].iter().any(|a| a == "--paced");
             match mcp::serve(&mut session) {
                 Ok(()) => 0,
@@ -921,6 +1127,38 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_reply_uses_the_startup_deadline_and_stops_on_owner_eof() {
+        use std::net::{TcpListener, TcpStream};
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let stream = Stream::Tcp(TcpStream::connect(listener.local_addr().unwrap()).unwrap());
+        let (mut peer, _) = listener.accept().unwrap();
+        let closed = Arc::new(AtomicBool::new(false));
+        let mut client = Client {
+            reader: BufReader::new(stream),
+            private: true,
+            owner_closed: Some(closed.clone()),
+            startup: Some(Instant::now()),
+            timeout: Some(Duration::from_secs(5)),
+        };
+        assert_eq!(client.private_reply().unwrap_err().reply["kind"], "timeout");
+        client.startup = None;
+        peer.write_all(b"partial").unwrap();
+        let (done, wait) = std::sync::mpsc::channel();
+        let signal = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            closed.store(true, std::sync::atomic::Ordering::Release);
+            // Bound a regression even if the socket never times out. A read
+            // woken by this EOF must fail the owner-disconnect assertion.
+            let _ = wait.recv_timeout(Duration::from_secs(2));
+            drop(peer);
+        });
+        let err = client.private_reply().unwrap_err();
+        let _ = done.send(());
+        signal.join().unwrap();
+        assert_eq!(err.reply["error"], "isolated MCP owner disconnected");
+    }
 
     #[test]
     fn wait_ready_waits_for_the_view_s_chunks_and_terrain_to_settle() {
@@ -1082,6 +1320,35 @@ mod tests {
         }
     }
 
+    /// A mob that was never there isn't one that was killed.
+    #[cfg(unix)]
+    #[test]
+    fn hunt_refuses_an_id_no_entity_has() {
+        let (path, game) = fake_game("hunt-none", r#"{"ok":true,"counts":{},"entities":[]}"#);
+        let mut s = Session::new(path.clone(), Some(Duration::from_secs(5)));
+        s.home = std::env::temp_dir().join("horizon-ctl-hunt-no-home");
+        let f = s
+            .run(&["hunt".to_owned(), "90".to_owned()])
+            .expect_err("no entity has the id 90");
+        assert_eq!(f.status, GAME_ERROR, "{}", f.reply);
+        assert_eq!(f.reply["kind"], "unknown", "{}", f.reply);
+        drop(s);
+        game.join().unwrap();
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// A line that can't be read fails the script: the commands after it never run.
+    #[test]
+    fn a_script_line_that_is_not_utf_8_is_an_error() {
+        let mut s = Session::new(PathBuf::from("/nonexistent"), None);
+        // The developer's own game home may have No AI on.
+        s.home = std::env::temp_dir().join("horizon-ctl-script-no-home");
+        let lines: &[u8] = b"# Caf\xe9\nchat hi\n";
+        assert_eq!(script(&mut s, lines, false, false), USAGE);
+        // With --keep-going the next command is tried: here there is no game to take it.
+        assert_eq!(script(&mut s, lines, true, false), UNREACHABLE);
+    }
+
     /// A bad duration is a usage error before any key goes down: the key would stay pressed.
     #[cfg(unix)]
     #[test]
@@ -1238,6 +1505,25 @@ mod tests {
     fn without_api_the_game_is_not_asked_hello() {
         let (path, game) = fake_game("noapi", r#"{"ok":true}"#);
         let mut s = Session::new(path.clone(), Some(Duration::from_secs(5)));
+        s.game("state").unwrap();
+        drop(s);
+        assert_eq!(game.join().unwrap(), ["state"]);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_line_break_never_reaches_the_game() {
+        // Defense in depth behind the MCP argument checks: whatever built
+        // the line (a script word, a path), an embedded break would be a
+        // second command on the line-framed socket.
+        let (path, game) = fake_game("inject", r#"{"ok":true}"#);
+        let mut s = Session::new(path.clone(), Some(Duration::from_secs(5)));
+        for line in ["chat hi\nquit", "chat hi\rquit", "chat hi\0quit"] {
+            let f = s.game(line).unwrap_err();
+            assert_eq!(f.status, USAGE, "{line:?}");
+        }
+        // Nothing was written, so the connection is still in sync.
         s.game("state").unwrap();
         drop(s);
         assert_eq!(game.join().unwrap(), ["state"]);

@@ -44,6 +44,7 @@ const MOB_TURN: &[&str] = &[
     // it lands on, the one it bounces off, and the ones its sweep crosses.
     "trample",
     "block_step_on",
+    "step_on",
     "fall_on",
     "bounce_on",
     "entity_inside",
@@ -87,6 +88,7 @@ const OUTSIDE_A_MOB_TURN: &[&str] = &[
     "horizon_client_render::options_ui",
     "horizon_client_render::screen_draw",
     "horizon_client_render::ui",
+    "horizon_client_ui",
     // The wire: codecs, framing, encryption and the packets. A mob's news leaves the turn as an
     // event, and the level sends it after the loop.
     "horizon_protocol",

@@ -3,6 +3,7 @@
 //! - `new <dir> [--template post|sky|material] [--name "Name"]`: a pack from a template.
 //! - `check <pack>... [--json]`: the check the game, the launcher and the registry run.
 //! - `pack <dir> [--out <file.hshader>]`: check, then write the reproducible `.hshader`.
+use horizon_shader_api::check::check_with_warnings;
 use horizon_shader_api::{EXTENSION, MANIFEST, Pack, Problem, check, package::sha256_hex};
 use serde::Serialize;
 use std::{path::Path, process::ExitCode};
@@ -63,35 +64,55 @@ fn main() -> ExitCode {
     }
 }
 
-/// The value after `flag` in `args`.
-fn flag<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
-    let i = args.iter().position(|a| a == flag)?;
-    args.get(i + 1).map(String::as_str)
+/// A command's words, each one read: a mistyped option is refused, not passed over.
+#[derive(Debug, Default, PartialEq)]
+struct Words<'a> {
+    positional: Vec<&'a str>,
+    values: Vec<(&'a str, &'a str)>,
+    json: bool,
 }
 
-/// The arguments that are neither flags nor their values.
-fn positional(args: &[String], flags: &[&str]) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        if flags.contains(&a.as_str()) {
-            it.next();
-        } else if !a.starts_with("--") {
-            out.push(a.clone());
+impl<'a> Words<'a> {
+    /// Reads `args` for a command that takes `options`, each with a value, and `--json` if `json`.
+    fn read(args: &'a [String], options: &[&str], json: bool) -> Result<Self, String> {
+        let mut words = Self::default();
+        let mut it = args.iter().map(String::as_str);
+        while let Some(word) = it.next() {
+            if options.contains(&word) {
+                let value = it.next().ok_or_else(|| format!("{word} needs a value"))?;
+                words.values.push((word, value));
+            } else if json && word == "--json" {
+                words.json = true;
+            } else if word.starts_with("--") {
+                return Err(format!("unknown option {word}\n{USAGE}"));
+            } else {
+                words.positional.push(word);
+            }
+        }
+        Ok(words)
+    }
+
+    /// The only word that is not an option.
+    fn one(&self) -> Result<&'a str, String> {
+        match self.positional[..] {
+            [word] => Ok(word),
+            _ => Err(USAGE.into()),
         }
     }
-    out
+
+    fn value(&self, option: &str) -> Option<&'a str> {
+        let (_, value) = self.values.iter().find(|(name, _)| *name == option)?;
+        Some(value)
+    }
 }
 
 fn new(args: &[String]) -> Result<(), String> {
-    let [dir] = positional(args, &["--template", "--name"])
-        .try_into()
-        .map_err(|_| USAGE.to_string())?;
-    let dir = Path::new(&dir);
+    let words = Words::read(args, &["--template", "--name"], false)?;
+    let dir = Path::new(words.one()?);
     if dir.exists() {
         return Err(format!("{} already exists", dir.display()));
     }
-    let template = flag(args, "--template").unwrap_or("post");
+    let template = words.value("--template").unwrap_or("post");
     let (_, files) = TEMPLATES
         .iter()
         .find(|(name, _)| *name == template)
@@ -109,12 +130,14 @@ fn new(args: &[String]) -> Result<(), String> {
         })
         .collect();
     id.truncate(64);
-    let name = flag(args, "--name").map_or_else(|| base.replace(['-', '_'], " "), str::to_owned);
+    let name = words
+        .value("--name")
+        .map_or_else(|| base.replace(['-', '_'], " "), str::to_owned);
+    // Quoted and escaped as TOML: a `\` or a `"` in the name must not break the manifest.
+    let name = toml::Value::String(name).to_string();
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     for (file, text) in files {
-        let text = text
-            .replace("{{id}}", &id)
-            .replace("{{name}}", &name.replace('"', "'"));
+        let text = text.replace("{{id}}", &id).replace("\"{{name}}\"", &name);
         let path = dir.join(file);
         std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
     }
@@ -136,14 +159,6 @@ struct StageJson {
 }
 
 #[derive(Serialize)]
-struct ProblemJson {
-    file: String,
-    line: usize,
-    column: usize,
-    message: String,
-}
-
-#[derive(Serialize)]
 struct CheckJson {
     path: String,
     ok: bool,
@@ -153,7 +168,13 @@ struct CheckJson {
     /// The file's own SHA-256 (a `.hshader`), else the reproducible package's.
     sha256: Option<String>,
     stages: Vec<StageJson>,
-    problems: Vec<ProblemJson>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    buffer_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fixed_texture_bytes: Option<u64>,
+    problems: Vec<Problem>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<Problem>,
 }
 
 /// Reads and checks the pack at `path`.
@@ -165,10 +186,13 @@ fn check_one(path: &Path) -> CheckJson {
         version: None,
         api: None,
         sha256: None,
+        buffer_bytes: None,
+        fixed_texture_bytes: None,
         stages: Vec::new(),
         problems: Vec::new(),
+        warnings: Vec::new(),
     };
-    let problem = |message: String| ProblemJson {
+    let problem = |message: String| Problem {
         file: path.display().to_string(),
         line: 0,
         column: 0,
@@ -189,8 +213,19 @@ fn check_one(path: &Path) -> CheckJson {
     } else {
         std::fs::read(path).ok().map(|b| sha256_hex(&b))
     };
-    match check(&pack) {
-        Ok(report) => {
+    match check_with_warnings(&pack) {
+        Ok((report, warnings)) => {
+            let (buffers, fixed) =
+                match horizon_shader_api::kept::declared_bytes(&pack.manifest.kept.resources) {
+                    Ok(costs) => costs,
+                    Err(e) => {
+                        out.problems.push(problem(e));
+                        return out;
+                    }
+                };
+            out.buffer_bytes = Some(buffers);
+            out.fixed_texture_bytes = Some(fixed);
+            out.warnings = warnings;
             out.ok = true;
             out.stages = report
                 .stages
@@ -204,36 +239,20 @@ fn check_one(path: &Path) -> CheckJson {
                 })
                 .collect();
         }
-        Err(problems) => {
-            out.problems = problems
-                .into_iter()
-                .map(
-                    |Problem {
-                         file,
-                         line,
-                         column,
-                         message,
-                     }| ProblemJson {
-                        file,
-                        line,
-                        column,
-                        message,
-                    },
-                )
-                .collect();
-        }
+        Err(problems) => out.problems = problems,
     }
     out
 }
 
 fn check_command(args: &[String]) -> Result<(), String> {
-    let paths = positional(args, &[]);
+    let words = Words::read(args, &[], true)?;
+    let paths = &words.positional;
     if paths.is_empty() {
         return Err(USAGE.into());
     }
     let results: Vec<CheckJson> = paths.iter().map(|p| check_one(Path::new(p))).collect();
     let failed = results.iter().filter(|r| !r.ok).count();
-    if args.iter().any(|a| a == "--json") {
+    if words.json {
         let json = serde_json::to_string_pretty(&results).map_err(|e| e.to_string())?;
         println!("{json}");
     } else {
@@ -255,20 +274,24 @@ fn print_result(r: &CheckJson) {
     if !r.ok {
         println!("{what}: FAILED");
         for p in &r.problems {
-            if p.line == 0 {
-                println!("  {}: {}", p.file, p.message);
-            } else {
-                println!("  {}:{}:{}: {}", p.file, p.line, p.column, p.message);
-            }
+            println!("  {p}");
         }
         return;
     }
     println!("{what}: ok");
+    if let (Some(buffers), Some(fixed)) = (r.buffer_bytes, r.fixed_texture_bytes)
+        && (buffers != 0 || fixed != 0)
+    {
+        println!("  declared: {buffers} buffer bytes, {fixed} fixed texture bytes (both versions)");
+    }
     for s in &r.stages {
         println!(
             "  {:<9} {:<28} {:>6} expressions, {} texture reads",
             s.stage, s.label, s.expressions, s.texture_reads
         );
+    }
+    for warning in &r.warnings {
+        println!("  warning: {warning}");
     }
     if let Some(sha) = &r.sha256 {
         println!("  sha256 {sha}");
@@ -276,10 +299,9 @@ fn print_result(r: &CheckJson) {
 }
 
 fn pack(args: &[String]) -> Result<(), String> {
-    let [dir] = positional(args, &["--out"])
-        .try_into()
-        .map_err(|_| USAGE.to_string())?;
-    let dir = Path::new(&dir)
+    let words = Words::read(args, &["--out"], false)?;
+    let dir = words.one()?;
+    let dir = Path::new(dir)
         .canonicalize()
         .map_err(|e| format!("{dir}: {e}"))?;
     if !dir.is_dir() {
@@ -294,7 +316,7 @@ fn pack(args: &[String]) -> Result<(), String> {
         return Err(format!("{} failed the check", dir.display()));
     }
     let bytes = pack.package()?;
-    let out = flag(args, "--out").map_or_else(
+    let out = words.value("--out").map_or_else(
         || {
             let m = &pack.manifest;
             dir.with_file_name(format!("{}-{}.{EXTENSION}", m.id, m.version))
@@ -304,4 +326,47 @@ fn pack(args: &[String]) -> Result<(), String> {
     std::fs::write(&out, &bytes).map_err(|e| format!("{}: {e}", out.display()))?;
     println!("Wrote {} (sha256 {})", out.display(), sha256_hex(&bytes));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn words(args: &[&str]) -> Vec<String> {
+        args.iter().map(|a| (*a).to_owned()).collect()
+    }
+
+    /// `check my_pack --jsn` printed text and passed, `pack my_pack --out` wrote to the default file.
+    #[test]
+    fn a_mistyped_option_and_one_without_its_value_are_refused() {
+        let error = check_command(&words(&["my_pack", "--jsn"])).unwrap_err();
+        assert!(error.starts_with("unknown option --jsn\n"), "{error}");
+        assert_eq!(
+            pack(&words(&["my_pack", "--out"])).unwrap_err(),
+            "--out needs a value"
+        );
+        let dir = std::env::temp_dir().join(format!("horizon-shader-words-{}", std::process::id()));
+        let dir = dir.to_str().unwrap();
+        for (option, expected) in [
+            ("--template", "--template needs a value"),
+            ("--name", "--name needs a value"),
+            ("--tempalte", "unknown option --tempalte"),
+        ] {
+            let error = new(&words(&[dir, option])).unwrap_err();
+            assert!(error.starts_with(expected), "{error}");
+        }
+        assert!(!Path::new(dir).exists(), "nothing was made");
+    }
+
+    #[test]
+    fn options_are_read_before_and_after_the_folder() {
+        let args = words(&["--name", "My Pack", "dir", "--template", "sky"]);
+        let read = Words::read(&args, &["--template", "--name"], false).unwrap();
+        assert_eq!(read.one(), Ok("dir"));
+        assert_eq!(read.value("--name"), Some("My Pack"));
+        assert_eq!(read.value("--template"), Some("sky"));
+        let args = words(&["a", "--json", "b"]);
+        let read = Words::read(&args, &[], true).unwrap();
+        assert_eq!((read.positional, read.json), (vec!["a", "b"], true));
+    }
 }

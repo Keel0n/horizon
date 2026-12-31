@@ -23,20 +23,31 @@ pub trait PowderSnowWorld {
     /// Invoke only for a living entity; item identity follows ItemStack.is,
     /// including its empty-stack normalization.
     fn feet_are_leather_boots(&mut self, entity: EntityIdentity) -> Result<bool, Self::Error>;
+    /// Offer vanilla's walkability answer to `powder_snow_walkable` for the
+    /// powder snow at `position`; with no hook wired `can_walk` is unchanged.
+    fn powder_snow_walkable(
+        &mut self,
+        entity: EntityIdentity,
+        position: BlockPos,
+        can_walk: &mut bool,
+    ) -> Result<(), Self::Error> {
+        let _ = (entity, position, can_walk);
+        Ok(())
+    }
 }
 
 pub fn can_walk_on_powder_snow<W: PowderSnowWorld>(
     world: &mut W,
     entity: EntityIdentity,
     living: bool,
+    position: BlockPos,
 ) -> Result<bool, W::Error> {
-    if world.powder_snow_walkable_tag(entity)? {
-        return Ok(true);
+    let mut can_walk = world.powder_snow_walkable_tag(entity)?;
+    if !can_walk && living {
+        can_walk = world.feet_are_leather_boots(entity)?;
     }
-    if living {
-        return world.feet_are_leather_boots(entity);
-    }
-    Ok(false)
+    world.powder_snow_walkable(entity, position, &mut can_walk)?;
+    Ok(can_walk)
 }
 
 pub fn powder_snow_collision_shape<W: PowderSnowWorld>(
@@ -64,7 +75,7 @@ pub fn powder_snow_collision_shape<W: PowderSnowWorld>(
             .clone());
     }
     if snapshot.falling_block
-        || (can_walk_on_powder_snow(world, entity, context.living_entity().is_some())?
+        || (can_walk_on_powder_snow(world, entity, context.living_entity().is_some(), position)?
             && context.is_above(&VoxelShape::block(), position, false)
             && !context.is_descending())
     {

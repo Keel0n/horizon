@@ -68,6 +68,14 @@ fn main() {
             4_000,
         ),
         (
+            "full_mask_5x49x5_highfreq (y=0.25)",
+            DensityVolume::new([5, 49, 5], [-16, -64, 32], [4, 8, 4]).unwrap(),
+            0.25,
+            0.25,
+            Some(vec![(1_u64 << 49) - 1; 25]),
+            4_000,
+        ),
+        (
             "full_5x97x5_climate (y=0.5)",
             DensityVolume::new([5, 97, 5], [-16, -64, 32], [4, 4, 4]).unwrap(),
             0.5,

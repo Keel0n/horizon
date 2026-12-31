@@ -1,4 +1,4 @@
-//! A player's mod-owned advancement triggers and their scoped predicate context.
+//! A player's advancement triggers and the scoped predicate context of a mod's own trigger.
 
 use crate::{ItemStack, NoBackend};
 
@@ -14,9 +14,8 @@ pub trait CriterionContext {
     fn conditions_json(&self) -> String;
 
     /// Whether `stack` passes the item predicate under `key` in the conditions, as the game's
-    /// own triggers read an `ItemPredicate`: `items` (an id, a list or a `#tag`), `count`, the
-    /// `potion_contents` and `damage` components, and the `enchantments` and `damage`
-    /// predicates; other components and predicates aren't checked. A missing key passes, as
+    /// own triggers read an `ItemPredicate`: `items` (an id, a list or a `#tag`), `count`, and
+    /// every entry of `components` and `predicates`. A missing key passes, as
     /// an absent `Optional<ItemPredicate>` does. Tag lookups use the target player's world.
     fn item(&self, key: &str, stack: &ItemStack) -> bool;
 
@@ -60,7 +59,7 @@ impl From<(crate::Identifier, String)> for CriterionTestError {
     }
 }
 
-/// Why [`PlayerRef::trigger_criterion`](crate::PlayerRef::trigger_criterion) was refused.
+/// Why a player's advancement trigger was refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 #[derive(horizon_mod_api_macros::Wire)]
@@ -74,12 +73,18 @@ pub enum TriggerCriterionError {
     PlayerUnavailable,
     /// The block position is in a chunk not loaded in the player's level.
     UnloadedChunk,
-    /// The generated item boundary refused a supplied stack before firing either trigger.
+    /// The generated item boundary refused a supplied stack before firing the trigger.
     Stack(crate::StackWriteError),
     /// A criterion test could not answer. Earlier matching criteria may already be granted.
     Test(CriterionTestError),
     /// The host has no game backend (for example, a mod's test double).
     NoBackend,
+    /// The supplied entity is stale, unavailable or outside the player's level.
+    #[wire(since = 8)]
+    EntityUnavailable,
+    /// The mob supplied to `trigger_tame_animal` is not an `Animal`.
+    #[wire(since = 8)]
+    NotAnimal,
 }
 
 impl From<crate::StackWriteError> for TriggerCriterionError {

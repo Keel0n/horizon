@@ -31,6 +31,32 @@ ADVANCEMENTS = {
     'h270:any_movement': _movement({}),
 }
 
+# Separate item types make each condition observable in the same death, without depending on order.
+DROPS = [
+    ('diamond', 'this', {'pts': 3}, True),
+    ('emerald', 'attacking_player', {'pts': {'min': 5}}, True),
+    ('gold_ingot', 'attacker', {'pts': 7}, True),
+    ('copper_ingot', 'direct_attacker', {'pts': 7}, True),
+    ('coal', 'this', {'pts': {'min': 4}}, False),
+    ('brick', 'attacking_player', {'pts': {'max': 6}}, False),
+    ('iron_ingot', 'this', {'h270': 0}, False),
+    ('redstone', 'attacking_player', {'absent': 0}, False),
+]
+SPLIT_DROPS = [
+    ('lapis_lazuli', 'attacker', {'pts': 7}, True),
+    ('amethyst_shard', 'direct_attacker', {'pts': 9}, True),
+    ('quartz', 'direct_attacker', {'pts': 7}, False),
+]
+
+
+def loot(drops):
+    return {'type': 'minecraft:entity', 'pools': [
+        {'rolls': 1, 'condition': {'type': 'minecraft:entity_scores', 'entity': entity, 'scores': scores},
+         'entries': [{'type': 'minecraft:item', 'name': 'minecraft:' + item}]}
+        for item, entity, scores, _ in drops
+    ]}
+
+
 def uuid_string(words):
     import uuid
     return str(uuid.UUID(hex=''.join(f'{int(n)&0xffffffff:08x}' for n in words.split(','))))
@@ -113,6 +139,27 @@ def program():
     cmd('/scoreboard players reset @s pts', 'player-score-reset')
     for advancement in ADVANCEMENTS:
         cmd(f'/advancement revoke @s only {advancement}', f'player-cleanup-{advancement}', diagnostic=True)
+    # Use the game’s normal death and scoreboard paths for both the player and the pig (#28936).
+    victim = '@e[type=pig,tag=h28936,limit=1]'
+    cmd('/summon pig 4.5 200 9.5 {Tags:["h28936"],NoAI:1b,DeathLootTable:"h270:scores"}', 'loot-victim', 1)
+    cmd(f'/scoreboard players set {victim} pts 3', 'loot-mob-score', 3)
+    cmd('/scoreboard players set @s pts 7', 'loot-player-score', 7)
+    cmd(f'/damage {victim} 100 minecraft:player_attack by @s', 'loot-kill', 1)
+    def check_drops(label, cases):
+        cmd('/tick step 1', label + '-step', 1)
+        ops.append({'op': 'tick', 'n': 1})
+        for item, _, _, drops in cases:
+            sign = 'if' if drops else 'unless'
+            cmd(f'/execute {sign} entity @e[type=item,nbt={{Item:{{id:"minecraft:{item}"}}}}]', label + '-' + item, 1)
+    check_drops('loot', DROPS)
+    # The direct and causing entities have the same type, with different score holders.
+    direct = uuid_string('270,1,0,1')
+    cause = uuid_string('270,1,0,2')
+    cmd(f'/scoreboard players set {direct} pts 9', 'direct-score', 9)
+    cmd(f'/scoreboard players set {cause} pts 7', 'cause-score', 7)
+    cmd('/summon pig 7.5 200 9.5 {Tags:["split"],NoAI:1b,DeathLootTable:"h270:split"}', 'split-victim', 1)
+    cmd(f'/damage @e[type=pig,tag=split,limit=1] 100 minecraft:mob_attack by {direct} from {cause}', 'split-kill', 1)
+    check_drops('split', SPLIT_DROPS)
     return ops
 
 
@@ -136,6 +183,7 @@ def main():
     expected_bytes = reference.read_bytes() if reference else None
     driver.corpus_module.predicate_selector_fixtures = lambda names: PREDICATES
     driver.corpus_module.advancement_reward_fixtures = lambda names: ADVANCEMENTS
+    driver.corpus_module.advancement_loot_fixtures = lambda names: ({}, {'h270:scores': loot(DROPS), 'h270:split': loot(SPLIT_DROPS)})
     driver.corpus_module.groups = lambda: [('Named entity scores', ops)]
     sys.argv.append('--allow-gaps'); driver.main()
     java_bytes = (build/'vanilla.jsonl').read_bytes()

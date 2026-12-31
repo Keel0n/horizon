@@ -303,3 +303,165 @@ fn a_wither_killing_a_player_without_mob_griefing_drops_the_rose() {
         "the rose's item entity comes after the orbs"
     );
 }
+
+/// A data pack's `minecraft:entities/player`.
+fn player_table(game: &mut Game<'_>, pools: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let tables = dir.path().join("data/minecraft/loot_table/entities");
+    std::fs::create_dir_all(&tables).unwrap();
+    let table = format!(r#"{{"type":"minecraft:entity","pools":[{pools}]}}"#);
+    std::fs::write(tables.join("player.json"), table).unwrap();
+    std::fs::write(dir.path().join("items.json"), "{}").unwrap();
+    let loot = horizon_world::loot::LootData::load(
+        dir.path(),
+        &Default::default(),
+        game.res.item_defaults(),
+    )
+    .unwrap();
+    game.server_loot.set(Some(Arc::new(loot)));
+}
+
+/// `LivingEntity.dropFromLootTable` for a player: `minecraft:entities/player`, which data packs
+/// fill, drops at their feet before the inventory, `keep_inventory` or not.
+#[test]
+#[ignore = "daily"]
+fn a_dying_player_drops_what_their_loot_table_gives() {
+    const POOLS: &str = r#"
+        {"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:player_head",
+            "modifier":{"type":"minecraft:fill_player_head","entity":"this"}}]},
+        {"rolls":1,"condition":{"type":"minecraft:killed_by_player"},
+            "entries":[{"type":"minecraft:item","name":"minecraft:emerald"}]},
+        {"rolls":1,"condition":{"type":"minecraft:entity_properties","entity":"attacker",
+                "predicate":{"minecraft:entity_type":"minecraft:zombie"}},
+            "entries":[{"type":"minecraft:item","name":"minecraft:rotten_flesh"}]}"#;
+    const PROFILE: &str =
+        r#"{id:[I;0,0,0,2],name:"H039Victim",properties:[{name:"textures",value:"e30="}]}"#;
+    let profile = horizon_core::nbt::parse_snbt(PROFILE).unwrap().0;
+    // Who kills them, how, the game rule set, and the drops in order: at their feet, or thrown.
+    let cases: [(_, _, _, &[(&str, bool)]); 3] = [
+        (
+            None,
+            "minecraft:mob_attack",
+            "pvp false",
+            &[
+                ("player_head", true),
+                ("rotten_flesh", true),
+                ("stone", false),
+            ],
+        ),
+        (
+            Some(3),
+            "minecraft:player_attack",
+            "keep_inventory true",
+            &[("player_head", true), ("emerald", true)],
+        ),
+        (
+            Some(3),
+            "minecraft:player_attack",
+            "mob_drops false",
+            &[("stone", false)],
+        ),
+    ];
+    for (killer, damage, rule, expected) in cases {
+        let mut resources = None;
+        let mut game = game(&mut resources);
+        player_table(&mut game, POOLS);
+        assert!(game.run_command(&format!("gamerule {rule}")));
+        assert!(game.run_command("summon zombie 8.5 100 4.5 {NoAI:1b}"));
+        let zombie = game.mobs.last().unwrap().id;
+        let stone = horizon_client::items::ItemStack::new("minecraft:stone", 5);
+        let skin = horizon_protocol::packets::login::Property {
+            name: "textures".into(),
+            value: "e30=".into(),
+            signature: None,
+        };
+        let guests = &mut game.lan.as_mut().unwrap().hub.guests;
+        guests.update(0, |g| {
+            g.inventory[0] = Some(stone);
+            g.properties = vec![skin];
+        });
+        guests.push(guest(KILLER_CONN, 3, KILLER, [18.5, 100.0, 9.5]));
+        let attacker = killer.unwrap_or(zombie);
+        kill(&mut game, attacker, damage, killer.is_some());
+        let mut drops = Vec::new();
+        for item in game.dropped.iter() {
+            let p = item.position;
+            let at_feet = (p.x, p.y, p.z, item.pickup_delay) == (22.5, 100.0, 9.5, 10);
+            let name = item.stack.item.trim_start_matches("minecraft:");
+            drops.push((name, at_feet));
+            if name == "player_head" {
+                let head = item.stack.data().and_then(|d| d.other("minecraft:profile"));
+                assert_eq!(head, Some(&profile));
+            }
+        }
+        assert_eq!(drops, expected, "{damage}, {rule}");
+    }
+}
+
+/// `DamageSource.getDirectEntity` in that table is what hit, not what its damage type is named for.
+#[test]
+#[ignore = "daily"]
+fn a_dying_players_loot_table_sees_what_hit_them() {
+    let pools = [
+        ("arrow", "arrow"),
+        ("spectral_arrow", "spectral_arrow"),
+        ("trident", "trident"),
+        ("fireball", "fire_charge"),
+        ("small_fireball", "blaze_powder"),
+        ("zombie", "rotten_flesh"),
+    ]
+    .map(|(direct, item)| {
+        format!(
+            r#"{{"rolls":1,"condition":{{"type":"minecraft:damage_source_properties",
+                "predicate":{{"direct_entity":{{"minecraft:entity_type":"minecraft:{direct}"}}}}}},
+                "entries":[{{"type":"minecraft:item","name":"minecraft:{item}"}}]}}"#
+        )
+    });
+    let mut resources = None;
+    let mut game = game(&mut resources);
+    player_table(&mut game, &pools.join(","));
+    for shot in ["arrow", "spectral_arrow", "trident", "small_fireball"] {
+        assert!(
+            game.run_command(&format!("summon {shot} 8.5 105 4.5")),
+            "{shot}"
+        );
+    }
+    assert!(game.run_command("summon zombie 8.5 100 4.5 {NoAI:1b}"));
+    let zombie = "@e[type=zombie,limit=1]";
+    for (i, (blow, item)) in [
+        ("arrow".to_owned(), None),
+        (format!("arrow by {zombie}"), Some("rotten_flesh")),
+        (
+            format!("arrow by @e[type=arrow,limit=1] from {zombie}"),
+            Some("arrow"),
+        ),
+        (
+            format!("arrow by @e[type=spectral_arrow,limit=1] from {zombie}"),
+            Some("spectral_arrow"),
+        ),
+        (
+            format!("trident by @e[type=trident,limit=1] from {zombie}"),
+            Some("trident"),
+        ),
+        (
+            format!("fireball by @e[type=small_fireball,limit=1] from {zombie}"),
+            Some("blaze_powder"),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (conn, name) = (10 + i as u32, format!("Victim{i}"));
+        let guests = &mut game.lan.as_mut().unwrap().hub.guests;
+        guests.push(guest(conn, conn as i32, &name, [22.5, 100.0, 9.5]));
+        assert!(
+            game.run_command(&format!("damage {name} 1000 minecraft:{blow}")),
+            "{blow}"
+        );
+        game.guest_die(i + 1, conn);
+        let drops: Vec<_> = game.dropped.iter().map(|d| &*d.stack.item).collect();
+        let expected = item.map(|item| format!("minecraft:{item}"));
+        assert_eq!(drops, expected.as_deref().as_slice(), "{blow}");
+        game.run_command("kill @e[type=item]");
+    }
+}

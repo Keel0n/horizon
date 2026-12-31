@@ -32,7 +32,7 @@ SectionOcclusionGraph.Node.hasDirection	inline	crates/horizon-client-render/src/
 SectionOcclusionGraph.Node.addSourceDirection	inline	crates/horizon-client-render/src/gfx/occlusion.rs::Graph::propagate	entered-face bits kept per section in entered[]
 SectionOcclusionGraph.Node.hasSourceDirection	inline	crates/horizon-client-render/src/gfx/occlusion.rs::Graph::propagate	entered-face bit test inside the BFS
 SectionOcclusionGraph.Node.equals	skip:java		node equality for vanilla's hash sets; Horizon indexes sections by position
-SectionOcclusionGraph.SectionToNodeMap.get	port	crates/horizon-client-render/src/gfx/occlusion.rs::Graph::index	gap: minor: a per-section array index instead of a map
+SectionOcclusionGraph.SectionToNodeMap.get	port	crates/horizon-client-render/src/gfx/occlusion.rs::Graph::node	gap: minor: a per-section array index instead of a map
 ShaderDefines.withOverrides	skip:other		merges GLSL #define sets; Horizon's WGSL uses override constants
 ShaderDefines.asSourceDirectives	skip:other		emits GLSL #define text; Horizon has no GLSL source
 ShaderDefines.isEmpty	skip:other		helper for the define set; see ShaderDefines
@@ -51,7 +51,7 @@ ShaderManager.getPostChain	inline	crates/horizon-client-render/src/post_chain.rs
 ShaderManager.PostChainCache.getOrLoadPostChain	inline	crates/horizon-client-render/src/post_chain.rs::PostEffects::apply	the `chains` map holds each loaded chain (a miss as `None`) and a chain already there is reused, so a chain is built once
 ShaderManager.PostChainCache.loadPostChain	port	crates/horizon-client-render/src/post_chain.rs::PostEffects::load	targets, passes and pipelines are built from the config; a pass whose GLSL does not translate falls back to `post_chain.wgsl`, and a chain that still fails is skipped
 ShaderManager.PostChainCache.close	skip:other		releases post chains; Horizon has none
-Sheets.chooseSprite	port	crates/horizon-client-render/src/block_entity_render.rs::classify	gap: minor: the Christmas chest texture is picked outside this fn (block_entity_render.rs extended_christmas)
+Sheets.chooseSprite	port	crates/horizon-client-render/src/block_entity_render/classify.rs::classify	gap: minor: the Christmas chest texture is picked outside this fn (block_entity_render.rs extended_christmas)
 SkyRenderer.<init>	inline	crates/horizon-client-render/src/gfx/pack_sky.rs::PackSky::new	gap: minor: builds the disc, sunset fan, stars and void up front; sun and moon quads are built per frame in game.rs celestial_geometry
 SkyRenderer.extractRenderState	port	crates/horizon-client-render/src/environment.rs::Environment::sample	gap: minor: the End flash state is read in game/world/end.rs (end_flash_sky)
 SkyRenderer.render	port	crates/horizon-client-render/src/gfx.rs::Renderer::draw_frame	sky pass; the frame's sky and dark-disc flags come from Game::render
@@ -91,7 +91,7 @@ StagedVertexBuffer.GpuBufferPool.endFrame	skip:other		fence bookkeeping for GPU 
 StagedVertexBuffer.GpuBufferPool.close	skip:other		releases buffers; Rust drops them
 StagedVertexBuffer.GpuBufferPool.PendingRecycle.tryRecycle	skip:other		fence wait for GPU reuse; Horizon has no fence here
 SubmitNodeCollection.<init>	skip:other		builds the phase lists (improved transparency or not); Horizon has fixed passes in gfx.rs
-SubmitNodeCollection.submitShadow	port	crates/horizon-client/src/game.rs::Game::entity_geometry	entity shadow quads (misc/shadow) when the entity_shadows option is on
+SubmitNodeCollection.submitShadow	port	crates/horizon-client/src/game/loop_split/game_entity_geometry.rs::Game::entity_geometry	entity shadow quads (misc/shadow) when the entity_shadows option is on
 SubmitNodeCollection.nameTag	port	crates/horizon-client/src/game/interface/names.rs::Game::name_tag_geometry	name tags
 SubmitNodeCollection.submitNameTagPart	port	crates/horizon-client/src/game/interface/names.rs::Game::name_tag_quads	adds the text quads of one name tag part
 SubmitNodeCollection.canRenderAsSolid	inline	crates/horizon-client/src/game/interface/names.rs::Game::name_tag_geometry	the choice between the opaque and see-through pass
@@ -100,10 +100,10 @@ SubmitNodeCollection.submitTextBackground	inline	crates/horizon-client/src/game/
 SubmitNodeCollection.submitTextPart	inline	crates/horizon-client/src/game/entities/text_displays.rs::Game::text_display_geometry	the see-through or opaque choice for a text part
 SubmitNodeCollection.submitFlame	port	crates/horizon-client/src/fire_render.rs::flames	entity fire flames
 SubmitNodeCollection.submitLeash	port	crates/horizon-client/src/game/entities/leads.rs::Game::leash_geometry	lead rope from a leashed mob to its holder
-SubmitNodeCollection.submitModel	port	crates/horizon-client/src/game/mobs/creatures/mod.rs::Game::mob_geometry_inner	mob models
+SubmitNodeCollection.submitModel	port	crates/horizon-client/src/game/mobs/creatures/render.rs::Game::mob_geometry_inner	mob models
 SubmitNodeCollection.submitCrumblingOverlay	port	crates/horizon-client/src/game/interface/frame_geometry.rs::Game::cracks	the destroy-stage crack sprites over each breaking block (own and other players', within 32 blocks), drawn by the renderer; the ordered-collector half is recorded under OrderedSubmitNodeCollector.submitCrumblingOverlay
 SubmitNodeCollection.submitMovingBlock	port	crates/horizon-client/src/game/blocks/moving_pistons.rs::Game::moving_piston_geometry	moving piston blocks
-SubmitNodeCollection.submitBlockModel	port	crates/horizon-client-render/src/block_entity_render.rs::BlockEntityRenderer::render_block	gap: minor: block models driven by block entities only
+SubmitNodeCollection.submitBlockModel	port	crates/horizon-client-render/src/block_entity_render/draw.rs::BlockEntityRenderer::render_block	gap: minor: block models driven by block entities only
 SubmitNodeCollection.getOutlineRenderType	inline	crates/horizon-client-render/src/gfx.rs::Renderer::draw_outline	one outline pass; the render type choice is folded into it
 SubmitNodeCollection.submitBreakingBlockModel	port	crates/horizon-client/src/game/interface/frame_geometry.rs::Game::cracks	vanilla redraws the model parts with the crumbling RenderType (SheetedDecal UVs); Horizon draws the same baked quads with decal UVs and the crumbling blend (breaking::geometry), geometry-matched by tools/test_breaking_model_parity.py
 SubmitNodeCollection.submitShapeOutline	port	crates/horizon-client-render/src/gfx.rs::Renderer::draw_outline	block shape outline (selection box)
@@ -129,7 +129,8 @@ WeatherEffectRenderer.prepare	port	crates/horizon-client-render/src/weather.rs::
 WeatherEffectRenderer.render	port	crates/horizon-client-render/src/gfx/weather.rs::Weather::draw	draws the rain and snow columns
 WeatherEffectRenderer.createSnowColumnInstance	port	crates/horizon-client-render/src/weather.rs::snow_column	snow drift and brightened light
 WeatherEffectRenderer.prepareInstances	port	crates/horizon-client-render/src/weather.rs::column_quad	gap: minor: one column per call; the loop over columns is in the caller
-WorldBorderRenderer.renderOit	inline	crates/horizon-client-render/src/gfx.rs::Renderer::draw_frame	border wall draw when frame.border is set
+WorldBorderRenderer.draw	inline	crates/horizon-client-render/src/gfx.rs::Renderer::draw_frame	draws six indices per visible side, also in draw_oit_features for Improved Transparency
+WorldBorderRenderer.renderOit	inline	crates/horizon-client-render/src/gfx/world_oit.rs::Renderer::draw_oit_features	border wall draw when frame.border is set; without Improved Transparency draw_frame draws it
 WorldBorderRenderer.prepareRenderPass	inline	crates/horizon-client-render/src/border_render.rs::BorderRenderer::transforms	the uniforms (colour, offset, texture scroll) for the wall
 WorldBorderRenderer.shouldRebuildWorldBorderBuffer	port	crates/horizon-client-render/src/border_render.rs::BorderRenderer::prepare	rebuilds when the border moved or was invalidated
 FluidRenderer.getHeight	inline	crates/horizon-client-render/src/mesher/fluid.rs::tesselate	corner heights from own_height and the neighbour average

@@ -142,10 +142,23 @@ struct Entry {
     slot: Slot,
 }
 
+fn live_read(
+    entries: &mut HashMap<u64, Entry>,
+    level: LevelRef,
+    read: u64,
+    now: Instant,
+) -> Option<&Entry> {
+    if now.duration_since(entries.get(&read)?.at) >= READ_LIFETIME {
+        entries.remove(&read);
+        return None;
+    }
+    entries.get(&read).filter(|e| e.level == level)
+}
+
 struct Job {
     id: u64,
     save: Arc<SaveDir>,
-    registry: &'static BlockRegistry,
+    registry: BlockRegistry,
     biomes: Arc<horizon_client::biome::Biomes>,
     pos: (i32, i32),
 }
@@ -179,7 +192,7 @@ fn reads() -> &'static Reads {
                         };
                         let chunk = job
                             .save
-                            .load_far(job.pos.0, job.pos.1, job.registry, &job.biomes)
+                            .load_far(job.pos.0, job.pos.1, &job.registry, &job.biomes)
                             .map(Box::new);
                         if let Ok(mut entries) = entries.lock()
                             && let Some(entry) = entries.get_mut(&job.id)
@@ -258,7 +271,7 @@ impl Game<'_> {
         let job = Job {
             id,
             save: self.save.clone(),
-            registry: self.pack.assets.registry,
+            registry: self.pack.assets.registry.clone(),
             biomes: world_biomes_arc(self),
             pos: (pos[0], pos[1]),
         };
@@ -278,8 +291,8 @@ impl Game<'_> {
         if !self.saved_chunks_allowed(level) {
             return None;
         }
-        let entries = reads().entries.lock().ok()?;
-        let entry = entries.get(&read).filter(|e| e.level == level)?;
+        let mut entries = reads().entries.lock().ok()?;
+        let entry = live_read(&mut entries, level, read, Instant::now())?;
         Some(match &entry.slot {
             Slot::Running => SavedChunkState::Pending,
             Slot::Done(Some(_)) => SavedChunkState::Ready,
@@ -298,9 +311,9 @@ impl Game<'_> {
         }
         let entry = {
             let mut entries = reads().entries.lock().ok()?;
-            match entries.get(&read) {
-                Some(e) if e.level == level && matches!(e.slot, Slot::Done(_)) => {}
-                _ => return None,
+            let entry = live_read(&mut entries, level, read, Instant::now())?;
+            if matches!(entry.slot, Slot::Running) {
+                return None;
             }
             entries.remove(&read)?
         };
@@ -356,6 +369,27 @@ mod tests {
     use horizon_client::chunk::Chunk;
     use mod_api::SavedChunkState;
     use std::sync::Arc;
+
+    #[test]
+    fn a_finished_read_expires_on_lookup_without_another_request() {
+        use super::{Entry, READ_LIFETIME, Slot, live_read};
+        use mod_api::{DimensionKey, LevelRef, WorldEpoch};
+        use std::{collections::HashMap, time::Instant};
+
+        let level = LevelRef::new(WorldEpoch::new(1), DimensionKey::OVERWORLD);
+        let at = Instant::now();
+        let mut entries = HashMap::from([(
+            1,
+            Entry {
+                level,
+                at,
+                slot: Slot::Done(Some(Box::new(Chunk::empty(0, 0)))),
+            },
+        )]);
+        assert!(live_read(&mut entries, level, 1, at).is_some());
+        assert!(live_read(&mut entries, level, 1, at + READ_LIFETIME).is_none());
+        assert!(entries.is_empty());
+    }
 
     /// Nibble order: even blocks in the low nibble, as the saved layers store them.
     #[test]
@@ -417,7 +451,7 @@ mod tests {
     fn saved_chunks_read_off_the_tick_and_delete_only_unloaded_ones() {
         with_game(|game| {
             let level = game.level(game.dim.id()).unwrap();
-            let registry = game.pack.assets.registry;
+            let registry = &game.pack.assets.registry.clone();
             let mut saved = Chunk::empty(3, 3);
             saved.lit = true;
             game.save
@@ -461,7 +495,7 @@ mod tests {
                 .chunks
                 .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
             let level = game.level(game.dim.id()).unwrap();
-            let registry = game.pack.assets.registry;
+            let registry = &game.pack.assets.registry;
             let fence = registry.default_state("minecraft:oak_fence").unwrap();
             let stone = registry.default_state("minecraft:stone").unwrap();
             game.world.set(1, 64, 1, fence).unwrap();

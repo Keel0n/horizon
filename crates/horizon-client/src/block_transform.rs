@@ -164,6 +164,71 @@ pub struct Transformers {
     transformers: HashMap<String, Vec<Transform>>,
 }
 
+/// NeoForge's `neoforge:block_transform_appenders`: extra transforms appended
+/// to a `minecraft:block_transformer` entry, tried after that entry's own list
+/// and before `neoforge:transformables`.
+#[derive(Default)]
+pub struct BlockTransformAppenders {
+    by_transformer: HashMap<String, Vec<Transform>>,
+}
+
+impl BlockTransformAppenders {
+    /// Add one `BlockTransformData`, read as an entry of the `transformer`
+    /// registry entry is.
+    pub fn insert(
+        &mut self,
+        registry: &BlockRegistry,
+        providers: &HashMap<&str, &Value>,
+        transformer: &str,
+        data: &Value,
+    ) -> std::result::Result<(), String> {
+        validate_entries(std::slice::from_ref(data))?;
+        let transform =
+            Transform::bind(data, registry, providers).ok_or("invalid block_state_provider")?;
+        self.by_transformer
+            .entry(transformer.to_owned())
+            .or_default()
+            .push(transform);
+        Ok(())
+    }
+
+    /// The first appended transform for `id` that allows the clicked face and
+    /// provides a state.
+    pub fn apply<'a>(
+        &'a self,
+        items: &Items,
+        registry: &BlockRegistry,
+        id: &str,
+        face: &str,
+        around: &dyn Around,
+    ) -> Option<(&'a Transform, BlockState)> {
+        if self.by_transformer.is_empty() {
+            return None;
+        }
+        let mut rng = LegacyRandom::new(around.random_seed());
+        self.apply_with_random(items, registry, id, face, around, &mut rng)
+    }
+
+    /// Continue the level's random stream after the transformer's own list.
+    pub fn apply_with_random<'a>(
+        &'a self,
+        items: &Items,
+        registry: &BlockRegistry,
+        id: &str,
+        face: &str,
+        around: &dyn Around,
+        rng: &mut impl RandomSource,
+    ) -> Option<(&'a Transform, BlockState)> {
+        self.by_transformer.get(id)?.iter().find_map(|transform| {
+            if !transform.allows(face) {
+                return None;
+            }
+            let state = transform.provider.state(items, registry, around, rng)?;
+            Some((transform, state))
+        })
+    }
+}
+
 /// NeoForge's `neoforge:transformables`: at most one transform for a source block and a
 /// transformer, tried after the transformer's own list.
 #[derive(Default)]
@@ -201,6 +266,20 @@ impl Transformables {
         face: &str,
         around: &dyn Around,
     ) -> Option<(&'a Transform, BlockState)> {
+        let mut rng = LegacyRandom::new(around.random_seed());
+        self.apply_with_random(items, registry, id, face, around, &mut rng)
+    }
+
+    /// Continue the level's random stream after the transformer and its appenders.
+    pub fn apply_with_random<'a>(
+        &'a self,
+        items: &Items,
+        registry: &BlockRegistry,
+        id: &str,
+        face: &str,
+        around: &dyn Around,
+        rng: &mut impl RandomSource,
+    ) -> Option<(&'a Transform, BlockState)> {
         if self.by_block.is_empty() {
             return None;
         }
@@ -208,10 +287,7 @@ impl Transformables {
         if !transform.allows(face) {
             return None;
         }
-        let mut rng = LegacyRandom::new(around.random_seed());
-        let state = transform
-            .provider
-            .state(items, registry, around, &mut rng)?;
+        let state = transform.provider.state(items, registry, around, rng)?;
         Some((transform, state))
     }
 }
@@ -1067,6 +1143,10 @@ impl Transformers {
         Ok(Self { transformers })
     }
 
+    pub fn contains(&self, id: &str) -> bool {
+        self.transformers.contains_key(id)
+    }
+
     /// `BlockTransformer.transformBlock` without the world writes: the first
     /// transform that allows the clicked face and provides a state, with its
     /// index.
@@ -1079,12 +1159,25 @@ impl Transformers {
         around: &dyn Around,
     ) -> Option<(usize, &'a Transform, BlockState)> {
         let mut rng = LegacyRandom::new(around.random_seed());
+        self.apply_with_random(items, registry, id, face, around, &mut rng)
+    }
+
+    /// A server action uses the level's random stream for state providers.
+    pub fn apply_with_random<'a>(
+        &'a self,
+        items: &Items,
+        registry: &BlockRegistry,
+        id: &str,
+        face: &str,
+        around: &dyn Around,
+        rng: &mut impl RandomSource,
+    ) -> Option<(usize, &'a Transform, BlockState)> {
         self.transformers
             .get(id)?
             .iter()
             .enumerate()
             .filter(|(_, t)| t.allows(face))
-            .find_map(|(i, t)| Some((i, t, t.provider.state(items, registry, around, &mut rng)?)))
+            .find_map(|(i, t)| Some((i, t, t.provider.state(items, registry, around, rng)?)))
     }
 
     /// `HoneycombItem.getWaxed`: the waxed twin of a copper block, found from
@@ -1287,5 +1380,135 @@ mod tests {
             .2;
         assert_eq!(snow.name, "minecraft:snow");
         assert_eq!(snow.properties.get("layers").map(String::as_str), Some("4"));
+    }
+
+    #[test]
+    fn weighted_fallbacks_share_the_level_stream_at_a_fixed_position() {
+        let registry = test_registry();
+        let items = Items::empty();
+        let providers = HashMap::new();
+        let id = "fixture:tool";
+        let probe = Probe {
+            pos: [0; 3],
+            biome: "minecraft:plains",
+            origin: state_or_block(&json!("minecraft:dirt"), &registry).unwrap(),
+            above: state_or_block(&json!("minecraft:air"), &registry).unwrap(),
+        };
+        let weighted = json!({"block_state_provider": {
+            "type": "minecraft:weighted",
+            "entries": [
+                {"weight": 1, "data": "minecraft:stone"},
+                {"weight": 1, "data": "minecraft:emerald_block"}
+            ]
+        }});
+        let mut appenders = BlockTransformAppenders::default();
+        appenders
+            .insert(&registry, &providers, id, &weighted)
+            .unwrap();
+        let mut transformables = Transformables::default();
+        transformables
+            .insert(&registry, &providers, "minecraft:dirt", id, &weighted)
+            .unwrap();
+
+        // java.util.Random(11) gives 1, 1, 0, 0 for four nextInt(2) draws.
+        let mut random = LegacyRandom::new(11);
+        for expected in ["minecraft:emerald_block", "minecraft:stone"] {
+            let (_, appended) = appenders
+                .apply_with_random(&items, &registry, id, "up", &probe, &mut random)
+                .unwrap();
+            let (_, mapped) = transformables
+                .apply_with_random(&items, &registry, id, "up", &probe, &mut random)
+                .unwrap();
+            assert_eq!(appended.name, expected);
+            assert_eq!(mapped.name, expected);
+        }
+        assert_eq!(random.next_int(), -1_591_288_030);
+    }
+
+    #[test]
+    fn appenders_match_a_tag_predicate_and_keep_list_order() {
+        let registry = test_registry();
+        let mut items = Items::empty();
+        items.block_tags.insert(
+            "fixture:appendable".into(),
+            ["minecraft:dirt".into()].into_iter().collect(),
+        );
+        let default_state = |name: &str| {
+            registry
+                .state(registry.default_state(name).unwrap())
+                .unwrap()
+                .clone()
+        };
+        let probe = Probe {
+            pos: [0, 64, 0],
+            biome: "minecraft:plains",
+            origin: default_state("minecraft:dirt"),
+            above: default_state("minecraft:air"),
+        };
+        let providers = HashMap::new();
+        let mut appenders = BlockTransformAppenders::default();
+        appenders
+            .insert(
+                &registry,
+                &providers,
+                "minecraft:axe",
+                &json!({
+                    "block_state_provider": {
+                        "type": "minecraft:rule_based",
+                        "rules": [{
+                            "if_true": {
+                                "type": "minecraft:matching_blocks",
+                                "blocks": "#fixture:appendable"
+                            },
+                            "then": {"id": "minecraft:stone"}
+                        }]
+                    },
+                    "sound": "minecraft:item.axe.strip",
+                    "item_damage_per_use": 1
+                }),
+            )
+            .unwrap();
+        appenders
+            .insert(
+                &registry,
+                &providers,
+                "minecraft:axe",
+                &json!({"block_state_provider": {"id": "minecraft:emerald_block"}}),
+            )
+            .unwrap();
+        let (transform, state) = appenders
+            .apply(&items, &registry, "minecraft:axe", "up", &probe)
+            .expect("the tag predicate matches dirt");
+        assert_eq!(state.name, "minecraft:stone");
+        assert_eq!(transform.sound, "minecraft:item.axe.strip");
+        assert_eq!(transform.damage, 1);
+
+        let stone = Probe {
+            origin: default_state("minecraft:stone"),
+            ..probe
+        };
+        assert_eq!(
+            appenders
+                .apply(&items, &registry, "minecraft:axe", "up", &stone)
+                .unwrap()
+                .1
+                .name,
+            "minecraft:emerald_block"
+        );
+        assert!(
+            BlockTransformAppenders::default()
+                .apply(&items, &registry, "minecraft:axe", "up", &stone)
+                .is_none()
+        );
+        assert!(
+            appenders
+                .insert(
+                    &registry,
+                    &providers,
+                    "minecraft:axe",
+                    &json!({"sound": "minecraft:item.axe.strip"}),
+                )
+                .is_err()
+        );
     }
 }

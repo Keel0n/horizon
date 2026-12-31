@@ -94,27 +94,22 @@ pub(super) fn inventory_slot(i: usize) -> (f32, f32) {
 /// `ExplorationMapFunction` in the game world: the nearest structure of the
 /// tag through the generator's `/locate`, a new map centred on it with its
 /// target decoration.
-#[derive(Clone)]
 pub(super) struct GameMaps<'a> {
     pub(super) terrain: Option<std::sync::Arc<horizon_client::vanillagen::VanillaTerrain>>,
     /// Structure tag -> its structures.
     pub(super) structure_tag: &'a dyn Fn(&str) -> Vec<String>,
-    /// Maps made, for the caller to register: (map id, centre x, z, scale, target).
-    pub(super) made: std::cell::RefCell<Vec<(i32, [i32; 3], u8, String)>>,
-    pub(super) next_id: std::cell::Cell<i32>,
-    /// Shared atomic counter across concurrent regions: when present, exploration maps reserve
-    /// globally unique ids atomically so concurrent regions can never alias.
-    pub(super) pool: Option<std::sync::Arc<std::sync::atomic::AtomicI32>>,
+    /// Exploration and hand-out maps on the same click share one allocator.
+    pub(super) made: std::cell::RefCell<Vec<(super::maps::Reservation, [i32; 3], u8)>>,
+    pub(super) reserve: &'a dyn Fn() -> super::maps::Reservation,
 }
 impl merchant::MapMaker for GameMaps<'_> {
     fn with_staged(&self, edit: &mut dyn FnMut(&dyn merchant::MapMaker) -> bool) -> bool {
-        let staged = self.clone();
-        if !edit(&staged) {
-            return false;
+        let mark = self.made.borrow().len();
+        let accepted = edit(self);
+        if !accepted {
+            self.made.borrow_mut().truncate(mark);
         }
-        self.next_id.set(staged.next_id.get());
-        self.made.replace(staged.made.into_inner());
-        true
+        accepted
     }
     fn exploration_map(
         &self,
@@ -139,17 +134,9 @@ impl merchant::MapMaker for GameMaps<'_> {
         else {
             return stack;
         };
-        let id = match &self.pool {
-            Some(pool) => pool.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1,
-            None => {
-                let id = self.next_id.get();
-                self.next_id.set(id + 1);
-                id
-            }
-        };
-        self.made
-            .borrow_mut()
-            .push((id, at, map.zoom, map.decoration.clone()));
+        let reservation = (self.reserve)();
+        let id = reservation.id;
+        self.made.borrow_mut().push((reservation, at, map.zoom));
         // The trade's own map item (woodland_mansion_map, ...) keeps its id.
         let mut out = stack;
         let d = out.data_mut();
@@ -198,29 +185,36 @@ pub(super) fn read_random_sequences(world_root: &std::path::Path) -> RandomSeque
 /// `SavedDataStorage.saveAndJoin` for `RandomSequences`: written only while dirty, with
 /// whatever it holds then, so the emptied map and the salt a `/random reset *` left reach
 /// the file after a draw, and not without one.
-pub(super) fn write_random_sequences(world_root: &std::path::Path, data: &mut RandomSequences) {
-    let Some(data) = data.take_dirty_nbt() else {
-        return;
+pub(super) fn write_random_sequences(
+    world_root: &std::path::Path,
+    data: &mut RandomSequences,
+) -> horizon_client::Result<()> {
+    let Some(snapshot) = data.take_dirty_nbt() else {
+        return Ok(());
     };
     let tag = horizon_core::nbt::Tag::compound([
-        ("data", data),
+        ("data", snapshot),
         (
             "DataVersion",
             horizon_core::nbt::Tag::Int(horizon_world::WORLD_DATA_VERSION),
         ),
     ]);
-    if let Err(e) = horizon_client::save::write_dat(&random_sequences_file(world_root), tag) {
-        log::warn!("the villager random sequences were not written: {e}");
-    }
+    horizon_client::save::write_dat(&random_sequences_file(world_root), tag)
+        .inspect_err(|_| data.mark_dirty())
 }
 
 impl Game<'_> {
     /// `RandomSequences` as `random_sequences.dat` (not on a server's guest).
     pub(super) fn save_random_sequences(&mut self) {
-        if self.remote.is_none() {
-            write_random_sequences(&self.world_root, &mut self.rand_sequences);
+        if self.remote.is_none()
+            && let Err(error) = write_random_sequences(&self.world_root, &mut self.rand_sequences)
+        {
+            // Like SavedDataStorage.tryWrite, let the rest of the save finish.
+            // The writer keeps the sequences dirty for the next attempt.
+            log::warn!("could not save random_sequences.dat: {error}");
         }
     }
+
     /// `AbstractVillager.addOffersFromTradeSet` with the world's random
     /// sequence of the set, at the merchant's position.
     fn offers_from_set(
@@ -233,15 +227,12 @@ impl Game<'_> {
             return Vec::new();
         };
         let mut random = self.rand_sequences.lend(&sequence, self.level.seed);
-        let next_map = self.peek_map_id();
-        let map_pool = self.map_id_pool();
         let tag = |t: &str| self.structure_tag(t);
         let maps = GameMaps {
             terrain: self.end.locator(),
             structure_tag: &tag,
             made: Default::default(),
-            next_id: std::cell::Cell::new(next_map),
-            pool: map_pool,
+            reserve: &|| self.map_id_pool().reserve(),
         };
         let ctx = TradeContext {
             items: self.items(),
@@ -255,12 +246,12 @@ impl Game<'_> {
             .trades
             .offers_from_set(&ctx, set, &mut random);
         let made = maps.made.into_inner();
-        self.rand_sequences.give_back(sequence, random);
         self.register_exploration_maps(made);
         offers
     }
-    /// `AbstractVillager.getOffers`: generated on first use.
-    pub(super) fn ensure_offers(&mut self, index: usize) {
+    /// `AbstractVillager.getOffers`: generated on first use, with what the mods made of them
+    /// (`merchant_offers_rolled`). Where the merchant is afterwards, `None` if a mod took it out.
+    pub(super) fn ensure_offers(&mut self, index: usize) -> Option<usize> {
         let species = self.mobs[index].species();
         if species == Species::Villager
             && self
@@ -269,7 +260,7 @@ impl Game<'_> {
                 .state_index(&self.mobs[index].extra.profession)
                 .is_none()
         {
-            return;
+            return Some(index);
         }
         let unset = self.mobs[index]
             .extra
@@ -304,7 +295,52 @@ impl Game<'_> {
             let trade = self.mobs[index].extra.trade.get_or_insert_default();
             trade.offers = offers;
             trade.unset = false;
+            if mod_api::__private::listened(mod_api::HookId::MerchantOffersRolled) {
+                // The offers are made, so a listener that asks for them doesn't roll them again.
+                let rolled = std::mem::take(&mut trade.offers);
+                let id = self.mobs[index].id;
+                let profession = self.mobs[index].extra.profession.clone();
+                let level = match species {
+                    Species::Villager => self.mobs[index].extra.villager_level.max(1),
+                    _ => 1,
+                };
+                let mut offers = self.merchant_offers_heard(id, level, rolled);
+                let index = self.mobs.iter().position(|m| m.id == id)?;
+                let mob = &mut self.mobs[index];
+                let same = mob.extra.profession == profession;
+                let trade = mob.extra.trade.get_or_insert_default();
+                if trade.unset || !same {
+                    // A listener gave it another profession: these are not its offers.
+                    return Some(index);
+                }
+                // What a listener added through the merchant itself follows.
+                offers.append(&mut trade.offers);
+                trade.offers = offers;
+                return Some(index);
+            }
         }
+        Some(index)
+    }
+    /// The offers just rolled for merchant `id` at `level`, as the mods leave them. One without a
+    /// real item is dropped: a client would be sent air for it.
+    fn merchant_offers_heard(
+        &mut self,
+        id: u32,
+        level: i32,
+        mut offers: Vec<MerchantOffer>,
+    ) -> Vec<MerchantOffer> {
+        let Some(merchant) = self.entity(id).and_then(|entity| self.merchant(entity)) else {
+            return offers;
+        };
+        self.native_merchant_offers_rolled(merchant, level, &mut offers);
+        offers.retain(|offer| {
+            let valid = self.merchant_valid_offer(offer);
+            if !valid {
+                log::warn!("merchant_offers_rolled: left out an offer without a real item");
+            }
+            valid
+        });
+        offers
     }
     /// `Villager.mobInteract` / `WanderingTrader.mobInteract`: shake the
     /// head without offers, else open the trading screen.
@@ -348,7 +384,9 @@ impl Game<'_> {
             self.handle_mob_events(events)?;
             return Ok(true);
         }
-        self.ensure_offers(index);
+        let Some(index) = (self.ensure_offers(index)).filter(|i| !self.mobs[*i].removed) else {
+            return Ok(true);
+        };
         let m = &self.mobs[index];
         let trade = m.extra.trade.as_deref().cloned().unwrap_or_default();
         if trade.offers.is_empty() {
@@ -454,13 +492,31 @@ impl Game<'_> {
             }
             return;
         }
-        self.ensure_offers(index);
+        let Some(index) = self.ensure_offers(index) else {
+            return;
+        };
         let Some(t) = self.mobs[index].extra.trade.as_mut().filter(|t| !t.unset) else {
             return;
         };
         let before = t.offers.clone();
         let before_restock = (t.last_restock, t.restocks_today);
         let restock = t.should_restock(game_time, day);
+        let restocks_today = t.restocks_today;
+        let mut canceled = false;
+        if restock
+            && mod_api::__private::listened(mod_api::HookId::VillagerRestock)
+            && let Some(merchant) = self.entity(mob).and_then(|entity| self.merchant(entity))
+        {
+            self.native_villager_restock(merchant, restocks_today, &mut canceled);
+        }
+        let Some(t) = (self.mobs.iter_mut())
+            .find(|m| m.id == mob && !m.removed)
+            .and_then(|m| m.extra.trade.as_mut())
+            .filter(|t| !t.unset)
+        else {
+            return;
+        };
+        let restock = restock && !canceled;
         if restock {
             t.restock(game_time);
         }
@@ -501,13 +557,10 @@ impl Game<'_> {
         });
     }
     /// `Villager.setTradingPlayer(null)`: retain the current special prices;
-    /// the next opening recalculates them. Return borrowed sequences to the world.
+    /// the next opening recalculates them.
     pub(super) fn merchant_closed(&mut self, state: &mut MerchantState) {
         self.merchant_sync_in(&mut state.session, state.mob);
         let session = &mut state.session;
-        for (id, r) in std::mem::take(&mut session.sequences) {
-            self.rand_sequences.give_back(id, r);
-        }
         let Some(id) = state.mob else { return };
         let professions = self.stations().professions.clone();
         let Some(m) = self.mobs.iter_mut().find(|m| m.id == id) else {
@@ -612,6 +665,7 @@ impl Game<'_> {
         {
             if let Some(m) = self.station.as_mut().and_then(|s| s.merchant.as_mut()) {
                 m.session = session;
+                m.session.unheard = false;
             }
             return;
         }
@@ -642,6 +696,21 @@ impl Game<'_> {
         for e in events {
             match e {
                 merchant::Event::OffersRefreshed => {}
+                merchant::Event::OffersRolled { start } => {
+                    session.unheard = false;
+                    if let Some(id) = mob {
+                        let rolled = session.offers.split_off(start.min(session.offers.len()));
+                        // The merchant answers a listener with the trade just made.
+                        if let Some(m) = self.mobs.iter_mut().find(|m| m.id == id) {
+                            let trade = m.extra.trade.get_or_insert_default();
+                            trade.offers = session.offers.clone();
+                            trade.xp = session.xp;
+                        }
+                        let offers = self.merchant_offers_heard(id, session.level, rolled);
+                        session.offers.extend(offers);
+                        session.update_special_prices();
+                    }
+                }
                 merchant::Event::Orb(v) => {
                     self.add_orb([origin[0], origin[1] + 0.5, origin[2]], v as u32)
                 }
@@ -1032,6 +1101,7 @@ impl Game<'_> {
                 };
             }
         }
+        let offer_tooltip = tooltip.is_some();
         // Slots, hover highlight, carried stack, tooltip.
         let slots: Vec<usize> = (0..36)
             .chain([INPUT, INPUT + 1, RESULT])
@@ -1078,7 +1148,11 @@ impl Game<'_> {
                 text.split('\n').map(|l| (l.to_owned(), u32::MAX)).collect();
             self.draw_tooltip_lines(batch, &lines, cursor.0, cursor.1);
         } else if let Some(stack) = tooltip {
-            self.draw_stack_tooltip(batch, &stack, cursor.0, cursor.1);
+            if offer_tooltip {
+                self.draw_unsplit_stack_tooltip(batch, &stack, cursor.0, cursor.1);
+            } else {
+                self.draw_stack_tooltip(batch, &stack, cursor.0, cursor.1);
+            }
         }
         if let Some(tooltip) = browser_tip {
             self.draw_mod_browser_tooltip(batch, tooltip);

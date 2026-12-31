@@ -14,7 +14,7 @@ impl Game<'_> {
     ) -> Result<()> {
         for _ in 0..steps {
             let started = Instant::now();
-            self.poll_before_client_tick()?;
+            horizon_client::spans::time("poll_before_tick", || self.poll_before_client_tick())?;
             horizon_client::social::set_presence_status(self.presence_status());
             horizon_client::social::tick();
             // Minecraft.tick: every client tick, paused or not, in menus too.
@@ -30,18 +30,20 @@ impl Game<'_> {
                 // seeded from the clock: under `HORIZON_STILL` it waits for the
                 // world and draws from its tick.
                 if !self.clock.still() {
-                    self.tick_ambience();
+                    horizon_client::spans::time("tick_ambience", || self.tick_ambience());
                 } else if self.clock.runs_normally() {
                     self.ambience.reseed(self.visual_ticks() as i64);
-                    self.tick_ambience();
+                    horizon_client::spans::time("tick_ambience", || self.tick_ambience());
                 }
             }
             self.tick_win_screen()?;
             self.native_configs_tick_client();
             // Gui.tick runs ChatListener.tick paused or not.
             self.tick_chat_queue();
-            self.tick_music();
-            self.tick_sound_engine();
+            horizon_client::spans::time("tick_sound", || {
+                self.tick_music();
+                self.tick_sound_engine();
+            });
             // ClientTickEvent.Post, the tick's work done.
             self.native_client_tick_post();
             self.clock.record(started.elapsed());

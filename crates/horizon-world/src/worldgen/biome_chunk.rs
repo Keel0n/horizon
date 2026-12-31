@@ -4,8 +4,7 @@ use horizon_core::{
     biome::BiomeZoom,
     position::{BlockPos, ChunkPos},
 };
-use std::cell::Cell;
-use std::collections::BTreeSet;
+use std::{borrow::Borrow, cell::Cell, collections::BTreeSet, sync::Arc};
 
 const FIDDLE_A: i64 = 6364136223846793005;
 const FIDDLE_B: i64 = 1442695040888963407;
@@ -178,6 +177,39 @@ impl<T: Clone> BiomeChunk<T> {
     pub fn section(&self, index: usize) -> Option<&[T; 64]> {
         Some(&self.values[usize::from(*self.slots.get(index)?)])
     }
+    /// The sections that differ: every biome of the chunk is in one of them.
+    pub(crate) fn distinct_sections(&self) -> &[[T; 64]] {
+        &self.values
+    }
+    /// Append the biomes of quarts `bottom..bottom + count` of one column, clamped to the
+    /// chunk like [`Self::noise_biome`].
+    pub(crate) fn extend_column(
+        &self,
+        [x, z]: [i32; 2],
+        bottom: i32,
+        count: i32,
+        out: &mut Vec<T>,
+    ) {
+        let corner = index(x, 0, z);
+        let layer = index(0, 1, 0);
+        let last = self.quart_top - self.quart_bottom;
+        let mut y = bottom - self.quart_bottom;
+        let end = y + count;
+        while y < end {
+            let row = y.clamp(0, last);
+            let values = &self.values[usize::from(self.slots[(row >> 2) as usize])];
+            // A clamped quart stands alone; the others take what is left of their section.
+            let run = if row == y {
+                (4 - (y & 3)).min(end - y).min(last + 1 - y)
+            } else {
+                1
+            };
+            for step in 0..run {
+                out.push(values[corner + ((row & 3) + step) as usize * layer].clone());
+            }
+            y += run;
+        }
+    }
     pub fn set_section(&mut self, index: usize, values: [T; 64]) -> bool
     where
         T: PartialEq,
@@ -248,13 +280,13 @@ impl<T: Clone> BiomeChunk<T> {
     /// Decorate candidate sampling with the pinned below-zero biome policy.
     /// `upgrading` is captured once for this fill, as at native resolver creation.
     /// Keys describe holder identity; unkeyed/direct values must return `None`.
-    pub fn fill_with_retrogen<E>(
+    pub fn fill_with_retrogen<E, K: AsRef<str>>(
         &mut self,
         min_y: i32,
         max_y: i32,
         upgrading: bool,
         resolve: impl FnMut([i32; 3]) -> Result<T, E>,
-        biome_key: impl Fn(&T) -> Option<&str>,
+        biome_key: impl Fn(&T) -> Option<K>,
     ) -> Result<(), BiomeFillError<E>>
     where
         T: PartialEq,
@@ -397,6 +429,25 @@ pub fn bake_block_biomes<T: Clone + PartialEq>(
     seed: i64,
     mut noise_biome: impl FnMut([i32; 3]) -> T,
 ) -> Result<BlockBiomeChunk<T>, HeightmapError> {
+    bake_biome_columns(
+        position,
+        min_y,
+        height,
+        seed,
+        |[x, z], bottom, count, out| {
+            out.extend((0..count).map(|y| noise_biome([x, bottom.wrapping_add(y), z])));
+        },
+    )
+}
+/// [`bake_block_biomes`] from a closure that appends a whole column: the quart X and Z, the
+/// lowest quart Y and how many to append.
+pub(crate) fn bake_biome_columns<T: Clone + PartialEq>(
+    position: ChunkPos,
+    min_y: i32,
+    height: i32,
+    seed: i64,
+    mut column: impl FnMut([i32; 2], i32, i32, &mut Vec<T>),
+) -> Result<BlockBiomeChunk<T>, HeightmapError> {
     Heightmap::new(HeightmapType::WorldSurfaceWg, min_y, height)?;
     let min_quart = [
         position.x.wrapping_mul(4).wrapping_sub(1),
@@ -404,18 +455,11 @@ pub fn bake_block_biomes<T: Clone + PartialEq>(
         position.z.wrapping_mul(4).wrapping_sub(1),
     ];
     let y_size = (height / 4 + 2) as usize;
-    let total_cells = 6 * 6 * y_size;
-    let mut noise = Vec::with_capacity(total_cells);
+    let mut noise = Vec::with_capacity(6 * 6 * y_size);
     for x in 0..6 {
         for z in 0..6 {
-            for y in 0..y_size {
-                let quart = [
-                    min_quart[0].wrapping_add(x),
-                    min_quart[1].wrapping_add(y as i32),
-                    min_quart[2].wrapping_add(z),
-                ];
-                noise.push(noise_biome(quart));
-            }
+            let quart = [min_quart[0].wrapping_add(x), min_quart[2].wrapping_add(z)];
+            column(quart, min_quart[1], y_size as i32, &mut noise);
         }
     }
     let idx = |x: usize, y: usize, z: usize| -> usize { (x * 6 + z) * y_size + y };
@@ -627,9 +671,8 @@ fn index(x: i32, y: i32, z: i32) -> usize {
 /// Resident biome sections shared by decoration selection and block biome zoom.
 /// The seed is already obfuscated, as for `BiomeZoom` and the client protocol.
 pub struct BiomeRegion<T> {
-    /// Sorted by chunk position. Regions hold a handful of chunks (a 3x3
-    /// neighbourhood), so a binary search over a Vec beats tree node walks.
-    chunks: Vec<BiomeChunk<T>>,
+    /// Sorted by chunk position for binary search.
+    chunks: BiomeRegionChunks<T>,
     zoom: BiomeZoom,
     /// Index of the chunk the last lookup found (regions are queried in
     /// bursts against one chunk); `usize::MAX` until the first hit. Chunk
@@ -639,6 +682,10 @@ pub struct BiomeRegion<T> {
     jitter_base: Cell<[i32; 3]>,
     jitter: Cell<[[f64; 3]; 8]>,
     jitter_valid: Cell<bool>,
+}
+enum BiomeRegionChunks<T> {
+    Owned(Vec<BiomeChunk<T>>),
+    Shared([Arc<BiomeChunk<T>>; 9]),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BiomeRegionError {
@@ -652,59 +699,103 @@ impl std::fmt::Display for BiomeRegionError {
 }
 impl std::error::Error for BiomeRegionError {}
 impl<T: Clone> BiomeRegion<T> {
-    pub fn new(chunks: Vec<BiomeChunk<T>>, obfuscated_seed: i64) -> Result<Self, BiomeRegionError> {
-        if chunks.is_empty() || chunks.len() > 4096 {
-            return Err(BiomeRegionError::InvalidChunks);
-        }
-        let min = chunks[0].min_y;
-        let height = chunks[0].height;
-        if chunks
-            .iter()
-            .any(|chunk| chunk.min_y != min || chunk.height != height)
-        {
-            return Err(BiomeRegionError::InvalidChunks);
-        }
-        let mut chunks = chunks;
-        chunks.sort_unstable_by_key(|chunk| (chunk.position.x, chunk.position.z));
-        if chunks.windows(2).any(|pair| {
-            (pair[0].position.x, pair[0].position.z) == (pair[1].position.x, pair[1].position.z)
-        }) {
-            return Err(BiomeRegionError::InvalidChunks);
-        }
-        Ok(Self {
+    pub fn new(
+        mut chunks: Vec<BiomeChunk<T>>,
+        obfuscated_seed: i64,
+    ) -> Result<Self, BiomeRegionError> {
+        Self::validate_and_sort(&mut chunks)?;
+        Ok(Self::with_chunks(
+            BiomeRegionChunks::Owned(chunks),
+            obfuscated_seed,
+        ))
+    }
+    /// Build the decoration region from the proto chunks' current biome snapshots.
+    pub(super) fn from_snapshots(
+        mut chunks: [Arc<BiomeChunk<T>>; 9],
+        obfuscated_seed: i64,
+    ) -> Result<Self, BiomeRegionError> {
+        Self::validate_and_sort(&mut chunks)?;
+        Ok(Self::with_chunks(
+            BiomeRegionChunks::Shared(chunks),
+            obfuscated_seed,
+        ))
+    }
+    fn with_chunks(chunks: BiomeRegionChunks<T>, obfuscated_seed: i64) -> Self {
+        Self {
             chunks,
             zoom: BiomeZoom::new(obfuscated_seed),
             last_chunk: Cell::new(usize::MAX),
             jitter_base: Cell::new([0; 3]),
             jitter: Cell::new([[0.0; 3]; 8]),
             jitter_valid: Cell::new(false),
-        })
+        }
     }
-    fn chunk_index(&self, p: ChunkPos) -> Result<usize, BiomeRegionError> {
+    fn chunk_key(chunk: &impl Borrow<BiomeChunk<T>>) -> (i32, i32) {
+        let p = chunk.borrow().position;
+        (p.x, p.z)
+    }
+    fn validate_and_sort(
+        chunks: &mut [impl Borrow<BiomeChunk<T>>],
+    ) -> Result<(), BiomeRegionError> {
+        if chunks.is_empty() || chunks.len() > 4096 {
+            return Err(BiomeRegionError::InvalidChunks);
+        }
+        let first = chunks[0].borrow();
+        if chunks.iter().any(|chunk| {
+            let chunk = chunk.borrow();
+            chunk.min_y != first.min_y || chunk.height != first.height
+        }) {
+            return Err(BiomeRegionError::InvalidChunks);
+        }
+        chunks.sort_unstable_by_key(Self::chunk_key);
+        if chunks
+            .windows(2)
+            .any(|pair| Self::chunk_key(&pair[0]) == Self::chunk_key(&pair[1]))
+        {
+            return Err(BiomeRegionError::InvalidChunks);
+        }
+        Ok(())
+    }
+    fn chunk_index(
+        chunks: &[impl Borrow<BiomeChunk<T>>],
+        last_chunk: &Cell<usize>,
+        p: ChunkPos,
+    ) -> Result<usize, BiomeRegionError> {
         let key = (p.x, p.z);
-        let last = self.last_chunk.get();
-        if let Some(chunk) = self.chunks.get(last)
-            && (chunk.position.x, chunk.position.z) == key
+        let last = last_chunk.get();
+        if chunks
+            .get(last)
+            .is_some_and(|chunk| Self::chunk_key(chunk) == key)
         {
             return Ok(last);
         }
-        match self
-            .chunks
-            .binary_search_by_key(&key, |chunk| (chunk.position.x, chunk.position.z))
-        {
-            Ok(index) => {
-                self.last_chunk.set(index);
-                Ok(index)
-            }
-            Err(_) => Err(BiomeRegionError::MissingChunk(p)),
-        }
+        let index = chunks
+            .binary_search_by_key(&key, Self::chunk_key)
+            .map_err(|_| BiomeRegionError::MissingChunk(p))?;
+        last_chunk.set(index);
+        Ok(index)
     }
     pub fn chunk(&self, p: ChunkPos) -> Result<&BiomeChunk<T>, BiomeRegionError> {
-        Ok(&self.chunks[self.chunk_index(p)?])
+        match &self.chunks {
+            BiomeRegionChunks::Owned(chunks) => {
+                Ok(&chunks[Self::chunk_index(chunks, &self.last_chunk, p)?])
+            }
+            BiomeRegionChunks::Shared(chunks) => {
+                Ok(&chunks[Self::chunk_index(chunks, &self.last_chunk, p)?])
+            }
+        }
     }
     pub fn chunk_mut(&mut self, p: ChunkPos) -> Result<&mut BiomeChunk<T>, BiomeRegionError> {
-        let index = self.chunk_index(p)?;
-        Ok(&mut self.chunks[index])
+        match &mut self.chunks {
+            BiomeRegionChunks::Owned(chunks) => {
+                let index = Self::chunk_index(chunks, &self.last_chunk, p)?;
+                Ok(&mut chunks[index])
+            }
+            BiomeRegionChunks::Shared(chunks) => {
+                let index = Self::chunk_index(chunks, &self.last_chunk, p)?;
+                Ok(Arc::make_mut(&mut chunks[index]))
+            }
+        }
     }
     pub fn noise_biome(&self, quart: [i32; 3]) -> Result<&T, BiomeRegionError> {
         Ok(self

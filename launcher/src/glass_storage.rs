@@ -234,7 +234,7 @@ impl Launcher {
                 move |value, _, cx| {
                     let _ = this.update(cx, |this, cx| {
                         let old = this.settings.cache_limit_gib.replace(value);
-                        match this.settings.save() {
+                        match this.settings.save_changes(&mut this.settings_baseline) {
                             // The cleanup reads the saved limit.
                             Ok(()) => {
                                 this.storage_trims.limit_moved(old, value);
@@ -258,7 +258,7 @@ impl Launcher {
             None,
             Some(limit.into_any_element()),
         ));
-        if self.client.is_some() {
+        if self.game_running() {
             card = card.child(tr("A game is running. Files it may use are kept."));
         }
         if self.storage_pending {

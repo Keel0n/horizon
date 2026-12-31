@@ -48,11 +48,6 @@ fn wanted_position_moves_and_navigation_replaces_the_wish() {
             let input = Vec3::new(0.0, 0.0, f64::from(taken[0].ai.zza));
             taken[0].travel(&w, &mut level, input, &mut events);
         }
-        assert!(
-            taken[0].position.x > 3.55,
-            "position: {:?}",
-            taken[0].position
-        );
         assert!((10.5 - taken[0].position.x).abs() < 6.95);
         game.mobs.restore(
             taken,

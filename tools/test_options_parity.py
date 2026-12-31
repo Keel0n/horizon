@@ -80,7 +80,6 @@ PLAIN = {'lastServer', 'lang', 'hideServerAddress', 'advancedItemTooltips', 'pau
          'overrideHeight', 'useNativeTransport', 'glDebugVerbosity', 'skipMultiplayerWarning', 'joinedFirstServer',
          'syncChunkWrites', 'onboardAccessibility', 'startedCleanly'}
 PLAIN_STRINGS = {'lastServer', 'lang'}
-MAPPINGS = None
 SOUNDS = ['master', 'music', 'record', 'weather', 'block', 'hostile', 'neutral', 'player', 'ambient', 'voice', 'ui']
 PARTS = ['cape', 'jacket', 'left_sleeve', 'right_sleeve', 'left_pants_leg', 'right_pants_leg', 'hat']
 
@@ -214,7 +213,7 @@ def main():
         sources=[lab.ROOT / 'crates/horizon-client-render/src/options_file.rs', lab.ROOT / 'crates/horizon-client-render/src/options_fixes.rs',
                  lab.ROOT / 'crates/horizon-client-render/src/java_text.rs', lab.ROOT / 'crates/horizon-core/src/java_number.rs', lab.ROOT / 'crates/horizon-client-input/src/key_names.rs',
                  lab.ROOT / 'crates/horizon-client-input/src/keybinds.rs',
-                 lab.ROOT / 'crates/horizon-client-render/src/options_ui.rs', lab.ROOT / 'crates/horizon-client-render/src/options_ui_values.rs',
+                 lab.ROOT / 'crates/horizon-client-ui/src/options_ui.rs', lab.ROOT / 'crates/horizon-client-ui/src/options_ui_values.rs',
                  lab.ROOT / 'crates/horizon-client-render/src/settings.rs'])
 
 

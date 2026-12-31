@@ -1,5 +1,4 @@
 //! Host method declarations; access defaults and game forwarders are generated.
-#![allow(unused_variables)]
 use crate::*;
 /// The host's methods both sides share of the `client_view` area, implemented by the game and reached through [`Host`].
 #[horizon_mod_api_macros::host_area]
@@ -16,6 +15,27 @@ pub trait ClientViewClientHost {
     /// Read effective HUD visibility independently of first-person hands.
     #[access(ClientSetup)]
     fn hud_mode(&self) -> HudMode;
+    /// Side: client.
+    /// When the F3 entry `id` shows (`DebugScreenEntryList.getStatus`): a vanilla entry's id
+    /// with or without `minecraft:`, or a mod's (`register_debug_entries`). `Never` for an
+    /// id with no entry. API @API:debug_entry_status@.
+    #[access(ClientSetup)]
+    fn debug_entry_status(&self, id: &str) -> DebugEntryStatus;
+    /// Side: client.
+    /// Sets when the F3 entry `id` shows and saves it in `debug-profile.json`, as the debug
+    /// options screen does (`setStatus`): the player's statuses are custom from then on.
+    /// `false`, changing nothing, for an id with no entry. API @API:debug_entry_status@.
+    #[access(ClientSetup)]
+    fn set_debug_entry_status(&mut self, id: &str, status: DebugEntryStatus) -> bool;
+    /// Side: client.
+    /// Whether F3 is open with `chart` switched on. API @API:debug_entry_status@.
+    #[access(ClientSetup)]
+    fn debug_chart_visible(&self, chart: DebugChart) -> bool;
+    /// Side: client.
+    /// Shows or hides `chart` as its F3 key does: showing one opens F3, and the frame time
+    /// and network charts replace each other. API @API:debug_entry_status@.
+    #[access(ClientSetup)]
+    fn set_debug_chart_visible(&mut self, chart: DebugChart, visible: bool);
     /// Side: client.
     /// Whether F3's debug screen leaves `corner` free this frame for a box `render_gui_post`
     /// places: false for a corner it takes (`DebugScreenOverlay`), both top corners while it
@@ -117,6 +137,23 @@ pub trait ClientViewClientHost {
     /// remain unchanged when vanilla placement is refreshed. No cycle hook is emitted.
     #[access(WorldOnly)]
     fn set_camera_type(&self, camera_type: CameraType);
+    /// Side: client.
+    /// Where vanilla put this frame's camera from: the eyes and the third-person distance, for a
+    /// mod that places the camera again in `camera_pose` (an eased view). Both are vanilla's for
+    /// the player's own angle, before any mod's pose; the distance was clipped along that angle,
+    /// so a mod that turns the view far near a wall clips again itself. In `camera_pose` and the
+    /// hooks after it in a frame; earlier it is the last frame's. `None` with no world to view.
+    #[access(WorldOnly)]
+    fn camera_placement(&self) -> Option<CameraPlacement>;
+    /// Side: client.
+    /// Draw the first-person hand against the view this frame is drawn from. Vanilla turns the
+    /// hand by the player's own angle, so a mod's eased or turned view (`camera_pose`) swings it
+    /// off screen; with `true` it stays where vanilla shows it, keeping its sway. Ask in
+    /// `camera_pose` or `camera_roll`, every frame: each frame starts at `false`. Any mod asking
+    /// `true` or `false` replaces the answer. Drawing only: aim, hits and what the server hears
+    /// are the player's. The hand still doesn't take `camera_roll`'s roll.
+    #[access(WorldOnly)]
+    fn set_hand_follows_camera(&self, follows: bool);
     /// Side: client.
     /// The applied client pause state, not whether a pause screen is open.
     #[access(ClientSetup)]
@@ -262,6 +299,22 @@ pub trait ClientViewClientHost {
     /// a logged-in client world or without a local player. Sends nothing.
     #[access(ClientSetup)]
     fn local_body_yaw(&self) -> Option<[f32; 2]>;
+    /// Side: client.
+    /// The yaw of the local player model's head as `[current, previous]`
+    /// (`LivingEntity.yHeadRot`, `yHeadRotO`), which
+    /// [`PlayersClientHost::set_local_head_yaw`](super::PlayersClientHost::set_local_head_yaw)
+    /// sets. The look's yaw twice while the local body model has not been built yet. None
+    /// outside a logged-in client world or without a local player. Sends nothing.
+    #[access(ClientSetup)]
+    fn local_head_yaw(&self) -> Option<[f32; 2]>;
+    /// Side: client.
+    /// The pitch the local player model's head is drawn with as `[current, previous]`, degrees,
+    /// positive down: what
+    /// [`PlayersClientHost::set_local_head_pitch`](super::PlayersClientHost::set_local_head_pitch)
+    /// set, else the look's (`Entity.getXRot`, `xRotO`). None outside a logged-in client world
+    /// or without a local player. Sends nothing.
+    #[access(ClientSetup)]
+    fn local_head_pitch(&self) -> Option<[f32; 2]>;
     /// Side: client.
     /// The entity the view follows (`Minecraft.getCameraEntity`): the entity a server attached
     /// the camera to, else the local player. None outside a client world.

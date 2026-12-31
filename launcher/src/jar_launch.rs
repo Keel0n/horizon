@@ -48,11 +48,7 @@ pub(crate) fn prepare(
         steps.fail(horizon_launcher::backend::PlayStepFailure::Failed);
         return Err(error);
     }
-    steps.say(
-        "pre_launch",
-        "starting the game",
-        tr("Starting the game…").into(),
-    );
+    steps.time("pre_launch", "wrapping launch command");
     match launch::wrap_stoppable(command, launch, stop) {
         Ok(cmd) => Ok(cmd),
         Err(error) => {
@@ -83,18 +79,7 @@ pub fn consent(
         "Download {count} original Java jars from Modrinth?",
         &[("count", &jars.len().to_string())],
     );
-    let mut detail = tr("Only assets and data are used; Java code is never run. Each file is checked against the manifest's SHA-512.").to_owned();
-    for jar in jars {
-        detail.push_str("\n\n");
-        detail.push_str(&trf(
-            "{id} {version}\nSHA-512: {hash}",
-            &[
-                ("id", jar.id()),
-                ("version", jar.version()),
-                ("hash", jar.sha512()),
-            ],
-        ));
-    }
+    let detail = consent_detail(&jars);
     match cx.update_window(window, |_, window, cx| {
         window.prompt(
             PromptLevel::Warning,
@@ -113,6 +98,32 @@ pub fn consent(
             let _ = reply.send(false);
         }
     }
+}
+
+/// Jars the consent prompt names one by one; the rest are counted. The prompt doesn't scroll, so
+/// a pack that layers a hundred jars pushed its buttons below the screen (#31623). Every file is
+/// still checked against its SHA-512 whether it is listed or not.
+const LISTED_JARS: usize = 8;
+
+fn consent_detail(jars: &[JarRef]) -> String {
+    let mut detail = tr("Only assets and data are used; Java code is never run. Each file is checked against the manifest's SHA-512.").to_owned();
+    for jar in jars.iter().take(LISTED_JARS) {
+        detail.push_str("\n\n");
+        detail.push_str(&trf(
+            "{id} {version}\nSHA-512: {hash}",
+            &[
+                ("id", jar.id()),
+                ("version", jar.version()),
+                ("hash", jar.sha512()),
+            ],
+        ));
+    }
+    let hidden = jars.len().saturating_sub(LISTED_JARS);
+    if hidden > 0 {
+        detail.push_str("\n\n");
+        detail.push_str(&trf("…and {count} more", &[("count", &hidden.to_string())]));
+    }
+    detail
 }
 
 #[cfg(test)]
@@ -143,5 +154,53 @@ mod tests {
             })
             .collect();
         assert_eq!(said, [tr("Applying the instance's profile…")]);
+    }
+
+    /// `prepare` must not emit `"Starting the game…"` because `launcher_play` emits it when
+    /// actually spawning the game process (otherwise the Console shows the line twice, #29619).
+    #[test]
+    fn prepare_does_not_emit_starting_the_game_before_spawn() {
+        let (tx, rx) = mpsc::channel();
+        let mut steps = crate::play_step::Steps::new(&tx);
+        let mut command = Command::new("game");
+        command.arg("--help");
+        let prepared = prepare(
+            command,
+            |_| Ok(()),
+            &Launch::default(),
+            &Default::default(),
+            &tx,
+            &mut steps,
+        );
+        assert!(prepared.is_ok());
+        steps.end();
+        let said: Vec<String> = rx
+            .try_iter()
+            .filter_map(|m| match m {
+                Msg::PlayStep(step) => Some(step),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            said,
+            [
+                tr("Applying the instance's profile…"),
+                tr("Preparing Java jars…"),
+            ]
+        );
+    }
+
+    /// A pack layering 107 jars names eight of them and counts the other 99, so the prompt
+    /// keeps a height its buttons fit under (#31623).
+    #[test]
+    fn the_consent_prompt_counts_the_jars_past_the_first_few() {
+        let jars: Vec<JarRef> = (0..107)
+            .map(|n| JarRef::new(format!("jar{n}"), "1.0".into(), "a".repeat(128)).unwrap())
+            .collect();
+        let detail = consent_detail(&jars);
+        assert_eq!(detail.matches("SHA-512: ").count(), 8);
+        assert!(detail.contains("jar7 1.0") && !detail.contains("jar8 1.0"));
+        assert!(detail.ends_with("…and 99 more"));
+        assert!(!consent_detail(&jars[..8]).contains("more"));
     }
 }

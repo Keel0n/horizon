@@ -97,20 +97,19 @@ impl Launcher {
             Some(Err(e)) => body = body.child(danger_line(e)),
             None => {}
         }
-        if self.client.is_some() {
+        if self.game_running() {
             body = body.child(ui::list_head(tr(
                 "The game is running: change packs in its own menus, or here once it is closed.",
             )));
         }
+        let mut rows = div().id("packs-list").flex().flex_col().w_full();
         for (pack, icon) in resource {
-            let row = self.glass_pack_row(pack, icon.map(gpui::ImageSource::from), cx);
-            body = body.child(row);
+            rows = rows.child(self.glass_pack_row(pack, icon.map(gpui::ImageSource::from), cx));
         }
         for pack in shader {
-            let row = self.glass_pack_row(pack, None, cx);
-            body = body.child(row);
+            rows = rows.child(self.glass_pack_row(pack, None, cx));
         }
-        Some(body)
+        Some(body.child(crate::a11y::list("packs-list", rows, tr("Packs"))))
     }
 
     fn glass_pack_row(
@@ -128,7 +127,7 @@ impl Launcher {
         let hovered = self.list_hover.as_ref() == Some(&key);
         let confirm = (pack.kind, pack.file.clone());
         let confirming = self.game_packs.confirm_remove.as_ref() == Some(&confirm);
-        let running = self.client.is_some();
+        let running = self.game_running();
         let hover = self.list_hover_listener(key.clone(), cx);
         let mut note = vec![match (pack.kind, pack.enabled) {
             (PackKind::Resource, true) => tr("Resource pack · on"),

@@ -6,7 +6,8 @@ Each case loads an entity from NBT, equips it, runs the equipment pass (twice fo
 attribute values and bases asked for plus the saved `attributes` list as exact double bits. The item
 modifiers are transient, so they show in the values and never in the saved list. The bee cases instead
 print the saved bee and anger numbers (HasNectar, HasStung, the tick counters and anger_end_time) after
-loading crafted numeric tags at a case's game time."""
+loading crafted numeric tags at a case's game time. The effect cases give, reload and remove status effects
+after the equipment pass: an effect's modifiers are permanent ones, so the saved list keeps them."""
 import argparse
 import json
 import os
@@ -21,17 +22,27 @@ POS = 'Pos:[0.0d,64.0d,0.0d],Motion:[0.0d,0.0d,0.0d],Rotation:[0.0f,0.0f]'
 BONUS = '{id:"test:bonus",amount:0.5d,operation:"add_multiplied_base"}'
 
 
-def case(name, entity, attributes, equip=None, then=None, read=(), extra='', game_time=0):
+def case(name, entity, attributes, equip=None, then=None, read=(), extra='', game_time=0, effects=(), walk=False):
     snbt = f'{{id:"{entity}",{POS},Health:20.0f'
     if attributes:
         snbt += f',attributes:[{",".join(attributes)}]'
     if extra:
         snbt += f',{extra}'
     return dict(name=name, entity=entity, snbt=snbt + '}', equip=equip or {}, then=then or {}, read=list(read),
-                game_time=game_time)
+                game_time=game_time, effects=list(effects), walk=walk)
 
 
+def give(effect, amplifier=0, duration=600):
+    return dict(op='add', id='minecraft:' + effect, amplifier=amplifier, duration=duration)
+
+
+def take(effect):
+    return dict(op='remove', id='minecraft:' + effect)
+
+
+RELOAD = dict(op='reload')
 ZOMBIE, STAND = 'minecraft:zombie', 'minecraft:armor_stand'
+SPEED = 'minecraft:movement_speed'
 CASES = [
     case('zombie_defaults', ZOMBIE, [], read=['minecraft:max_health', 'minecraft:attack_damage', 'minecraft:armor']),
     # Every modelled attribute's saved base, and armor's permanent modifier, survive a load and a save.
@@ -74,6 +85,11 @@ CASES = [
         f'{{id:"minecraft:max_health",base:30.0d,modifiers:[{BONUS}]}}',
         '{id:"minecraft:movement_speed",base:0.25d}',
     ], equip={'head': 'minecraft:diamond_helmet'}, read=['minecraft:max_health', 'minecraft:armor', 'minecraft:movement_speed']),
+    # AbstractCubeMob adds one before clamping. MagmaCube multiplies that unclamped int by
+    # three: both overflows give zero effective armor, so compare the base as well.
+    *(case(f'{kind}_size_{size}', f'minecraft:{kind}', [], extra=f'Size:{size}',
+           read=['minecraft:attack_damage', 'minecraft:armor'])
+      for kind in ('slime', 'magma_cube') for size in (1_000_000_000, 2_147_483_647)),
     # Bee saved numbers, read back through the saved tags (see the `bee` tokens in the oracle and
     # probe): Bee.readAdditionalSaveData and NeutralMob.readPersistentAngerSaveData read every
     # number through TagValueInput's any-numeric getters, so a short, long, float or double tag
@@ -96,6 +112,26 @@ CASES = [
     case('bee_anger_end_wins', 'minecraft:bee', [],
          extra='anger_end_time:42L,AngerTime:600', game_time=1000),
     case('bee_no_anger_tags', 'minecraft:bee', [], game_time=1000),
+    # LivingEntity.onEffectAdded, onEffectUpdated and onEffectsRemoved (#13783): the modifier is saved, a load
+    # takes it from `attributes` and never from `active_effects`, and removal leaves the instance and its base.
+    case('effect_given', ZOMBIE, [], read=[SPEED], effects=[give('speed', 1)]),
+    case('effect_reloaded', ZOMBIE, [], read=[SPEED], effects=[give('speed', 1), RELOAD]),
+    case('effect_removed', ZOMBIE, [], read=[SPEED], effects=[give('speed', 1), take('speed')]),
+    case('effect_reloaded_then_removed', ZOMBIE, [], read=[SPEED],
+         effects=[give('speed', 1), RELOAD, take('speed'), RELOAD]),
+    case('effect_upgraded', ZOMBIE, [], read=[SPEED], effects=[give('speed'), give('speed', 2, 20)]),
+    case('effect_weaker_refused', ZOMBIE, [], read=[SPEED], effects=[give('speed', 2), give('speed', 0, 20)]),
+    case('effects_on_three_attributes', ZOMBIE, [f'{{id:"minecraft:max_health",base:40.0d,modifiers:[{BONUS}]}}'],
+         read=[SPEED, 'minecraft:max_health', 'minecraft:attack_damage'],
+         effects=[give('slowness'), give('health_boost', 1), give('strength'), give('weakness'), RELOAD]),
+    case('effect_loaded_alone', ZOMBIE, [], read=[SPEED],
+         extra='active_effects:[{id:"minecraft:speed",amplifier:1b,duration:600}]'),
+    case('effect_over_the_maximum', ZOMBIE, [f'{{id:"{SPEED}",base:1024.0d}}'], read=[SPEED],
+         effects=[give('speed', 1)], walk=True),
+    # The bounds apply after every multiplier: 2048 slowed is still over the maximum.
+    case('effect_under_a_total_over_the_maximum', ZOMBIE, [
+        f'{{id:"{SPEED}",base:1024.0d,modifiers:[{{id:"test:total",amount:1.0d,operation:"add_multiplied_total"}}]}}',
+    ], read=[SPEED], effects=[give('slowness')], walk=True),
 ]
 
 
