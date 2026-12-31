@@ -15,10 +15,6 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use super::*;
-use horizon_client::gfx::voxel_lod::{
-    BIOME_LUT_LEN, BiomeTintEntry, MAT_FLAG_CUTOUT, MAT_FLAG_EMISSIVE, MAT_FLAG_TINT_FOLIAGE,
-    MAT_FLAG_TINT_GRASS, MAT_FLAG_TINT_WATER, MAT_FLAG_TRANSLUCENT, MaterialEntry,
-};
 use horizon_core::nbt::Tag;
 use horizon_core::position::ChunkPos;
 use horizon_voxel_lod::{
@@ -337,10 +333,6 @@ enum WorkerCmd {
         chunk_z: i32,
         sections: Vec<(i32, DenseSection)>,
     },
-    RemoveChunk {
-        chunk_x: i32,
-        chunk_z: i32,
-    },
     ReemitAll,
     ResyncOctree,
     OctreeRequests(Vec<BrickKey>),
@@ -351,7 +343,6 @@ enum WorkerCmd {
         used_bytes: u64,
         capacity_bytes: u64,
     },
-    Flush,
     Clear,
     Shutdown,
 }
@@ -362,12 +353,6 @@ enum WorkerOut {
         key: BrickKey,
         mesh_id: u32,
         mesh: Box<BrickMesh>,
-        child_mask: u32,
-    },
-    ChildMask {
-        epoch: u64,
-        key: BrickKey,
-        mask: u32,
     },
     Remove {
         epoch: u64,
@@ -392,6 +377,9 @@ struct DiagLog {
 
 impl DiagLog {
     fn open_for_world(world_dir: &std::path::Path) -> Option<Self> {
+        if !std::env::var_os("HORIZON_VOXEL_LOD_DIAG").is_some_and(|v| v == "1") {
+            return None;
+        }
         let log_dir = world_dir
             .parent()
             .and_then(|saves| saves.parent())
@@ -920,23 +908,7 @@ impl WorkerState {
                     dir.display()
                 );
                 if switching {
-                    self.node_manager.clear();
-                    self.node_cleaner = NodeCleaner::default();
-                    self.mesh_ids.clear();
-                    self.gpu_by_level = [0; LEVEL_COUNT];
-                    self.mesh_id_free.clear();
-                    self.next_octree_mesh_id = 0;
-                    self.ingested_chunks.clear();
-                    self.ingested_count = 0;
-                    self.edge_sunlit.clear();
-                    self.pending_borders.clear();
-                    self.pending_out.clear();
-                    self.pending_refinements.clear();
-                    self.deferred_requests.clear();
-                    self.request_backoff.clear();
-                    self.unresolvable_requests.clear();
-                    self.empty_meshed_bricks.clear();
-                    self.preloaded_center = None;
+                    self.reset_session_state();
                 }
                 self.world = VoxelLodWorld::with_store(self.config.max_cached_bricks, store);
                 self.world.set_center_chunk(self.center);
@@ -971,37 +943,26 @@ impl WorkerState {
         }
     }
 
-    fn clear(&mut self) {
-        if let Some(pool) = self.pregen_pool.take() {
-            pool.cancel();
-        }
-        self.pregen_terrain = None;
-        self.flush_store_logged("clear");
-        self.world = VoxelLodWorld::new(self.config.max_cached_bricks);
-        self.center_known = false;
+    fn reset_session_state(&mut self) {
         self.zoom_active = false;
         self.preloaded_center = None;
-        self.world.set_center_chunk(self.center);
         self.node_manager.clear();
         self.node_cleaner = NodeCleaner::default();
         self.mesh_ids.clear();
         self.gpu_by_level = [0; LEVEL_COUNT];
         self.mesh_id_free.clear();
         self.next_octree_mesh_id = 0;
-        self.store_dir = None;
-        self.world_dir = None;
         self.ingested_chunks.clear();
         self.ingested_count = 0;
         self.edge_sunlit.clear();
         self.pending_borders.clear();
-        self.anvil_scanner = None;
-        self.last_flush = Instant::now();
         self.pending_out.clear();
         self.pending_refinements.clear();
         self.deferred_requests.clear();
         self.request_backoff.clear();
         self.unresolvable_requests.clear();
         self.empty_meshed_bricks.clear();
+        self.cave_pregen_requested.clear();
         self.pregen_inserted = 0;
         self.pregen_merged = 0;
         self.pregen_duplicates = 0;
@@ -1015,6 +976,23 @@ impl WorkerState {
         self.req_deferred_total = 0;
         self.req_backoff_total = 0;
         self.req_log_count = 0;
+    }
+
+    fn clear(&mut self) {
+        if let Some(pool) = self.pregen_pool.take() {
+            pool.cancel();
+        }
+        self.pregen_terrain = None;
+        self.flush_store_logged("clear");
+        self.diag_log = None;
+        self.world = VoxelLodWorld::new(self.config.max_cached_bricks);
+        self.center_known = false;
+        self.world.set_center_chunk(self.center);
+        self.store_dir = None;
+        self.world_dir = None;
+        self.anvil_scanner = None;
+        self.last_flush = Instant::now();
+        self.reset_session_state();
     }
 
     fn ingest_chunk_sections(
@@ -1117,19 +1095,6 @@ impl WorkerState {
         }
     }
 
-    fn children_mask(&self, key: BrickKey) -> u32 {
-        let Some(children) = key.children() else {
-            return 0;
-        };
-        let mut mask = 0u32;
-        for (i, ck) in children.iter().enumerate() {
-            if self.world.get_brick(*ck).is_some() {
-                mask |= 1u32 << i;
-            }
-        }
-        mask
-    }
-
     fn step_work(&mut self, epoch: u64) -> bool {
         let mut did_work = false;
 
@@ -1208,7 +1173,6 @@ impl WorkerState {
                     };
                 }
                 if let Some(mesh) = mesh_opt {
-                    let child_mask = self.children_mask(key);
                     let req_quads = self
                         .world
                         .get_brick(key)
@@ -1254,7 +1218,6 @@ impl WorkerState {
                             key,
                             mesh_id,
                             mesh: Box::new(mesh),
-                            child_mask,
                         });
                         mesh_id
                     };
@@ -1270,14 +1233,6 @@ impl WorkerState {
                         epoch,
                         key,
                         mesh_id,
-                    });
-                }
-                if let Some(parent) = key.parent() {
-                    let mask = self.children_mask(parent);
-                    self.pending_out.push_back(WorkerOut::ChildMask {
-                        epoch,
-                        key: parent,
-                        mask,
                     });
                 }
             }
@@ -2762,10 +2717,6 @@ fn handle_cmd(state: &mut WorkerState, cmd: WorkerCmd, epoch: u64) -> bool {
         } => {
             state.ingest_chunk_sections(chunk_x, chunk_z, &sections);
         }
-        WorkerCmd::RemoveChunk { chunk_x, chunk_z } => {
-            // Allow re-ingestion if the chunk is later reloaded.
-            state.ingested_chunks.remove(&(chunk_x, chunk_z));
-        }
         WorkerCmd::ReemitAll => {
             let count = state.world.requeue_all_meshes();
             if count > 0 {
@@ -2876,7 +2827,6 @@ fn handle_cmd(state: &mut WorkerState, cmd: WorkerCmd, epoch: u64) -> bool {
                 }
             }
         }
-        WorkerCmd::Flush => state.flush_store_logged("explicit"),
         WorkerCmd::Clear => state.clear(),
         WorkerCmd::Shutdown => return true,
     }
@@ -3042,7 +2992,6 @@ pub(super) struct VoxelLodBridge {
     pending_octree_requests: Vec<BrickKey>,
     classes: Vec<BlockLodClass>,
     materials_uploaded: bool,
-    biome_lut_uploaded: bool,
     models_uploaded: bool,
     model_bake_in_flight: bool,
     model_reload_gen: u64,
@@ -3133,7 +3082,6 @@ impl VoxelLodBridge {
             pending_octree_requests: Vec::new(),
             classes: Vec::new(),
             materials_uploaded: false,
-            biome_lut_uploaded: false,
             models_uploaded: false,
             model_bake_in_flight: false,
             model_reload_gen: 0,
@@ -3265,19 +3213,6 @@ impl VoxelLodBridge {
         }
     }
 
-    /// Marks a chunk as eligible for re-ingestion if it is reloaded later.
-    #[allow(dead_code)]
-    pub(super) fn remove_chunk(&mut self, chunk_x: i32, chunk_z: i32) {
-        self.ingested_chunks.remove(&(chunk_x, chunk_z));
-        let _ = self.try_send_cmd(WorkerCmd::RemoveChunk { chunk_x, chunk_z });
-    }
-
-    /// Requests an asynchronous flush of dirty bricks to disk.
-    #[allow(dead_code)]
-    pub(super) fn flush(&mut self) {
-        let _ = self.try_send_cmd(WorkerCmd::Flush);
-    }
-
     /// Clears all worker state, ingested tracking, and GPU bricks asynchronously.
     pub(super) fn clear(&mut self, renderer: Option<&mut horizon_client::gfx::Renderer>) {
         // Bump generation and set atomic clear flag so clearing succeeds even when
@@ -3290,7 +3225,6 @@ impl VoxelLodBridge {
         self.dirty_reingest.clear();
         self.dirty_reingest_set.clear();
         self.pending_octree_requests.clear();
-        self.biome_lut_uploaded = false;
         self.models_uploaded = false;
         self.model_bake_in_flight = false;
         self.model_reload_gen = self.model_reload_gen.wrapping_add(1);
@@ -3324,7 +3258,6 @@ impl VoxelLodBridge {
         renderer: Option<&mut horizon_client::gfx::Renderer>,
     ) {
         self.materials_uploaded = false;
-        self.biome_lut_uploaded = false;
         self.models_uploaded = false;
         self.model_bake_in_flight = false;
         self.model_reload_gen = self.model_reload_gen.wrapping_add(1);
@@ -3467,9 +3400,8 @@ impl VoxelLodBridge {
         let mut grassy_surface_mat_ids: HashSet<u16> = HashSet::new();
         let mut mat_emission: HashMap<u16, u8> = HashMap::new();
         // Material index 0 is reserved for air/empty.
-        let mut materials = vec![MaterialEntry::default()];
-        let mut key_to_mat: HashMap<(String, [u32; 6], u32, [u32; 4], bool, u64), u16> =
-            HashMap::new();
+        let mut next_mat_id: u16 = 1;
+        let mut key_to_mat: HashMap<(String, [u32; 6], u8, bool, u64), u16> = HashMap::new();
         // Geometry fingerprint of the models a state bakes to. The material key
         // below captures textures, flags and tint only, so states that share those
         // but select different geometry (`leaf_litter[segment_amount]`,
@@ -3595,69 +3527,30 @@ impl VoxelLodBridge {
                 is_glass,
             );
 
-            let mut flags = 0u32;
-            if is_cross || is_leaves || (any_cutout && !is_water && !is_glass) {
-                flags |= MAT_FLAG_CUTOUT;
-            }
-            if is_water || is_glass {
-                flags |= MAT_FLAG_TRANSLUCENT;
-            }
-            if is_emissive {
-                flags |= MAT_FLAG_EMISSIVE;
-            }
+            let class_flags = (u8::from(is_cross || is_leaves || (any_cutout && !is_water && !is_glass)))
+                | (u8::from(is_water || is_glass) << 1)
+                | (u8::from(is_emissive) << 2);
 
-            let is_untinted_leaves =
-                name.contains("cherry_leaves") || name.contains("azalea_leaves");
-            let tint = if name == "minecraft:grass_block"
-                || name.contains("tall_grass")
-                || name.contains("short_grass")
-                || name.contains("fern")
-            {
-                flags |= MAT_FLAG_TINT_GRASS;
-                [1.0, 1.0, 1.0, 1.0]
-            } else if is_leaves && !is_untinted_leaves {
-                flags |= MAT_FLAG_TINT_FOLIAGE;
-                [1.0, 1.0, 1.0, 1.0]
-            } else if is_water {
-                flags |= MAT_FLAG_TINT_WATER;
-                [1.0, 1.0, 1.0, 0.72]
-            } else if is_glass {
-                [1.0, 1.0, 1.0, 0.55]
-            } else {
-                [1.0, 1.0, 1.0, 1.0]
-            };
-
-            let tint_bits = tint.map(f32::to_bits);
             // Keep waterlogged and dry states distinct so blocks like *_leaves, slabs,
             // and stairs never inherit `fluid_model_id = water` from a waterlogged sibling.
             let mat_key = (
                 name.to_owned(),
                 face_layers,
-                flags,
-                tint_bits,
+                class_flags,
                 is_waterlogged,
                 geometry_variant(state_id),
             );
             let mut mat_overflow = false;
             let mat_id = if let Some(&existing) = key_to_mat.get(&mat_key) {
                 existing
-            } else if materials.len() < u16::MAX as usize {
-                let id = materials.len() as u16;
-                materials.push(MaterialEntry::per_face(
-                    face_layers[5], // +X (East)
-                    face_layers[4], // -X (West)
-                    face_layers[1], // +Y (Up)
-                    face_layers[0], // -Y (Down)
-                    face_layers[3], // +Z (South)
-                    face_layers[2], // -Z (North)
-                    flags,
-                    tint,
-                ));
+            } else if next_mat_id < u16::MAX {
+                let id = next_mat_id;
+                next_mat_id += 1;
                 key_to_mat.insert(mat_key, id);
                 id
             } else {
                 mat_overflow = true;
-                (materials.len() - 1) as u16
+                u16::MAX - 1
             };
 
             if !mat_overflow {
@@ -3756,7 +3649,6 @@ impl VoxelLodBridge {
             }
         }
 
-        renderer.set_voxel_lod_materials(&materials);
         let mut biome_name_to_id = HashMap::new();
         let mut biome_id_to_name = vec![String::new(); 512];
         for id in 0..512u16 {
@@ -3859,40 +3751,9 @@ impl VoxelLodBridge {
         self.materials_uploaded = true;
         log::info!(
             "voxel-lod: built material LUT with {} unique entries across {} block states",
-            materials.len(),
+            next_mat_id,
             state_count
         );
-    }
-
-    /// Lazily populates and uploads the 256-entry per-`biome_id` GPU tint LUT
-    /// from Horizon's actual biome colormap table, falling back to plains for unknown IDs.
-    pub(super) fn ensure_biome_lut(
-        &mut self,
-        biomes: &horizon_client::biome::Biomes,
-        renderer: &mut horizon_client::gfx::Renderer,
-    ) {
-        if self.biome_lut_uploaded {
-            return;
-        }
-        let plains = biomes.get(biomes.id("minecraft:plains"));
-        let fallback = BiomeTintEntry {
-            grass: plains.grass & 0x00FF_FFFF,
-            foliage: plains.foliage & 0x00FF_FFFF,
-            water: plains.water & 0x00FF_FFFF,
-            _pad: 0,
-        };
-        let mut table = [fallback; BIOME_LUT_LEN];
-        for (id, slot) in table.iter_mut().enumerate() {
-            let info = biomes.get(id as u16);
-            *slot = BiomeTintEntry {
-                grass: biomes.grass(id as u16, 0.0, 0.0) & 0x00FF_FFFF,
-                foliage: info.foliage & 0x00FF_FFFF,
-                water: info.water & 0x00FF_FFFF,
-                _pad: 0,
-            };
-        }
-        renderer.set_voxel_lod_biome_lut(&table);
-        self.biome_lut_uploaded = true;
     }
 
     /// Enqueues at most 2 newly loaded chunks via non-blocking `try_send` and
@@ -3910,7 +3771,6 @@ impl VoxelLodBridge {
         renderer: &mut horizon_client::gfx::Renderer,
     ) {
         self.ensure_materials(pack, biomes, renderer);
-        self.ensure_biome_lut(biomes, renderer);
         self.ensure_models(pack, biomes, renderer);
 
         // Retry any essential one-shot worker commands dropped during channel pressure.
@@ -3932,17 +3792,6 @@ impl VoxelLodBridge {
         }
 
         let frame_start = Instant::now();
-
-        // Update live-chunk cutout box so L0 voxel bricks don't z-fight with live chunks.
-        let r_blocks = (radius.max(1) * SECTION_SIZE as i32) as f32;
-        let cx = (center.0 * SECTION_SIZE as i32) as f32;
-        let cz = (center.1 * SECTION_SIZE as i32) as f32;
-        renderer.set_voxel_lod_live_bounds(Some([
-            cx - r_blocks,
-            cz - r_blocks,
-            cx + r_blocks + SECTION_SIZE as f32,
-            cz + r_blocks + SECTION_SIZE as f32,
-        ]));
 
         if center_ready
             && self.last_center != Some(center)
@@ -4068,15 +3917,9 @@ impl VoxelLodBridge {
                     key,
                     mesh_id,
                     mesh,
-                    child_mask,
                 }) => {
                     if epoch == active_epoch {
-                        renderer.upsert_voxel_lod_brick_at(key, mesh_id, &mesh, child_mask);
-                    }
-                }
-                Ok(WorkerOut::ChildMask { epoch, key, mask }) => {
-                    if epoch == active_epoch {
-                        renderer.set_voxel_lod_children_mask(key, mask);
+                        renderer.upsert_voxel_lod_brick_at(key, mesh_id, &mesh);
                     }
                 }
                 Ok(WorkerOut::Remove {
@@ -4195,7 +4038,7 @@ impl VoxelLodBridge {
             self.last_stats_log = Instant::now();
             let p = self.last_stats.pregen;
             let g = self.last_stats.gpu_by_level;
-            log::info!(
+            log::debug!(
                 "voxel-lod: bricks_gpu={} (L4:{} L3:{} L2:{} L1:{} L0:{}) cached={}/{} quads_gpu={} ingested_chunks={} surface_kept_pct={:.1}% cave_inpainted={} upload_us_last={} worker_queue_len={} anvil={}/{} pregen_attempts=(L4:{} L3:{} L2:{} L1:{} L0:{}) pregen_new={} hydrated={} pregen_dup={} req_acc={} req_pushed={} req_hyd={} req_done={} req_pend={} req_def={} req_bo={} req_inflight={} tasks={}/{} rate_bps={:.1} radius_ch={}",
                 self.last_stats.bricks_gpu,
                 g[4],
@@ -4389,7 +4232,6 @@ mod tests {
         bridge.ingested_chunks.insert((3, -5));
         bridge.store_dir = Some(PathBuf::from("saves/test/horizon_voxel_lod"));
         bridge.materials_uploaded = true;
-        bridge.biome_lut_uploaded = true;
         bridge.models_uploaded = true;
         bridge.model_bake_in_flight = true;
         let gen_before = bridge.model_reload_gen;
@@ -4398,7 +4240,6 @@ mod tests {
         bridge.invalidate_models(None);
 
         assert!(!bridge.materials_uploaded);
-        assert!(!bridge.biome_lut_uploaded);
         assert!(!bridge.models_uploaded);
         assert!(!bridge.model_bake_in_flight);
         assert_eq!(bridge.model_reload_gen, gen_before + 1);

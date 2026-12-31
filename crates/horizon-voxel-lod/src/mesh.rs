@@ -1306,17 +1306,6 @@ const fn slice_uv_to_xyz(face: FaceDir, slice: usize, u: usize, v: usize) -> (us
     }
 }
 
-/// Converts brick-local `(x, y, z)` into `(slice, u, v)` for a cardinal face.
-#[inline]
-const fn xyz_to_slice_uv(face: FaceDir, x: usize, y: usize, z: usize) -> (usize, usize, usize) {
-    match face {
-        FaceDir::NegY | FaceDir::PosY => (y, x, z),
-        FaceDir::NegZ | FaceDir::PosZ => (z, x, y),
-        FaceDir::NegX | FaceDir::PosX => (x, z, y),
-        FaceDir::CrossA | FaceDir::CrossB => (0, 0, 0),
-    }
-}
-
 /// Returns the `(u, v)` row-major index inside a `32×32` slice buffer.
 #[inline]
 const fn slice_idx(u: usize, v: usize) -> usize {
@@ -1398,6 +1387,7 @@ struct BrickBitmasks {
     neighbor_acquire_mask: u8,
     has_non_opaque: bool,
     has_fluid: bool,
+    has_proxy: bool,
 }
 
 #[inline]
@@ -1443,6 +1433,8 @@ fn build_bitmasks(
     let mut acquire_mask = 0u8;
     let mut has_non_opaque = false;
     let mut has_fluid = false;
+    let mut has_proxy = false;
+    let check_proxy = models.is_some_and(|t| !t.proxy_parts.is_empty());
     let last = BRICK_SIZE - 1;
 
     for y in 0..BRICK_SIZE {
@@ -1456,6 +1448,9 @@ fn build_bitmasks(
                 let v = brick.get_index(base_idx | x);
                 if v.is_air() {
                     continue;
+                }
+                if check_proxy && !has_proxy && is_proxy_voxel(v, models) {
+                    has_proxy = true;
                 }
                 let (_, meta) = resolve_entry(v, models);
                 if meta.is_empty() {
@@ -1616,6 +1611,7 @@ fn build_bitmasks(
         neighbor_acquire_mask: acquire_mask,
         has_non_opaque,
         has_fluid,
+        has_proxy,
     }
 }
 
@@ -2308,8 +2304,8 @@ fn mesh_brick_inner(
     // neighbouring box, while a face exposed through a neighbour's missing
     // quadrant stays visible.
     // -------------------------------------------------------------------------
-    if let Some(table) = models
-        && !table.proxy_parts.is_empty()
+    if masks.has_proxy
+        && let Some(table) = models
     {
         for y in 0..BRICK_SIZE {
             for z in 0..BRICK_SIZE {
@@ -2346,9 +2342,6 @@ fn mesh_brick_inner(
             }
         }
     }
-
-    // Keep unused helper quiet if ever compiled without callers.
-    let _ = xyz_to_slice_uv;
 
     // -------------------------------------------------------------------------
     // 3. Pack all 8 directional buckets contiguously

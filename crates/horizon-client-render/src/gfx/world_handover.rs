@@ -131,7 +131,6 @@ impl Renderer {
             looks_layout,
             voxel_lod,
             voxel_lod_enabled,
-            voxel_lod_live_bounds,
             voxel_lod_distance_blocks,
             voxel_lod_debug_level_colors,
         );

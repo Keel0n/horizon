@@ -71,6 +71,13 @@ fn cs_ssao_filter(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let bits_c = meta_byte(raw_c);
+    // Fast bypass when SSAO is disabled (`u.params.w < 0.5`) or on non-AO blocks
+    // (debug colours, foliage, cutouts): skip the 9x9 bilateral tap loop entirely.
+    if u.params.w < 0.5 || (bits_c & 64u) == 0u {
+        let lit_rgb = textureLoad(lod_color, px, 0).rgb;
+        textureStore(out_color, px, vec4<f32>(lit_rgb, raw_c.g));
+        return;
+    }
     // face:3 | lod:3 | has_ao:1. Excluding the drawn bit, identical metadata
     // means the same face orientation, same LOD level, and same AO eligibility.
     let meta_c = bits_c & 0x7Fu;

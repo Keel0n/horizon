@@ -1129,10 +1129,6 @@ impl Renderer {
                 })
             {
                 drop(pass);
-                // Rely on exact per-pixel near-world opaque depth (`lod_depth_tex`,
-                // GreaterEqual) instead of coarse 16x16x16 chunk boxes so air gaps
-                // between trees and unbuilt/border RD chunks never carve sky moats.
-                let resident_columns: &[[i32; 4]] = &[];
                 let camera = frame.camera;
                 let radius = (frame.detail_distance / 16.0) as i32;
                 let chunk_cutout = {
@@ -1188,7 +1184,6 @@ impl Renderer {
                             view_proj: primary_vp,
                             proj: primary_proj,
                             cam_world: [camera.x, camera.y, camera.z],
-                            resident_columns,
                             resident_mask_bounds: chunk_cutout.bounds,
                             resident_mask_words: &chunk_cutout.solid_words,
                             resident_translucent_words: &chunk_cutout.translucent_words,

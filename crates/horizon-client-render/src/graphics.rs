@@ -1073,6 +1073,10 @@ pub struct Graphics {
     pub voxel_lod_distance: u32,
     /// Background surface-only pregeneration into the `HVB2` disk cache.
     pub voxel_lod_pregen: bool,
+    /// Diagnostic-only opt-in (`horizon-graphics.txt` `voxelLodFreezeHideNear:true`, default off):
+    /// while `/tick freeze` holds the world, suppresses real-chunk ticket updates and hides near
+    /// detail chunks so pure 3D Voxel LOD bricks can be inspected up close without rebuilding.
+    pub voxel_lod_freeze_hide_near: bool,
     pub present_mode: PresentMode,
     pub pacing: Pacing,
     /// Wait for the GPU before a frame reads its input, not after (`low_latency`).
@@ -1194,6 +1198,7 @@ impl Default for Graphics {
             voxel_lod: true,
             voxel_lod_distance: VOXEL_LOD_DISTANCE_DEFAULT,
             voxel_lod_pregen: true,
+            voxel_lod_freeze_hide_near: false,
             present_mode: PresentMode::Auto,
             pacing: Pacing::Efficient,
             low_latency: true,
@@ -1361,6 +1366,9 @@ impl Graphics {
                     g.voxel_lod_distance = snap_voxel_lod_distance(number(g.voxel_lod_distance));
                 }
                 "voxelLodPregen" => g.voxel_lod_pregen = flag(g.voxel_lod_pregen),
+                "voxelLodFreezeHideNear" => {
+                    g.voxel_lod_freeze_hide_near = flag(g.voxel_lod_freeze_hide_near)
+                }
                 "presentMode" => g.present_mode = PresentMode::parse(value),
                 "framePacing" => {
                     g.pacing = if value == "precise" {
@@ -1535,6 +1543,9 @@ impl Graphics {
         // No switch and no line unless forced, so that an old `gpuCulling:false` is not a choice.
         if self.gpu_culling != GpuCullingMode::Auto {
             text += &format!("forceGpuCulling:{}\n", self.gpu_culling.key());
+        }
+        if self.voxel_lod_freeze_hide_near {
+            text += "voxelLodFreezeHideNear:true\n";
         }
         text
     }
@@ -1897,6 +1908,7 @@ mod tests {
             voxel_lod: true,
             voxel_lod_distance: VOXEL_LOD_DISTANCE_DEFAULT,
             voxel_lod_pregen: true,
+            voxel_lod_freeze_hide_near: false,
             present_mode: PresentMode::Mailbox,
             pacing: Pacing::Precise,
             low_latency: false,

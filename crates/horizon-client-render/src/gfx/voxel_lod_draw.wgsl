@@ -95,8 +95,7 @@ struct DrawUniforms {
     mask_bounds: vec4<i32>,
     // x: 1 when LOD geometry is tinted by its level for debugging; 0 normally.
     debug_params: vec4<u32>,
-    // Runtime ice color recovery from voxel-lod-ice-tune.txt:
-    // x opaque gain, y opaque saturation, z translucent gain, w translucent saturation.
+    // Ice color recovery: x opaque gain, y opaque saturation, z translucent gain, w translucent saturation.
     ice_tuning: vec4<f32>,
 }
 
@@ -108,13 +107,12 @@ struct DrawUniforms {
 @group(0) @binding(5) var<storage, read> biome_colors: array<u32>;
 @group(0) @binding(6) var model_atlas: texture_2d_array<f32>;
 @group(0) @binding(7) var model_sampler: sampler;
-@group(0) @binding(8) var bound_depth_tex: texture_depth_2d;
-@group(0) @binding(9) var lightmap: texture_2d<f32>;
-@group(0) @binding(10) var lightmap_sampler: sampler;
+@group(0) @binding(8) var lightmap: texture_2d<f32>;
+@group(0) @binding(9) var lightmap_sampler: sampler;
 // Eroded interior mask for opaque LOD (keeps boundary opaque fallback behind silhouettes).
-@group(0) @binding(11) var<storage, read> chunk_mask: array<u32>;
+@group(0) @binding(10) var<storage, read> chunk_mask: array<u32>;
 // Raw mask of every complete real near-world column, including its outer ring.
-@group(0) @binding(12) var<storage, read> resident_mask: array<u32>;
+@group(0) @binding(11) var<storage, read> resident_mask: array<u32>;
 
 struct VsOut {
     @builtin(position) clip_pos: vec4<f32>,
@@ -505,18 +503,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
-    // 3. Resident Shell Cutout (Reverse-Z): bound_depth < 1.0 means pixel is
-    // covered by a loaded near chunk whose farthest back-face is bound_depth.
-    // Any LOD fragment strictly in front of/inside that shell is discarded.
-    let px = vec2<i32>(in.clip_pos.xy);
-    let b_dim = vec2<i32>(textureDimensions(bound_depth_tex, 0));
-    if px.x >= 0 && px.y >= 0 && px.x < b_dim.x && px.y < b_dim.y {
-        let bound_depth = textureLoad(bound_depth_tex, px, 0);
-        if bound_depth < 1.0 && in.clip_pos.z > bound_depth {
-            discard;
-        }
-    }
-
     let u_clamped = clamp(in.uv.x, 0.0, max_u_tile + 0.999);
     let v_clamped = clamp(in.uv.y, 0.0, max_v_tile + 0.999);
     let raw_local_uv = fract(vec2<f32>(u_clamped, v_clamped));
@@ -580,11 +566,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(debug_rgb, 128.0 / 255.0);
     }
 
-    let ice_lit_rgb = select(
-        select(lit_rgb, tune_ice_color(lit_rgb, u.ice_tuning.x, u.ice_tuning.y), !is_translucent),
+    let ice_tuned = select(
+        tune_ice_color(lit_rgb, u.ice_tuning.x, u.ice_tuning.y),
         tune_ice_color(lit_rgb, u.ice_tuning.z, u.ice_tuning.w),
-        is_ice_family,
+        is_translucent,
     );
+    let ice_lit_rgb = select(lit_rgb, ice_tuned, is_ice_family);
 
     if is_translucent {
         let water_rgb = select(ice_lit_rgb, ice_lit_rgb * WATER_SHADING_GAIN, is_fluid);

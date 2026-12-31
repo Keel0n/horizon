@@ -218,8 +218,7 @@ const ICE_CONTACT_UNIT_16 = array<vec2<f32>, 16>(
 @group(0) @binding(0) var<uniform> u: CompositeUniforms;
 @group(0) @binding(1) var lod_color: texture_2d<f32>;
 @group(0) @binding(2) var lod_depth: texture_depth_2d;
-@group(0) @binding(3) var bound_depth_tex: texture_depth_2d;
-@group(0) @binding(4) var lod_trans: texture_2d<f32>;
+@group(0) @binding(3) var lod_trans: texture_2d<f32>;
 
 // Fast depth-only pre-check: returns true if any opaque surface stands in front
 // of any guard sample around G, waking up the full 128-pair sunflower integral.
@@ -448,14 +447,12 @@ fn fs_composite(@builtin(position) pos: vec4<f32>) -> FsOut {
     let dim = vec2<i32>(textureDimensions(lod_color, 0));
     let px = clamp(vec2<i32>(pos.xy), vec2<i32>(0), dim - vec2<i32>(1));
     let d = textureLoad(lod_depth, px, 0);
-    let bound_d = textureLoad(bound_depth_tex, px, 0);
 
     // Separate opaque and translucent buffers avoid overloading alpha for SSAO metadata.
     let opaque_c = textureLoad(lod_color, px, 0);
     let trans_c = textureLoad(lod_trans, px, 0);
 
-    let in_resident_shell = bound_d < 1.0 && d > bound_d;
-    let has_opaque = d > 0.0 && !in_resident_shell && opaque_c.a >= 0.49;
+    let has_opaque = d > 0.0 && opaque_c.a >= 0.49;
 
     // If translucent water was drawn over a tiny seabed crack (`d == 0.0`), probe
     // nearby opaque depth so underwater cave cracks are filled with deep-water
@@ -463,7 +460,7 @@ fn fs_composite(@builtin(position) pos: vec4<f32>) -> FsOut {
     // rejecting isolated translucent slivers at the far horizon sky edge.
     var eff_d = d;
     var underwater_gap = false;
-    if d <= 0.0 && trans_c.a > 0.001 && !in_resident_shell {
+    if d <= 0.0 && trans_c.a > 0.001 {
         let d_l = textureLoad(lod_depth, clamp(px + vec2<i32>(-4, 0), vec2<i32>(0), dim - vec2<i32>(1)), 0);
         let d_r = textureLoad(lod_depth, clamp(px + vec2<i32>(4, 0), vec2<i32>(0), dim - vec2<i32>(1)), 0);
         let d_u = textureLoad(lod_depth, clamp(px + vec2<i32>(0, -4), vec2<i32>(0), dim - vec2<i32>(1)), 0);
@@ -504,7 +501,7 @@ fn fs_composite(@builtin(position) pos: vec4<f32>) -> FsOut {
         }
     }
 
-    let has_trans = eff_d > 0.0 && trans_c.a > 0.001 && !in_resident_shell;
+    let has_trans = eff_d > 0.0 && trans_c.a > 0.001;
 
     if !has_opaque && !has_trans {
         discard;

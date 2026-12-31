@@ -32,9 +32,6 @@
 //!   `world_depth` with `WorldLook` fog and smooth `90%..100%` distance fade.
 
 use std::num::NonZeroU64;
-use std::sync::{Mutex, OnceLock};
-use std::time::SystemTime;
-
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use horizon_voxel_lod::{AtlasPacking, SectionMeta};
@@ -44,9 +41,6 @@ use super::voxel_lod::{
     split_camera_position,
 };
 use super::voxel_lod_models::VoxelLodModelStore;
-
-/// WGSL shader for Phase 0 resident near-chunk shell (`BoundRenderer`).
-pub const BOUND_WGSL: &str = include_str!("voxel_lod_bound.wgsl");
 
 /// WGSL compute shader for Phase 2 Reverse-Z Hi-Z pyramid construction.
 pub const HIZ_WGSL: &str = include_str!("voxel_lod_hiz.wgsl");
@@ -96,20 +90,6 @@ pub enum VoxelLodSsaoMode {
     Off,
     #[default]
     On,
-}
-
-/// Exact Reverse-Z `BoundRenderer` discard predicate (unit-tested).
-///
-/// `bound_depth_tex` is cleared to `1.0` and rendered with `CompareFunction::Less`
-/// over the **back faces** of resident near-chunk columns, so:
-/// - `bound_depth == 1.0`: no resident chunk covers this pixel -> keep LOD.
-/// - `bound_depth < 1.0`: farthest resident back-face along ray in Reverse-Z.
-///   Any LOD fragment with `frag_z > bound_depth` lies inside or in front of the
-///   resident shell -> discard; any distant LOD with `frag_z <= bound_depth` lies
-///   behind the resident shell -> keep.
-#[inline]
-pub const fn bound_discards_lod(frag_z: f32, bound_depth: f32) -> bool {
-    bound_depth < 1.0 && frag_z > bound_depth
 }
 
 /// Builds the shared static `u16` index buffer (`0, 1, 2, 2, 1, 3` per quad) for
@@ -347,14 +327,6 @@ pub fn hiz_mip_count(width: u32, height: u32) -> u32 {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
-pub struct BoundUniforms {
-    pub view_proj: [[f32; 4]; 4],
-    pub cam_sec: [i32; 4],
-    pub cam_sub: [f32; 4],
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 pub struct CmdGenUniforms {
     pub view_proj: [[f32; 4]; 4],
     pub cam_sec: [i32; 4],
@@ -379,70 +351,10 @@ pub struct DrawStageUniforms {
     pub ice_tuning: [f32; 4],
 }
 
-/// Defaults for the ice-family color recovery. These are overridable without a
-/// rebuild through `voxel-lod-ice-tune.txt` beside the executable; the file is
-/// re-read whenever its modification time changes.
+/// Ice-family color recovery defaults: opaque gain/saturation, translucent gain/saturation.
 const ICE_TUNING_DEFAULTS: [f32; 4] = [1.05, 1.15, 1.115, 0.974];
 
-fn ice_tuning_runtime() -> [f32; 4] {
-    static CACHE: OnceLock<Mutex<(Option<SystemTime>, [f32; 4])>> = OnceLock::new();
-    let path = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("voxel-lod-ice-tune.txt")));
-    let modified = path
-        .as_ref()
-        .and_then(|p| std::fs::metadata(p).ok())
-        .and_then(|m| m.modified().ok());
-    let cache = CACHE.get_or_init(|| Mutex::new((None, ICE_TUNING_DEFAULTS)));
-    let Ok(mut guard) = cache.lock() else {
-        return ICE_TUNING_DEFAULTS;
-    };
-    if modified.is_none() {
-        guard.0 = None;
-        guard.1 = ICE_TUNING_DEFAULTS;
-        return guard.1;
-    }
-    if guard.0 == modified {
-        return guard.1;
-    }
-    let mut values = ICE_TUNING_DEFAULTS;
-    if let Some(path) = path
-        && let Ok(text) = std::fs::read_to_string(path)
-    {
-        for line in text.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let Some((key, raw)) = line.split_once('=') else {
-                continue;
-            };
-            let Ok(value) = raw.trim().parse::<f32>() else {
-                continue;
-            };
-            if !value.is_finite() {
-                continue;
-            }
-            let slot = match key.trim() {
-                "opaque_gain" => Some(0),
-                "opaque_saturation" => Some(1),
-                "translucent_gain" => Some(2),
-                "translucent_saturation" => Some(3),
-                _ => None,
-            };
-            if let Some(slot) = slot {
-                values[slot] = value.clamp(0.25, 3.0);
-            }
-        }
-    }
-    guard.0 = modified;
-    guard.1 = values;
-    values
-}
-
 /// Defaults for the 3D-localized ice-ground and vertical wall-base contact AO.
-/// Overridable without a rebuild through `voxel-lod-shadow-tune.txt` beside the
-/// executable; the file is re-read whenever its modification time changes.
 ///
 /// Indices:
 /// 0: radius_blocks, 1: strength, 2: min_factor, 3: soft_lead_blocks,
@@ -460,65 +372,6 @@ const ICE_CONTACT_DEFAULTS: [f32; 10] = [
     0.32,  // wall_strength
     1.05,  // wall_height_blocks
 ];
-
-fn ice_contact_tuning_runtime() -> [f32; 10] {
-    static CACHE: OnceLock<Mutex<(Option<SystemTime>, [f32; 10])>> = OnceLock::new();
-    let path = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("voxel-lod-shadow-tune.txt")));
-    let modified = path
-        .as_ref()
-        .and_then(|p| std::fs::metadata(p).ok())
-        .and_then(|m| m.modified().ok());
-    let cache = CACHE.get_or_init(|| Mutex::new((None, ICE_CONTACT_DEFAULTS)));
-    let Ok(mut guard) = cache.lock() else {
-        return ICE_CONTACT_DEFAULTS;
-    };
-    if modified.is_none() {
-        guard.0 = None;
-        guard.1 = ICE_CONTACT_DEFAULTS;
-        return guard.1;
-    }
-    if guard.0 == modified {
-        return guard.1;
-    }
-    let mut values = ICE_CONTACT_DEFAULTS;
-    if let Some(path) = path
-        && let Ok(text) = std::fs::read_to_string(path)
-    {
-        for line in text.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let Some((key, raw)) = line.split_once('=') else {
-                continue;
-            };
-            let Ok(value) = raw.trim().parse::<f32>() else {
-                continue;
-            };
-            if !value.is_finite() {
-                continue;
-            }
-            match key.trim() {
-                "radius_blocks" => values[0] = value.clamp(0.0, 4.0),
-                "strength" => values[1] = value.clamp(0.0, 2.0),
-                "min_factor" => values[2] = value.clamp(0.1, 1.0),
-                "soft_lead_blocks" => values[3] = value.clamp(0.005, 1.0),
-                "min_alpha" => values[4] = value.clamp(0.5, 0.999),
-                "tap_pairs" => values[5] = value.clamp(1.0, 128.0),
-                "max_height_blocks" => values[6] = value.clamp(0.3, 8.0),
-                "reach_scale" => values[7] = value.clamp(0.8, 4.0),
-                "wall_strength" => values[8] = value.clamp(0.0, 1.5),
-                "wall_height_blocks" => values[9] = value.clamp(0.1, 3.0),
-                _ => {}
-            }
-        }
-    }
-    guard.0 = modified;
-    guard.1 = values;
-    values
-}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
@@ -562,8 +415,6 @@ pub struct NinePhaseFrame<'a> {
     pub proj: Mat4,
     /// Exact double-precision world camera position.
     pub cam_world: [f64; 3],
-    /// Resident near-chunk column boxes `[chunk_x, min_y_blocks, chunk_z, max_y_blocks]`.
-    pub resident_columns: &'a [[i32; 4]],
     /// Exact 2D rendered-chunk bitmask bounds `[min_cx, min_cz, width, height]`.
     pub resident_mask_bounds: [i32; 4],
     /// Eroded 1-bit-per-chunk words for opaque LOD, matching `resident_mask_bounds`.
@@ -601,8 +452,6 @@ pub struct NinePhaseFrame<'a> {
 struct ScreenTargets {
     width: u32,
     height: u32,
-    _bound_depth_tex: wgpu::Texture,
-    bound_depth_view: wgpu::TextureView,
     _lod_color_tex: wgpu::Texture,
     lod_color_view: wgpu::TextureView,
     _lod_ssao_tex: wgpu::Texture,
@@ -632,19 +481,6 @@ impl ScreenTargets {
             height,
             depth_or_array_layers: 1,
         };
-
-        let bound_depth_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("voxel_lod_bound_depth"),
-            size,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Depth32Float,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
-        let bound_depth_view = bound_depth_tex.create_view(&Default::default());
 
         let lod_color_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("voxel_lod_color"),
@@ -751,8 +587,6 @@ impl ScreenTargets {
         Self {
             width,
             height,
-            _bound_depth_tex: bound_depth_tex,
-            bound_depth_view,
             _lod_color_tex: lod_color_tex,
             lod_color_view,
             _lod_ssao_tex: lod_ssao_tex,
@@ -769,16 +603,8 @@ impl ScreenTargets {
     }
 }
 
-/// Self-contained 9-phase temporal occlusion + SSAO + composite pipeline.
+/// Self-contained temporal occlusion + SSAO + composite pipeline.
 pub struct VoxelLodNinePhase {
-    // Phase 0: Resident shell (BoundRenderer)
-    bound_pipeline: wgpu::RenderPipeline,
-    bound_layout: wgpu::BindGroupLayout,
-    bound_uniform_buf: wgpu::Buffer,
-    bound_columns_buf: wgpu::Buffer,
-    bound_columns_cap: u32,
-    bound_group: wgpu::BindGroup,
-
     // Phase 2: Hi-Z pyramid (compute or render-pass fallback)
     hiz_seed_pipeline: Option<wgpu::ComputePipeline>,
     hiz_seed_layout: Option<wgpu::BindGroupLayout>,
@@ -858,75 +684,6 @@ impl VoxelLodNinePhase {
         r32float_storage: bool,
         rgba8_storage: bool,
     ) -> Self {
-        // Phase 0: BoundRenderer
-        let bound_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("voxel_lod_bound_layout"),
-            entries: &[
-                uniform_entry(
-                    0,
-                    wgpu::ShaderStages::VERTEX,
-                    size_of_u64::<BoundUniforms>(),
-                ),
-                storage_ro_entry(1, wgpu::ShaderStages::VERTEX),
-            ],
-        });
-        let bound_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("voxel_lod_bound_wgsl"),
-            source: wgpu::ShaderSource::Wgsl(BOUND_WGSL.into()),
-        });
-        let bound_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("voxel_lod_bound_pl"),
-            bind_group_layouts: &[Some(&bound_layout)],
-            immediate_size: 0,
-        });
-        let bound_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("voxel_lod_bound_pipeline"),
-            layout: Some(&bound_pl),
-            vertex: wgpu::VertexState {
-                module: &bound_mod,
-                entry_point: Some("vs_bound"),
-                buffers: &[],
-                compilation_options: Default::default(),
-            },
-            fragment: None,
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                front_face: wgpu::FrontFace::Ccw,
-                // Keep ONLY back faces of resident near-chunk columns!
-                cull_mode: Some(wgpu::Face::Front),
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: Some(true),
-                // Cleared to 1.0: keep smallest positive back-face z (farthest boundary).
-                depth_compare: Some(wgpu::CompareFunction::Less),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: Default::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let bound_uniform_buf = uniform_buffer(
-            device,
-            "voxel_lod_bound_uniforms",
-            size_of_u64::<BoundUniforms>(),
-        );
-        let bound_columns_cap = 4096u32;
-        let bound_columns_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("voxel_lod_bound_columns"),
-            size: u64::from(bound_columns_cap) * 16,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let bound_group = make_bound_group(
-            device,
-            &bound_layout,
-            &bound_uniform_buf,
-            &bound_columns_buf,
-        );
-
         // Phase 2: Hi-Z compute OR render-pass fallback
         let (
             hiz_seed_pipeline,
@@ -1232,9 +989,8 @@ impl VoxelLodNinePhase {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
-                depth_tex_entry(8, wgpu::ShaderStages::FRAGMENT), // bound_depth_tex
                 wgpu::BindGroupLayoutEntry {
-                    binding: 9,
+                    binding: 8,
                     visibility: wgpu::ShaderStages::VERTEX,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: true },
@@ -1244,13 +1000,13 @@ impl VoxelLodNinePhase {
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
-                    binding: 10,
+                    binding: 9,
                     visibility: wgpu::ShaderStages::VERTEX,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
-                storage_ro_entry(11, wgpu::ShaderStages::FRAGMENT), // chunk_mask
-                storage_ro_entry(12, wgpu::ShaderStages::FRAGMENT), // resident_mask
+                storage_ro_entry(10, wgpu::ShaderStages::FRAGMENT), // chunk_mask
+                storage_ro_entry(11, wgpu::ShaderStages::FRAGMENT), // resident_mask
             ],
         });
         let draw_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1448,8 +1204,7 @@ impl VoxelLodNinePhase {
                 ),
                 float_tex_entry(1, wgpu::ShaderStages::FRAGMENT),
                 depth_tex_entry(2, wgpu::ShaderStages::FRAGMENT),
-                depth_tex_entry(3, wgpu::ShaderStages::FRAGMENT),
-                float_tex_entry(4, wgpu::ShaderStages::FRAGMENT),
+                float_tex_entry(3, wgpu::ShaderStages::FRAGMENT),
             ],
         });
         let comp_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1499,12 +1254,6 @@ impl VoxelLodNinePhase {
         );
 
         Self {
-            bound_pipeline,
-            bound_layout,
-            bound_uniform_buf,
-            bound_columns_buf,
-            bound_columns_cap,
-            bound_group,
             hiz_seed_pipeline,
             hiz_seed_layout,
             hiz_reduce_pipeline,
@@ -1593,9 +1342,9 @@ impl VoxelLodNinePhase {
             + self.static_index_buf.size();
         if let Some(t) = &self.targets {
             let px = u64::from(t.width) * u64::from(t.height);
-            // bound_depth (4) + lod_depth (4) + lod_color (8) + lod_trans (8)
-            // + lod_ssao (1) + hiz chain (~5.33).
-            bytes += px * 31;
+            // lod_depth (4) + lod_color (4) + lod_trans (4)
+            // + lod_ssao (4) + hiz chain (~5.33).
+            bytes += px * 22;
         }
         bytes
     }
@@ -1604,7 +1353,6 @@ impl VoxelLodNinePhase {
     pub fn write_section_meta(
         &mut self,
         device: &wgpu::Device,
-        encoder: &mut wgpu::CommandEncoder,
         queue: &wgpu::Queue,
         mesh_id: u32,
         meta: SectionMeta,
@@ -1631,7 +1379,6 @@ impl VoxelLodNinePhase {
             self.visible_sections_buf =
                 storage_buf(device, "voxel_lod_visible_sections", u64::from(new_cap) * 4);
             self.section_meta_cap = new_cap;
-            let _ = encoder;
         }
         let off = u64::from(mesh_id) * std::mem::size_of::<SectionMeta>() as u64;
         queue.write_buffer(&self.section_meta_buf, off, bytemuck::bytes_of(&meta));
@@ -1719,62 +1466,6 @@ impl VoxelLodNinePhase {
         let write_idx = self.write_parity;
         let read_idx = write_idx ^ 1;
 
-        // ---------------------------------------------------------------------
-        // Phase 0: BoundRenderer (resident shell back faces) + copy near depth.
-        // ---------------------------------------------------------------------
-        if !frame.resident_columns.is_empty() {
-            let needed = frame.resident_columns.len() as u32;
-            if needed > self.bound_columns_cap {
-                let new_cap = needed.next_power_of_two();
-                self.bound_columns_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("voxel_lod_bound_columns"),
-                    size: u64::from(new_cap) * 16,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
-                self.bound_columns_cap = new_cap;
-                self.bound_group = make_bound_group(
-                    device,
-                    &self.bound_layout,
-                    &self.bound_uniform_buf,
-                    &self.bound_columns_buf,
-                );
-            }
-            let bu = BoundUniforms {
-                view_proj: view_proj_sec.to_cols_array_2d(),
-                cam_sec: [cam_sec[0], cam_sec[1], cam_sec[2], 0],
-                cam_sub: [cam_sub[0], cam_sub[1], cam_sub[2], 0.0],
-            };
-            queue.write_buffer(&self.bound_uniform_buf, 0, bytemuck::bytes_of(&bu));
-            queue.write_buffer(
-                &self.bound_columns_buf,
-                0,
-                bytemuck::cast_slice(frame.resident_columns),
-            );
-        }
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("voxel_lod_phase0_bound"),
-                color_attachments: &[],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &targets.bound_depth_view,
-                    // Clear to 1.0 so Less keeps smallest positive back-face depth.
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            if !frame.resident_columns.is_empty() {
-                pass.set_pipeline(&self.bound_pipeline);
-                pass.set_bind_group(0, &self.bound_group, &[]);
-                pass.draw(0..36, 0..frame.resident_columns.len() as u32);
-            }
-        }
         // Seed LOD depth with near-world opaque depth so Phase 1/6 reject occluded LOD.
         encoder.copy_texture_to_texture(
             frame.near_depth_texture.as_image_copy(),
@@ -1840,7 +1531,7 @@ impl VoxelLodNinePhase {
             ],
             mask_bounds: frame.resident_mask_bounds,
             debug_params: [u32::from(frame.debug_level_colors), 0, 0, 0],
-            ice_tuning: ice_tuning_runtime(),
+            ice_tuning: ICE_TUNING_DEFAULTS,
         };
         queue.write_buffer(&self.draw_uniform_buf, 0, bytemuck::bytes_of(&draw_u));
 
@@ -1877,7 +1568,6 @@ impl VoxelLodNinePhase {
                     quad_buffer,
                     &self.opaque_meta_buf[read_idx],
                     model_store,
-                    &targets.bound_depth_view,
                     frame.lightmap_view,
                     frame.lightmap_sampler,
                 );
@@ -2039,7 +1729,6 @@ impl VoxelLodNinePhase {
                 quad_buffer,
                 &self.temporal_meta_buf,
                 model_store,
-                &targets.bound_depth_view,
                 frame.lightmap_view,
                 frame.lightmap_sampler,
             );
@@ -2178,7 +1867,6 @@ impl VoxelLodNinePhase {
                 quad_buffer,
                 &self.translucent_meta_buf,
                 model_store,
-                &targets.bound_depth_view,
                 frame.lightmap_view,
                 frame.lightmap_sampler,
             );
@@ -2229,7 +1917,7 @@ impl VoxelLodNinePhase {
             // Camera-relative height of the sea-level ice plane (Y=63). Worked
             // out in f64 before narrowing so high-altitude cameras keep precision.
             let contact_plane_y = (63.0 - frame.cam_world[1]) as f32;
-            let shadow_tune = ice_contact_tuning_runtime();
+            let shadow_tune = ICE_CONTACT_DEFAULTS;
             let ao_on = self.ssao_mode == VoxelLodSsaoMode::On;
             let cu = CompositeUniforms {
                 inv_view_proj: inv_view_proj.to_cols_array_2d(),
@@ -2278,10 +1966,6 @@ impl VoxelLodNinePhase {
                     },
                     wgpu::BindGroupEntry {
                         binding: 3,
-                        resource: wgpu::BindingResource::TextureView(&targets.bound_depth_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
                         resource: wgpu::BindingResource::TextureView(&targets.lod_trans_view),
                     },
                 ],
@@ -2478,7 +2162,6 @@ impl VoxelLodNinePhase {
         quad_buffer: &wgpu::Buffer,
         draw_meta_buf: &wgpu::Buffer,
         model_store: &VoxelLodModelStore,
-        bound_depth_view: &wgpu::TextureView,
         lightmap_view: &wgpu::TextureView,
         lightmap_sampler: &wgpu::Sampler,
     ) -> wgpu::BindGroup {
@@ -2502,18 +2185,14 @@ impl VoxelLodNinePhase {
                 },
                 wgpu::BindGroupEntry {
                     binding: 8,
-                    resource: wgpu::BindingResource::TextureView(bound_depth_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 9,
                     resource: wgpu::BindingResource::TextureView(lightmap_view),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 10,
+                    binding: 9,
                     resource: wgpu::BindingResource::Sampler(lightmap_sampler),
                 },
-                buf_entry(11, &self.chunk_mask_buf),
-                buf_entry(12, &self.resident_mask_buf),
+                buf_entry(10, &self.chunk_mask_buf),
+                buf_entry(11, &self.resident_mask_buf),
             ],
         })
     }
@@ -2658,19 +2337,6 @@ fn storage_tex_w_entry(binding: u32, format: wgpu::TextureFormat) -> wgpu::BindG
     }
 }
 
-fn make_bound_group(
-    device: &wgpu::Device,
-    layout: &wgpu::BindGroupLayout,
-    uniforms: &wgpu::Buffer,
-    columns: &wgpu::Buffer,
-) -> wgpu::BindGroup {
-    device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("voxel_lod_bound_group"),
-        layout,
-        entries: &[buf_entry(0, uniforms), buf_entry(1, columns)],
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2709,7 +2375,6 @@ mod tests {
 
     #[test]
     fn all_stage4_wgsl_shaders_validate() {
-        validate_wgsl("voxel_lod_bound.wgsl", BOUND_WGSL);
         validate_wgsl("voxel_lod_hiz.wgsl", HIZ_WGSL);
         validate_wgsl("voxel_lod_hiz_fallback.wgsl", HIZ_FALLBACK_WGSL);
         validate_wgsl("voxel_lod_cmdgen.wgsl", CMDGEN_WGSL);
@@ -2723,7 +2388,6 @@ mod tests {
     fn stage4_struct_sizes_match_wgsl() {
         assert_eq!(std::mem::size_of::<SectionMeta>(), 32);
         assert_eq!(std::mem::size_of::<GpuBlockModel>(), 64);
-        assert_eq!(std::mem::size_of::<BoundUniforms>(), 96);
         assert_eq!(std::mem::size_of::<CmdGenUniforms>(), 144);
         assert_eq!(std::mem::size_of::<DrawStageUniforms>(), 160);
         assert_eq!(std::mem::size_of::<SsaoUniforms>(), 160);
@@ -2743,29 +2407,6 @@ mod tests {
             *max_indices.last().unwrap(),
             (MAX_QUADS_PER_CMD * 4 - 1) as u16
         );
-    }
-
-    #[test]
-    fn reverse_z_bound_cutout_keeps_distant_mountain_and_discards_overlap() {
-        // Two stacked resident chunks along a camera ray:
-        // Chunk A covers [0.5, 1.0], Chunk B covers [0.2, 0.5].
-        // BoundRenderer clears to 1.0 and uses CompareFunction::Less -> stores min back-face = 0.2.
-        let chunk_a_back = 0.5_f32;
-        let chunk_b_back = 0.2_f32;
-        let bound_depth = 1.0_f32.min(chunk_a_back).min(chunk_b_back);
-        assert!((bound_depth - 0.2).abs() < 1e-6);
-
-        // Distant mountain behind air-filled Chunk B (Reverse-Z z=0.08 < 0.2) MUST survive!
-        assert!(!bound_discards_lod(0.08, bound_depth));
-        // Distant mountain right at the shell boundary (z=0.2) MUST survive!
-        assert!(!bound_discards_lod(0.2, bound_depth));
-        // Overlapping LOD voxel inside air-filled Chunk B (z=0.35 > 0.2) MUST be discarded!
-        assert!(bound_discards_lod(0.35, bound_depth));
-        // Overlapping LOD voxel inside Chunk A (z=0.75 > 0.2) MUST be discarded!
-        assert!(bound_discards_lod(0.75, bound_depth));
-        // Uncovered sky pixel (clear value 1.0) MUST never discard LOD!
-        assert!(!bound_discards_lod(0.5, 1.0));
-        assert!(!bound_discards_lod(0.01, 1.0));
     }
 
     #[test]

@@ -2,14 +2,8 @@
 //!
 //! Stores compact 8-byte [`PackedQuad`]s directly in a GPU storage buffer (zero
 //! CPU vertex expansion) managed by a coalescing [`QuadSlabAllocator`]. Each frame,
-//! `voxel_lod_cull.wgsl` performs frustum culling, screen-space voxel-size LOD
-//! selection, optional reversed-Z Hi-Z occlusion culling, live-chunk cutout, and
-//! back-face direction-bucket culling into per-bucket indirect draw buffers.
-//!
-//! When [`wgpu::Features::MULTI_DRAW_INDIRECT_COUNT`] is supported (Vulkan 1.2,
-//! DX12), each visible bucket renders in a single `multi_draw_indirect_count` call.
-//! Otherwise, the fallback clears the indirect buffer and issues `draw_indirect`
-//! calls directly from GPU-written args with zero CPU readback.
+//! `voxel_lod_traverse.wgsl` traverses the GPU octree (`L4 -> L0`) and feeds the
+//! temporal occlusion, SSAO, and composite pipeline (`VoxelLodNinePhase`).
 
 use std::collections::HashMap;
 use std::num::NonZeroU64;
@@ -18,14 +12,10 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 use bytemuck::{Pod, Zeroable};
 use horizon_voxel_lod::{
-    BUCKET_COUNT, BrickKey, BrickMesh, DEFAULT_CLEANER_CANDIDATE_CAP, GpuNode, NodeUpdateBatch,
-    SectionMeta,
+    BrickKey, BrickMesh, DEFAULT_CLEANER_CANDIDATE_CAP, GpuNode, NodeUpdateBatch, SectionMeta,
 };
 
 use super::voxel_lod_pipeline::{NinePhaseFrame, VoxelLodNinePhase, VoxelLodSsaoMode};
-
-/// WGSL compute shader for traversal, culling, and indirect draw generation.
-pub const CULL_WGSL: &str = include_str!("voxel_lod_cull.wgsl");
 
 /// WGSL vertex/fragment shader for decoding 8-byte quads and rendering bricks.
 pub const DRAW_WGSL: &str = include_str!("voxel_lod_draw.wgsl");
@@ -47,27 +37,6 @@ pub fn max_quad_buffer_capacity(max_storage_binding_size: u64, max_buffer_size: 
     let limit_bytes = max_storage_binding_size.min(max_buffer_size);
     (limit_bytes / 8).min(u64::from(u32::MAX)) as u32
 }
-
-/// Fixed entry count of the per-`biome_id` GPU tint LUT (`0..=255`).
-pub const BIOME_LUT_LEN: usize = 256;
-
-/// Plains fallback RGB colors (`0x00RRGGBB`) for unknown biome IDs.
-pub const DEFAULT_GRASS_RGB: u32 = 0x91_BD_59;
-pub const DEFAULT_FOLIAGE_RGB: u32 = 0x77_AB_2F;
-pub const DEFAULT_WATER_RGB: u32 = 0x3F_76_E4;
-
-/// Material flag: alpha-cutout discard (leaves, tall grass, flowers).
-pub const MAT_FLAG_CUTOUT: u32 = 1 << 0;
-/// Material flag: translucent alpha blending (water, ice, stained glass).
-pub const MAT_FLAG_TRANSLUCENT: u32 = 1 << 1;
-/// Material flag: grass biome tint.
-pub const MAT_FLAG_TINT_GRASS: u32 = 1 << 2;
-/// Material flag: foliage biome tint.
-pub const MAT_FLAG_TINT_FOLIAGE: u32 = 1 << 3;
-/// Material flag: water biome tint.
-pub const MAT_FLAG_TINT_WATER: u32 = 1 << 4;
-/// Material flag: emissive (fullbright, skips lightmap attenuation).
-pub const MAT_FLAG_EMISSIVE: u32 = 1 << 5;
 
 /// Initial octree GPU node capacity (65k nodes = 1 MiB, grows up to 2^21 = 32 MiB).
 const OCTREE_INITIAL_NODE_CAPACITY: u32 = 65_536;
@@ -849,7 +818,6 @@ impl VoxelLodOctreeGpu {
     pub fn apply_update_batch(
         &mut self,
         device: &wgpu::Device,
-        encoder: &mut wgpu::CommandEncoder,
         queue: &wgpu::Queue,
         batch: &NodeUpdateBatch,
         dummy_hiz_view: &wgpu::TextureView,
@@ -911,7 +879,6 @@ impl VoxelLodOctreeGpu {
                 self.queue_capacity = new_cap;
             }
             grew = true;
-            let _ = encoder;
         }
 
         if let Some(roots) = batch.top_level_roots.as_deref() {
@@ -1256,169 +1223,6 @@ impl VoxelLodOctreeGpu {
     }
 }
 
-/// Uniform parameters consumed by `voxel_lod_cull.wgsl`.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
-pub struct CullParams {
-    /// Live camera-relative view-projection matrix (reversed-Z).
-    pub view_proj: [[f32; 4]; 4],
-    /// Camera world position in `xyz` (`w` unused).
-    pub cam_pos: [f32; 4],
-    /// `[width, height, 1.0 / width, 1.0 / height]`.
-    pub viewport: [f32; 4],
-    /// `[brick_count, max_indirect_per_bucket, flags, hiz_enabled]`.
-    pub counts: [u32; 4],
-    /// Live-chunk cutout box in world blocks: `[min_x, min_z, max_x, max_z]`.
-    pub live_bounds: [f32; 4],
-    /// `[sse_pixel_threshold, hiz_mip_count, 0.0, 0.0]`.
-    pub lod_params: [f32; 4],
-}
-
-/// GPU-side metadata record for a single resident `32^3` brick.
-///
-/// Matches `struct BrickGpuMeta` in both `voxel_lod_cull.wgsl` and `voxel_lod_draw.wgsl`.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
-pub struct BrickGpuMeta {
-    /// World block origin of brick corner `(0, 0, 0)` in `xyz`, LOD level `0..=4` in `w`.
-    pub origin_level: [i32; 4],
-    /// `x`: `has_children_mask`, `y`: active (`1` / `0`), `z/w`: reserved.
-    pub flags: [u32; 4],
-    /// Starting `PackedQuad` indices for buckets `0..4`.
-    pub quad_offsets_lo: [u32; 4],
-    /// Starting `PackedQuad` indices for buckets `4..8`.
-    pub quad_offsets_hi: [u32; 4],
-    /// Quad counts for buckets `0..4`.
-    pub quad_counts_lo: [u32; 4],
-    /// Quad counts for buckets `4..8`.
-    pub quad_counts_hi: [u32; 4],
-}
-
-impl BrickGpuMeta {
-    /// Builds a GPU metadata record from a brick key, quad base offset, mesh counts, and flags.
-    pub fn from_mesh(
-        key: BrickKey,
-        quad_base: u32,
-        mesh: &BrickMesh,
-        has_children_mask: u32,
-    ) -> Self {
-        let origin = key.world_aabb().min;
-        let offsets = std::array::from_fn::<u32, BUCKET_COUNT, _>(|i| {
-            quad_base.saturating_add(mesh.bucket_offsets[i])
-        });
-        let counts = mesh.bucket_counts;
-        Self {
-            origin_level: [
-                origin[0] as i32,
-                origin[1] as i32,
-                origin[2] as i32,
-                key.level as i32,
-            ],
-            flags: [has_children_mask, 1, 0, 0],
-            quad_offsets_lo: [offsets[0], offsets[1], offsets[2], offsets[3]],
-            quad_offsets_hi: [offsets[4], offsets[5], offsets[6], offsets[7]],
-            quad_counts_lo: [counts[0], counts[1], counts[2], counts[3]],
-            quad_counts_hi: [counts[4], counts[5], counts[6], counts[7]],
-        }
-    }
-}
-
-/// GPU material lookup entry mapping compact `block_id` -> sprite layers, flags, and tint.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
-pub struct MaterialEntry {
-    /// Packed face sprite layers:
-    /// - `x`: `pos_x | (neg_x << 16)`
-    /// - `y`: `pos_y | (neg_y << 16)`
-    /// - `z`: `pos_z | (neg_z << 16)`
-    /// - `w`: `MAT_FLAG_*` bitmask
-    pub faces_flags: [u32; 4],
-    /// Base tint color `[r, g, b, a]` in `0..=1`.
-    pub tint: [f32; 4],
-}
-
-impl MaterialEntry {
-    /// Creates a material entry with a single sprite layer across all 6 faces.
-    pub fn uniform_sprite(layer: u32, flags: u32, tint: [f32; 4]) -> Self {
-        let pair = (layer & 0xFFFF) | ((layer & 0xFFFF) << 16);
-        Self {
-            faces_flags: [pair, pair, pair, flags],
-            tint,
-        }
-    }
-
-    /// Creates a material entry with distinct sprite layers per cardinal face.
-    #[allow(clippy::too_many_arguments)]
-    pub fn per_face(
-        pos_x: u32,
-        neg_x: u32,
-        pos_y: u32,
-        neg_y: u32,
-        pos_z: u32,
-        neg_z: u32,
-        flags: u32,
-        tint: [f32; 4],
-    ) -> Self {
-        Self {
-            faces_flags: [
-                (pos_x & 0xFFFF) | ((neg_x & 0xFFFF) << 16),
-                (pos_y & 0xFFFF) | ((neg_y & 0xFFFF) << 16),
-                (pos_z & 0xFFFF) | ((neg_z & 0xFFFF) << 16),
-                flags,
-            ],
-            tint,
-        }
-    }
-}
-
-/// Per-`biome_id` GPU tint lookup entry matching `vec4<u32>` in `voxel_lod_draw.wgsl`.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
-pub struct BiomeTintEntry {
-    /// Packed `0x00RRGGBB` grass tint.
-    pub grass: u32,
-    /// Packed `0x00RRGGBB` foliage tint.
-    pub foliage: u32,
-    /// Packed `0x00RRGGBB` water tint.
-    pub water: u32,
-    /// Reserved padding for 16-byte `vec4<u32>` alignment.
-    pub _pad: u32,
-}
-
-impl Default for BiomeTintEntry {
-    fn default() -> Self {
-        Self {
-            grass: DEFAULT_GRASS_RGB,
-            foliage: DEFAULT_FOLIAGE_RGB,
-            water: DEFAULT_WATER_RGB,
-            _pad: 0,
-        }
-    }
-}
-
-/// Uniforms read by `voxel_lod_draw.wgsl`.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
-pub struct VoxelLodDrawUniforms {
-    /// Camera world position in `xyz`; reversed-Z depth bias in `w`.
-    pub cam_pos: [f32; 4],
-    /// `[sprite_split, sprite_arrays, tex_size, log2(tex_size)]`.
-    pub sprite_params: [f32; 4],
-    /// `[material_count, fog_enabled, cutout_alpha_ref, 0.0]`.
-    pub render_params: [f32; 4],
-}
-
-/// Returns `true` if a brick at `key` (any level `L0..=L4`) overlaps `[min_x, max_x] x [min_z, max_z]`.
-#[inline]
-pub fn brick_overlaps_live_bounds(key: BrickKey, live_bounds: [f32; 4]) -> bool {
-    let aabb = key.world_aabb();
-    let bx0 = aabb.min[0] as f32;
-    let bz0 = aabb.min[2] as f32;
-    let bx1 = aabb.max[0] as f32;
-    let bz1 = aabb.max[2] as f32;
-    bx1 > live_bounds[0] && bx0 < live_bounds[2] && bz1 > live_bounds[1] && bz0 < live_bounds[3]
-}
-
 /// Allocation handle returned by [`QuadSlabAllocator`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QuadAlloc {
@@ -1546,8 +1350,6 @@ impl QuadSlabAllocator {
 struct ResidentBrick {
     slot: u32,
     quads: QuadAlloc,
-    bucket_counts: [u32; BUCKET_COUNT],
-    meta: BrickGpuMeta,
 }
 
 /// GPU-driven 3D voxel LOD renderer integrated into Horizon's world pass.
@@ -1564,12 +1366,8 @@ pub struct VoxelLodRenderer {
     cleaner_oldest_frame: u32,
     failed_upserts: Vec<(BrickKey, u32)>,
 
-    brick_free_slots: Vec<u32>,
-    brick_next_slot: u32,
     resident: HashMap<BrickKey, ResidentBrick>,
-    active_bucket_counts: [u32; BUCKET_COUNT],
 
-    material_count: u32,
     model_store: super::voxel_lod_models::VoxelLodModelStore,
 
     _dummy_hiz_texture: wgpu::Texture,
@@ -1639,11 +1437,7 @@ impl VoxelLodRenderer {
             quad_cap_warned: false,
             cleaner_oldest_frame: 0,
             failed_upserts: Vec::new(),
-            brick_free_slots: Vec::new(),
-            brick_next_slot: 0,
             resident: HashMap::new(),
-            active_bucket_counts: [0; BUCKET_COUNT],
-            material_count: 0,
             model_store: super::voxel_lod_models::VoxelLodModelStore::new(
                 device,
                 queue,
@@ -1703,34 +1497,11 @@ impl VoxelLodRenderer {
     pub fn apply_octree_updates(
         &mut self,
         device: &wgpu::Device,
-        encoder: &mut wgpu::CommandEncoder,
         queue: &wgpu::Queue,
         batch: &NodeUpdateBatch,
     ) {
         self.octree_gpu
-            .apply_update_batch(device, encoder, queue, batch, &self.dummy_hiz_view);
-    }
-
-    /// Dispatches the 5-pass ping-pong compute octree traversal and schedules a
-    /// non-blocking staging readback for `request_queue` and optional LRU cleaner candidates.
-    pub fn dispatch_octree_traversal(
-        &mut self,
-        device: &wgpu::Device,
-        encoder: &mut wgpu::CommandEncoder,
-        queue: &wgpu::Queue,
-        uniforms: TraverseUniforms,
-        hiz_view: Option<&wgpu::TextureView>,
-        cleaner: Option<CleanerUniforms>,
-    ) {
-        self.octree_gpu.dispatch_traversal(
-            device,
-            encoder,
-            queue,
-            uniforms,
-            hiz_view,
-            &self.dummy_hiz_view,
-            cleaner,
-        );
+            .apply_update_batch(device, queue, batch, &self.dummy_hiz_view);
     }
 
     /// Polls completed non-blocking octree readback slots (never waits on GPU).
@@ -1793,21 +1564,6 @@ impl VoxelLodRenderer {
         self.quad_alloc.allocated()
     }
 
-    /// Records the material LUT entry count (models are served from `VoxelLodModelStore`).
-    pub fn set_materials(
-        &mut self,
-        _device: &wgpu::Device,
-        _queue: &wgpu::Queue,
-        materials: &[MaterialEntry],
-    ) {
-        if !materials.is_empty() {
-            self.material_count = materials.len() as u32;
-        }
-    }
-
-    /// No-op compatibility hook (biome colors are packed in `VoxelLodModelStore`).
-    pub fn set_biome_lut(&mut self, _queue: &wgpu::Queue, _entries: &[BiomeTintEntry]) {}
-
     /// Uploads or replaces a brick's compacted 8-byte quads and writes its 32-byte
     /// [`SectionMeta`] directly at `mesh_id` (matching `GpuNode::mesh_id`).
     ///
@@ -1819,15 +1575,13 @@ impl VoxelLodRenderer {
     pub fn upsert_brick_at(
         &mut self,
         device: &wgpu::Device,
-        encoder: &mut wgpu::CommandEncoder,
         queue: &wgpu::Queue,
         key: BrickKey,
         mesh_id: u32,
         mesh: &BrickMesh,
-        has_children_mask: u32,
     ) {
         if mesh.is_empty() {
-            self.remove_brick_at(encoder, queue, key, Some(mesh_id));
+            self.remove_brick_at(queue, key, Some(mesh_id));
             return;
         }
 
@@ -1840,11 +1594,6 @@ impl VoxelLodRenderer {
         if prev_fits_inplace
             && let Some(prev) = self.resident.remove(&key)
         {
-            for (i, c) in prev.bucket_counts.iter().enumerate() {
-                if *c > 0 {
-                    self.active_bucket_counts[i] = self.active_bucket_counts[i].saturating_sub(1);
-                }
-            }
             self.quad_alloc.free(prev.quads);
         }
 
@@ -1884,69 +1633,32 @@ impl VoxelLodRenderer {
         if !prev_fits_inplace
             && let Some(prev) = self.resident.remove(&key)
         {
-            for (i, c) in prev.bucket_counts.iter().enumerate() {
-                if *c > 0 {
-                    self.active_bucket_counts[i] = self.active_bucket_counts[i].saturating_sub(1);
-                }
-            }
             self.quad_alloc.free(prev.quads);
         }
         self.quad_cap_warned = false;
 
-        let raw_quads: Vec<[u32; 2]> = mesh.quads.iter().map(|q| q.to_words()).collect();
         queue.write_buffer(
             &self.quad_buffer,
             u64::from(alloc.offset) * 8,
-            bytemuck::cast_slice(&raw_quads),
+            bytemuck::cast_slice(&mesh.quads),
         );
 
         let sec_meta = SectionMeta::from_mesh(key, alloc.offset, mesh);
         self.nine_phase
-            .write_section_meta(device, encoder, queue, mesh_id, sec_meta);
+            .write_section_meta(device, queue, mesh_id, sec_meta);
 
-        let meta = BrickGpuMeta::from_mesh(key, alloc.offset, mesh, has_children_mask);
-        for (i, c) in mesh.bucket_counts.iter().enumerate() {
-            if *c > 0 {
-                self.active_bucket_counts[i] += 1;
-            }
-        }
         self.resident.insert(
             key,
             ResidentBrick {
                 slot: mesh_id,
                 quads: alloc,
-                bucket_counts: mesh.bucket_counts,
-                meta,
             },
         );
-    }
-
-    /// Uploads or replaces a brick with an auto-assigned `mesh_id` slot.
-    pub fn upsert_brick(
-        &mut self,
-        device: &wgpu::Device,
-        encoder: &mut wgpu::CommandEncoder,
-        queue: &wgpu::Queue,
-        key: BrickKey,
-        mesh: &BrickMesh,
-        has_children_mask: u32,
-    ) {
-        let slot = if let Some(prev) = self.resident.get(&key) {
-            prev.slot
-        } else if let Some(reused) = self.brick_free_slots.pop() {
-            reused
-        } else {
-            let s = self.brick_next_slot;
-            self.brick_next_slot += 1;
-            s
-        };
-        self.upsert_brick_at(device, encoder, queue, key, slot, mesh, has_children_mask);
     }
 
     /// Removes a brick and clears its 32-byte `SectionMeta` entry (`EMPTY_AABB_PACKED`).
     pub fn remove_brick_at(
         &mut self,
-        _encoder: &mut wgpu::CommandEncoder,
         queue: &wgpu::Queue,
         key: BrickKey,
         mesh_id_hint: Option<u32>,
@@ -1954,39 +1666,10 @@ impl VoxelLodRenderer {
         let prev = self.resident.remove(&key);
         let slot = prev.as_ref().map(|p| p.slot).or(mesh_id_hint);
         if let Some(p) = prev {
-            for (i, c) in p.bucket_counts.iter().enumerate() {
-                if *c > 0 {
-                    self.active_bucket_counts[i] = self.active_bucket_counts[i].saturating_sub(1);
-                }
-            }
             self.quad_alloc.free(p.quads);
-            if mesh_id_hint.is_none() {
-                self.brick_free_slots.push(p.slot);
-            }
         }
         if let Some(sid) = slot {
             self.nine_phase.clear_section_meta(queue, sid);
-        }
-    }
-
-    /// Removes a brick from the GPU renderer and returns its quad & slot space to the free-lists.
-    pub fn remove_brick(&mut self, queue: &wgpu::Queue, key: BrickKey) {
-        if let Some(prev) = self.resident.remove(&key) {
-            for (i, c) in prev.bucket_counts.iter().enumerate() {
-                if *c > 0 {
-                    self.active_bucket_counts[i] = self.active_bucket_counts[i].saturating_sub(1);
-                }
-            }
-            self.quad_alloc.free(prev.quads);
-            self.brick_free_slots.push(prev.slot);
-            self.nine_phase.clear_section_meta(queue, prev.slot);
-        }
-    }
-
-    /// Updates a brick's `has_children_mask` locally without re-uploading quads.
-    pub fn set_children_mask(&mut self, _queue: &wgpu::Queue, key: BrickKey, mask: u32) {
-        if let Some(entry) = self.resident.get_mut(&key) {
-            entry.meta.flags[0] = mask;
         }
     }
 
@@ -2001,9 +1684,6 @@ impl VoxelLodRenderer {
             return;
         }
         self.resident.clear();
-        self.brick_free_slots.clear();
-        self.brick_next_slot = 0;
-        self.active_bucket_counts = [0; BUCKET_COUNT];
         self.quad_alloc = QuadSlabAllocator::new(self.quad_alloc.capacity());
     }
 
@@ -2122,11 +1802,6 @@ mod tests {
     }
 
     #[test]
-    fn wgsl_cull_shader_validates() {
-        validate_wgsl("voxel_lod_cull.wgsl", CULL_WGSL);
-    }
-
-    #[test]
     fn wgsl_draw_shader_validates() {
         validate_wgsl("voxel_lod_draw.wgsl", DRAW_WGSL);
     }
@@ -2150,12 +1825,6 @@ mod tests {
         assert_eq!(std::mem::size_of::<TraverseUniforms>(), 240);
         assert!(std::mem::size_of::<TraverseUniforms>() as u64 <= TRAVERSE_UNIFORM_STRIDE);
         assert_eq!(std::mem::size_of::<CleanerUniforms>(), 32);
-        assert_eq!(std::mem::size_of::<BrickGpuMeta>(), 96);
-        assert_eq!(std::mem::align_of::<BrickGpuMeta>(), 4);
-        assert_eq!(std::mem::size_of::<MaterialEntry>(), 32);
-        assert_eq!(std::mem::size_of::<BiomeTintEntry>(), 16);
-        assert_eq!(std::mem::size_of::<CullParams>(), 144);
-        assert_eq!(std::mem::size_of::<VoxelLodDrawUniforms>(), 48);
     }
 
     #[test]
@@ -2214,49 +1883,13 @@ mod tests {
     }
 
     #[test]
-    fn live_bounds_cutout_overlaps_all_levels() {
-        let bounds = [-32.0, -32.0, 64.0, 64.0];
-        // Fully inside L0.
-        assert!(brick_overlaps_live_bounds(
-            BrickKey::new(0, 0, 0, 0),
-            bounds
-        ));
-        assert!(brick_overlaps_live_bounds(
-            BrickKey::new(0, -1, 2, 1),
-            bounds
-        ));
-        // Touching edge only (strict inequality) is NOT overlapping.
-        assert!(!brick_overlaps_live_bounds(
-            BrickKey::new(0, 2, 0, 0),
-            bounds
-        ));
-        assert!(!brick_overlaps_live_bounds(
-            BrickKey::new(0, -2, 0, 0),
-            bounds
-        ));
-        // Partially overlapping L0 is culled too.
-        assert!(brick_overlaps_live_bounds(
-            BrickKey::new(0, 1, 0, 0),
-            [-32.0, -32.0, 40.0, 40.0]
-        ));
-        // Coarser levels L1..=L4 overlapping live bounds MUST be culled.
-        for level in 1..=4 {
-            assert!(
-                brick_overlaps_live_bounds(BrickKey::new(level, 0, 0, 0), bounds),
-                "L{level} brick overlapping live bounds must be culled"
-            );
-        }
+    fn draw_wgsl_invariants_hold() {
         let draw = DRAW_WGSL.replace("\r\n", "\n");
-        let _ = CULL_WGSL;
         // Draw WGSL must clamp lightmap UV, compute dpdx/dpdy before fract(),
-        // sample packed Texture2DArray via textureSampleGrad, and guard bound_depth.
+        // and sample packed Texture2DArray via textureSampleGrad.
         assert!(
             draw.contains("textureSampleGrad(model_atlas, model_sampler"),
             "voxel_lod_draw.wgsl must use textureSampleGrad"
-        );
-        assert!(
-            draw.contains("bound_depth < 1.0 && in.clip_pos.z > bound_depth"),
-            "voxel_lod_draw.wgsl must enforce Reverse-Z resident shell cutout"
         );
         assert!(
             draw.contains("dpdx(in.uv * tile_scale)"),

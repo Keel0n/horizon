@@ -52,12 +52,11 @@ impl Game<'_> {
             .tick(self.ticks, &mut self.world.chunks, reach, swaps);
     }
     pub(super) fn update_chunk_tickets(&mut self) {
-        // DIAGNOSTIC LOD-FREEZE TEST BUILD ONLY (never upstream): while
-        // `/tick freeze` holds the world, do not refresh near-world chunk
-        // tickets around the moving spectator camera. The render Frame also
-        // reports zero detail distance so already resident real chunks do not
-        // mask the 3D LOD renderer. `/tick unfreeze` restores both paths.
-        if self.clock.frozen() {
+        // Opt-in diagnostic mode (`horizon-graphics.txt`: `voxelLodFreezeHideNear:true`,
+        // default `false` so vanilla `/tick freeze` is unchanged): while `/tick freeze`
+        // holds the world, pause near-world chunk ticket updates around the moving
+        // spectator camera so pure 3D Voxel LOD bricks can be inspected up close.
+        if self.clock.frozen() && self.settings.horizon.voxel_lod_freeze_hide_near {
             return;
         }
         let rule = self

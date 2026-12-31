@@ -884,7 +884,9 @@ impl Game<'_> {
             shadow_scene_revision: (self.world.revision, self.world.chunks.membership_revision()),
             shadow_cache: self.settings.horizon.shadow_cache,
             distance,
-            detail_distance: if self.clock.frozen() {
+            detail_distance: if self.clock.frozen()
+                && self.settings.horizon.voxel_lod_freeze_hide_near
+            {
                 0.0
             } else {
                 (self.streaming.radius * 16) as f32

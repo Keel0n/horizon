@@ -555,11 +555,6 @@ enum DownsampleStep {
 struct HizPyramid {
     depth_size: [u32; 2],
     depth_view: wgpu::TextureView,
-    #[allow(dead_code)]
-    all_view: wgpu::TextureView,
-    #[allow(dead_code)]
-    mip_count: u32,
-    built: std::cell::Cell<bool>,
     level_views: Vec<wgpu::TextureView>,
     steps: Vec<DownsampleStep>,
     read_group: wgpu::BindGroup,
@@ -937,7 +932,6 @@ impl Hiz {
                         | DownsampleStep::Single { group: g, .. } => *g = group,
                     }
                     p.depth_view = depth.clone();
-                    p.built.set(false);
                     return;
                 }
                 rebind_failed = true;
@@ -1046,9 +1040,6 @@ impl Hiz {
                 HizPyramid {
                     depth_size,
                     depth_view: depth.clone(),
-                    all_view,
-                    mip_count: mip_sizes.len() as u32,
-                    built: std::cell::Cell::new(false),
                     level_views,
                     steps,
                     read_group,
@@ -1094,7 +1085,6 @@ impl Hiz {
                 }
             }
         }
-        p.built.set(true);
     }
 
     fn read_group(&self) -> &wgpu::BindGroup {
@@ -1465,16 +1455,6 @@ impl Cull {
     /// OOM), for GPU culling's compute occlusion test.
     pub fn hiz_read_group(&self) -> Option<&wgpu::BindGroup> {
         self.hiz.as_ref().map(Hiz::read_group)
-    }
-    /// Read-only `R32Float` full-mip view and mip count for the Hi-Z pyramid,
-    /// returning `None` until the pyramid has been allocated and downsampled at least once.
-    #[allow(dead_code)]
-    pub fn hiz_view(&self) -> Option<(&wgpu::TextureView, u32)> {
-        self.hiz
-            .as_ref()
-            .and_then(|h| h.pyramid.as_ref())
-            .filter(|p| p.built.get())
-            .map(|p| (&p.all_view, p.mip_count))
     }
     /// Builds the reversed-Z min-depth Hi-Z pyramid from phase 1's depth, for GPU culling's
     /// compute occlusion test.

@@ -1643,7 +1643,6 @@ pub struct Renderer {
     /// Optional GPU-driven 3D voxel LOD pyramid renderer (created lazily on first upload).
     voxel_lod: Option<voxel_lod::VoxelLodRenderer>,
     voxel_lod_enabled: bool,
-    voxel_lod_live_bounds: Option<[f32; 4]>,
     voxel_lod_distance_blocks: f32,
     /// Flat per-level debug colouring of 3D Voxel LOD geometry (F3 debug option).
     voxel_lod_debug_level_colors: bool,
@@ -2656,7 +2655,6 @@ impl Renderer {
             lod_tracker: lod::LodTracker::default(),
             voxel_lod: None,
             voxel_lod_enabled: true,
-            voxel_lod_live_bounds: None,
             voxel_lod_distance_blocks: 16384.0,
             voxel_lod_debug_level_colors: false,
             detail_columns: Default::default(),
@@ -3183,11 +3181,6 @@ impl Renderer {
         self.voxel_lod_enabled = enabled;
     }
 
-    /// Updates the world-block `[min_x, min_z, max_x, max_z]` exclusion box for live chunks.
-    pub fn set_voxel_lod_live_bounds(&mut self, bounds: Option<[f32; 4]>) {
-        self.voxel_lod_live_bounds = bounds;
-    }
-
     /// Sets the maximum 3D voxel LOD horizon distance in blocks (`>= 256.0`).
     pub fn set_voxel_lod_distance(&mut self, blocks: f32) {
         self.voxel_lod_distance_blocks = blocks.max(256.0);
@@ -3198,14 +3191,6 @@ impl Renderer {
     /// shaders, leaving ordinary chunks and 2.5D LOD untouched.
     pub fn set_voxel_lod_debug_level_colors(&mut self, enabled: bool) {
         self.voxel_lod_debug_level_colors = enabled;
-    }
-
-    /// Enables or disables Phase 7 post-opaque SSAO for the 3D voxel LOD renderer.
-    pub fn set_voxel_lod_ssao_mode(&mut self, mode: voxel_lod_pipeline::VoxelLodSsaoMode) {
-        self.ensure_voxel_lod();
-        if let Some(vlod) = self.voxel_lod.as_mut() {
-            vlod.set_ssao_mode(mode);
-        }
     }
 
     fn ensure_voxel_lod(&mut self) -> &mut voxel_lod::VoxelLodRenderer {
@@ -3244,25 +3229,6 @@ impl Renderer {
         self.voxel_lod.as_mut().expect("voxel_lod initialized")
     }
 
-    /// Uploads the block material LUT used by the 3D voxel LOD shaders.
-    pub fn set_voxel_lod_materials(&mut self, materials: &[voxel_lod::MaterialEntry]) {
-        if materials.is_empty() {
-            return;
-        }
-        self.ensure_voxel_lod();
-        if let Some(vlod) = self.voxel_lod.as_mut() {
-            vlod.set_materials(&self.device, &self.queue, materials);
-        }
-    }
-
-    /// Uploads the 256-entry per-`biome_id` GPU tint LUT used by the 3D voxel LOD shader.
-    pub fn set_voxel_lod_biome_lut(&mut self, entries: &[voxel_lod::BiomeTintEntry]) {
-        self.ensure_voxel_lod();
-        if let Some(vlod) = self.voxel_lod.as_mut() {
-            vlod.set_biome_lut(&self.queue, entries);
-        }
-    }
-
     /// Uploads baked 6-face voxel LOD model impostors (`Texture2DArray`, 64B SSBO, biome LUT).
     pub fn upload_voxel_lod_models(&mut self, bakery: &horizon_voxel_lod::ModelBakery) {
         self.ensure_voxel_lod();
@@ -3279,13 +3245,6 @@ impl Renderer {
         }
     }
 
-    /// Returns the number of unique baked 6-face models in the GPU `ModelStore`.
-    pub fn voxel_lod_model_count(&self) -> u32 {
-        self.voxel_lod
-            .as_ref()
-            .map_or(0, |v| v.model_store().model_count())
-    }
-
     /// Returns the generation counter of the GPU `ModelStore`.
     pub fn voxel_lod_model_generation(&self) -> u64 {
         self.voxel_lod
@@ -3300,26 +3259,11 @@ impl Renderer {
         key: horizon_voxel_lod::BrickKey,
         mesh_id: u32,
         mesh: &horizon_voxel_lod::BrickMesh,
-        has_children_mask: u32,
     ) {
         self.ensure_voxel_lod();
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("voxel_lod_upload"),
-            });
         if let Some(vlod) = self.voxel_lod.as_mut() {
-            vlod.upsert_brick_at(
-                &self.device,
-                &mut encoder,
-                &self.queue,
-                key,
-                mesh_id,
-                mesh,
-                has_children_mask,
-            );
+            vlod.upsert_brick_at(&self.device, &self.queue, key, mesh_id, mesh);
         }
-        self.queue.submit(std::iter::once(encoder.finish()));
     }
 
     /// Removes a 3D voxel LOD brick and clears its `SectionMeta` slot at `mesh_id`.
@@ -3328,54 +3272,8 @@ impl Renderer {
         key: horizon_voxel_lod::BrickKey,
         mesh_id: Option<u32>,
     ) {
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("voxel_lod_remove"),
-            });
         if let Some(vlod) = self.voxel_lod.as_mut() {
-            vlod.remove_brick_at(&mut encoder, &self.queue, key, mesh_id);
-        }
-        self.queue.submit(std::iter::once(encoder.finish()));
-    }
-
-    /// Uploads or replaces a meshed 3D voxel LOD brick on the GPU.
-    pub fn upsert_voxel_lod_brick(
-        &mut self,
-        key: horizon_voxel_lod::BrickKey,
-        mesh: &horizon_voxel_lod::BrickMesh,
-        has_children_mask: u32,
-    ) {
-        self.ensure_voxel_lod();
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("voxel_lod_upload"),
-            });
-        if let Some(vlod) = self.voxel_lod.as_mut() {
-            vlod.upsert_brick(
-                &self.device,
-                &mut encoder,
-                &self.queue,
-                key,
-                mesh,
-                has_children_mask,
-            );
-        }
-        self.queue.submit(std::iter::once(encoder.finish()));
-    }
-
-    /// Removes a 3D voxel LOD brick from the GPU and returns its slab space to the free-list.
-    pub fn remove_voxel_lod_brick(&mut self, key: horizon_voxel_lod::BrickKey) {
-        if let Some(vlod) = self.voxel_lod.as_mut() {
-            vlod.remove_brick(&self.queue, key);
-        }
-    }
-
-    /// Updates a brick's `has_children_mask` on the GPU without re-uploading its quads.
-    pub fn set_voxel_lod_children_mask(&mut self, key: horizon_voxel_lod::BrickKey, mask: u32) {
-        if let Some(vlod) = self.voxel_lod.as_mut() {
-            vlod.set_children_mask(&self.queue, key, mask);
+            vlod.remove_brick_at(&self.queue, key, mesh_id);
         }
     }
 
@@ -3406,15 +3304,9 @@ impl Renderer {
             return;
         }
         self.ensure_voxel_lod();
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("voxel_lod_octree_upload"),
-            });
         if let Some(vlod) = self.voxel_lod.as_mut() {
-            vlod.apply_octree_updates(&self.device, &mut encoder, &self.queue, batch);
+            vlod.apply_octree_updates(&self.device, &self.queue, batch);
         }
-        self.queue.submit(std::iter::once(encoder.finish()));
     }
 
     /// Polls completed non-blocking GPU octree readback slots (never waits on GPU).
