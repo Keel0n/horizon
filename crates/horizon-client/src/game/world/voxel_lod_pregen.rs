@@ -715,7 +715,7 @@ fn compute_block_6x6_skylight(
     chunks: &[Option<ProtoChunk>],
     grid_stride: usize,
     ctx: &PregenContext,
-) -> Option<(i32, usize, Vec<u8>, Vec<u8>)> {
+) -> Option<(i32, usize, Vec<u8>, Vec<u8>, Vec<u8>)> {
     const W: usize = 6 * SECTION_SIZE; // 96 blocks
     let first = chunks.iter().find_map(|c| c.as_ref())?;
     let min_y = first.terrain.min_y();
@@ -730,6 +730,8 @@ fn compute_block_6x6_skylight(
     // open: 0 = opaque, 1 = air, 2 = water, 3 = transparent (foliage), 4 = translucent
     let mut open = vec![1u8; total];
     let mut sky = vec![0u8; total];
+    let mut block_light = vec![0u8; total];
+    let mut any_emissive = false;
     // Vanilla snow layers (1..7) have zero light dampening and propagate sky
     // straight down, but MaterialLut's geometry-only OpacityClass marks them
     // Opaque. Pass them through the light grid as air-like; geometry conversion
@@ -774,7 +776,13 @@ fn compute_block_6x6_skylight(
                                 ctx.lut.is_water_mat(u32::from(class.mat_id)),
                                 snow_layer_mat,
                             );
-                            open[idx3(ox + lx, y, z)] = code;
+                            let gi = idx3(ox + lx, y, z);
+                            open[gi] = code;
+                            let em = ctx.lut.emission_for_mat(class.mat_id);
+                            if em > 0 {
+                                block_light[gi] = em;
+                                any_emissive = true;
+                            }
                         }
                     }
                 }
@@ -787,7 +795,43 @@ fn compute_block_6x6_skylight(
     seed_vertical_skylight(&open, &mut sky, W, height);
     flood_skylight_3d(&open, &mut sky, W, height);
 
-    Some((min_y, height, open, sky))
+    // 3. Propagate underground/cave block light (lava lakes, glow lichen, magma,
+    //    amethyst clusters, etc.) into neighboring open cells when emissive blocks exist.
+    if any_emissive {
+        for y in 0..height {
+            for z in 0..W {
+                for x in 0..W {
+                    let i = idx3(x, y, z);
+                    let em = block_light[i];
+                    if em < 2 || open[i] != 0 {
+                        continue;
+                    }
+                    let spill = em - 1;
+                    if x > 0 && open[i - 1] != 0 && block_light[i - 1] < spill {
+                        block_light[i - 1] = spill;
+                    }
+                    if x + 1 < W && open[i + 1] != 0 && block_light[i + 1] < spill {
+                        block_light[i + 1] = spill;
+                    }
+                    if z > 0 && open[i - W] != 0 && block_light[i - W] < spill {
+                        block_light[i - W] = spill;
+                    }
+                    if z + 1 < W && open[i + W] != 0 && block_light[i + W] < spill {
+                        block_light[i + W] = spill;
+                    }
+                    if y > 0 && open[i - plane] != 0 && block_light[i - plane] < spill {
+                        block_light[i - plane] = spill;
+                    }
+                    if y + 1 < height && open[i + plane] != 0 && block_light[i + plane] < spill {
+                        block_light[i + plane] = spill;
+                    }
+                }
+            }
+        }
+        flood_skylight_3d(&open, &mut block_light, W, height);
+    }
+
+    Some((min_y, height, open, sky, block_light))
 }
 
 /// Light-grid opacity code for one pregen block state: `1` air-like, `2` water,
@@ -983,6 +1027,7 @@ fn proto_chunk_to_dense_sections_bfs(
     height: usize,
     open: &[u8],
     sky: &[u8],
+    block_light: &[u8],
     ctx: &PregenContext,
 ) -> Vec<(i32, DenseSection)> {
     const W: usize = 6 * SECTION_SIZE;
@@ -1027,8 +1072,9 @@ fn proto_chunk_to_dense_sections_bfs(
 
                     if class.mat_id == 0 || class.opacity == OpacityClass::Air {
                         let s = sky[gi];
-                        if s > 0 {
-                            dense.set(lx, ly, lz, PackedVoxel::air_with_light(s, 0));
+                        let b = block_light[gi];
+                        if s > 0 || b > 0 {
+                            dense.set(lx, ly, lz, PackedVoxel::air_with_light(s, b));
                         }
                         continue;
                     }
@@ -1038,6 +1084,8 @@ fn proto_chunk_to_dense_sections_bfs(
                     // foliage keeps its own BFS value so inner/lower canopy layers
                     // stay darker instead of flattening to the sunlit exterior.
                     let eff_sky = effective_non_air_sky(open, sky, W, x, y, z);
+                    let eff_block = effective_non_air_sky(open, block_light, W, x, y, z)
+                        .max(ctx.lut.emission_for_mat(class.mat_id));
 
                     let biome = biome_sec
                         .and_then(|bs| {
@@ -1055,7 +1103,7 @@ fn proto_chunk_to_dense_sections_bfs(
                             u32::from(class.mat_id),
                             biome,
                             eff_sky,
-                            0,
+                            eff_block,
                             class.opacity,
                             class.shape,
                         ),
@@ -1132,17 +1180,14 @@ fn generate_real_l0_parent_bricks(
         }
     }
 
-    // 3. Compute exact 3D BFS skylight across the entire 6x6 chunk grid (96xHx96),
-    //    then extract surface-only shells for the inner 4x4 chunks and assemble L0 Brick32s.
-    let (min_y, height, open, sky) = compute_block_6x6_skylight(&grid, GRID, ctx)?;
+    // 3. Compute exact 3D BFS skylight and block light across the entire 6x6 chunk
+    //    grid (96xHx96), then extract surface + 1-voxel hollow underground cave shells
+    //    for the inner 4x4 chunks and assemble L0 Brick32s.
+    let (min_y, height, open, sky, block_light) = compute_block_6x6_skylight(&grid, GRID, ctx)?;
 
-    // L0 pregen is a standalone surface shell: unlike live chunks, it has no
-    // later pass to recover from a stripped cave mouth, so keep cave inpainting
-    // enabled to seal those openings. Extraction still produces real sunlit
-    // edge profiles in this mode so neighboring chunks can keep the bank/cliff
-    // walls exposed across their shared border and seal deferred border cells.
     let cfg = ChunkSurfaceConfig {
-        inpaint_caves: true,
+        inpaint_caves: false,
+        keep_underground_caves: true,
         ..ChunkSurfaceConfig::default()
     };
     let is_water = |v: PackedVoxel| ctx.lut.is_water_mat(v.block_id());
@@ -1193,6 +1238,7 @@ fn generate_real_l0_parent_bricks(
             height,
             &open,
             &sky,
+            &block_light,
             ctx,
         );
         drop(halo_chunk);
@@ -1229,6 +1275,7 @@ fn generate_real_l0_parent_bricks(
                 height,
                 &open,
                 &sky,
+                &block_light,
                 ctx,
             );
             drop(chunk);
@@ -1253,15 +1300,18 @@ fn generate_real_l0_parent_bricks(
                 skirt_voxel,
             );
 
-            // Seal already-extracted neighbor borders exposed by this chunk's sunlit edges.
+            // Seal already-extracted neighbor borders exposed by this chunk's sunlit or cave edges.
             for (d, &(nx, nz)) in nbr_coords.iter().enumerate() {
                 let opp = d ^ 1;
                 let my_sunlit = &profile.sunlit[d];
                 if let Some(nbr_borders) = pending_borders.get_mut(&(nx, nz)) {
                     for cell in std::mem::take(&mut nbr_borders[opp]) {
-                        let Some(sky) = my_sunlit.sunlit_sky(cell.u as usize, cell.y) else {
+                        let sky_opt = my_sunlit.sunlit_sky(cell.u as usize, cell.y);
+                        let dark_air =
+                            !cell.is_dark_air && my_sunlit.has_dark_air(cell.u as usize, cell.y);
+                        if sky_opt.is_none() && !dark_air {
                             continue;
-                        };
+                        }
                         let (lx, lz) = match opp {
                             0 => (0, cell.u as i32),
                             1 => (SECTION_SIZE as i32 - 1, cell.u as i32),
@@ -1272,8 +1322,10 @@ fn generate_real_l0_parent_bricks(
                         let wz = nz * SECTION_SIZE as i32 + lz;
                         let v = if cell.is_dark_air {
                             cell.voxel
-                        } else {
+                        } else if let Some(sky) = sky_opt {
                             cell.voxel.with_sky_light(cell.voxel.sky_light().max(sky))
+                        } else {
+                            cell.voxel
                         };
                         if v.is_non_empty() {
                             let bkey = BrickKey::new(

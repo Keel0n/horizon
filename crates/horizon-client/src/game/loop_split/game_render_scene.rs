@@ -768,7 +768,37 @@ impl Game<'_> {
         pr.lap("pr_shader_inputs");
         // Fog hooks may clear particles too. They must run before the final clear
         // boundary, not while constructing Frame after geometry has been extracted.
-        let fog = self.frame_fog(camera, &sky, biome, water_fog);
+        let mut fog = self.frame_fog(camera, &sky, biome, water_fog);
+        let underground_cave = !title
+            && self.settings.horizon.voxel_lod
+            && self.overworld_skybox()
+            && !underwater
+            && camera.y < 54.0
+            && self.potions.effects.get("blindness").is_none()
+            && self.potions.effects.get("darkness").is_none()
+            && !self.boss_overlay.should_create_world_fog()
+            && (self.world.light(
+                camera.x.floor() as i32,
+                camera.y.floor() as i32,
+                camera.z.floor() as i32,
+            ) >> 4)
+                == 0;
+        if underground_cave {
+            // Dark cave distance fog: fades smoothly into darkness inside max(RD, 7.5)
+            // chunks (~4.25..7.5 chunks at low RD, strictly inside the 8-chunk cave L0
+            // ring) and blocks the bright sky/cloud passes so cave cutoffs never expose
+            // the sky, clouds, or the underside of the surface.
+            // Use `self.streaming.radius` (real chunk RD), NOT `distance` (which includes
+            // the 65536-chunk 2.5D LOD horizon).
+            let near_distance = (self.streaming.radius.max(2) * 16) as f32;
+            let cave_end = near_distance.max(7.5 * 16.0);
+            let cave_start = (cave_end * 0.55).max(cave_end - 52.0);
+            fog.color = [0.015, 0.018, 0.025, 1.0];
+            fog.environmental_start = cave_start;
+            fog.environmental_end = cave_end;
+            fog.render_distance_start = cave_start;
+            fog.render_distance_end = cave_end;
+        }
         if !title {
             // Cloud colour follows the frame's sky, as fog does: a client mod may tint it
             // or hide the clouds, and only the picture follows.
@@ -875,12 +905,13 @@ impl Game<'_> {
             },
             title,
             gui_only: false,
-            sky_blocked: horizon_client::fog::sky_pass_skipped(
-                self.camera_submersion([camera.x, camera.y, camera.z]),
-                self.potions.effects.get("blindness").is_some()
-                    || self.potions.effects.get("darkness").is_some(),
-                self.boss_overlay.should_create_world_fog(),
-            ),
+            sky_blocked: underground_cave
+                || horizon_client::fog::sky_pass_skipped(
+                    self.camera_submersion([camera.x, camera.y, camera.z]),
+                    self.potions.effects.get("blindness").is_some()
+                        || self.potions.effects.get("darkness").is_some(),
+                    self.boss_overlay.should_create_world_fog(),
+                ),
             skybox: self.overworld_skybox() && self.settings.horizon.sky,
             end_sky: self.end_skybox() && self.settings.horizon.sky,
             end_sky_sprite: self
@@ -908,6 +939,7 @@ impl Game<'_> {
             // LevelExtractor.extract / LevelRenderer.prepareTranslucents: the sampled
             // color controls visibility, even for a dimension without an overworld skybox.
             clouds: (!title
+                && !underground_cave
                 && horizon_client::clouds::visible(&self.settings.clouds, sky.cloud_color[3]))
             .then(|| self.gui.atlas.sprites.get("horizon/white"))
             .flatten()

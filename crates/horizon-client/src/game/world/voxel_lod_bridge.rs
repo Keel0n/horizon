@@ -203,9 +203,16 @@ pub(super) struct MaterialLut {
     vegetation_mat_ids: HashSet<u16>,
     grassy_surface_mat_ids: HashSet<u16>,
     dirt_mat_id: Option<u16>,
+    /// Block light emission (`1..=15`) by `mat_id` for cave/underground BFS lighting.
+    mat_emission: HashMap<u16, u8>,
 }
 
 impl MaterialLut {
+    #[inline]
+    pub(super) fn emission_for_mat(&self, mat_id: u16) -> u8 {
+        self.mat_emission.get(&mat_id).copied().unwrap_or(0)
+    }
+
     #[inline]
     pub(super) fn is_water_mat(&self, mat_id: u32) -> bool {
         mat_id <= u16::MAX as u32 && self.water_mat_ids.contains(&(mat_id as u16))
@@ -305,6 +312,14 @@ struct WorkerTelemetry {
     pregen: super::voxel_lod_pregen::PregenStats,
 }
 
+/// Minimum cave visibility radius in chunks: when real chunk `render_distance < 8`,
+/// underground `L0` cave bricks (`by < 0`) are hydrated from `.hvxl` and uploaded to GPU
+/// within this radius so caves never cut off into void at low render distances.
+const CAVE_LOD_MIN_RADIUS_CHUNKS: i32 = 8;
+/// Hysteresis radius (in chunks) beyond which underground `L0` cave bricks (`by < 0`)
+/// are retired from GPU (staying persisted on disk in `.hvxl`).
+const CAVE_LOD_RETIRE_RADIUS_CHUNKS: i32 = 10;
+
 enum WorkerCmd {
     OpenStore(PathBuf),
     SetMaterialLut(Arc<MaterialLut>),
@@ -314,6 +329,7 @@ enum WorkerCmd {
         chunk_x: i32,
         chunk_z: i32,
     },
+    SetRenderDistance(i32),
     SetZoom(bool),
     SetConfig(WorkerConfig),
     IngestChunk {
@@ -429,6 +445,7 @@ struct WorkerState {
     pending_borders: HashMap<(i32, i32), [Vec<BorderCell>; 4]>,
     center: (i32, i32),
     center_known: bool,
+    render_distance_chunks: i32,
     zoom_active: bool,
     preloaded_center: Option<(i32, i32)>,
     config: WorkerConfig,
@@ -450,6 +467,9 @@ struct WorkerState {
     /// parent `required_octants` so parents never deadlock waiting for a
     /// drawable mesh on an empty-meshed child.
     empty_meshed_bricks: HashSet<BrickKey>,
+    /// `L1` `(px, pz)` columns already requested for underground `L0` cave generation
+    /// when `RD < 8` and `by < 0` was absent from a legacy surface-only `.hvxl` cache.
+    cave_pregen_requested: HashSet<(i32, i32)>,
     pregen_inserted: u64,
     pregen_merged: u64,
     pregen_duplicates: u64,
@@ -487,6 +507,7 @@ impl WorkerState {
             pending_borders: HashMap::new(),
             center: (0, 0),
             center_known: false,
+            render_distance_chunks: 12,
             zoom_active: false,
             preloaded_center: None,
             config,
@@ -504,6 +525,7 @@ impl WorkerState {
             request_backoff: HashMap::new(),
             unresolvable_requests: HashSet::new(),
             empty_meshed_bricks: HashSet::new(),
+            cave_pregen_requested: HashSet::new(),
             pregen_inserted: 0,
             pregen_merged: 0,
             pregen_duplicates: 0,
@@ -1031,6 +1053,7 @@ impl WorkerState {
             sections,
             ChunkSurfaceConfig {
                 inpaint_caves: false,
+                keep_underground_caves: true,
                 ..ChunkSurfaceConfig::default()
             },
             neighbors,
@@ -1040,7 +1063,7 @@ impl WorkerState {
             skirt_voxel,
         );
 
-        // Seal any already-ingested neighbor borders newly exposed by this chunk's sunlit edges.
+        // Seal any already-ingested neighbor borders newly exposed by this chunk's sunlit or cave edges.
         let mut patches = Vec::new();
         for (d, &(nx, nz)) in nbr_coords.iter().enumerate() {
             let opp = d ^ 1;
@@ -1048,9 +1071,12 @@ impl WorkerState {
             if let Some(nbr_borders) = self.pending_borders.get_mut(&(nx, nz)) {
                 let cells = std::mem::take(&mut nbr_borders[opp]);
                 for cell in cells {
-                    let Some(sky) = my_sunlit.sunlit_sky(cell.u as usize, cell.y) else {
+                    let sky_opt = my_sunlit.sunlit_sky(cell.u as usize, cell.y);
+                    let dark_air =
+                        !cell.is_dark_air && my_sunlit.has_dark_air(cell.u as usize, cell.y);
+                    if sky_opt.is_none() && !dark_air {
                         continue;
-                    };
+                    }
                     let (lx, lz) = match opp {
                         0 => (0, cell.u as i32),
                         1 => (SECTION_SIZE as i32 - 1, cell.u as i32),
@@ -1061,8 +1087,10 @@ impl WorkerState {
                     let wz = nz * SECTION_SIZE as i32 + lz;
                     let v = if cell.is_dark_air {
                         cell.voxel
-                    } else {
+                    } else if let Some(sky) = sky_opt {
                         cell.voxel.with_sky_light(cell.voxel.sky_light().max(sky))
+                    } else {
+                        cell.voxel
                     };
                     patches.push((wx, cell.y, wz, v));
                 }
@@ -1126,18 +1154,32 @@ impl WorkerState {
                     let aabb = key.world_aabb();
                     let px = cx_b.clamp(aabb.min[0], aabb.max[0]);
                     let pz = cz_b.clamp(aabb.min[2], aabb.max[2]);
-                    let near_l0_upload = (px - cx_b).pow(2) + (pz - cz_b).pow(2) <= near_l0_radius_sq;
-                    let explicitly_requested = self.zoom_active
-                        || self.node_manager.is_request_in_flight(key)
-                        || key.parent().is_some_and(|p| {
-                            self.pending_refinements.contains_key(&p)
-                                || self.node_manager.is_request_in_flight(p)
-                        });
-                    if !near_l0_upload && !explicitly_requested {
-                        // Keep distant background L0 bricks persisted on disk (.hvxl) and
-                        // represented via L1..L4 pyramid without flooding GPU quad VRAM;
-                        // they hydrate on-demand via `handle_octree_requests` when viewed.
-                        continue;
+                    let dist_sq = (px - cx_b).pow(2) + (pz - cz_b).pow(2);
+                    if key.y < 0 {
+                        // Underground L0 cave bricks (y < 0) stay persisted on disk (.hvxl)
+                        // everywhere, but are only meshed/uploaded to GPU within 8 chunks
+                        // when real render_distance < 8.
+                        let cave_radius_sq =
+                            (CAVE_LOD_MIN_RADIUS_CHUNKS as i64 * SECTION_SIZE as i64).pow(2);
+                        if self.render_distance_chunks >= CAVE_LOD_MIN_RADIUS_CHUNKS
+                            || dist_sq > cave_radius_sq
+                        {
+                            continue;
+                        }
+                    } else {
+                        let near_l0_upload = dist_sq <= near_l0_radius_sq;
+                        let explicitly_requested = self.zoom_active
+                            || self.node_manager.is_request_in_flight(key)
+                            || key.parent().is_some_and(|p| {
+                                self.pending_refinements.contains_key(&p)
+                                    || self.node_manager.is_request_in_flight(p)
+                            });
+                        if !near_l0_upload && !explicitly_requested {
+                            // Keep distant background L0 bricks persisted on disk (.hvxl) and
+                            // represented via L1..L4 pyramid without flooding GPU quad VRAM;
+                            // they hydrate on-demand via `handle_octree_requests` when viewed.
+                            continue;
+                        }
                     }
                 }
                 if key.level >= 1 {
@@ -1750,6 +1792,117 @@ impl WorkerState {
     }
 
     /// Periodic maintenance for deferred, backed-off, and stalled pending requests.
+    /// Keeps underground `L0` cave bricks (`by < 0`) hydrated on GPU within
+    /// `CAVE_LOD_MIN_RADIUS_CHUNKS` (8 chunks) when `render_distance < 8`, and retires
+    /// distant/unneeded underground cave bricks from GPU while leaving them in `.hvxl`.
+    fn sync_near_cave_bricks(&mut self, epoch: u64) {
+        if !self.center_known {
+            return;
+        }
+        let cx_b = i64::from(self.center.0) * SECTION_SIZE as i64;
+        let cz_b = i64::from(self.center.1) * SECTION_SIZE as i64;
+        let retire_sq = (CAVE_LOD_RETIRE_RADIUS_CHUNKS as i64 * SECTION_SIZE as i64).pow(2);
+        let need_caves = self.render_distance_chunks < CAVE_LOD_MIN_RADIUS_CHUNKS;
+
+        // 1. Retire underground GPU bricks when RD >= 8 or beyond hysteresis radius.
+        let to_retire: Vec<BrickKey> = self
+            .mesh_ids
+            .keys()
+            .copied()
+            .filter(|&k| {
+                if k.level != 0 || k.y >= 0 {
+                    return false;
+                }
+                if !need_caves {
+                    return true;
+                }
+                let aabb = k.world_aabb();
+                let px = cx_b.clamp(aabb.min[0], aabb.max[0]);
+                let pz = cz_b.clamp(aabb.min[2], aabb.max[2]);
+                (px - cx_b).pow(2) + (pz - cz_b).pow(2) > retire_sq
+            })
+            .collect();
+        for key in to_retire {
+            if let Some(old_id) = self.free_mesh_id(key) {
+                self.pending_out.push_back(WorkerOut::Remove {
+                    epoch,
+                    key,
+                    mesh_id: Some(old_id),
+                });
+            }
+            if self.node_manager.node_id(key).is_some() {
+                let _ = self.node_manager.set_node_mesh(key, EMPTY_MESH);
+            }
+        }
+
+        if !need_caves {
+            return;
+        }
+
+        // 2. Proactively hydrate persisted underground L0 cave bricks (`by = -2, -1`)
+        //    within 8 chunks of the player so they mesh immediately on GPU. If both
+        //    `by = -2` and `by = -1` are missing (new area or legacy surface-only `.hvxl`),
+        //    enqueue one `L0` pregen pass for that `L1` column so caves populate on disk.
+        let center_bx = self.center.0.div_euclid(2);
+        let center_bz = self.center.1.div_euclid(2);
+        let r_bricks = (CAVE_LOD_MIN_RADIUS_CHUNKS + 1) / 2;
+        let min_radius_sq = (CAVE_LOD_MIN_RADIUS_CHUNKS as i64 * SECTION_SIZE as i64).pow(2);
+        let mut missing_cave_parents: Vec<BrickKey> = Vec::new();
+        for dz in -r_bricks..=r_bricks {
+            for dx in -r_bricks..=r_bricks {
+                let bx = center_bx + dx;
+                let bz = center_bz + dz;
+                let mut any_underground_present = false;
+                let mut in_radius = false;
+                for by in [-2i32, -1i32] {
+                    let key = BrickKey::new(0, bx, by, bz);
+                    let aabb = key.world_aabb();
+                    let px = cx_b.clamp(aabb.min[0], aabb.max[0]);
+                    let pz = cz_b.clamp(aabb.min[2], aabb.max[2]);
+                    if (px - cx_b).pow(2) + (pz - cz_b).pow(2) > min_radius_sq {
+                        continue;
+                    }
+                    in_radius = true;
+                    if self.mesh_ids.contains_key(&key)
+                        || self.empty_meshed_bricks.contains(&key)
+                        || self.world.is_dirty_mesh(key)
+                    {
+                        any_underground_present = true;
+                        continue;
+                    }
+                    match self.world.hydrate_brick_from_store(key) {
+                        StoreHydrateResult::Hydrated => {
+                            self.hydrated_bricks = self.hydrated_bricks.saturating_add(1);
+                            self.world.mark_mesh_dirty(key);
+                            any_underground_present = true;
+                        }
+                        StoreHydrateResult::AlreadyResident => {
+                            self.world.mark_mesh_dirty(key);
+                            any_underground_present = true;
+                        }
+                        StoreHydrateResult::Empty => {
+                            self.empty_meshed_bricks.insert(key);
+                            any_underground_present = true;
+                        }
+                        StoreHydrateResult::NotFound => {}
+                    }
+                }
+                if in_radius && !any_underground_present {
+                    let parent_xz = (bx.div_euclid(2), bz.div_euclid(2));
+                    if self.cave_pregen_requested.insert(parent_xz) {
+                        missing_cave_parents.push(BrickKey::new(1, parent_xz.0, 0, parent_xz.1));
+                    }
+                }
+            }
+        }
+        if !missing_cave_parents.is_empty()
+            && let Some(pool) = self.pregen_pool.as_ref()
+        {
+            let empty_skip = HashSet::new();
+            let _ = pool.request_refinement(&missing_cave_parents, &empty_skip);
+        }
+    }
+
     fn tick_request_lifecycle(&mut self, epoch: u64, force: bool) {
         let now = Instant::now();
         if !force && now.duration_since(self.last_lifecycle_tick) < REQUEST_LIFECYCLE_INTERVAL {
@@ -2570,8 +2723,15 @@ fn handle_cmd(state: &mut WorkerState, cmd: WorkerCmd, epoch: u64) -> bool {
             if let Some(scanner) = state.anvil_scanner.as_mut() {
                 scanner.recenter(state.center);
             }
+            state.sync_near_cave_bricks(epoch);
             state.tick_request_lifecycle(epoch, true);
             state.sync_pregen_pool();
+        }
+        WorkerCmd::SetRenderDistance(rd) => {
+            if state.render_distance_chunks != rd {
+                state.render_distance_chunks = rd;
+                state.sync_near_cave_bricks(epoch);
+            }
         }
         WorkerCmd::SetZoom(active) => {
             if state.zoom_active != active {
@@ -2893,6 +3053,7 @@ pub(super) struct VoxelLodBridge {
     bake_rx: Option<Receiver<BakedModelsMsg>>,
     store_dir: Option<PathBuf>,
     last_center: Option<(i32, i32)>,
+    last_render_distance: Option<i32>,
     last_zoom: bool,
     last_config: WorkerConfig,
     last_pregen_terrain_key: Option<(usize, u64)>,
@@ -2983,6 +3144,7 @@ impl VoxelLodBridge {
             bake_rx: None,
             store_dir: None,
             last_center: None,
+            last_render_distance: None,
             last_zoom: false,
             last_config: WorkerConfig::default(),
             last_pregen_terrain_key: None,
@@ -3138,6 +3300,7 @@ impl VoxelLodBridge {
         self.bake_rx = None;
         self.store_dir = None;
         self.last_center = None;
+        self.last_render_distance = None;
         self.last_zoom = false;
         self.last_pregen_terrain_key = None;
         self.pregen_diag_logged = false;
@@ -3302,6 +3465,7 @@ impl VoxelLodBridge {
         let mut lava_mat_ids: HashSet<u16> = HashSet::new();
         let mut vegetation_mat_ids: HashSet<u16> = HashSet::new();
         let mut grassy_surface_mat_ids: HashSet<u16> = HashSet::new();
+        let mut mat_emission: HashMap<u16, u8> = HashMap::new();
         // Material index 0 is reserved for air/empty.
         let mut materials = vec![MaterialEntry::default()];
         let mut key_to_mat: HashMap<(String, [u32; 6], u32, [u32; 4], bool, u64), u16> =
@@ -3520,6 +3684,63 @@ impl VoxelLodBridge {
                 shape,
                 is_lava,
             };
+            let emission: u8 = if is_lava
+                || matches!(
+                    name,
+                    "minecraft:glowstone"
+                        | "minecraft:sea_lantern"
+                        | "minecraft:shroomlight"
+                        | "minecraft:jack_o_lantern"
+                        | "minecraft:lantern"
+                        | "minecraft:campfire"
+                        | "minecraft:ochre_froglight"
+                        | "minecraft:pearlescent_froglight"
+                        | "minecraft:verdant_froglight"
+                        | "minecraft:beacon"
+                        | "minecraft:conduit"
+                        | "minecraft:end_gateway"
+                        | "minecraft:fire"
+                ) {
+                15
+            } else if matches!(
+                name,
+                "minecraft:torch" | "minecraft:wall_torch" | "minecraft:end_rod"
+            ) || (matches!(name, "minecraft:cave_vines" | "minecraft:cave_vines_plant")
+                && state
+                    .properties
+                    .get("berries")
+                    .is_some_and(|v| v == "true"))
+            {
+                14
+            } else if matches!(
+                name,
+                "minecraft:soul_torch"
+                    | "minecraft:soul_wall_torch"
+                    | "minecraft:soul_lantern"
+                    | "minecraft:soul_campfire"
+                    | "minecraft:soul_fire"
+                    | "minecraft:crying_obsidian"
+            ) {
+                10
+            } else if name == "minecraft:glow_lichen" {
+                7
+            } else if name == "minecraft:sculk_catalyst" {
+                6
+            } else if name == "minecraft:amethyst_cluster" {
+                5
+            } else if name == "minecraft:large_amethyst_bud" {
+                4
+            } else if name == "minecraft:magma_block" {
+                3
+            } else {
+                0
+            };
+            if emission > 0 {
+                mat_emission
+                    .entry(mat_id)
+                    .and_modify(|e| *e = (*e).max(emission))
+                    .or_insert(emission);
+            }
             classes[raw_id] = class;
             if state.properties.get("snowy").is_some_and(|v| v == "true") {
                 snowy_name_to_class.entry(name.to_owned()).or_insert(class);
@@ -3629,6 +3850,7 @@ impl VoxelLodBridge {
             vegetation_mat_ids,
             grassy_surface_mat_ids,
             dirt_mat_id,
+            mat_emission,
         });
         if !self.try_send_cmd(WorkerCmd::SetMaterialLut(Arc::clone(&lut))) {
             self.pending_lut = Some(lut);
@@ -3730,6 +3952,11 @@ impl VoxelLodBridge {
             })
         {
             self.last_center = Some(center);
+        }
+        if self.last_render_distance != Some(radius)
+            && self.try_send_cmd(WorkerCmd::SetRenderDistance(radius))
+        {
+            self.last_render_distance = Some(radius);
         }
         if self.last_zoom != zoom_active && self.try_send_cmd(WorkerCmd::SetZoom(zoom_active)) {
             self.last_zoom = zoom_active;
@@ -4546,6 +4773,7 @@ mod tests {
             vegetation_mat_ids,
             grassy_surface_mat_ids: HashSet::new(),
             dirt_mat_id: None,
+            mat_emission: HashMap::new(),
         }
     }
 

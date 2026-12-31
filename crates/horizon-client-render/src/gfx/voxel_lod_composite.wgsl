@@ -536,10 +536,14 @@ fn fs_composite(@builtin(position) pos: vec4<f32>) -> FsOut {
         dist_world = max(length(world_rel), 1.0);
         // Horizontal XZ distance matches voxel_lod_traverse.wgsl so high-altitude
         // views (e.g. Y = 10000) never fade out or haze-wash terrain directly underfoot.
+        // For dense special fog (underground caves / underwater / blindness, where
+        // `fog_color.a > 0.95`), use 3D spherical distance so sunlit surface terrain
+        // high above a cave ceiling is fully fogged into cave darkness.
         let dist_xz = length(world_rel.xz);
+        let fog_dist = select(dist_xz, dist_world, u.fog_color.a > 0.95);
         fade = 1.0 - smoothstep(fade_start, fade_end, dist_xz);
         if u.misc.x > 0.5 {
-            env_f = clamp((dist_xz - env_start) / (env_end - env_start), 0.0, 1.0);
+            env_f = clamp((fog_dist - env_start) / (env_end - env_start), 0.0, 1.0);
         }
     }
 

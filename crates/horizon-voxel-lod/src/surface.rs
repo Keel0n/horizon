@@ -76,6 +76,9 @@ pub struct ChunkSurfaceConfig {
     pub max_cave_component_area: usize,
     /// Enables iterative rim-based inpainting of detected cave openings.
     pub inpaint_caves: bool,
+    /// Preserves 1-voxel hollow shells of enclosed underground caves (`sky_light == 0`)
+    /// in `L0` bricks while still stripping buried solid stone and ores.
+    pub keep_underground_caves: bool,
 }
 
 impl Default for ChunkSurfaceConfig {
@@ -86,6 +89,7 @@ impl Default for ChunkSurfaceConfig {
             edge_skirt_depth: 6,
             max_cave_component_area: 80,
             inpaint_caves: true,
+            keep_underground_caves: false,
         }
     }
 }
@@ -229,6 +233,9 @@ pub struct EdgeSunlitStrip {
     pub open_sky_from_y: [i32; SECTION_SIZE],
     /// Sorted `(y, sky_light)` air cells with `sky_light > 0` strictly below `open_sky_from_y[u]`.
     pub subsurface_sunlit: [Vec<(i32, u8)>; SECTION_SIZE],
+    /// Sorted `y` coordinates of dark cave air cells (`sky_light == 0`) strictly below
+    /// `open_sky_from_y[u]` when `keep_underground_caves` is enabled.
+    pub subsurface_dark_air: [Vec<i32>; SECTION_SIZE],
 }
 
 impl EdgeSunlitStrip {
@@ -242,6 +249,12 @@ impl EdgeSunlitStrip {
         col.binary_search_by_key(&y, |&(cy, _)| cy)
             .ok()
             .map(|i| col[i].1)
+    }
+
+    /// Returns `true` if `(u, y)` on this edge is dark underground cave air (`sky_light == 0`).
+    #[inline]
+    pub fn has_dark_air(&self, u: usize, y: i32) -> bool {
+        self.subsurface_dark_air[u].binary_search(&y).is_ok()
     }
 }
 
@@ -666,6 +679,22 @@ where
     let is_sunlit_air_at = |nx: usize, ny: i32, nz: usize| -> bool {
         !columns[(nz << 4) | nx].inpainted && is_sunlit_air(grid.get(nx, ny, nz))
     };
+    let is_cave_air_at = |nx: usize, ny: i32, nz: usize| -> bool {
+        if !config.keep_underground_caves || columns[(nz << 4) | nx].inpainted {
+            return false;
+        }
+        let v = grid.get(nx, ny, nz);
+        v.is_air() && v.sky_light() == 0
+    };
+    let cross_dark_air = |x: usize, y: i32, z: usize| -> bool {
+        if !config.keep_underground_caves {
+            return false;
+        }
+        (x == 0 && neighbors[0].is_some_and(|e| e.has_dark_air(z, y)))
+            || (x + 1 == SECTION_SIZE && neighbors[1].is_some_and(|e| e.has_dark_air(z, y)))
+            || (z == 0 && neighbors[2].is_some_and(|e| e.has_dark_air(x, y)))
+            || (z + 1 == SECTION_SIZE && neighbors[3].is_some_and(|e| e.has_dark_air(x, y)))
+    };
     let cross_sunlit_sky = |x: usize, y: i32, z: usize| -> Option<u8> {
         let mut best: Option<u8> = None;
         if x == 0
@@ -778,7 +807,14 @@ where
                         || (x + 1 < SECTION_SIZE && is_sunlit_air_at(x + 1, y, z))
                         || (z > 0 && is_sunlit_air_at(x, y, z - 1))
                         || (z + 1 < SECTION_SIZE && is_sunlit_air_at(x, y, z + 1));
-                    if in_chunk_exposed {
+                    let in_chunk_cave_exposed = config.keep_underground_caves
+                        && ((y < max_y && is_cave_air_at(x, y + 1, z))
+                            || (y > min_y && is_cave_air_at(x, y - 1, z))
+                            || (x > 0 && is_cave_air_at(x - 1, y, z))
+                            || (x + 1 < SECTION_SIZE && is_cave_air_at(x + 1, y, z))
+                            || (z > 0 && is_cave_air_at(x, y, z - 1))
+                            || (z + 1 < SECTION_SIZE && is_cave_air_at(x, y, z + 1)));
+                    if in_chunk_exposed || in_chunk_cave_exposed {
                         set_out(&mut out_sections, &mut kept_non_air, x, y, z, v);
                         if is_water(v) {
                             exposed_water.push((x, y, z));
@@ -802,6 +838,11 @@ where
                                 opaque_subsurface_seal(x, y, z, col, v, Some(s))
                         {
                             set_out(&mut out_sections, &mut kept_non_air, x, y, z, sealed);
+                        }
+                    } else if cross_dark_air(x, y, z) {
+                        set_out(&mut out_sections, &mut kept_non_air, x, y, z, v);
+                        if is_water(v) {
+                            exposed_water.push((x, y, z));
                         }
                     }
                 }
@@ -867,52 +908,53 @@ where
         }
     }
 
-    // Watertight dark boundary cap for non-inpainted columns:
-    // every real loaded-section air cell strictly below `col.surface_y` with
-    // `sky_light == 0` that shares a 6-connected face with sunlit air
-    // (`sky_light > 0`, in-chunk or from a known adjacent chunk edge) becomes a
-    // dark opaque cap voxel (`sky_light = 0`, `block_light = 0`).
-    let mut dark_caps: Vec<(usize, i32, usize, PackedVoxel)> = Vec::new();
-    for (sy, sec) in sections {
-        let base_y = *sy * SECTION_SIZE as i32;
-        for ly in 0..SECTION_SIZE {
-            let y = base_y + ly as i32;
-            for z in 0..SECTION_SIZE {
-                for x in 0..SECTION_SIZE {
-                    let idx = (z << 4) | x;
-                    let col = columns[idx];
-                    if col.kind == ColumnKind::Empty || col.inpainted || y >= col.surface_y {
-                        continue;
-                    }
-                    let v = sec.get(x, ly, z);
-                    if !v.is_air() || v.sky_light() > 0 {
-                        continue;
-                    }
-                    let already_opaque = out_sections
-                        .get(sy)
-                        .is_some_and(|s| s.get(x, ly, z).is_opaque());
-                    if already_opaque {
-                        continue;
-                    }
-                    let borders_sunlit = (y < max_y && is_sunlit_air_at(x, y + 1, z))
-                        || (y > min_y && is_sunlit_air_at(x, y - 1, z))
-                        || (x > 0 && is_sunlit_air_at(x - 1, y, z))
-                        || (x + 1 < SECTION_SIZE && is_sunlit_air_at(x + 1, y, z))
-                        || (z > 0 && is_sunlit_air_at(x, y, z - 1))
-                        || (z + 1 < SECTION_SIZE && is_sunlit_air_at(x, y, z + 1))
-                        || cross_sunlit_sky(x, y, z).is_some();
-                    if !borders_sunlit {
-                        continue;
-                    }
-                    if let Some(cap) = pick_dark_cap(x, y, z, col) {
-                        dark_caps.push((x, y, z, cap));
+    // Watertight dark boundary cap for non-inpainted columns (surface-only mode):
+    // when underground caves are stripped, cap sunlit-to-dark transitions so
+    // looking into a cave mouth does not expose stripped void. When
+    // `keep_underground_caves` is true, real cave shells sit behind the entrance.
+    if !config.keep_underground_caves {
+        let mut dark_caps: Vec<(usize, i32, usize, PackedVoxel)> = Vec::new();
+        for (sy, sec) in sections {
+            let base_y = *sy * SECTION_SIZE as i32;
+            for ly in 0..SECTION_SIZE {
+                let y = base_y + ly as i32;
+                for z in 0..SECTION_SIZE {
+                    for x in 0..SECTION_SIZE {
+                        let idx = (z << 4) | x;
+                        let col = columns[idx];
+                        if col.kind == ColumnKind::Empty || col.inpainted || y >= col.surface_y {
+                            continue;
+                        }
+                        let v = sec.get(x, ly, z);
+                        if !v.is_air() || v.sky_light() > 0 {
+                            continue;
+                        }
+                        let already_opaque = out_sections
+                            .get(sy)
+                            .is_some_and(|s| s.get(x, ly, z).is_opaque());
+                        if already_opaque {
+                            continue;
+                        }
+                        let borders_sunlit = (y < max_y && is_sunlit_air_at(x, y + 1, z))
+                            || (y > min_y && is_sunlit_air_at(x, y - 1, z))
+                            || (x > 0 && is_sunlit_air_at(x - 1, y, z))
+                            || (x + 1 < SECTION_SIZE && is_sunlit_air_at(x + 1, y, z))
+                            || (z > 0 && is_sunlit_air_at(x, y, z - 1))
+                            || (z + 1 < SECTION_SIZE && is_sunlit_air_at(x, y, z + 1))
+                            || cross_sunlit_sky(x, y, z).is_some();
+                        if !borders_sunlit {
+                            continue;
+                        }
+                        if let Some(cap) = pick_dark_cap(x, y, z, col) {
+                            dark_caps.push((x, y, z, cap));
+                        }
                     }
                 }
             }
         }
-    }
-    for (x, y, z, cap) in dark_caps {
-        set_out(&mut out_sections, &mut kept_non_air, x, y, z, cap);
+        for (x, y, z, cap) in dark_caps {
+            set_out(&mut out_sections, &mut kept_non_air, x, y, z, cap);
+        }
     }
 
     // Build this chunk's 4-edge sunlit profile and defer unkept border cells for
@@ -958,6 +1000,13 @@ where
                         edge_profile.sunlit[d]
                             .subsurface_sunlit[u]
                             .push((y, v.sky_light().max(1)));
+                    } else if config.keep_underground_caves
+                        && !col.inpainted
+                        && v.is_air()
+                        && v.sky_light() == 0
+                        && y <= top_non_air
+                    {
+                        edge_profile.sunlit[d].subsurface_dark_air[u].push(y);
                     }
                     if !need_border || col.inpainted || y >= col.surface_y {
                         continue;
@@ -984,7 +1033,8 @@ where
                                 is_dark_air: false,
                             });
                         }
-                    } else if v.sky_light() == 0
+                    } else if !config.keep_underground_caves
+                        && v.sky_light() == 0
                         && let Some(cap) = pick_dark_cap(x, y, z, col)
                     {
                         edge_profile.border_cells[d].push(BorderCell {
@@ -997,6 +1047,7 @@ where
                 }
             }
             edge_profile.sunlit[d].subsurface_sunlit[u].sort_unstable_by_key(|&(y, _)| y);
+            edge_profile.sunlit[d].subsurface_dark_air[u].sort_unstable();
         }
     }
 

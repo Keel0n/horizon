@@ -1041,9 +1041,14 @@ impl VoxelLodWorld {
                     continue;
                 };
                 // Hydrate evicted children transiently from disk without perturbing the cache.
+                // When downsampling `L0 -> L1`, skip strictly underground cave bricks
+                // (`ck.y < 0`, i.e. `y < 0`) so `L1..L4` stay surface-only and lightweight.
                 let mut store_loaded: [Option<Brick32>; 8] = Default::default();
                 if let Some(store) = self.store.as_mut() {
                     for (i, &ck) in child_keys.iter().enumerate() {
+                        if level == 1 && ck.y < 0 {
+                            continue;
+                        }
                         if !self.bricks.contains_key(&ck)
                             && let Ok(Some(loaded)) = store.get_brick(ck)
                         {
@@ -1053,6 +1058,9 @@ impl VoxelLodWorld {
                 }
                 let children: [Option<&Brick32>; 8] = std::array::from_fn(|i| {
                     let ck = child_keys[i];
+                    if level == 1 && ck.y < 0 {
+                        return None;
+                    }
                     self.bricks.get(&ck).or(store_loaded[i].as_ref())
                 });
                 let merged = downsample_2x2x2(children);
